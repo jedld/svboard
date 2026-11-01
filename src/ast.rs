@@ -1,0 +1,158 @@
+// SystemVerilog AST for the synthesizable subset.
+#![allow(dead_code)]
+
+#[derive(Clone, Debug)]
+pub struct PType {
+    pub signed: bool,
+    pub is_int: bool,
+    pub is_logic: bool,
+    pub is_string: bool,
+    pub is_real: bool,
+    pub dims: Vec<(Expr, Expr)>, // packed dims, msb-first as written
+    pub unpacked: Vec<Expr>,     // unpacked array sizes (as msb-ish index bound exprs)
+    pub pkg_path: Vec<String>,   // e.g. accel_pkg :: layer_cfg_t
+    pub enum_base: Option<Box<PType>>,
+    pub struct_fields: Vec<(String, PType)>, // packed struct fields, first = MSB side
+    pub enum_members: Vec<(String, i128)>,
+}
+
+impl PType {
+    pub fn new_logic() -> Self {
+        PType {
+            signed: false,
+            is_int: false,
+            is_logic: true,
+            is_string: false,
+            is_real: false,
+            dims: Vec::new(),
+            unpacked: Vec::new(),
+            pkg_path: Vec::new(),
+            enum_base: None,
+            struct_fields: Vec::new(),
+            enum_members: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Expr {
+    Num(String),
+    Id(String),
+    Scoped(Vec<String>),
+    Field(Box<Expr>, String),
+    Index(Box<Expr>, Box<Expr>),
+    Range(Box<Expr>, Box<Expr>, Box<Expr>), // [msb:lsb]
+    Part(Box<Expr>, Box<Expr>, Box<Expr>),  // [base +: width]
+    Concat(Vec<Expr>),
+    Repeat(Box<Expr>, Box<Expr>), // { N{ x } }
+    Unary(&'static str, Box<Expr>),
+    Bin(&'static str, Box<Expr>, Box<Expr>),
+    Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
+    Cast(Box<Expr>, Box<Expr>), // SIZE'(expr): width-expr, value
+    Call(String, Vec<Expr>),
+    PostOp(&'static str, Box<Expr>), // i++ / i-- (step position)
+    SizedNum(usize, String), // width, digits-string (radix decoded at eval)
+}
+
+#[derive(Clone, Debug)]
+pub struct Param {
+    pub name: String,
+    pub is_local: bool,
+    pub ty: Option<PType>,
+    pub init: Option<Expr>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Port {
+    pub dir: String, // input/output/inout/pending
+    pub ty: PType,
+    pub name: String,
+    // true when declared inline in the ANSI header; non-ANSI ports are
+    // declared (with type) in the module body and patched onto this entry.
+    pub inline: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    Seq(Vec<Stmt>),
+    Assign(Expr, Expr, bool), // lhs, rhs, blocking
+    If(Expr, Box<Stmt>, Option<Box<Stmt>>),
+    Case {
+        expr: Expr,
+        items: Vec<(Vec<Expr>, Stmt)>,
+        default: Option<Box<Stmt>>,
+    },
+    For {
+        var: String,
+        init: Option<Expr>,
+        cond: Expr,
+        step: Expr,
+        body: Box<Stmt>,
+    },
+    Block(String, Vec<Stmt>),
+    Empty,
+}
+
+#[derive(Clone, Debug)]
+pub struct Always {
+    pub kind: String, // ff / comb / latch / other
+    pub events: Vec<String>,
+    pub body: Stmt,
+    pub name: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum GenItem {
+    Assign(Expr, Expr),
+    Always(Always),
+    Inst {
+        module: String,
+        params: Vec<(String, Expr)>,
+        name: String,
+        // (port_name_or_empty, expr). Empty name = positional connection.
+        conns: Vec<(String, Expr)>,
+    },
+    IfGen {
+        cond: Expr,
+        t: Vec<GenItem>,
+        e: Vec<GenItem>,
+    },
+    ForGen {
+        var: String,
+        init: Expr,
+        cond: Expr,
+        step: Expr,
+        items: Vec<GenItem>,
+        name: Option<String>,
+    },
+    Decl {
+        kind: String, // logic / var / param / localparam
+        ty: PType,
+        name: String,
+        dims: Vec<Expr>,
+        init: Option<Expr>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ModuleDef {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ports: Vec<Port>,
+    pub items: Vec<GenItem>,
+    pub typedefs: Vec<(String, PType)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PkgDef {
+    pub name: String,
+    pub items: Vec<GenItem>,
+    pub typedefs: Vec<(String, PType)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Design {
+    pub modules: Vec<ModuleDef>,
+    pub packages: Vec<PkgDef>,
+}
+

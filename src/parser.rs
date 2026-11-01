@@ -1,0 +1,1201 @@
+// Recursive-descent parser over the token stream.
+#![allow(dead_code)]
+
+use crate::ast::*;
+use crate::lexer::Tok;
+
+pub struct Parser<'a> {
+    toks: Vec<Tok>,
+    pos: usize,
+    pub errors: Vec<String>,
+    _f: &'a str,
+}
+
+const KEYWORDS: &[&str] = &[
+    "module", "endmodule", "package", "endpackage", "input", "output", "inout", "logic", "bit",
+    "wire", "reg", "var", "int", "integer", "byte", "shortint", "longint", "real", "string",
+    "signed", "unsigned", "parameter", "localparam", "genvar", "assign", "always", "always_ff",
+    "always_comb", "always_latch", "begin", "end", "if", "else", "case", "casez", "casex",
+    "endcase", "default", "for", "while", "do", "typedef", "enum", "struct", "packed", "union",
+    "import", "generate", "endgenerate", "posedge", "negedge", "or", "edge", "initial", "final",
+    "function", "endfunction", "task", "endtask", "return", "void", "const", "automatic",
+    "default_nettype", "break", "continue", "disable", "wait", "repeat", "posedge",
+];
+
+impl<'a> Parser<'a> {
+    pub fn new(toks: Vec<Tok>, f: &'a str) -> Self {
+        Parser { toks, pos: 0, errors: Vec::new(), _f: f }
+    }
+
+    fn peek(&self) -> Option<&Tok> {
+        self.toks.get(self.pos)
+    }
+    fn peek_at(&self, k: usize) -> Option<&Tok> {
+        self.toks.get(self.pos + k)
+    }
+    fn word(&self) -> Option<&'static str> {
+        match self.peek() {
+            Some(Tok::Word(w)) => {
+                // leak-safe static: keywords are const; custom strings require allocation
+                // We cheat: return None for non-const; use word_string instead.
+                let _ = w;
+                None
+            }
+            _ => None,
+        }
+    }
+    fn is_kw(&self, kw: &str) -> bool {
+        matches!(self.peek(), Some(Tok::Word(w)) if w == kw)
+    }
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        if self.is_kw(kw) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn eat(&mut self, p: &str) -> bool {
+        if matches!(self.peek(), Some(Tok::P(s)) if *s == p) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn word_string(&mut self) -> Option<String> {
+        if let Some(Tok::Word(w)) = self.peek() {
+            let w = w.clone();
+            self.pos += 1;
+            Some(w)
+        } else {
+            None
+        }
+    }
+    fn expect_p(&mut self, p: &str) -> bool {
+        if self.eat(p) {
+            true
+        } else {
+            self.errors.push(format!("expected '{}' near {:?}", p, self.peek()));
+            false
+        }
+    }
+    fn is_word(&self, w: &str) -> bool {
+        matches!(self.peek(), Some(Tok::Word(x)) if x == w)
+    }
+    fn is_p(&self, p: &str) -> bool {
+        matches!(self.peek(), Some(Tok::P(s)) if *s == p)
+    }
+    fn skip_to(&mut self, ends: &[&str]) {
+        // skip tokens until one of the word/punct ends (not consumed); stop at EOF
+        while let Some(t) = self.peek() {
+            match t {
+                Tok::Word(w) if ends.iter().any(|e| w == e) => return,
+                Tok::P(p) if ends.iter().any(|e| p == e) => return,
+                _ => self.pos += 1,
+            }
+        }
+    }
+    fn skip_to_semi(&mut self) {
+        // skip balanced through parens/braces until ';' at depth 0
+        let mut depth = 0i32;
+        while let Some(t) = self.peek() {
+            match t {
+                Tok::P(p) if *p == "(" || *p == "[" || *p == "{" => depth += 1,
+                Tok::P(p) if *p == ")" || *p == "]" || *p == "}" => depth -= 1,
+                Tok::P(";") if depth <= 0 => {
+                    self.pos += 1;
+                    return;
+                }
+                _ => {}
+            }
+            self.pos += 1;
+        }
+    }
+    fn skip_block(&mut self, end_kw: &str) {
+        let mut depth = 1;
+        while let Some(t) = self.peek() {
+            if let Tok::Word(w) = t {
+                if w == "begin" {
+                    depth += 1;
+                } else if w == end_kw || (w == "end" && depth > 1) {
+                    depth -= 1;
+                    if depth == 0 {
+                        self.pos += 1;
+                        return;
+                    }
+                }
+            }
+            self.pos += 1;
+        }
+    }
+
+    // ---------------- top level ----------------
+    pub fn parse_design(&mut self) -> Design {
+        let mut d = Design { modules: Vec::new(), packages: Vec::new() };
+        while self.peek().is_some() {
+            if self.is_kw("module") {
+                let m = self.parse_module();
+                d.modules.push(m);
+            } else if self.is_kw("package") {
+                let p = parse_package_impl(self);
+                d.packages.push(p);
+            } else if self.is_kw("function") || self.is_kw("task") {
+                let endk = if self.is_kw("function") { "endfunction" } else { "endtask" };
+                self.pos += 1;
+                while self.peek().is_some() && !self.is_kw(endk) {
+                    self.pos += 1;
+                }
+                self.pos += 1;
+            } else {
+                self.pos += 1;
+            }
+        }
+        d
+    }
+
+    fn parse_param_decl(&mut self) -> Param {
+        let is_local = self.eat_kw("localparam");
+        if !is_local {
+            self.eat_kw("parameter");
+        }
+        self.eat_kw("int");
+        self.eat_kw("integer");
+        self.eat_kw("logic");
+        self.eat_kw("bit");
+        self.eat_kw("unsigned");
+        self.eat_kw("signed");
+        // optional packed dims (rare on params)
+        while self.is_p("[") {
+            self.pos += 1;
+            let mut d = 1;
+            while let Some(t) = self.peek() {
+                if let Tok::P(p) = t {
+                    if *p == "[" {
+                        d += 1;
+                    }
+                    if *p == "]" {
+                        d -= 1;
+                        if d == 0 {
+                            self.pos += 1;
+                            break;
+                        }
+                    }
+                }
+                self.pos += 1;
+            }
+        }
+        let name = self.word_string().unwrap_or_default();
+        let init = if self.eat("=") { Some(self.parse_expr()) } else { None };
+        Param { name, is_local, ty: None, init }
+    }
+
+    fn parse_module(&mut self) -> ModuleDef {
+        self.eat_kw("module");
+        let name = self.word_string().unwrap_or_default();
+        let mut params = Vec::new();
+        if self.is_p("#") {
+            self.pos += 1;
+            self.expect_p("(");
+            while self.peek().is_some() && !self.is_p(")") {
+                if self.is_kw("parameter") || self.is_kw("localparam") {
+                    params.push(self.parse_param_decl());
+                    self.eat(",");
+                } else {
+                    self.pos += 1;
+                }
+            }
+            self.expect_p(")");
+        }
+        let mut ports = Vec::new();
+        if self.is_p("(") {
+            self.pos += 1;
+            // ANSI vs non-ANSI: ANSI if the first item starts with a dir keyword.
+            let ansi = matches!(self.peek(), Some(Tok::Word(w))
+                if w == "input" || w == "output" || w == "inout");
+            while self.peek().is_some() && !self.is_p(")") {
+                if ansi && (self.is_kw("input") || self.is_kw("output") || self.is_kw("inout")) {
+                    let dir = self.word_string().unwrap();
+                    let mut ty = self.parse_type();
+                    let pd = self.parse_packed_dims();
+                    if !pd.is_empty() {
+                        ty.dims = pd;
+                    }
+                    let pname = self.word_string().unwrap_or_default();
+                    // trailing unpacked dims on port (rare)
+                    while self.is_p("[") {
+                        self.pos += 1;
+                        let e = self.parse_expr();
+                        ty.unpacked.push(e);
+                        self.expect_p("]");
+                    }
+                    ports.push(Port { dir, ty, name: pname, inline: true });
+                    self.eat(",");
+                } else if !ansi {
+                    // non-ANSI: bare port name (may be { , name } list)
+                    let pname = self.word_string().unwrap_or_default();
+                    if !pname.is_empty() {
+                        ports.push(Port { dir: "pending".into(), ty: PType::new_logic(), name: pname, inline: false });
+                    }
+                    self.eat(",");
+                    // skip any stray punctuation
+                    if self.peek().is_some() && !self.is_p(")") && !matches!(self.peek(), Some(Tok::Word(_))) {
+                        self.pos += 1;
+                    }
+                } else {
+                    self.pos += 1;
+                }
+            }
+            self.expect_p(")");
+        }
+        self.eat(";");
+        let raw_items = self.parse_items(&["endmodule"]);
+        self.eat_kw("endmodule");
+        let (items, typedefs) = self.extract_typedefs(raw_items);
+        // Non-ANSI: pull dir+type for `pending` ports from body `port:<dir>` decls.
+        if ports.iter().any(|p| !p.inline) {
+            for it in &items {
+                if let GenItem::Decl { kind, ty, name, .. } = it {
+                    if let Some(dir) = kind.strip_prefix("port:") {
+                        if let Some(pp) = ports.iter_mut().find(|p| !p.inline && p.name == *name) {
+                            pp.dir = dir.to_string();
+                            pp.ty = ty.clone();
+                        }
+                    }
+                }
+            }
+        }
+        // Remove body port decls so elaboration does not re-declare them.
+        let items: Vec<GenItem> = items
+            .into_iter()
+            .filter(|it| !matches!(it, GenItem::Decl { kind, .. } if kind.starts_with("port:")))
+            .collect();
+        ModuleDef { name, params, ports, items, typedefs }
+    }
+
+    fn parse_items(&mut self, ends: &[&str]) -> Vec<GenItem> {
+        let mut items: Vec<GenItem> = Vec::new();
+        loop {
+            match self.peek() {
+                None => break,
+                Some(Tok::Word(w)) if ends.contains(&w.as_str()) => break,
+                _ => {}
+            }
+            let before = self.pos;
+            if self.is_type_kw_start() {
+                let ds = self.parse_decl_items();
+                items.extend(ds);
+                continue;
+            }
+            if let Some(it) = self.parse_item() {
+                items.push(it);
+            }
+            if self.pos == before {
+                // safety: consume one token to avoid infinite loop on unparseable junk
+                let w = self.peek().cloned();
+                if let Some(Tok::Word(wd)) = w {
+                    if wd == "end" || wd == "endgenerate" {
+                        self.pos += 1;
+                        continue;
+                    }
+                }
+                self.pos += 1;
+            }
+        }
+        items
+    }
+
+    fn parse_item(&mut self) -> Option<GenItem> {
+        if self.is_kw("parameter") || self.is_kw("localparam") {
+            let p = self.parse_param_decl();
+            self.eat(";");
+            return Some(GenItem::Decl {
+                kind: if p.is_local { "localparam".into() } else { "param".into() },
+                ty: PType::new_logic(),
+                name: p.name,
+                dims: Vec::new(),
+                init: p.init,
+            });
+        }
+        if self.is_kw("assign") {
+            self.pos += 1;
+            let lhs = self.parse_expr();
+            self.expect_p("=");
+            let rhs = self.parse_expr();
+            self.expect_p(";");
+            return Some(GenItem::Assign(lhs, rhs));
+        }
+        if self.is_kw("always_ff")
+            || self.is_kw("always_comb")
+            || self.is_kw("always_latch")
+            || self.is_kw("always")
+        {
+            return self.parse_always().map(GenItem::Always);
+        }
+        if self.is_kw("generate") {
+            self.pos += 1;
+            return None;
+        }
+        if self.is_kw("endgenerate") || self.is_kw("end") {
+            self.pos += 1;
+            return None;
+        }
+        if self.is_kw("for") {
+            // generate-for
+            self.pos += 1;
+            self.expect_p("(");
+            let mut var = String::new();
+            let mut init = Expr::Num("0".into());
+            let mut cond = Expr::Num("0".into());
+            let mut step = Expr::Num("0".into());
+            self.eat_kw("genvar");
+            self.eat_kw("int");
+            var = self.word_string().unwrap_or_default();
+            self.expect_p("=");
+            init = self.parse_expr();
+            self.expect_p(";");
+            cond = self.parse_expr();
+            self.expect_p(";");
+            step = self.parse_expr();
+            self.expect_p(")");
+            let (name, items) = self.parse_labeled_block_items(&["end"]);
+            return Some(GenItem::ForGen { var, init, cond, step, items, name });
+        }
+        if self.is_kw("if") {
+            self.pos += 1;
+            self.expect_p("(");
+            let cond = self.parse_expr();
+            self.expect_p(")");
+            let (_, t) = self.parse_labeled_block_items(&["else", "endgenerate", "endmodule"]);
+            let (_, e) = if self.eat_kw("else") {
+                self.parse_labeled_block_items(&["endgenerate", "endmodule"])
+            } else {
+                (None, Vec::new())
+            };
+            return Some(GenItem::IfGen { cond, t, e });
+        }
+        if self.is_kw("initial") || self.is_kw("final") {
+            self.errors.push(format!("ignored '{}' block", if self.is_kw("initial") { "initial" } else { "final" }));
+            self.pos += 1;
+            if self.is_p("#") {
+                self.pos += 1;
+            }
+            self.parse_stmt(); // consume whole block, discard
+            return None;
+        }
+        if self.is_kw("import") || self.is_kw("default_nettype") || self.is_kw("var") {
+            self.pos += 1;
+            self.skip_to_semi();
+            return None;
+        }
+        if self.is_kw("typedef") {
+            // handled via extract_typedefs; parse inline into Decl-ish item
+            let ty = self.parse_typedef_item();
+            if let Some((name, t)) = ty {
+                self.eat(";");
+                return Some(GenItem::Decl {
+                    kind: "typedef".into(),
+                    ty: t,
+                    name,
+                    dims: Vec::new(),
+                    init: None,
+                });
+            }
+            self.skip_to_semi();
+            return None;
+        }
+        if self.is_kw("function") || self.is_kw("task") {
+            let endk = if self.is_kw("function") { "endfunction" } else { "endtask" };
+            self.pos += 1;
+            while self.peek().is_some() && !self.is_kw(endk) {
+                self.pos += 1;
+            }
+            self.pos += 1;
+            return None;
+        }
+        if self.is_p("#") {
+            self.pos += 1;
+            self.skip_to_semi();
+            return None;
+        }
+        // module instantiation or declaration
+        if let Some(Tok::Word(w)) = self.peek().cloned() {
+            if KEYWORDS.contains(&w.as_str()) {
+                // type keywords produce declarations (handled in parse_items),
+                // everything else here is unsupported syntax: skip token
+                self.pos += 1;
+                return None;
+            }
+            // instantiation: Word [#(...)] Word ( ... ) ;
+            let save = self.pos;
+            let ty_or_mod = self.word_string().unwrap();
+            let mut params: Vec<(String, Expr)> = Vec::new();
+            if self.is_p("#") {
+                self.pos += 1;
+                self.expect_p("(");
+                while self.peek().is_some() && !self.is_p(")") {
+                    if self.eat(".") {
+                        let pn = self.word_string().unwrap_or_default();
+                        self.expect_p("(");
+                        let pv = self.parse_expr();
+                        self.expect_p(")");
+                        params.push((pn, pv));
+                        self.eat(",");
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+                self.expect_p(")");
+                if let Some(nm) = self.word_string() {
+                    if self.is_p("(") {
+                        self.pos += 1;
+                        let conns = self.parse_port_conns();
+                        self.expect_p(";");
+                        return Some(GenItem::Inst {
+                            module: ty_or_mod,
+                            params,
+                            name: nm,
+                            conns,
+                        });
+                    }
+                }
+                self.pos = save;
+                self.skip_to_semi();
+                return None;
+            }
+            // declaration: Type name (dims)* [= init] (, name ...)* ;
+            // Type may be scoped: Word :: Word
+            let mut path = vec![ty_or_mod];
+            while self.is_p(":") && self.is_p2col() {
+                self.pos += 2;
+                if let Some(w2) = self.word_string() {
+                    path.push(w2);
+                }
+            }
+            if path.len() > 1 {
+                // scoped type: must be followed by a name then ; or = or [
+                if let Some(nm) = self.word_string() {
+                    if self.is_p("(") {
+                        self.pos += 1;
+                        let conns = self.parse_port_conns();
+                        self.expect_p(";");
+                        return Some(GenItem::Inst {
+                            module: path.join("::"),
+                            params,
+                            name: nm,
+                            conns,
+                        });
+                    }
+                    let mut ty = PType::new_logic();
+                    ty.pkg_path = path.clone();
+                    let dims = self.parse_unpacked_dims();
+                    let init = if self.eat("=") { Some(self.parse_expr()) } else { None };
+                    self.expect_p(";");
+                    return Some(GenItem::Decl { kind: "logic".into(), ty, name: nm, dims, init });
+                }
+                self.pos = save;
+                self.skip_to_semi();
+                return None;
+            }
+            // plain user type or array etc. followed by name
+            if let Some(nm) = self.word_string() {
+                if self.is_p("(") {
+                    self.pos += 1;
+                    let conns = self.parse_port_conns();
+                    self.expect_p(";");
+                    return Some(GenItem::Inst {
+                        module: path.join("::"),
+                        params,
+                        name: nm,
+                        conns,
+                    });
+                }
+                if path[0] != "logic" && path[0] != "int" && path[0] != "bit" {
+                    let mut ty = PType::new_logic();
+                    ty.pkg_path = path.clone();
+                    // user type: width resolved at elaboration
+                    let dims = self.parse_unpacked_dims();
+                    let init = if self.eat("=") { Some(self.parse_expr()) } else { None };
+                    self.expect_p(";");
+                    return Some(GenItem::Decl { kind: "logic".into(), ty, name: nm, dims, init });
+                }
+                let mut ty = PType::new_logic();
+                {
+                    if path[0] == "int" {
+                        ty.is_int = true;
+                    }
+                    // packed dims follow
+                    let pd = self.parse_packed_dims();
+                    ty.dims = pd;
+                }
+                if path[0] == "logic" {
+                    let pd = self.parse_packed_dims();
+                    ty.dims = pd;
+                }
+                let dims = self.parse_unpacked_dims();
+                let init = if self.eat("=") { Some(self.parse_expr()) } else { None };
+                self.expect_p(";");
+                return Some(GenItem::Decl { kind: "logic".into(), ty, name: nm, dims, init });
+            }
+            self.pos = save;
+            self.skip_to_semi();
+            return None;
+        }
+        self.pos += 1;
+        None
+    }
+
+    fn is_type_kw_start(&self) -> bool {
+        if let Some(Tok::Word(w)) = self.peek() {
+            matches!(
+                w.as_str(),
+                "logic" | "reg" | "wire" | "var" | "int" | "integer" | "byte" | "shortint"
+                    | "longint" | "bit" | "real" | "realtime" | "string" | "signed" | "unsigned"
+                    | "input" | "output" | "inout"
+            )
+        } else {
+            false
+        }
+    }
+
+    // Parse `[dir] type [packed dims] name [unpacked dims] [= init] (, name ...)* ;`
+    // A leading input/output/inout produces kind = "port:<dir>".
+    fn parse_decl_items(&mut self) -> Vec<GenItem> {
+        let mut kind = "logic".to_string();
+        if let Some(Tok::Word(w)) = self.peek().cloned() {
+            if w == "input" || w == "output" || w == "inout" {
+                self.pos += 1;
+                kind = format!("port:{}", w);
+            }
+        }
+        let mut ty = self.parse_type();
+        // `output reg y` etc. — parse_type may leave a trailing reg/wire when the
+        // type keyword came after the direction.
+        if self.is_kw("reg") || self.is_kw("wire") || self.is_kw("var") {
+            self.pos += 1;
+        }
+        if self.eat_kw("signed") {
+            ty.signed = true;
+        } else if self.eat_kw("unsigned") {
+            ty.signed = false;
+        }
+        let pd = self.parse_packed_dims();
+        if !pd.is_empty() {
+            ty.dims = pd;
+        }
+        let mut out = Vec::new();
+        loop {
+            let name = match self.word_string() {
+                Some(n) => n,
+                None => {
+                    self.skip_to_semi();
+                    break;
+                }
+            };
+            let dims = self.parse_unpacked_dims();
+            let init = if self.eat("=") { Some(self.parse_expr()) } else { None };
+            out.push(GenItem::Decl {
+                kind: kind.clone(),
+                ty: ty.clone(),
+                name,
+                dims,
+                init,
+            });
+            if self.eat(",") {
+                let pd2 = self.parse_packed_dims();
+                if !pd2.is_empty() {
+                    ty.dims = pd2;
+                }
+                continue;
+            }
+            break;
+        }
+        self.expect_p(";");
+        out
+    }
+
+    fn is_p2col(&self) -> bool {
+        matches!(self.peek(), Some(Tok::P(":"))) && matches!(self.peek_at(1), Some(Tok::P(":")))
+    }
+
+    fn parse_packed_dims(&mut self) -> Vec<(Expr, Expr)> {
+        let mut dims = Vec::new();
+        while self.is_p("[") {
+            self.pos += 1;
+            let a = self.parse_expr();
+            if self.eat(":") {
+                let b = self.parse_expr();
+                dims.push((a, b));
+            } else {
+                dims.push((a, Expr::Num("0".into())));
+            }
+            self.expect_p("]");
+        }
+        dims
+    }
+
+    fn parse_unpacked_dims(&mut self) -> Vec<Expr> {
+        let mut dims = Vec::new();
+        while self.is_p("[") {
+            self.pos += 1;
+            let a = self.parse_expr();
+            if self.eat(":") {
+                let _b = self.parse_expr();
+            }
+            dims.push(a);
+            self.expect_p("]");
+        }
+        dims
+    }
+
+    fn parse_port_conns(&mut self) -> Vec<(String, Expr)> {
+        let mut conns = Vec::new();
+        while self.peek().is_some() && !self.is_p(")") {
+            if self.eat(".") {
+                let pn = self.word_string().unwrap_or_default();
+                self.expect_p("(");
+                let e = self.parse_expr();
+                self.expect_p(")");
+                conns.push((pn, e));
+                self.eat(",");
+            } else {
+                // positional connection: just an expression
+                let e = self.parse_expr();
+                conns.push((String::new(), e));
+                self.eat(",");
+            }
+        }
+        self.eat(")");
+        conns
+    }
+
+    fn parse_labeled_block_items(&mut self, ends: &[&str]) -> (Option<String>, Vec<GenItem>) {
+        let _ = ends;
+        if self.eat_kw("begin") {
+            let mut name = None;
+            if self.eat(":") {
+                name = self.word_string();
+            }
+            let items = self.parse_items(&["end"]);
+            self.eat_kw("end");
+            (name, items)
+        } else if let Some(it) = self.parse_item() {
+            (None, vec![it])
+        } else {
+            (None, Vec::new())
+        }
+    }
+
+    fn parse_typedef_item(&mut self) -> Option<(String, PType)> {
+        self.eat_kw("typedef");
+        let mut ty = PType::new_logic();
+        if self.eat_kw("enum") {
+            let base = self.parse_type();
+            ty.enum_base = Some(Box::new(base));
+            if self.is_p("{") {
+                self.pos += 1;
+                let mut val = 0i128;
+                while self.peek().is_some() && !self.is_p("}") {
+                    if let Some(n) = self.word_string() {
+                        let mut v = val;
+                        if self.eat("=") {
+                            if let Tok::Num(num) = self.peek().cloned().unwrap_or(Tok::Num("0".into())) {
+                                if let Ok(x) = num.parse::<i128>() {
+                                    v = x;
+                                }
+                                self.pos += 1;
+                            }
+                        }
+                        ty.enum_members.push((n, v));
+                        val = v + 1;
+                    }
+                    self.eat(",");
+                }
+                self.eat("}");
+            }
+            let name = self.word_string()?;
+            return Some((name, ty));
+        }
+        if self.is_kw("struct") || self.is_kw("packed") {
+            self.eat_kw("struct");
+            self.eat_kw("packed");
+            self.eat_kw("signed");
+            self.expect_p("{");
+            while self.peek().is_some() && !self.is_p("}") {
+                let ft = self.parse_type();
+                if let Some(fn_) = self.word_string() {
+                    self.expect_p(";");
+                    ty.struct_fields.push((fn_, ft));
+                } else {
+                    self.pos += 1;
+                }
+            }
+            self.eat("}");
+            let name = self.word_string()?;
+            return Some((name, ty));
+        }
+        None
+    }
+
+    fn extract_typedefs(&mut self, items: Vec<GenItem>) -> (Vec<GenItem>, Vec<(String, PType)>) {
+        let mut td = Vec::new();
+        let mut rest = Vec::new();
+        for it in items {
+            if let GenItem::Decl { kind, ty, name, .. } = &it {
+                if kind == "typedef" {
+                    td.push((name.clone(), ty.clone()));
+                    continue;
+                }
+            }
+            rest.push(it);
+        }
+        (rest, td)
+    }
+
+    // ---------------- types ----------------
+    fn parse_type(&mut self) -> PType {
+        let mut ty = PType::new_logic();
+        if self.eat_kw("signed") {
+            ty.signed = true;
+        }
+        if self.eat_kw("unsigned") {
+            ty.signed = false;
+        }
+        match self.peek().cloned() {
+            Some(Tok::Word(w))
+                if ["logic", "bit", "wire", "reg", "var", "int", "integer", "byte", "shortint", "longint", "real", "realtime", "string"].contains(&w.as_str()) =>
+            {
+                self.pos += 1;
+                match w.as_str() {
+                    "int" | "integer" => ty.is_int = true,
+                    "real" | "realtime" => ty.is_real = true,
+                    "string" => ty.is_string = true,
+                    _ => {}
+                }
+                ty.signed |= ["integer", "int", "byte", "shortint", "longint"].contains(&w.as_str());
+            }
+            Some(Tok::Word(w)) => {
+                self.pos += 1;
+                ty.pkg_path = vec![w];
+                while self.is_p2col() {
+                    self.pos += 2;
+                    if let Some(w2) = self.word_string() {
+                        ty.pkg_path.push(w2);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if self.eat_kw("signed") {
+            ty.signed = true;
+        }
+        if self.eat_kw("unsigned") {}
+        ty.dims = self.parse_packed_dims();
+        ty
+    }
+
+    // ---------------- always ----------------
+    fn parse_always(&mut self) -> Option<Always> {
+        let kind = match self.peek() {
+            Some(Tok::Word(w)) => {
+                if w == "always_ff" {
+                    "ff".to_string()
+                } else if w == "always_comb" {
+                    "comb".to_string()
+                } else if w == "always_latch" {
+                    "latch".to_string()
+                } else {
+                    "other".to_string()
+                }
+            }
+            _ => "other".to_string(),
+        };
+        self.pos += 1;
+        let mut events = Vec::new();
+        if self.eat("@") {
+            // @( * ) | @* | @(posedge clk or negedge x) | @(a or b)
+            let paren = self.eat("(");
+            while self.peek().is_some() && (!paren || !self.is_p(")")) {
+                if self.is_kw("posedge") || self.is_kw("negedge") || self.is_kw("edge") {
+                    let e = self.word_string().unwrap();
+                    let sig = self.word_string().unwrap_or_default();
+                    events.push(format!("{} {}", e, sig));
+                    self.eat_kw("or");
+                    self.eat(",");
+                    continue;
+                }
+                if self.is_p("*") {
+                    self.pos += 1;
+                    events.push("*".into());
+                    self.eat_kw("or");
+                    self.eat(",");
+                    continue;
+                }
+                // plain-level sensitivity signal: consume the expression
+                let _ = self.parse_expr();
+                self.eat_kw("or");
+                self.eat(",");
+            }
+            if paren {
+                self.expect_p(")");
+            }
+        }
+        let body = self.parse_stmt();
+        Some(Always { kind, events, body, name: None })
+    }
+
+    // ---------------- statements ----------------
+    fn parse_stmt(&mut self) -> Stmt {
+        if self.is_p(";") {
+            self.pos += 1;
+            return Stmt::Empty;
+        }
+        if self.is_kw("begin") {
+            self.pos += 1;
+            let mut name = None;
+            if self.eat(":") {
+                name = self.word_string();
+            }
+            let mut body = Vec::new();
+            loop {
+                match self.peek() {
+                    None => break,
+                    Some(Tok::Word(w)) if w == "end" => break,
+                    _ => {}
+                }
+                let before = self.pos;
+                body.push(self.parse_stmt());
+                if self.pos == before {
+                    self.pos += 1;
+                }
+            }
+            self.eat_kw("end");
+            return Stmt::Block(name.unwrap_or_default(), body);
+        }
+        if self.is_kw("if") {
+            self.pos += 1;
+            self.expect_p("(");
+            let c = self.parse_expr();
+            self.expect_p(")");
+            let t = self.parse_stmt();
+            let e = if self.eat_kw("else") { Some(Box::new(self.parse_stmt())) } else { None };
+            return Stmt::If(c, Box::new(t), e);
+        }
+        if self.is_kw("case") || self.is_kw("casez") || self.is_kw("casex") {
+            self.pos += 1;
+            self.expect_p("(");
+            let e = self.parse_expr();
+            self.expect_p(")");
+            let mut items = Vec::new();
+            let mut default = None;
+            while self.peek().is_some() && !self.is_kw("endcase") {
+                if self.eat_kw("default") {
+                    self.eat(":");
+                    default = Some(Box::new(self.parse_stmt()));
+                    continue;
+                }
+                let mut vals = Vec::new();
+                loop {
+                    vals.push(self.parse_expr());
+                    if !self.eat(",") {
+                        break;
+                    }
+                }
+                self.expect_p(":");
+                let s = self.parse_stmt();
+                items.push((vals, s));
+            }
+            self.eat_kw("endcase");
+            return Stmt::Case { expr: e, items, default };
+        }
+        if self.is_kw("for") {
+            self.pos += 1;
+            self.expect_p("(");
+            self.eat_kw("int");
+            let var = self.word_string().unwrap_or_default();
+            let mut init = None;
+            if self.eat("=") {
+                init = Some(self.parse_expr());
+            }
+            self.expect_p(";");
+            let cond = self.parse_expr();
+            self.expect_p(";");
+            let step = self.parse_expr();
+            self.expect_p(")");
+            let body = self.parse_stmt();
+            return Stmt::For { var, init, cond, step, body: Box::new(body) };
+        }
+        if self.is_kw("wait") || self.is_kw("disable") {
+            self.pos += 1;
+            self.skip_to_semi();
+            return Stmt::Empty;
+        }
+        if self.is_kw("break") || self.is_kw("continue") {
+            self.pos += 1;
+            self.eat(";");
+            return Stmt::Empty;
+        }
+        if self.is_p("#") {
+            self.pos += 1;
+            if matches!(self.peek(), Some(Tok::Num(_))) {
+                self.pos += 1; // delay amount
+            }
+            return self.parse_stmt();
+        }
+        // expr statement: assign (blocking `=` / non-blocking `<=`) or call.
+        // Parse the LHS as a postfix expression only, so a top-level `<=`
+        // becomes a non-blocking assignment rather than a `<=` comparison.
+        let e = self.parse_postfix();
+        if self.eat("=") {
+            let rhs = self.parse_expr();
+            self.eat(";");
+            return Stmt::Assign(e, rhs, true);
+        }
+        if self.eat("<=") {
+            let rhs = self.parse_expr();
+            self.eat(";");
+            return Stmt::Assign(e, rhs, false);
+        }
+        self.eat(";");
+        Stmt::Empty
+    }
+
+    // ---------------- expressions ----------------
+    pub fn parse_expr(&mut self) -> Expr {
+        self.parse_ternary()
+    }
+
+    fn parse_ternary(&mut self) -> Expr {
+        let c = self.parse_binary(0);
+        if self.eat("?") {
+            let t = self.parse_ternary();
+            self.expect_p(":");
+            let e = self.parse_ternary();
+            return Expr::Ternary(Box::new(c), Box::new(t), Box::new(e));
+        }
+        c
+    }
+
+    fn bin_prec(op: &str) -> Option<u8> {
+        Some(match op {
+            "||" => 1,
+            "&&" => 2,
+            "|" => 3,
+            "^" | "~^" | "^~" => 4,
+            "&" => 5,
+            "==" | "!=" | "===" | "!==" => 6,
+            "<" | "<=" | ">" | ">=" => 7,
+            "<<" | ">>" | ">>>" => 8,
+            "+" | "-" => 9,
+            "*" | "/" | "%" => 10,
+            _ => return None,
+        })
+    }
+
+    fn parse_binary(&mut self, min_prec: u8) -> Expr {
+        let mut lhs = self.parse_unary();
+        loop {
+            let op = match self.peek() {
+                Some(Tok::P(p)) => *p,
+                _ => break,
+            };
+            let prec = match Self::bin_prec(op) {
+                Some(p) => p,
+                None => break,
+            };
+            if prec < min_prec {
+                break;
+            }
+            self.pos += 1;
+            let rhs = self.parse_binary(prec + 1);
+            lhs = Expr::Bin(op, Box::new(lhs), Box::new(rhs));
+        }
+        lhs
+    }
+
+    fn parse_unary(&mut self) -> Expr {
+        if let Some(Tok::P(p)) = self.peek().cloned() {
+            if ["!", "~", "&", "|", "^", "~&", "~|", "~^", "+", "-"].contains(&p) {
+                self.pos += 1;
+                let e = self.parse_unary();
+                return Expr::Unary(p, Box::new(e));
+            }
+        }
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> Expr {
+        let mut e = self.parse_primary();
+        loop {
+            if self.is_p("[") {
+                self.pos += 1;
+                let a = self.parse_expr();
+                if self.eat(":") {
+                    let b = self.parse_expr();
+                    self.expect_p("]");
+                    e = Expr::Range(Box::new(e), Box::new(a), Box::new(b));
+                } else if self.is_p("+:") {
+                    self.pos += 1;
+                    let w = self.parse_expr();
+                    self.expect_p("]");
+                    e = Expr::Part(Box::new(e), Box::new(a), Box::new(w));
+                } else if self.is_p("-:") {
+                    self.pos += 1;
+                    let w = self.parse_expr();
+                    self.expect_p("]");
+                    e = Expr::Part(Box::new(e), Box::new(a), Box::new(w));
+                } else {
+                    self.expect_p("]");
+                    e = Expr::Index(Box::new(e), Box::new(a));
+                }
+                continue;
+            }
+            if self.is_p(".") {
+                self.pos += 1;
+                if let Some(f) = self.word_string() {
+                    e = Expr::Field(Box::new(e), f);
+                    continue;
+                }
+            }
+            if self.is_p("'") && matches!(self.peek_at(1), Some(Tok::P("("))) {
+                self.pos += 2;
+                let inner = self.parse_expr();
+                self.expect_p(")");
+                e = Expr::Cast(Box::new(e), Box::new(inner));
+                continue;
+            }
+            if self.is_p("++") {
+                self.pos += 1;
+                e = Expr::PostOp("++", Box::new(e));
+                continue;
+            }
+            if self.is_p("--") {
+                self.pos += 1;
+                e = Expr::PostOp("--", Box::new(e));
+                continue;
+            }
+            break;
+        }
+        e
+    }
+
+    fn parse_primary(&mut self) -> Expr {
+        match self.peek().cloned() {
+            Some(Tok::Num(n)) => {
+                self.pos += 1;
+                Expr::Num(n)
+            }
+            Some(Tok::P("(")) => {
+                self.pos += 1;
+                let e = self.parse_expr();
+                self.expect_p(")");
+                e
+            }
+            Some(Tok::P("{")) => {
+                self.pos += 1;
+                // { a, b } or { N{ a } }
+                let first = self.parse_expr();
+                if self.is_p("{") {
+                    self.pos += 1;
+                    let inner = self.parse_concat_inner();
+                    return Expr::Repeat(Box::new(first), Box::new(inner));
+                }
+                let mut items = vec![first];
+                while self.eat(",") {
+                    items.push(self.parse_expr());
+                }
+                self.expect_p("}");
+                Expr::Concat(items)
+            }
+            Some(Tok::Word(w)) => {
+                self.pos += 1;
+                if w.starts_with('$') {
+                    let args = self.parse_call_args();
+                    return Expr::Call(w, args);
+                }
+                let mut path = vec![w];
+                while self.is_p2col() {
+                    self.pos += 2;
+                    if let Some(w2) = self.word_string() {
+                        path.push(w2);
+                    }
+                }
+                if self.is_p("(") && path.len() == 1 {
+                    let args = self.parse_call_args();
+                    return Expr::Call(path.remove(0), args);
+                }
+                if path.len() == 1 {
+                    Expr::Id(path.remove(0))
+                } else {
+                    Expr::Scoped(path)
+                }
+            }
+            Some(Tok::P("#")) => {
+                // delay term inside an expression (#1 x) — ignore the delay
+                self.pos += 1;
+                if matches!(self.peek(), Some(Tok::Num(_))) {
+                    self.pos += 1;
+                }
+                if self.is_p("(") {
+                    self.pos += 1;
+                    let e = self.parse_expr();
+                    self.expect_p(")");
+                    return e;
+                }
+                self.parse_primary()
+            }
+            Some(Tok::P("'")) => {
+                // unsized literal: '0 / '1 / 'bx (digits follow as a word)
+                self.pos += 1;
+                if let Some(Tok::Word(w)) = self.peek().cloned() {
+                    self.pos += 1;
+                    return Expr::SizedNum(32, format!("'{}", w));
+                }
+                Expr::Num("'0".into())
+            }
+            _ => {
+                self.pos += 1;
+                Expr::Num("0".into())
+            }
+        }
+    }
+
+    fn parse_concat_inner(&mut self) -> Expr {
+        // parse elements until matching }
+        let first = self.parse_expr();
+        let mut items = vec![first];
+        while self.eat(",") {
+            items.push(self.parse_expr());
+        }
+        self.expect_p("}");
+        if items.len() == 1 {
+            items.remove(0)
+        } else {
+            Expr::Concat(items)
+        }
+    }
+
+    fn parse_call_args(&mut self) -> Vec<Expr> {
+        let mut args = Vec::new();
+        if self.is_p("(") {
+            self.pos += 1;
+            while self.peek().is_some() && !self.is_p(")") {
+                args.push(self.parse_expr());
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.expect_p(")");
+        }
+        args
+    }
+}
+
+pub fn parse_package_impl(p: &mut Parser) -> PkgDef {
+    p.eat_kw("package");
+    let name = p.word_string().unwrap_or_default();
+    let items = p.parse_items(&["endpackage"]);
+    p.eat_kw("endpackage");
+    let (items, typedefs) = p.extract_typedefs(items);
+    PkgDef { name, items, typedefs }
+}

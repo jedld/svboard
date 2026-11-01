@@ -1,0 +1,1641 @@
+//! Gate-level schematic of a module's logic.
+//!
+//! The module's `assign` statements and `always` blocks are converted to a
+//! netlist of standard logic symbols (ANSI/IEEE 91 distinctive shapes: AND, OR,
+//! XOR, NOT, NAND, NOR, XNOR, multiplexers, D flip-flops and generic blocks),
+//! levelized left to right and routed orthogonally.  The model is independent
+//! of the GUI; drawing goes through the [`Canvas`] trait so the same code feeds
+//! both the egui board and the SVG exporter.
+use crate::ast::{Always, Expr, Stmt};
+use crate::sim::{Env, Loc, Sim};
+use crate::theme::Theme;
+use eframe::egui::Color32;
+use std::collections::{HashMap, HashSet};
+
+/// Schematics with more nodes than this are considered unreadable and skipped.
+pub const MAX_NODES: usize = 120;
+const VGAP: f32 = 10.0;
+const LANE: f32 = 6.0;
+const BUBBLE: f32 = 7.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Input,
+    Output,
+    Const,
+    And,
+    Or,
+    Xor,
+    Nand,
+    Nor,
+    Xnor,
+    Not,
+    /// Non-inverting buffer symbol (reserved; drawn like NOT without the bubble).
+    #[allow(dead_code)]
+    Buf,
+    Mux,
+    Block,
+    Tap,
+    Dff,
+    /// Zero-size routing waypoint for edges that span several columns.
+    Dummy,
+}
+
+impl Kind {
+    fn is_gate(self) -> bool {
+        matches!(
+            self,
+            Kind::And
+                | Kind::Or
+                | Kind::Xor
+                | Kind::Nand
+                | Kind::Nor
+                | Kind::Xnor
+                | Kind::Not
+                | Kind::Buf
+        )
+    }
+    fn inverted(self) -> bool {
+        matches!(self, Kind::Nand | Kind::Nor | Kind::Xnor | Kind::Not)
+    }
+    fn or_family(self) -> bool {
+        matches!(self, Kind::Or | Kind::Nor | Kind::Xor | Kind::Xnor)
+    }
+    fn xor_family(self) -> bool {
+        matches!(self, Kind::Xor | Kind::Xnor)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub kind: Kind,
+    pub label: String,
+    /// Source node of every input pin, in pin order.
+    pub ins: Vec<usize>,
+    pub pin_labels: Vec<String>,
+    /// Expression computing this node's value, when there is a single one.
+    pub expr: Option<Expr>,
+    /// Name of the signal this node drives or reads (for live values).
+    pub sig: Option<String>,
+    pub bits: usize,
+    pub level: usize,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Node {
+    fn new(kind: Kind, label: impl Into<String>, ins: Vec<usize>) -> Self {
+        Node {
+            kind,
+            label: label.into(),
+            pin_labels: vec![String::new(); ins.len()],
+            ins,
+            expr: None,
+            sig: None,
+            bits: 1,
+            level: 0,
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 0.0,
+        }
+    }
+
+    pub fn out_pin(&self) -> (f32, f32) {
+        (self.x + self.w, self.y + self.h / 2.0)
+    }
+
+    /// Where the wire for input pin `k` attaches (on the outline of the symbol).
+    pub fn in_pin(&self, k: usize) -> (f32, f32) {
+        let n = self.ins.len().max(1);
+        let f = (k as f32 + 1.0) / (n as f32 + 1.0);
+        let dx = if self.kind.or_family() {
+            self.body_w() * or_curve(f) * if self.kind.xor_family() { 0.88 } else { 1.0 }
+        } else {
+            0.0
+        };
+        (self.x + dx, self.y + self.h * f)
+    }
+
+    fn body_w(&self) -> f32 {
+        if self.kind.inverted() {
+            self.w - BUBBLE
+        } else {
+            self.w
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Wire {
+    pub pts: Vec<(f32, f32)>,
+    /// Original driving node (never a dummy), used to color the wire by value.
+    pub src: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Net {
+    pub nodes: Vec<Node>,
+    pub wires: Vec<Wire>,
+    pub dots: Vec<(f32, f32)>,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Everything the builder needs to know about one module instance.
+#[derive(Clone, Debug, Default)]
+pub struct Source {
+    pub assigns: Vec<(Expr, Expr)>,
+    pub always: Vec<Always>,
+    /// Parameters and constants: drawn as constants instead of input pins.
+    pub consts: HashSet<String>,
+    pub widths: HashMap<String, usize>,
+}
+
+impl Source {
+    pub fn from_scope(sim: &Sim, sid: usize) -> Source {
+        let sc = &sim.scopes[sid];
+        let mut always = sc.ffs.clone();
+        always.extend(sc.combs.iter().cloned());
+        Source {
+            assigns: sc.assigns.clone(),
+            always,
+            consts: sc.params.keys().chain(sc.consts.keys()).cloned().collect(),
+            widths: sc
+                .signals
+                .iter()
+                .map(|(n, &s)| (n.clone(), sim.sigs[s].w))
+                .collect(),
+        }
+    }
+}
+
+/// Build the schematic of `scope`, or `None` when it has no logic or is too big.
+pub fn from_scope(sim: &Sim, sid: usize) -> Option<Net> {
+    build(&Source::from_scope(sim, sid))
+}
+
+pub fn build(src: &Source) -> Option<Net> {
+    if src.assigns.is_empty() && src.always.is_empty() {
+        return None;
+    }
+    let mut b = Builder {
+        src,
+        nodes: Vec::new(),
+        terms: HashMap::new(),
+        defs: HashMap::new(),
+    };
+    for (lhs, rhs) in &src.assigns {
+        let v = b.expr(rhs, &Env0::default());
+        let name = base_name(lhs);
+        let whole = matches!(lhs, Expr::Id(_));
+        b.output(name.as_deref().unwrap_or("?"), &expr_str(lhs), v, whole);
+    }
+    for a in &src.always {
+        if a.kind == "ff" {
+            b.flip_flop(a);
+        } else {
+            b.comb(a);
+        }
+    }
+    let nodes = b.finish();
+    if nodes.is_empty() || nodes.len() > MAX_NODES {
+        return None;
+    }
+    Some(layout(nodes))
+}
+
+// ------------------------------------------------------------------ builder
+
+#[derive(Clone, Default)]
+struct Env0 {
+    vals: HashMap<String, usize>,
+    order: Vec<String>,
+}
+
+impl Env0 {
+    fn set(&mut self, name: &str, v: usize) {
+        if !self.vals.contains_key(name) {
+            self.order.push(name.to_string());
+        }
+        self.vals.insert(name.to_string(), v);
+    }
+}
+
+struct Builder<'a> {
+    src: &'a Source,
+    nodes: Vec<Node>,
+    terms: HashMap<String, usize>,
+    defs: HashMap<String, usize>,
+}
+
+/// Root identifier of an l-value such as `a[3:0]` or `s.f`.
+fn base_name(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Id(n) => Some(n.clone()),
+        Expr::Index(a, _) | Expr::Range(a, _, _) | Expr::Part(a, _, _) | Expr::Field(a, _) => {
+            base_name(a)
+        }
+        _ => None,
+    }
+}
+
+/// Compact source-like text of an expression, used for pin and block labels.
+pub fn expr_str(e: &Expr) -> String {
+    match e {
+        Expr::Num(s) => s.clone(),
+        Expr::SizedNum(w, d) => format!("{w}'{d}"),
+        Expr::Id(n) => n.clone(),
+        Expr::Scoped(v) => v.join("::"),
+        Expr::Field(a, f) => format!("{}.{f}", expr_str(a)),
+        Expr::Index(a, i) => format!("{}[{}]", expr_str(a), expr_str(i)),
+        Expr::Range(a, m, l) => format!("{}[{}:{}]", expr_str(a), expr_str(m), expr_str(l)),
+        Expr::Part(a, b, w) => format!("{}[{}+:{}]", expr_str(a), expr_str(b), expr_str(w)),
+        Expr::Concat(v) => format!(
+            "{{{}}}",
+            v.iter().map(expr_str).collect::<Vec<_>>().join(",")
+        ),
+        Expr::Repeat(n, x) => format!("{{{}{{{}}}}}", expr_str(n), expr_str(x)),
+        Expr::Unary(op, x) => format!("{op}{}", expr_str(x)),
+        Expr::Bin(op, a, b) => format!("({} {op} {})", expr_str(a), expr_str(b)),
+        Expr::Ternary(c, t, f) => format!("{}?{}:{}", expr_str(c), expr_str(t), expr_str(f)),
+        Expr::Cast(_, v) => expr_str(v),
+        Expr::Call(n, _) => format!("{n}()"),
+        Expr::PostOp(op, x) => format!("{}{op}", expr_str(x)),
+    }
+}
+
+fn short(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!(
+            "{}…",
+            s.chars().take(max.saturating_sub(1)).collect::<String>()
+        )
+    }
+}
+
+fn gate_for(op: &str) -> Option<Kind> {
+    Some(match op {
+        "&" | "&&" => Kind::And,
+        "|" | "||" => Kind::Or,
+        "^" => Kind::Xor,
+        "~^" | "^~" => Kind::Xnor,
+        "~&" => Kind::Nand,
+        "~|" => Kind::Nor,
+        _ => return None,
+    })
+}
+
+fn negate(k: Kind) -> Option<Kind> {
+    Some(match k {
+        Kind::And => Kind::Nand,
+        Kind::Or => Kind::Nor,
+        Kind::Xor => Kind::Xnor,
+        _ => return None,
+    })
+}
+
+impl Builder<'_> {
+    fn add(&mut self, mut n: Node, expr: Option<&Expr>) -> usize {
+        n.expr = expr.cloned();
+        self.nodes.push(n);
+        self.nodes.len() - 1
+    }
+
+    fn term(&mut self, name: &str) -> usize {
+        if let Some(&i) = self.terms.get(name) {
+            return i;
+        }
+        let bits = self.src.widths.get(name).copied().unwrap_or(1);
+        let label = if bits > 1 {
+            format!("{name}[{}:0]", bits - 1)
+        } else {
+            name.to_string()
+        };
+        let mut n = Node::new(Kind::Input, label, vec![]);
+        n.sig = Some(name.to_string());
+        n.bits = bits;
+        let i = self.add(n, None);
+        self.terms.insert(name.to_string(), i);
+        i
+    }
+
+    fn constant(&mut self, label: &str, e: &Expr) -> usize {
+        self.add(Node::new(Kind::Const, short(label, 14), vec![]), Some(e))
+    }
+
+    fn flatten<'e>(op: &str, e: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match e {
+            Expr::Bin(o, a, b) if *o == op => {
+                Self::flatten(op, a, out);
+                Self::flatten(op, b, out);
+            }
+            _ => out.push(e),
+        }
+    }
+
+    fn expr(&mut self, e: &Expr, env: &Env0) -> usize {
+        match e {
+            Expr::Num(s) => self.constant(s, e),
+            Expr::SizedNum(..) | Expr::Scoped(_) => self.constant(&expr_str(e), e),
+            Expr::Id(n) => {
+                if let Some(&i) = env.vals.get(n) {
+                    i
+                } else if self.src.consts.contains(n) {
+                    self.constant(n, e)
+                } else {
+                    self.term(n)
+                }
+            }
+            Expr::Unary(op, x) => self.unary(op, x, e, env),
+            Expr::Bin(op, a, b) => {
+                if let Some(kind) = gate_for(op) {
+                    let mut leaves = Vec::new();
+                    Self::flatten(op, a, &mut leaves);
+                    Self::flatten(op, b, &mut leaves);
+                    let ins: Vec<usize> = leaves.iter().map(|l| self.expr(l, env)).collect();
+                    self.add(Node::new(kind, "", ins), Some(e))
+                } else {
+                    let ins = vec![self.expr(a, env), self.expr(b, env)];
+                    self.add(Node::new(Kind::Block, *op, ins), Some(e))
+                }
+            }
+            Expr::Ternary(c, t, f) => {
+                let ins = vec![self.expr(f, env), self.expr(t, env), self.expr(c, env)];
+                let mut n = Node::new(Kind::Mux, "", ins);
+                n.pin_labels = vec!["0".into(), "1".into(), "S".into()];
+                self.add(n, Some(e))
+            }
+            Expr::Index(a, i) => self.tap(a, format!("[{}]", expr_str(i)), e, env),
+            Expr::Range(a, m, l) => {
+                self.tap(a, format!("[{}:{}]", expr_str(m), expr_str(l)), e, env)
+            }
+            Expr::Part(a, b, w) => {
+                self.tap(a, format!("[{}+:{}]", expr_str(b), expr_str(w)), e, env)
+            }
+            Expr::Field(a, f) => self.tap(a, format!(".{f}"), e, env),
+            Expr::Concat(v) if v.len() == 1 => self.expr(&v[0], env),
+            Expr::Concat(v) => {
+                let ins: Vec<usize> = v.iter().take(8).map(|x| self.expr(x, env)).collect();
+                self.add(Node::new(Kind::Block, "{ }", ins), Some(e))
+            }
+            Expr::Repeat(n, x) => {
+                let i = self.expr(x, env);
+                self.add(
+                    Node::new(
+                        Kind::Block,
+                        short(&format!("{{{}{{}}}}", expr_str(n)), 9),
+                        vec![i],
+                    ),
+                    Some(e),
+                )
+            }
+            Expr::Cast(_, v) => self.expr(v, env),
+            Expr::Call(n, args) => {
+                let ins: Vec<usize> = args.iter().take(6).map(|x| self.expr(x, env)).collect();
+                self.add(
+                    Node::new(Kind::Block, short(&format!("{n}()"), 10), ins),
+                    Some(e),
+                )
+            }
+            Expr::PostOp(op, x) => {
+                let i = self.expr(x, env);
+                self.add(Node::new(Kind::Block, *op, vec![i]), Some(e))
+            }
+        }
+    }
+
+    fn tap(&mut self, base: &Expr, label: String, whole: &Expr, env: &Env0) -> usize {
+        let i = self.expr(base, env);
+        self.add(
+            Node::new(Kind::Tap, short(&label, 12), vec![i]),
+            Some(whole),
+        )
+    }
+
+    fn unary(&mut self, op: &str, x: &Expr, whole: &Expr, env: &Env0) -> usize {
+        let inner = self.expr(x, env);
+        match op {
+            "~" | "!" => {
+                // fuse with a freshly built gate: ~(a & b) is a NAND
+                if let (true, Some(k)) =
+                    (matches!(x, Expr::Bin(..)), negate(self.nodes[inner].kind))
+                {
+                    self.nodes[inner].kind = k;
+                    self.nodes[inner].expr = Some(whole.clone());
+                    return inner;
+                }
+                self.add(Node::new(Kind::Not, "", vec![inner]), Some(whole))
+            }
+            "+" => inner,
+            "-" => self.add(Node::new(Kind::Block, "-", vec![inner]), Some(whole)),
+            _ => match gate_for(op) {
+                // reduction operator: a gate over the whole bus
+                Some(k) => self.add(Node::new(k, op, vec![inner]), Some(whole)),
+                None => self.add(Node::new(Kind::Block, op, vec![inner]), Some(whole)),
+            },
+        }
+    }
+
+    fn output(&mut self, name: &str, label: &str, v: usize, whole: bool) {
+        if whole {
+            self.defs.entry(name.to_string()).or_insert(v);
+            if self.nodes[v].sig.is_none()
+                && !matches!(self.nodes[v].kind, Kind::Input | Kind::Const)
+            {
+                self.nodes[v].sig = Some(name.to_string());
+            }
+        }
+        let bits = self.src.widths.get(name).copied().unwrap_or(1);
+        let mut o = Node::new(Kind::Output, short(label, 22), vec![v]);
+        o.bits = bits;
+        o.sig = Some(name.to_string());
+        self.add(o, None);
+    }
+
+    fn hold(&mut self, base: &Env0, name: &str) -> usize {
+        match base.vals.get(name) {
+            Some(&v) => v,
+            None => self.term(name),
+        }
+    }
+
+    /// Merge the environments of several branches into `base` using muxes.
+    fn merge(&mut self, base: &mut Env0, branches: Vec<(String, Env0)>, sel: usize) {
+        let mut names: Vec<String> = Vec::new();
+        for (_, env) in &branches {
+            for n in &env.order {
+                if !names.contains(n) {
+                    names.push(n.clone());
+                }
+            }
+        }
+        for name in names {
+            let vals: Vec<usize> = branches
+                .iter()
+                .map(|(_, env)| match env.vals.get(&name) {
+                    Some(&v) => v,
+                    None => self.hold(base, &name),
+                })
+                .collect();
+            if vals.iter().all(|&v| v == vals[0]) {
+                base.set(&name, vals[0]);
+                continue;
+            }
+            let mut ins = vals;
+            ins.push(sel);
+            let mut labels: Vec<String> = branches.iter().map(|(l, _)| l.clone()).collect();
+            labels.push("S".into());
+            let mut mux = Node::new(Kind::Mux, "", ins);
+            mux.pin_labels = labels;
+            let m = self.add(mux, None);
+            base.set(&name, m);
+        }
+    }
+
+    fn stmt(&mut self, s: &Stmt, env: &mut Env0) {
+        match s {
+            Stmt::Seq(v) | Stmt::Block(_, v) => v.iter().for_each(|x| self.stmt(x, env)),
+            Stmt::Assign(lhs, rhs, _) => {
+                if let Some(n) = base_name(lhs) {
+                    let v = self.expr(rhs, env);
+                    env.set(&n, v);
+                }
+            }
+            Stmt::If(c, t, e) => {
+                let sel = self.expr(c, env);
+                let mut te = env.clone();
+                self.stmt(t, &mut te);
+                let mut ee = env.clone();
+                if let Some(e) = e {
+                    self.stmt(e, &mut ee);
+                }
+                self.merge(env, vec![("0".into(), ee), ("1".into(), te)], sel);
+            }
+            Stmt::Case {
+                expr,
+                items,
+                default,
+            } => {
+                let sel = self.expr(expr, env);
+                let mut branches = Vec::new();
+                for (labels, body) in items {
+                    let mut be = env.clone();
+                    self.stmt(body, &mut be);
+                    let mut l = labels
+                        .first()
+                        .map(|e| short(&expr_str(e), 6))
+                        .unwrap_or_default();
+                    if labels.len() > 1 {
+                        l.push('…');
+                    }
+                    branches.push((l, be));
+                }
+                let mut de = env.clone();
+                if let Some(d) = default {
+                    self.stmt(d, &mut de);
+                }
+                branches.push(("def".into(), de));
+                self.merge(env, branches, sel);
+            }
+            Stmt::For { .. } | Stmt::Empty => {}
+        }
+    }
+
+    fn comb(&mut self, a: &Always) {
+        let mut env = Env0::default();
+        self.stmt(&a.body, &mut env);
+        for name in env.order.clone() {
+            let v = env.vals[&name];
+            self.output(&name, &name, v, true);
+        }
+    }
+
+    fn flip_flop(&mut self, a: &Always) {
+        let clk_name = a
+            .events
+            .first()
+            .and_then(|e| e.split_once(' '))
+            .map(|(_, s)| s.to_string())
+            .unwrap_or_else(|| "clk".into());
+        let clk = self.term(&clk_name);
+        let mut body = &a.body;
+        while let Stmt::Seq(v) | Stmt::Block(_, v) = body {
+            match v.as_slice() {
+                [one] => body = one,
+                _ => break,
+            }
+        }
+        let empty = Env0::default();
+        // asynchronous reset: `always_ff @(posedge clk or negedge rst) if (!rst) ... else ...`
+        if let (true, Stmt::If(c, t, Some(e))) = (a.events.len() >= 2, body) {
+            let rst = self.expr(c, &empty);
+            let (mut te, mut ee) = (Env0::default(), Env0::default());
+            self.stmt(t, &mut te);
+            self.stmt(e, &mut ee);
+            let mut names = ee.order.clone();
+            names.extend(te.order.iter().filter(|n| !ee.order.contains(n)).cloned());
+            for name in names {
+                let d = ee
+                    .vals
+                    .get(&name)
+                    .copied()
+                    .unwrap_or_else(|| self.term(&name));
+                let rv = te
+                    .vals
+                    .get(&name)
+                    .copied()
+                    .unwrap_or_else(|| self.term(&name));
+                let mut ff = Node::new(Kind::Dff, "", vec![d, clk, rst, rv]);
+                ff.pin_labels = vec!["D".into(), String::new(), "R".into(), "RV".into()];
+                self.dff_out(&name, ff);
+            }
+            return;
+        }
+        let mut env = Env0::default();
+        self.stmt(body, &mut env);
+        for name in env.order.clone() {
+            let mut ff = Node::new(Kind::Dff, "", vec![env.vals[&name], clk]);
+            ff.pin_labels = vec!["D".into(), String::new()];
+            self.dff_out(&name, ff);
+        }
+    }
+
+    fn dff_out(&mut self, name: &str, mut ff: Node) {
+        ff.sig = Some(name.to_string());
+        ff.bits = self.src.widths.get(name).copied().unwrap_or(1);
+        let q = self.add(ff, None);
+        self.output(name, name, q, false);
+    }
+
+    /// Redirect reads of combinationally driven signals to their drivers, then
+    /// keep only nodes that feed an output.
+    fn finish(mut self) -> Vec<Node> {
+        let redirect: Vec<(usize, usize, usize)> = (0..self.nodes.len())
+            .flat_map(|i| {
+                let n = &self.nodes[i];
+                n.ins
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, &s)| {
+                        let src = &self.nodes[s];
+                        let name = src.sig.as_ref().filter(|_| src.kind == Kind::Input)?;
+                        let &d = self.defs.get(name)?;
+                        (d != i).then_some((i, k, d))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for (i, k, d) in redirect {
+            self.nodes[i].ins[k] = d;
+        }
+        let mut keep = vec![false; self.nodes.len()];
+        let mut stack: Vec<usize> = (0..self.nodes.len())
+            .filter(|&i| self.nodes[i].kind == Kind::Output)
+            .collect();
+        while let Some(i) = stack.pop() {
+            if std::mem::replace(&mut keep[i], true) {
+                continue;
+            }
+            stack.extend(self.nodes[i].ins.iter().copied());
+        }
+        let mut remap = vec![usize::MAX; self.nodes.len()];
+        let mut out = Vec::new();
+        for (i, n) in self.nodes.into_iter().enumerate() {
+            if keep[i] {
+                remap[i] = out.len();
+                out.push(n);
+            }
+        }
+        for n in &mut out {
+            for s in &mut n.ins {
+                *s = remap[*s];
+            }
+        }
+        out
+    }
+}
+
+// ------------------------------------------------------------------- layout
+
+/// Left-edge x of an OR-style symbol at relative height `f` (0..1), as a
+/// fraction of the body width.
+fn or_curve(f: f32) -> f32 {
+    0.8 * f * (1.0 - f)
+}
+
+fn node_size(n: &Node) -> (f32, f32) {
+    let chars = |s: &str| s.chars().count() as f32;
+    let pins = n.ins.len().max(1) as f32;
+    match n.kind {
+        Kind::Input | Kind::Output => (12.0 + 6.0 * chars(&n.label), 18.0),
+        Kind::Const => (8.0 + 6.0 * chars(&n.label), 14.0),
+        Kind::Not | Kind::Buf => (30.0 + if n.kind.inverted() { BUBBLE } else { 0.0 }, 24.0),
+        k if k.is_gate() => (
+            42.0 + if k.inverted() { BUBBLE } else { 0.0 },
+            (10.0 * pins + 10.0).max(30.0),
+        ),
+        Kind::Mux => (
+            36.0 + 6.0 * n.pin_labels.iter().map(|l| chars(l)).fold(0.0, f32::max),
+            (16.0 * pins).max(40.0),
+        ),
+        Kind::Block => (
+            (8.0 * chars(&n.label) + 18.0).max(40.0),
+            (12.0 * pins + 10.0).max(30.0),
+        ),
+        Kind::Tap => (7.0 * chars(&n.label) + 12.0, 20.0),
+        Kind::Dff => (54.0, (16.0 * pins + 12.0).max(52.0)),
+        _ => (0.0, 6.0),
+    }
+}
+
+fn levelize(nodes: &[Node]) -> Vec<usize> {
+    fn visit(nodes: &[Node], i: usize, memo: &mut [Option<usize>], active: &mut [bool]) -> usize {
+        if let Some(l) = memo[i] {
+            return l;
+        }
+        if active[i] {
+            return 0; // combinational loop: break it here
+        }
+        active[i] = true;
+        let mut l = 0usize;
+        let mut any = false;
+        for &s in &nodes[i].ins {
+            if nodes[s].kind != Kind::Const {
+                l = l.max(visit(nodes, s, memo, active));
+                any = true;
+            }
+        }
+        active[i] = false;
+        let lvl = if matches!(nodes[i].kind, Kind::Input | Kind::Const) {
+            0
+        } else if any || !nodes[i].ins.is_empty() {
+            l + 1
+        } else {
+            0
+        };
+        memo[i] = Some(lvl);
+        lvl
+    }
+    let mut memo = vec![None; nodes.len()];
+    let mut active = vec![false; nodes.len()];
+    let mut lv: Vec<usize> = (0..nodes.len())
+        .map(|i| visit(nodes, i, &mut memo, &mut active))
+        .collect();
+    let deepest = (0..nodes.len())
+        .filter(|&i| nodes[i].kind != Kind::Output)
+        .map(|i| lv[i])
+        .max()
+        .unwrap_or(0);
+    for i in 0..nodes.len() {
+        if nodes[i].kind == Kind::Output {
+            lv[i] = deepest + 1;
+        }
+    }
+    // constants sit right next to their consumer
+    for i in 0..nodes.len() {
+        for &s in &nodes[i].ins {
+            if nodes[s].kind == Kind::Const {
+                lv[s] = lv[i].saturating_sub(1);
+            }
+        }
+    }
+    lv
+}
+
+fn layout(mut nodes: Vec<Node>) -> Net {
+    let level = levelize(&nodes);
+    let n_orig = nodes.len();
+    for (n, l) in nodes.iter_mut().zip(&level) {
+        n.level = *l;
+        let (w, h) = node_size(n);
+        n.w = w;
+        n.h = h;
+    }
+
+    // split edges that skip columns with dummy waypoints (shared per source)
+    let mut dummies: HashMap<(usize, usize), usize> = HashMap::new();
+    for i in 0..n_orig {
+        for k in 0..nodes[i].ins.len() {
+            let s = nodes[i].ins[k];
+            let (sl, tl) = (nodes[s].level, nodes[i].level);
+            if tl <= sl + 1 {
+                continue;
+            }
+            let mut prev = s;
+            for l in sl + 1..tl {
+                prev = *dummies.entry((s, l)).or_insert_with(|| {
+                    let mut d = Node::new(Kind::Dummy, "", vec![prev]);
+                    d.level = l;
+                    d.h = node_size(&d).1;
+                    d.sig = nodes[s].sig.clone();
+                    d.bits = nodes[s].bits;
+                    nodes.push(d);
+                    nodes.len() - 1
+                });
+            }
+            nodes[i].ins[k] = prev;
+        }
+    }
+
+    let ncols = nodes.iter().map(|n| n.level).max().unwrap_or(0) + 1;
+    let mut cols: Vec<Vec<usize>> = vec![Vec::new(); ncols];
+    for (i, n) in nodes.iter().enumerate() {
+        cols[n.level].push(i);
+    }
+    let mut consumers: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for (i, n) in nodes.iter().enumerate() {
+        for &s in &n.ins {
+            consumers[s].push(i);
+        }
+    }
+
+    // barycenter ordering to reduce crossings
+    let mut rank = vec![0.0f32; nodes.len()];
+    let refresh = |cols: &[Vec<usize>], rank: &mut [f32]| {
+        for c in cols {
+            for (r, &i) in c.iter().enumerate() {
+                rank[i] = (r as f32 + 0.5) / c.len() as f32;
+            }
+        }
+    };
+    refresh(&cols, &mut rank);
+    for _ in 0..4 {
+        for l in 1..ncols {
+            let key = |i: usize, rank: &[f32]| -> f32 {
+                let ins = &nodes[i].ins;
+                if ins.is_empty() {
+                    rank[i]
+                } else {
+                    ins.iter().map(|&s| rank[s]).sum::<f32>() / ins.len() as f32
+                }
+            };
+            let mut c = std::mem::take(&mut cols[l]);
+            c.sort_by(|&a, &b| key(a, &rank).total_cmp(&key(b, &rank)));
+            cols[l] = c;
+            refresh(&cols, &mut rank);
+        }
+        for l in (0..ncols.saturating_sub(1)).rev() {
+            let key = |i: usize, rank: &[f32]| -> f32 {
+                let cs = &consumers[i];
+                if cs.is_empty() {
+                    rank[i]
+                } else {
+                    cs.iter().map(|&s| rank[s]).sum::<f32>() / cs.len() as f32
+                }
+            };
+            let mut c = std::mem::take(&mut cols[l]);
+            c.sort_by(|&a, &b| key(a, &rank).total_cmp(&key(b, &rank)));
+            cols[l] = c;
+            refresh(&cols, &mut rank);
+        }
+    }
+
+    // vertical placement: initial stack, then pull towards connected pins
+    for c in &cols {
+        let mut y = 0.0;
+        for &i in c {
+            nodes[i].y = y;
+            y += nodes[i].h + VGAP;
+        }
+    }
+    for pass in 0..6 {
+        let forward = pass % 2 == 0;
+        let order: Vec<usize> = if forward {
+            (1..ncols).collect()
+        } else {
+            (0..ncols.saturating_sub(1)).rev().collect()
+        };
+        for l in order {
+            let desired: Vec<f32> = cols[l]
+                .iter()
+                .map(|&i| {
+                    let n = &nodes[i];
+                    let mut ys: Vec<f32> = if forward {
+                        n.ins
+                            .iter()
+                            .map(|&s| nodes[s].y + nodes[s].h / 2.0 - (n.h / 2.0))
+                            .collect()
+                    } else {
+                        consumers[i]
+                            .iter()
+                            .flat_map(|&c| {
+                                let nodes = &nodes;
+                                let nh = n.h;
+                                nodes[c]
+                                    .ins
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|&(_, &s)| s == i)
+                                    .map(move |(k, _)| {
+                                        let m = &nodes[c];
+                                        m.y + m.h * (k as f32 + 1.0) / (m.ins.len() as f32 + 1.0)
+                                            - nh / 2.0
+                                    })
+                            })
+                            .collect()
+                    };
+                    if ys.is_empty() {
+                        ys.push(n.y);
+                    }
+                    ys.iter().sum::<f32>() / ys.len() as f32
+                })
+                .collect();
+            let mut bottom = f32::MIN;
+            for (&i, d) in cols[l].iter().zip(desired) {
+                let y = d.max(bottom + VGAP);
+                nodes[i].y = y;
+                bottom = y + nodes[i].h;
+            }
+        }
+    }
+    let top = nodes.iter().map(|n| n.y).fold(f32::MAX, f32::min);
+    for n in &mut nodes {
+        n.y -= top;
+    }
+
+    // horizontal placement with lane space between columns
+    let mut lane_srcs: Vec<Vec<usize>> = vec![Vec::new(); ncols];
+    for n in &nodes {
+        for &s in &n.ins {
+            let sl = nodes[s].level;
+            if sl < ncols && !lane_srcs[sl].contains(&s) {
+                lane_srcs[sl].push(s);
+            }
+        }
+    }
+    let colw: Vec<f32> = cols
+        .iter()
+        .map(|c| c.iter().map(|&i| nodes[i].w).fold(4.0, f32::max))
+        .collect();
+    let mut colx = vec![0.0f32; ncols];
+    let mut x = 0.0;
+    for l in 0..ncols {
+        colx[l] = x;
+        x += colw[l] + 26.0 + LANE * lane_srcs[l].len() as f32;
+    }
+    for srcs in &mut lane_srcs {
+        srcs.sort_by(|&a, &b| nodes[a].y.total_cmp(&nodes[b].y));
+    }
+    let gap_x = |l: usize| colx[l] + colw[l];
+    let gap_w = |l: usize| 26.0 + LANE * lane_srcs[l].len() as f32;
+    for n in &mut nodes {
+        n.x = colx[n.level] + (colw[n.level] - n.w) / 2.0;
+    }
+
+    // orthogonal routing
+    let mut wires = Vec::new();
+    let mut dots = Vec::new();
+    let mut real_src: Vec<usize> = (0..nodes.len()).collect();
+    for i in n_orig..nodes.len() {
+        real_src[i] = real_src[nodes[i].ins[0]];
+    }
+    for (i, n) in nodes.iter().enumerate() {
+        for (k, &s) in n.ins.iter().enumerate() {
+            let a = nodes[s].out_pin();
+            let b = n.in_pin(k);
+            let sl = nodes[s].level;
+            let mut pts = vec![a];
+            if n.level > sl && (a.1 - b.1).abs() > 0.01 {
+                let idx = lane_srcs[sl].iter().position(|&q| q == s).unwrap_or(0);
+                let lx =
+                    gap_x(sl) + (idx as f32 + 1.0) * gap_w(sl) / (lane_srcs[sl].len() as f32 + 1.0);
+                pts.push((lx, a.1));
+                pts.push((lx, b.1));
+                if consumers[s].len() > 1 {
+                    dots.push((lx, b.1));
+                }
+            }
+            pts.push(b);
+            wires.push(Wire {
+                pts,
+                src: real_src[s],
+            });
+            let _ = i;
+        }
+    }
+    let w = nodes.iter().map(|n| n.x + n.w).fold(0.0, f32::max);
+    let h = nodes.iter().map(|n| n.y + n.h).fold(0.0, f32::max);
+    Net {
+        nodes,
+        wires,
+        dots,
+        w,
+        h,
+    }
+}
+
+// ------------------------------------------------------------------ drawing
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Anchor {
+    Left,
+    Center,
+    Right,
+}
+
+/// Minimal vector drawing surface, in schematic coordinates.
+pub trait Canvas {
+    fn line(&mut self, pts: &[(f32, f32)], width: f32, color: Color32);
+    fn poly(&mut self, pts: &[(f32, f32)], fill: Option<Color32>, stroke: Option<(f32, Color32)>);
+    fn circle(
+        &mut self,
+        c: (f32, f32),
+        r: f32,
+        fill: Option<Color32>,
+        stroke: Option<(f32, Color32)>,
+    );
+    fn text(&mut self, p: (f32, f32), s: &str, size: f32, color: Color32, anchor: Anchor);
+}
+
+/// Live value of a node: its single-bit level (if 1 bit wide) and a short text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Live {
+    pub high: Option<bool>,
+    pub text: String,
+}
+
+/// Evaluate what `n` currently carries in scope `sid`.
+pub fn live_value(sim: &Sim, sid: usize, n: &Node) -> Option<Live> {
+    let sc = sim.scopes.get(sid)?;
+    let val = if let Some(&s) = n.sig.as_ref().and_then(|name| sc.signals.get(name)) {
+        sim.read(&Loc {
+            sig: s,
+            path: vec![],
+            lo: 0,
+            w: sim.sigs[s].w,
+        })
+    } else {
+        let e = n.expr.as_ref()?;
+        sim.eval_expr(
+            e,
+            &Env {
+                scope: sid,
+                locals: HashMap::new(),
+            },
+        )
+        .ok()?
+    };
+    let high = (val.width() == 1).then(|| val.top());
+    Some(Live {
+        high,
+        text: val.fmt_auto(),
+    })
+}
+
+fn quad(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), steps: usize) -> Vec<(f32, f32)> {
+    (0..=steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32;
+            let u = 1.0 - t;
+            (
+                u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0,
+                u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1,
+            )
+        })
+        .collect()
+}
+
+/// Outline of the body (unit square) for the gates that have a curved edge.
+fn gate_outline(kind: Kind) -> Vec<(f32, f32)> {
+    match kind {
+        Kind::And | Kind::Nand => {
+            let mut p = vec![(0.0, 0.0), (0.5, 0.0)];
+            p.extend((1..16).map(|i| {
+                let t = std::f32::consts::PI * i as f32 / 16.0;
+                (0.5 + 0.5 * t.sin(), 0.5 - 0.5 * t.cos())
+            }));
+            p.extend([(0.5, 1.0), (0.0, 1.0)]);
+            p
+        }
+        Kind::Or | Kind::Nor | Kind::Xor | Kind::Xnor => {
+            let mut p = quad((0.0, 0.0), (0.55, 0.0), (1.0, 0.5), 12);
+            p.extend(
+                quad((1.0, 0.5), (0.55, 1.0), (0.0, 1.0), 12)
+                    .into_iter()
+                    .skip(1),
+            );
+            p
+        }
+        _ => vec![(0.0, 0.0), (1.0, 0.5), (0.0, 1.0)],
+    }
+}
+
+fn back_curve(x0: f32, w: f32) -> Vec<(f32, f32)> {
+    quad((0.0, 1.0), (0.4, 0.5), (0.0, 0.0), 12)
+        .into_iter()
+        .map(|(x, y)| (x0 + x * w, y))
+        .collect()
+}
+
+/// Draw the whole schematic. `live(i)` supplies the value of node `i`;
+/// `bg` is the colour of the surface behind the symbols.
+pub fn draw(
+    net: &Net,
+    c: &mut dyn Canvas,
+    th: &Theme,
+    bg: Color32,
+    live: &dyn Fn(usize) -> Option<Live>,
+) {
+    let wire_col = |src: usize, bits: usize| -> Color32 {
+        match live(src).and_then(|l| l.high) {
+            Some(true) => th.pin_on,
+            Some(false) => th.dim,
+            None if bits > 1 => th.in_body,
+            None => th.dim,
+        }
+    };
+    for w in &net.wires {
+        let bits = net.nodes[w.src].bits;
+        c.line(
+            &w.pts,
+            if bits > 1 { 1.8 } else { 1.1 },
+            wire_col(w.src, bits),
+        );
+    }
+    for &d in &net.dots {
+        c.circle(d, 1.8, Some(th.dim), None);
+    }
+    let fill = th.box_leaf;
+    let ink = th.box_stroke;
+    for (i, n) in net.nodes.iter().enumerate() {
+        let (x, y, w, h) = (n.x, n.y, n.w, n.h);
+        let tx = |p: (f32, f32)| (x + p.0 * n.body_w(), y + p.1 * h);
+        let stroke = Some((1.3, ink));
+        match n.kind {
+            Kind::Dummy => continue,
+            Kind::Input => {
+                c.poly(
+                    &[
+                        (x, y),
+                        (x + w - 6.0, y),
+                        (x + w, y + h / 2.0),
+                        (x + w - 6.0, y + h),
+                        (x, y + h),
+                    ],
+                    Some(th.box_node),
+                    Some((1.0, th.in_body)),
+                );
+                c.text(
+                    (x + 5.0, y + h / 2.0),
+                    &n.label,
+                    10.0,
+                    th.in_text,
+                    Anchor::Left,
+                );
+            }
+            Kind::Output => {
+                c.poly(
+                    &[
+                        (x, y + h / 2.0),
+                        (x + 6.0, y),
+                        (x + w, y),
+                        (x + w, y + h),
+                        (x + 6.0, y + h),
+                    ],
+                    Some(th.box_node),
+                    Some((1.0, th.out_body)),
+                );
+                c.text(
+                    (x + 9.0, y + h / 2.0),
+                    &n.label,
+                    10.0,
+                    th.out_text,
+                    Anchor::Left,
+                );
+            }
+            Kind::Const => c.text((x + w, y + h / 2.0), &n.label, 9.0, th.dim, Anchor::Right),
+            Kind::And | Kind::Nand | Kind::Not | Kind::Buf => {
+                let pts: Vec<_> = gate_outline(n.kind).into_iter().map(tx).collect();
+                c.poly(&pts, Some(fill), stroke);
+            }
+            Kind::Or | Kind::Nor | Kind::Xor | Kind::Xnor => {
+                let bw = n.body_w();
+                let x0 = if n.kind.xor_family() { 0.12 } else { 0.0 };
+                let scale = |p: (f32, f32)| (x + (x0 + p.0 * (1.0 - x0)) * bw, y + p.1 * h);
+                let outline: Vec<_> = gate_outline(n.kind).into_iter().map(scale).collect();
+                c.poly(&outline, Some(fill), None);
+                // paint the concave sliver back to the surface colour, then the strokes
+                let curve: Vec<_> = back_curve(0.0, 1.0).into_iter().map(scale).collect();
+                c.poly(&curve, Some(bg), None);
+                let mut edge = outline.clone();
+                edge.extend(curve.iter().skip(1));
+                c.line(&edge, 1.3, ink);
+                if n.kind.xor_family() {
+                    let extra: Vec<_> = back_curve(0.0, 0.88)
+                        .into_iter()
+                        .map(|p| (x + p.0 * bw, y + p.1 * h))
+                        .collect();
+                    c.line(&extra, 1.3, ink);
+                }
+            }
+            Kind::Mux => {
+                c.poly(
+                    &[
+                        (x, y),
+                        (x + w, y + h * 0.18),
+                        (x + w, y + h * 0.82),
+                        (x, y + h),
+                    ],
+                    Some(fill),
+                    stroke,
+                );
+                c.text((x + w * 0.62, y + 9.0), "MUX", 7.0, th.dim, Anchor::Center);
+            }
+            Kind::Block => {
+                c.poly(
+                    &[(x, y), (x + w, y), (x + w, y + h), (x, y + h)],
+                    Some(fill),
+                    stroke,
+                );
+                c.text(
+                    (x + w / 2.0, y + h / 2.0),
+                    &n.label,
+                    11.0,
+                    th.box_label,
+                    Anchor::Center,
+                );
+            }
+            Kind::Tap => {
+                c.poly(
+                    &[(x, y), (x + w, y), (x + w, y + h), (x, y + h)],
+                    Some(th.box_node),
+                    Some((1.0, th.dim)),
+                );
+                c.text(
+                    (x + w / 2.0, y + h / 2.0),
+                    &n.label,
+                    9.0,
+                    th.box_label,
+                    Anchor::Center,
+                );
+            }
+            Kind::Dff => {
+                c.poly(
+                    &[(x, y), (x + w, y), (x + w, y + h), (x, y + h)],
+                    Some(fill),
+                    stroke,
+                );
+                c.text(
+                    (x + w - 5.0, y + 10.0),
+                    "Q",
+                    10.0,
+                    th.out_text,
+                    Anchor::Right,
+                );
+            }
+        }
+        if n.kind.inverted() {
+            c.circle(
+                (x + w - BUBBLE / 2.0, y + h / 2.0),
+                BUBBLE / 2.0 - 0.3,
+                Some(bg),
+                Some((1.3, ink)),
+            );
+        }
+        if n.kind.is_gate() && !n.label.is_empty() {
+            c.text(
+                (x + n.body_w() * 0.5, y + h / 2.0),
+                &n.label,
+                8.0,
+                th.dim,
+                Anchor::Center,
+            );
+        }
+        for (k, l) in n.pin_labels.iter().enumerate() {
+            let p = n.in_pin(k);
+            if n.kind == Kind::Dff && k == 1 {
+                c.poly(
+                    &[(p.0, p.1 - 5.0), (p.0 + 7.0, p.1), (p.0, p.1 + 5.0)],
+                    None,
+                    Some((1.0, ink)),
+                );
+            } else if !l.is_empty() && matches!(n.kind, Kind::Mux | Kind::Dff) {
+                c.text((p.0 + 3.0, p.1), l, 8.0, th.dim, Anchor::Left);
+            }
+        }
+        let show_value = !matches!(n.kind, Kind::Const | Kind::Output | Kind::Dummy) && n.bits > 1;
+        if let (true, Some(v)) = (show_value, live(i)) {
+            let o = n.out_pin();
+            c.text(
+                (o.0 + 3.0, o.1 - 6.0),
+                &short(&v.text, 10),
+                8.0,
+                th.in_text,
+                Anchor::Left,
+            );
+        }
+        if let (Some(name), true) = (
+            &n.sig,
+            !matches!(
+                n.kind,
+                Kind::Input | Kind::Output | Kind::Const | Kind::Dummy
+            ),
+        ) {
+            let o = n.out_pin();
+            c.text(
+                (o.0 + 3.0, o.1 + 7.0),
+                &short(name, 12),
+                8.0,
+                th.dim,
+                Anchor::Left,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ast::GenItem, lexer, parser};
+
+    fn source(sv: &str) -> Source {
+        let mut p = parser::Parser::new(lexer::tokenize(sv), "test.sv");
+        let design = p.parse_design();
+        let m = design.modules.into_iter().next().expect("module");
+        let mut s = Source::default();
+        for it in m.items {
+            match it {
+                GenItem::Assign(l, r) => s.assigns.push((l, r)),
+                GenItem::Always(a) => s.always.push(a),
+                GenItem::Decl { name, ty, .. } => {
+                    let w = if ty.dims.is_empty() { 1 } else { 8 };
+                    s.widths.insert(name, w);
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+
+    fn net(sv: &str) -> Net {
+        build(&source(sv)).expect("schematic")
+    }
+
+    fn count(n: &Net, k: Kind) -> usize {
+        n.nodes.iter().filter(|x| x.kind == k).count()
+    }
+
+    #[test]
+    fn and_gate_from_assign() {
+        let n = net("module m(input a, input b, output y); assign y = a & b; endmodule");
+        assert_eq!(
+            (
+                count(&n, Kind::Input),
+                count(&n, Kind::And),
+                count(&n, Kind::Output)
+            ),
+            (2, 1, 1)
+        );
+        let and = n.nodes.iter().find(|x| x.kind == Kind::And).unwrap();
+        assert_eq!(and.ins.len(), 2);
+    }
+
+    #[test]
+    fn negated_gate_is_fused_into_nand() {
+        let n = net("module m(input a, input b, output y); assign y = ~(a & b); endmodule");
+        assert_eq!(count(&n, Kind::Nand), 1);
+        assert_eq!(count(&n, Kind::Not), 0);
+        assert_eq!(count(&n, Kind::And), 0);
+    }
+
+    #[test]
+    fn negating_a_plain_signal_uses_an_inverter() {
+        let n = net("module m(input a, output y); assign y = ~a; endmodule");
+        assert_eq!(count(&n, Kind::Not), 1);
+    }
+
+    #[test]
+    fn chained_operators_become_one_wide_gate() {
+        let n =
+            net("module m(input a, input b, input c, output y); assign y = a | b | c; endmodule");
+        assert_eq!(count(&n, Kind::Or), 1);
+        assert_eq!(
+            n.nodes
+                .iter()
+                .find(|x| x.kind == Kind::Or)
+                .unwrap()
+                .ins
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn xor_and_xnor_are_distinct_symbols() {
+        let n = net(
+            "module m(input a, input b, output y, output z); assign y = a ^ b; assign z = ~(a ^ b); endmodule",
+        );
+        assert_eq!((count(&n, Kind::Xor), count(&n, Kind::Xnor)), (1, 1));
+    }
+
+    #[test]
+    fn ternary_becomes_a_two_input_mux_with_select() {
+        let n =
+            net("module m(input s, input a, input b, output y); assign y = s ? a : b; endmodule");
+        let mux = n.nodes.iter().find(|x| x.kind == Kind::Mux).unwrap();
+        assert_eq!(mux.ins.len(), 3);
+        assert_eq!(mux.pin_labels.last().map(String::as_str), Some("S"));
+    }
+
+    #[test]
+    fn case_statement_becomes_one_wide_mux() {
+        let n = net("module m(input [1:0] s, input a, input b, output logic y);
+               always_comb case (s) 2'd0: y = a; 2'd1: y = b; default: y = 1'b0; endcase
+             endmodule");
+        assert_eq!(count(&n, Kind::Mux), 1);
+        let mux = n.nodes.iter().find(|x| x.kind == Kind::Mux).unwrap();
+        assert_eq!(mux.ins.len(), 4); // 2 items + default + select
+    }
+
+    #[test]
+    fn if_else_in_comb_becomes_mux() {
+        let n = net(
+            "module m(input c, input a, input b, output logic y); always_comb if (c) y = a; else y = b; endmodule",
+        );
+        assert_eq!(count(&n, Kind::Mux), 1);
+    }
+
+    #[test]
+    fn flip_flop_has_data_and_clock() {
+        let n = net(
+            "module m(input clk, input d, output logic q); always_ff @(posedge clk) q <= d; endmodule",
+        );
+        let ff = n.nodes.iter().find(|x| x.kind == Kind::Dff).expect("dff");
+        assert_eq!(ff.ins.len(), 2);
+        assert_eq!(n.nodes[ff.ins[1]].label, "clk");
+    }
+
+    #[test]
+    fn async_reset_adds_reset_pins() {
+        let n = net("module m(input clk, input nrst, input d, output logic q);
+               always_ff @(posedge clk or negedge nrst) if (!nrst) q <= 1'b0; else q <= d;
+             endmodule");
+        let ff = n.nodes.iter().find(|x| x.kind == Kind::Dff).unwrap();
+        assert_eq!(ff.ins.len(), 4);
+        assert_eq!(ff.pin_labels[2], "R");
+    }
+
+    #[test]
+    fn enable_feedback_uses_a_mux_around_the_register() {
+        let n = net(
+            "module m(input clk, input en, input d, output logic q); always_ff @(posedge clk) if (en) q <= d; endmodule",
+        );
+        assert_eq!((count(&n, Kind::Mux), count(&n, Kind::Dff)), (1, 1));
+    }
+
+    #[test]
+    fn internal_nets_connect_driver_to_consumer() {
+        let n = net(
+            "module m(input a, input b, input c, output y); logic t; assign t = a ^ b; assign y = t & c; endmodule",
+        );
+        let and = n.nodes.iter().find(|x| x.kind == Kind::And).unwrap();
+        assert!(
+            and.ins.iter().any(|&s| n.nodes[s].kind == Kind::Xor),
+            "AND must be fed by the XOR"
+        );
+        assert!(
+            !n.nodes
+                .iter()
+                .any(|x| x.kind == Kind::Input && x.label == "t")
+        );
+    }
+
+    #[test]
+    fn unused_logic_is_dropped() {
+        let s = source("module m(input a, output y); assign y = a; endmodule");
+        let n = build(&s).unwrap();
+        assert!(n.nodes.iter().all(|x| x.kind != Kind::Block));
+    }
+
+    #[test]
+    fn module_without_logic_has_no_schematic() {
+        assert!(build(&source("module m(input a, output y); endmodule")).is_none());
+    }
+
+    #[test]
+    fn oversized_logic_is_rejected() {
+        let mut sv = String::from("module m(input a, output y);\n");
+        for i in 0..80 {
+            sv.push_str(&format!("assign y{i} = a & a;\n"));
+        }
+        sv.push_str("endmodule");
+        assert!(build(&source(&sv)).is_none());
+    }
+
+    #[test]
+    fn combinational_loop_does_not_hang() {
+        let n = net(
+            "module m(input a, output y, output z); assign y = z & a; assign z = y | a; endmodule",
+        );
+        assert!(count(&n, Kind::Output) == 2);
+    }
+
+    #[test]
+    fn constants_and_parameters_are_not_input_pins() {
+        let mut s = source("module m(input [7:0] a, output y); assign y = (a == W); endmodule");
+        s.consts.insert("W".into());
+        let n = build(&s).unwrap();
+        assert!(
+            n.nodes
+                .iter()
+                .any(|x| x.kind == Kind::Const && x.label == "W")
+        );
+        assert!(
+            !n.nodes
+                .iter()
+                .any(|x| x.kind == Kind::Input && x.label.starts_with('W'))
+        );
+    }
+
+    #[test]
+    fn expr_str_is_compact() {
+        let s = source("module m(input [7:0] a, output y); assign y = a[3:0] == 4'd5; endmodule");
+        assert_eq!(expr_str(&s.assigns[0].1), "(a[3:0] == 4'd5)");
+    }
+
+    const ALU: &str =
+        "module m(input [1:0] s, input a, input b, input c, output logic y, output logic z);
+        always_comb begin
+          case (s) 2'd0: y = a & b; 2'd1: y = a | c; 2'd2: y = a ^ b; default: y = ~c; endcase
+          z = (y & a) | (b ^ c);
+        end
+      endmodule";
+
+    #[test]
+    fn levels_increase_along_every_wire() {
+        let n = net(ALU);
+        for node in &n.nodes {
+            for &s in &node.ins {
+                assert!(
+                    n.nodes[s].level < node.level,
+                    "{:?} -> {:?}",
+                    n.nodes[s].kind,
+                    node.kind
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nodes_in_a_column_never_overlap() {
+        let n = net(ALU);
+        for a in 0..n.nodes.len() {
+            for b in a + 1..n.nodes.len() {
+                let (p, q) = (&n.nodes[a], &n.nodes[b]);
+                if p.level == q.level && p.kind != Kind::Dummy && q.kind != Kind::Dummy {
+                    let apart = p.y + p.h <= q.y + 0.01 || q.y + q.h <= p.y + 0.01;
+                    assert!(apart, "{:?} overlaps {:?}", p.kind, q.kind);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wires_start_at_the_source_and_end_at_the_pin() {
+        let n = net(ALU);
+        let mut i = 0;
+        for node in &n.nodes {
+            for (k, &s) in node.ins.iter().enumerate() {
+                let w = &n.wires[i];
+                i += 1;
+                assert_eq!(w.pts.first(), Some(&n.nodes[s].out_pin()));
+                assert_eq!(w.pts.last(), Some(&node.in_pin(k)));
+                assert!(
+                    w.pts
+                        .windows(2)
+                        .all(|p| (p[0].0 - p[1].0).abs() < 0.01 || (p[0].1 - p[1].1).abs() < 0.01),
+                    "orthogonal {:?}",
+                    w.pts
+                );
+            }
+        }
+        assert_eq!(i, n.wires.len());
+    }
+
+    #[test]
+    fn layout_bounds_contain_all_nodes() {
+        let n = net(ALU);
+        assert!(n.w > 0.0 && n.h > 0.0);
+        assert!(n.nodes.iter().all(|x| x.x >= 0.0
+            && x.y >= 0.0
+            && x.x + x.w <= n.w + 0.01
+            && x.y + x.h <= n.h + 0.01));
+    }
+
+    #[derive(Default)]
+    struct Rec {
+        polys: usize,
+        circles: usize,
+        lines: usize,
+        texts: Vec<String>,
+    }
+
+    impl Canvas for Rec {
+        fn line(&mut self, _: &[(f32, f32)], _: f32, _: Color32) {
+            self.lines += 1;
+        }
+        fn poly(&mut self, _: &[(f32, f32)], _: Option<Color32>, _: Option<(f32, Color32)>) {
+            self.polys += 1;
+        }
+        fn circle(&mut self, _: (f32, f32), _: f32, _: Option<Color32>, _: Option<(f32, Color32)>) {
+            self.circles += 1;
+        }
+        fn text(&mut self, _: (f32, f32), s: &str, _: f32, _: Color32, _: Anchor) {
+            self.texts.push(s.to_string());
+        }
+    }
+
+    #[test]
+    fn drawing_emits_symbols_and_labels() {
+        let n = net("module m(input a, input b, output y); assign y = ~(a & b); endmodule");
+        let mut rec = Rec::default();
+        draw(&n, &mut rec, &Theme::dark(), Color32::BLACK, &|_| None);
+        assert!(rec.polys >= 3, "two terminals + gate body");
+        assert_eq!(rec.circles, 1, "NAND bubble");
+        assert!(rec.texts.iter().any(|t| t == "a") && rec.texts.iter().any(|t| t == "y"));
+        assert!(rec.lines >= n.wires.len());
+    }
+
+    #[test]
+    fn live_levels_color_wires() {
+        let n = net("module m(input a, output y); assign y = ~a; endmodule");
+        struct Cols(Vec<Color32>);
+        impl Canvas for Cols {
+            fn line(&mut self, _: &[(f32, f32)], _: f32, c: Color32) {
+                self.0.push(c);
+            }
+            fn poly(&mut self, _: &[(f32, f32)], _: Option<Color32>, _: Option<(f32, Color32)>) {}
+            fn circle(
+                &mut self,
+                _: (f32, f32),
+                _: f32,
+                _: Option<Color32>,
+                _: Option<(f32, Color32)>,
+            ) {
+            }
+            fn text(&mut self, _: (f32, f32), _: &str, _: f32, _: Color32, _: Anchor) {}
+        }
+        let th = Theme::dark();
+        let mut hi = Cols(vec![]);
+        draw(&n, &mut hi, &th, Color32::BLACK, &|_| {
+            Some(Live {
+                high: Some(true),
+                text: "1".into(),
+            })
+        });
+        assert!(hi.0.iter().all(|&c| c == th.pin_on));
+        let mut lo = Cols(vec![]);
+        draw(&n, &mut lo, &th, Color32::BLACK, &|_| {
+            Some(Live {
+                high: Some(false),
+                text: "0".into(),
+            })
+        });
+        assert!(lo.0.iter().all(|&c| c == th.dim));
+    }
+}

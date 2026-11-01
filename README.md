@@ -1,0 +1,247 @@
+# svboard — interactive SystemVerilog circuit-board visualizer & simulator
+
+`svboard` reads a synthesizable SystemVerilog design (`.sv` files or a `.f`
+filelist), elaborates the full module hierarchy, lays the components out like a
+**printed circuit board** (nested chips + routed wires), and lets you
+**simulate it live** with clock control — run, pause, step, reset and a
+adjustable clock rate — while watching signal values and waveforms.
+
+It is a native Rust GUI built with [egui/eframe](https://github.com/emilk/egui),
+with its own **preprocessor, lexer, parser, elaborator and cycle-based
+simulator** (no external Verilog tooling required). It also embeds an
+**IDE-style project browser** so you can open a folder, browse `.sv`/`.v`
+sources in a tabbed source viewer, and load the whole project.
+
+## Quick start
+
+The easiest ways to launch:
+
+```sh
+cd svboard
+
+./run.sh                     # auto-builds if needed, opens the default design
+./run.sh examples/examples.f   # open a specific filelist / source
+make run                     # same thing through the Makefile
+
+# install so it can be started from your app menu (GNOME/KDE):
+make install                 # puts the binary in ~/.local/bin/svboard
+make desktop                 # adds a "svboard" launcher + icon to the menu
+```
+
+`make install` + `make desktop` are reversible with `make uninstall`. The
+desktop entry points at `run.sh`, so it keeps self-rebuilding when sources
+change. Override the install location with `make install PREFIX=/usr/local`.
+
+Other Makefile targets: `build` (release), `debug`, `check` (headless
+elaboration self-test on the bundled examples), `clean`. Extra GUI args go through `ARGS`
+(`make ARGS=examples/tlfsm.v run`).
+
+## Build
+
+```sh
+cd svboard
+cargo build --release        # or: cargo run
+```
+
+### Bundled real-world examples
+
+[`examples/`](svboard/examples/) contains genuine Verilog pulled from public
+GitHub repositories (basic gates → adders, muxes, decoders; D flip-flop;
+Johnson & ripple counters; a clock divider; a programmable counter; and a
+traffic-light FSM using backtick macros + `` `include ``). They are included
+specifically to demonstrate and test compatibility with common public-domain
+Verilog. Load any single file, or the whole set:
+
+```sh
+cargo run --release -- examples/16by1_hier.v   # hierarchical mux, positional ports
+cargo run --release -- examples/tlfsm.v        # `define macros, `include, @*, #delay
+cargo run --release -- examples/examples.f      # all bundled modules in one design
+```
+
+Sources & licenses vary per upstream repo; bundled here for interoperability
+testing. Browse them in the UI via the project panel (open folder = `examples`).
+
+## Run
+
+```sh
+# Open a design. With no arguments it auto-loads examples/python/counter.sv if present.
+cargo run --release -- examples/examples.f
+
+# Or a single top file:
+cargo run --release -- examples/python/alu.sv
+```
+
+A `.f` filelist is supported: every non-comment line is treated as a source
+file path, resolved relative to the filelist's own directory.
+
+Headless self-check (useful in CI / debugging; no GUI):
+
+```sh
+cargo run --release -- --check examples/examples.f
+SVBOARD_TREE=1 cargo run --release -- --check examples/python/alu.sv   # print scope tree
+```
+
+## The UI
+
+| Region | What it does |
+|---|---|
+| **Top bar** | 📂 Open design · 🗂 Project (toggle browser) · ⟲ Reload · ▶ Run / ⏸ Pause · ⏭ Step · ⟲ Reset · clock-rate slider (MHz) · cycle + time counters · warnings |
+| **Left panel** | **Project browser** (📂 native folder/file dialogs, drag-and-drop, or paste a path; 🐍 New testbench): browse `.sv`/`.v` files, ▶ Load project (all sources). Clicking a file opens it in a source tab. |
+| **Center tabs** | tabbed editor strip (double-click / ✕ to close) with a **⚡ Board / Source** toggle; Source view shows the file with line numbers, ▶ load compiles it. |
+| **2nd bar** | 🔍 fit · ＋/－ zoom · breadcrumb of the zoom scope chain (`top › u_core › g_pe_rows[0] › …`) |
+| **Canvas** | the circuit board: nested chips, routed wires, live per-port value badges |
+| **Right panel** | Inspector (selected port/net value, set 0/1, text entry) + clickable signal list of the current scope + "add to waveforms" |
+| **Bottom panel** | digital waveform traces of watched signals |
+
+### Controls
+- **Drag** canvas = pan, **scroll** = zoom (centered on cursor).
+- **Click a port** = inspect + toggle its value (while paused).
+- **Click a wire** = inspect that net.
+- **Double-click a chip** = dive in (zoom to that scope). Use the breadcrumb or
+  the `fit`/`－` buttons to zoom back out.
+- **Space** = run/pause, **→** = single full clock cycle, **Ctrl+S** = save, **Ctrl+R** = run the active `.py` testbench (use the ⟲ Reset button to reset the design).
+- Set a net/port to a constant with the inspector's text box — accepts
+  decimal, `0x..` hex, `0b..` binary, or `NN'h..`-style literals.
+
+### How the picture is "derived from the Verilog"
+- Each module **instance** becomes a box on the board, nested inside its
+  parent scope; `generate` blocks (`for`/`if`) become translucent dashed
+  scopes, so a 4×4 systolic array elaborates into 16 real PE chips.
+- Every **port** is a dot on its box edge (blue = input, amber = output) with a
+  live value badge; 1-bit ports turn green when high.
+- Every **net** (a `wire`/`logic` driven by a port output or `assign`, and read
+  by other ports) is drawn as a routed, color-coded wire; nets with no driver
+  in view get a junction dot.
+
+## Supported SystemVerilog subset
+Synthesizable-ish subset (typical RTL designs **and** the bundled public examples):
+- **Preprocessor**: `` `define `` (object & function-like), `` `undef ``,
+  `` `ifdef/`else/`endif ``, `` `include ``, and macro expansion in source.
+- `module` / `package`, `import`, parameters & `localparam` (with `$clog2`,
+  expressions), **ANSI and non-ANSI** port lists, `input`/`output`/`inout`,
+  `logic`/`bit`/`wire`/`reg`/`int`/`struct packed`/`enum`/`typedef` (including
+  `pkg::type`).
+- **Positional and named** instance connections.
+- `generate`/`for`/`if`, `genvar`, instance arrays.
+- `assign`, `always_ff @(posedge clk …)`, `always_comb`, `always_latch`.
+- Statements: blocking `=` / non-blocking `<=` (correctly distinguished);
+  compound assignments; `if`/`else`, `case`/`casez`/`casex`, `begin`/`end`,
+  `for`/`while`; `always @*` and `always @(...)`, `#delay` is parsed & ignored.
+- Expressions: arithmetic, bitwise, logical, comparisons, shifts, reduction,
+  ternary, concat `{}`, replication `{N{}}`, part-select `x[a:b]`, indexed
+  partial `x[i +: w]`, struct field access, `$signed`/`$unsigned`/`$clog2`.
+- Packed + unpacked multidim arrays and packed structs, resolved to flat bit
+  vectors with field maps.
+
+Not modeled (ignored with a note): `initial`/`final` blocks, DPI/tasks bodies,
+`$readmemh` file I/O, timing delays. Scratchpad `mem` arrays are elaborated as
+plain storage so their contents can be inspected and set in the Inspector.
+
+## Simulator model
+- Two-phase per half-cycle: combinational settle, then registered
+  (`always_ff`) edge on the clock's rising/falling edge. Clock signal is the
+  top port named `clk`/`*clk*`.
+- 4-state-ish values are stored as resolved bit vectors; `x`/`z` literals
+  read as `0`.
+
+### Look & feel
+The UI follows VS Code: an activity bar (Explorer, Testbench console, Warnings, theme toggle,
+Settings), tabbed editor with Python/SystemVerilog syntax highlighting, a blue status bar, and
+**Dark+ / Light+** themes (sun/moon button at the bottom of the activity bar; the choice is remembered
+in `~/.config/svboard/theme`). All icons are drawn as vectors, so they scale with the display.
+
+### Exporting the circuit as SVG / PNG
+Click the **export** icon (top-right of the breadcrumb bar) and choose a `.svg` or `.png` file name.
+The whole board is rendered with the current theme and the live signal values. From the command line:
+```
+svboard --export circuit.svg design.f            # or circuit.png; add --light for the light theme
+```
+
+### Internal logic gates
+Leaf modules show their internal logic as a schematic using standard (IEEE distinctive-shape) symbols:
+AND, OR, XOR, NAND, NOR, XNOR, NOT (bubbles for inversion), multiplexers (from `if`/`case`/`?:`),
+D flip-flops with clock notch (and async reset pins) for `always_ff`, and boxes for arithmetic,
+comparison and shift operators. Wires are coloured by live value, and wide buses show their value.
+Zoom in (or focus a module) to read it; symbols are hidden when zoomed far out. Toggle it in
+**Settings → show internal logic gates**. Very large modules (more than 120 nodes) and modules with
+no logic are shown as plain boxes. Schematics are included in SVG/PNG exports.
+
+### Menu bar & Help
+The menu bar has **File** (export, quit), **View** (fit, settings, theme) and **Help**. Help → **About svboard**
+shows the logo, version, git revision/branch (marked `-dirty` for uncommitted builds), build date, target,
+compiler and developer info, with a *Copy build info* button for bug reports. It also lists keyboard/mouse
+shortcuts and links to this guide, the issue tracker and the commit history. `svboard --version` prints the same
+build information. Build metadata is captured by `build.rs`.
+
+### Spacing
+**⚙ Spacing** (second bar) adjusts component gap, port pitch and wire-lane pitch; the
+layout is rebuilt live. Increase them if wires look crowded or labels overlap.
+
+## Python testbenches
+
+Any `.py` file can drive the circuit while you watch it on the board. In the GUI:
+**🐍 New testbench** (creates a template) → edit in the Source view → **▶ Run (Ctrl+R)**.
+Output appears in the **Console**; pass/fail is shown in the status bar. The board
+switches to live view while the script runs; watched signals go to the waveforms.
+
+```python
+import svboard as sb
+dut = sb.dut                      # top module of the loaded design
+sb.apply_reset()                  # auto-detects nrst / rst_n / rst ...
+for i in range(10):
+    sb.step()                     # one clock cycle
+    sb.check(dut.count.value == i + 1, "count")
+dut.u_alu.y.watch()               # reach into children, add to waveforms
+```
+
+API summary (full docs in [python/svboard.py](python/svboard.py)):
+
+| Area | Calls |
+|---|---|
+| Signals | `dut.name`, `dut.child.name`, `dut["g_row[0]"]`, `dut.mem[i]`; `.value` (get/set), `.signed`, `.width`, `.watch()` |
+| Time | `step(n)`, `half(n)`, `run_until(cond, max)`, `wait_until`, `apply_reset()`, `sim_reset()`, `cycle`, `time_ns` |
+| Checks | `check(cond, msg)`, `expect(sig, val)`, `fail(msg)`, `log(...)`; `print()` goes to the Console |
+| Lookup | `signals(glob)`, `find(path)`, `watch(...)` |
+
+Headless (CI) mode: `svboard --run tb.py design.f` prints the output and exits
+non-zero if any check fails. Use `cargo build --release` for long testbenches
+(~10x faster). Set `SVBOARD_PYTHON` to choose the interpreter (default `python3`).
+
+### Samples — [examples/python/](examples/python/)
+| File | Shows |
+|---|---|
+| `tb_01_counter.py` + `counter.sv` | basics: reset, step, check |
+| `tb_02_alu_random.py` + `alu.sv` | randomized test vs Python golden model, child-instance access |
+| `tb_03_fifo.py` + `fifo.sv` | protocol-style test, arrays, `run_until` |
+| `tb_04_hierarchy.py` | hierarchy browsing on `alu.sv` |
+
+```
+svboard --run examples/python/tb_01_counter.py examples/python/counter.sv
+```
+
+## Source layout
+```
+src/
+  preproc.rs Verilog preprocessor (`define/`undef/`ifdef/`include + expansion)
+  lexer.rs   tokenizer (identifiers, sized literals, punctuation)
+  parser.rs  recursive-descent parser → ast.rs
+  ast.rs     AST types (ModuleDef, GenItem, Stmt, Expr, PType)
+  sim.rs     elaborator + cycle simulator (scopes, signals, Loc = signal+range,
+             value model Val, expr/statement eval, settle/step_half)
+  layout.rs  circuit-board placement, port anchors, wire routing
+  pytb.rs    Python bridge (line protocol, script process, SDK export)
+  theme.rs   Dark+/Light+ themes, vector icons, tabs, syntax highlighting
+  gates.rs   gate-level schematic: expression → gates, layout, symbol drawing
+  about.rs   Help menu: build info (BuildInfo), About and shortcuts windows
+  export.rs  SVG / PNG export of the board (PNG via resvg)
+  main.rs    egui app (canvas painting, panels, waveforms, controls)
+```
+
+## Development
+```
+cargo test                      # unit tests (gate builder/layout/drawing, layout integration, export)
+cargo clippy --all-targets      # lints
+cargo fmt                       # formatting (gates.rs / export.rs are rustfmt-clean)
+```
+
+Also: `python/svboard.py` (the SDK, embedded in the binary) and `examples/python/` (samples).

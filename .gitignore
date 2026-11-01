@@ -1,0 +1,5 @@
+/target/
+*.vcd
+*.fst
+*.hex
+__pycache__/

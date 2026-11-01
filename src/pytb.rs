@@ -1,0 +1,488 @@
+// Python testbench bridge: runs a user script as a child process and serves its
+// requests (get/set/step/...) against the live simulation.
+//
+// Wire protocol (UTF-8 lines, tab separated, '\\' escapes for \n \t \\ in text):
+//   script -> svboard   "<id>\t<op>\t<arg>..."     id 0 = notification (no reply)
+//   svboard -> script   "<id>\tok\t<field>..."  or  "<id>\terr\t<message>"
+use crate::sim::{Loc, Val};
+use crate::App;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
+use std::time::{Duration, Instant};
+
+pub const SDK: &str = include_str!("../python/svboard.py");
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Out,
+    Err,
+    Info,
+    Good,
+    Bad,
+}
+
+pub enum Msg {
+    Out(String),
+    Err(String),
+    OutEof,
+    ErrEof,
+}
+
+pub struct PyRun {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    rx: Receiver<Msg>,
+    out_eof: bool,
+    err_eof: bool,
+    pending: Option<(u64, u64)>, // request id, half-cycles left
+    passed: u32,
+    failed: u32,
+    started: Instant,
+    pub script: String,
+}
+
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t")
+}
+
+fn unesc(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(o) => out.push(o),
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn bits_to_hex(bits: &[bool]) -> String {
+    let mut digits = Vec::new();
+    for chunk in bits.chunks(4) {
+        let mut d = 0u8;
+        for (i, b) in chunk.iter().enumerate() {
+            if *b {
+                d |= 1 << i;
+            }
+        }
+        digits.push(std::char::from_digit(d as u32, 16).unwrap());
+    }
+    while digits.len() > 1 && *digits.last().unwrap() == '0' {
+        digits.pop();
+    }
+    digits.iter().rev().collect()
+}
+
+fn hex_to_val(h: &str, w: usize) -> Option<Val> {
+    let mut bits = vec![false; w.max(1)];
+    for (i, c) in h.trim().chars().rev().enumerate() {
+        let d = c.to_digit(16)?;
+        for k in 0..4 {
+            let pos = i * 4 + k;
+            if (d >> k) & 1 == 1 && pos < bits.len() {
+                bits[pos] = true;
+            }
+        }
+    }
+    Some(Val { bits, signed: false })
+}
+
+fn spawn_reader<R: Read + Send + 'static>(r: R, tx: std::sync::mpsc::Sender<Msg>, is_err: bool) {
+    std::thread::spawn(move || {
+        let mut rd = BufReader::new(r);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match rd.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let s = String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']).to_string();
+                    let m = if is_err { Msg::Err(s) } else { Msg::Out(s) };
+                    if tx.send(m).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        let _ = tx.send(if is_err { Msg::ErrEof } else { Msg::OutEof });
+    });
+}
+
+fn sdk_dir() -> std::io::Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("svboard-sdk-{}", std::env::var("USER").unwrap_or_default()));
+    std::fs::create_dir_all(&dir)?;
+    let f = dir.join("svboard.py");
+    if std::fs::read_to_string(&f).map(|t| t != SDK).unwrap_or(true) {
+        std::fs::write(&f, SDK)?;
+    }
+    Ok(dir)
+}
+
+pub fn template(top: &str, ports: &[(String, String, usize)]) -> String {
+    let mut s = String::new();
+    s.push_str("\"\"\"svboard testbench - press Run (or Ctrl+R) to execute against the loaded design.\"\"\"\n");
+    s.push_str("import svboard as sb\n\ndut = sb.dut  # top module\n");
+    s.push_str(&format!("\n# Top module: {}\n# Ports:\n", top));
+    for (n, d, w) in ports.iter().take(24) {
+        s.push_str(&format!("#   {:<7} {:<18} [{} bit{}]\n", d, n, w, if *w == 1 { "" } else { "s" }));
+    }
+    s.push_str(
+        "\nsb.apply_reset()          # pulses nrst/rst if the design has one\n\
+         \n\
+         # dut.some_input.value = 1    # drive an input\n\
+         sb.step(10)                    # run 10 clock cycles\n\
+         # sb.expect(dut.some_output, 0)   # check an output\n\
+         # dut.child_instance.signal.watch() # add to the waveform panel\n\
+         \n\
+         sb.log(\"done at cycle\", sb.cycle())\n",
+    );
+    s
+}
+
+impl App {
+    pub fn export_sdk(&mut self, dir: &std::path::Path) {
+        match std::fs::write(dir.join("svboard.py"), SDK) {
+            Ok(_) => self.console_push(Kind::Info, format!("SDK written to {}", dir.join("svboard.py").display())),
+            Err(e) => self.console_push(Kind::Bad, format!("cannot write SDK: {e}")),
+        }
+    }
+
+    pub fn console_push(&mut self, kind: Kind, text: String) {
+        self.console.push((kind, text));
+        if self.console.len() > 5000 {
+            self.console.drain(..1000);
+        }
+    }
+
+    pub fn script_running(&self) -> bool {
+        self.py.is_some()
+    }
+
+    pub fn run_script(&mut self, path: &str) {
+        self.stop_script();
+        if !self.loaded {
+            self.status = "load a design before running a testbench".into();
+            self.console_push(Kind::Bad, "no design loaded — open a .f/.sv design first".into());
+            self.show_console = true;
+            return;
+        }
+        if self.dirty.contains(path) {
+            self.save_file(path);
+        }
+        self.show_console = true;
+        self.view_source = false; // watch the circuit while the script runs
+        let sdk = match sdk_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                self.console_push(Kind::Bad, format!("cannot prepare SDK: {e}"));
+                return;
+            }
+        };
+        if self.reset_before_run {
+            self.reset_sim();
+        }
+        self.running = false;
+        let python = std::env::var("SVBOARD_PYTHON").unwrap_or_else(|_| "python3".into());
+        let mut pp = sdk.into_os_string();
+        if let Some(old) = std::env::var_os("PYTHONPATH") {
+            pp.push(":");
+            pp.push(old);
+        }
+        let script_path = std::path::Path::new(path);
+        let mut cmd = Command::new(&python);
+        cmd.arg("-u")
+            .arg(script_path)
+            .env("PYTHONPATH", pp)
+            .env("SVBOARD_RPC", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(d) = script_path.parent().filter(|d| d.is_dir()) {
+            cmd.current_dir(d);
+        }
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let (tx, rx) = channel();
+                spawn_reader(child.stdout.take().unwrap(), tx.clone(), false);
+                spawn_reader(child.stderr.take().unwrap(), tx, true);
+                let stdin = child.stdin.take();
+                self.console_push(Kind::Info, format!("▶ running {}", path.rsplit('/').next().unwrap_or(path)));
+                self.status = format!("running {path}");
+                self.py = Some(PyRun {
+                    child,
+                    stdin,
+                    rx,
+                    out_eof: false,
+                    err_eof: false,
+                    pending: None,
+                    passed: 0,
+                    failed: 0,
+                    started: Instant::now(),
+                    script: path.to_string(),
+                });
+                self.last_run_ok = None;
+            }
+            Err(e) => {
+                self.console_push(Kind::Bad, format!("cannot start '{python}': {e} (set SVBOARD_PYTHON to override)"));
+                self.last_run_ok = Some(false);
+            }
+        }
+    }
+
+    pub fn stop_script(&mut self) {
+        if let Some(mut run) = self.py.take() {
+            let _ = run.child.kill();
+            let _ = run.child.wait();
+            self.console_push(Kind::Info, "■ script stopped".into());
+            self.status = "script stopped".into();
+            self.last_run_ok = Some(false);
+        }
+    }
+
+    fn half_step(&mut self) {
+        let rising = self.sim.step_half();
+        self.sample_all();
+        if rising {
+            self.sim.cycles += 1;
+            self.sim.time_ns += 1000.0 / self.rate_mhz;
+        }
+    }
+
+    // Serve script requests for a bounded time slice. Returns true while a script is active.
+    pub fn pump_script(&mut self) -> bool {
+        let Some(mut run) = self.py.take() else { return false };
+        let t0 = Instant::now();
+        let budget = Duration::from_millis(8);
+        'outer: loop {
+            if let Some((id, mut left)) = run.pending {
+                while left > 0 {
+                    self.half_step();
+                    left -= 1;
+                    if left % 64 == 0 && t0.elapsed() > budget {
+                        break;
+                    }
+                }
+                if left == 0 {
+                    run.pending = None;
+                    reply(&mut run, id, Ok(vec![]));
+                } else {
+                    run.pending = Some((id, left));
+                    break 'outer;
+                }
+                continue;
+            }
+            if t0.elapsed() > budget {
+                break;
+            }
+            let msg = match run.rx.try_recv() {
+                Ok(m) => m,
+                Err(TryRecvError::Empty) => match run.rx.recv_timeout(Duration::from_millis(2)) {
+                    Ok(m) => m,
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        run.out_eof = true;
+                        run.err_eof = true;
+                        break;
+                    }
+                },
+                Err(TryRecvError::Disconnected) => {
+                    run.out_eof = true;
+                    run.err_eof = true;
+                    break;
+                }
+            };
+            match msg {
+                Msg::OutEof => run.out_eof = true,
+                Msg::ErrEof => run.err_eof = true,
+                Msg::Err(l) => self.console_push(Kind::Err, l),
+                Msg::Out(l) => self.handle_line(&mut run, &l),
+            }
+        }
+        if run.out_eof && run.err_eof {
+            self.finish_run(run);
+        } else {
+            self.py = Some(run);
+        }
+        true
+    }
+
+    fn finish_run(&mut self, mut run: PyRun) {
+        let code = run.child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+        let ok = code == 0 && run.failed == 0;
+        let secs = run.started.elapsed().as_secs_f32();
+        let summary = if run.passed + run.failed > 0 {
+            format!(" — {} passed, {} failed", run.passed, run.failed)
+        } else {
+            String::new()
+        };
+        let msg = format!(
+            "{} {} (exit {code}, {secs:.1}s, cycle {}){summary}",
+            if ok { "✔ finished" } else { "✘ FAILED" },
+            run.script.rsplit('/').next().unwrap_or(&run.script),
+            self.sim.cycles
+        );
+        self.status = msg.clone();
+        self.console_push(if ok { Kind::Good } else { Kind::Bad }, msg);
+        self.last_run_ok = Some(ok);
+    }
+
+    fn handle_line(&mut self, run: &mut PyRun, line: &str) {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(id), Some(op)) = (parts.next(), parts.next()) else {
+            self.console_push(Kind::Out, line.to_string());
+            return;
+        };
+        let Ok(id) = id.parse::<u64>() else {
+            self.console_push(Kind::Out, line.to_string());
+            return;
+        };
+        let args: Vec<&str> = parts.next().map(|r| r.split('\t').collect()).unwrap_or_default();
+        if id == 0 {
+            match op {
+                "print" => self.console_push(Kind::Out, unesc(args.first().copied().unwrap_or(""))),
+                "printerr" => self.console_push(Kind::Err, unesc(args.first().copied().unwrap_or(""))),
+                "result" => {
+                    run.passed = args.first().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    run.failed = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+                }
+                _ => {}
+            }
+            return;
+        }
+        let r = self.serve(run, id, op, &args);
+        if let Some(r) = r {
+            reply(run, id, r);
+        }
+    }
+
+    // None = reply deferred (long-running step handled by pump_script)
+    fn serve(&mut self, run: &mut PyRun, id: u64, op: &str, a: &[&str]) -> Option<Result<Vec<String>, String>> {
+        let arg = |i: usize| a.get(i).copied().ok_or_else(|| format!("'{op}' is missing argument {}", i + 1));
+        Some((|| -> Result<Vec<String>, String> {
+            match op {
+                "get" => {
+                    let loc = self.resolve_sig(arg(0)?)?;
+                    let v = self.sim.read(&loc);
+                    let signed = v.signed;
+                    Ok(vec![bits_to_hex(&v.bits), loc.w.to_string(), (signed as u8).to_string()])
+                }
+                "set" => {
+                    let loc = self.resolve_sig(arg(0)?)?;
+                    let v = hex_to_val(arg(1)?, loc.w).ok_or("bad hex value")?;
+                    self.sim.set_val(&loc, v);
+                    Ok(vec![])
+                }
+                "step" | "half" => {
+                    let n: u64 = arg(0)?.parse().map_err(|_| "bad count".to_string())?;
+                    let halves = if op == "step" { n * 2 } else { n };
+                    if halves > 0 {
+                        run.pending = Some((id, halves));
+                        return Err("\u{0}deferred".into());
+                    }
+                    Ok(vec![])
+                }
+                "time" => Ok(vec![self.sim.cycles.to_string(), format!("{:.3}", self.sim.time_ns)]),
+                "reset" => {
+                    self.reset_sim();
+                    self.running = false;
+                    Ok(vec![])
+                }
+                "watch" => {
+                    let name = arg(0)?.to_string();
+                    let loc = self.resolve_sig(&name)?;
+                    let full = format!("{}.{}", self.sim.scopes[self.sim.top].name, name);
+                    self.add_watch(loc, full);
+                    Ok(vec![])
+                }
+                "list" => Ok(self.signal_list()),
+                _ => Err(format!("unknown operation '{op}'")),
+            }
+        })())
+        .and_then(|r| match r {
+            Err(e) if e == "\u{0}deferred" => None,
+            o => Some(o),
+        })
+    }
+
+    fn rel_path(&self, sid: usize) -> String {
+        let top = &self.sim.scopes[self.sim.top].path;
+        let p = &self.sim.scopes[sid].path;
+        p.strip_prefix(top.as_str()).unwrap_or(p).trim_start_matches('.').to_string()
+    }
+
+    fn signal_list(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for sid in 0..self.sim.scopes.len() {
+            let rel = self.rel_path(sid);
+            out.push(format!("S|{rel}"));
+            for &sg in &self.sim.scopes[sid].sig_order {
+                let s = &self.sim.sigs[sg];
+                if s.name.is_empty() {
+                    continue;
+                }
+                let dir = self.sim.scopes[sid]
+                    .ports
+                    .iter()
+                    .find(|(_, id, _)| *id == sg)
+                    .map(|(_, _, d)| d.as_str())
+                    .unwrap_or("-");
+                let full = if rel.is_empty() { s.name.clone() } else { format!("{rel}.{}", s.name) };
+                out.push(format!("N|{full}|{}|{}|{dir}|{}", s.w, s.signed as u8, s.children.len()));
+            }
+        }
+        out
+    }
+
+    pub fn resolve_sig(&self, name: &str) -> Result<Loc, String> {
+        let top = self.sim.top;
+        let tname = self.sim.scopes[top].name.clone();
+        let mut parts: Vec<&str> = name.split('.').collect();
+        if parts.len() > 1 && parts[0] == tname && !self.sim.scopes[top].signals.contains_key(parts[0]) {
+            parts.remove(0);
+        }
+        let mut sc = top;
+        for p in &parts[..parts.len() - 1] {
+            sc = self.sim.scopes[sc]
+                .children
+                .iter()
+                .copied()
+                .find(|&c| self.sim.scopes[c].name == *p)
+                .ok_or_else(|| format!("no instance '{p}' in '{}'", self.rel_path(sc)))?;
+        }
+        let last = parts[parts.len() - 1];
+        let (base, idx) = match (last.find('['), last.ends_with(']')) {
+            (Some(i), true) => (&last[..i], last[i + 1..last.len() - 1].parse::<usize>().ok()),
+            _ => (last, None),
+        };
+        let sg = *self.sim.scopes[sc]
+            .signals
+            .get(base)
+            .ok_or_else(|| format!("no signal '{base}' in '{}'", self.rel_path(sc)))?;
+        let sig = &self.sim.sigs[sg];
+        let id = match idx {
+            None => sg,
+            Some(i) => *sig.children.get(i).ok_or_else(|| format!("'{base}' has no element {i}"))?,
+        };
+        Ok(Loc { sig: id, path: vec![], lo: 0, w: self.sim.sigs[id].w })
+    }
+}
+
+fn reply(run: &mut PyRun, id: u64, r: Result<Vec<String>, String>) {
+    let line = match r {
+        Ok(f) => format!("{id}\tok\t{}\n", f.join("\t")),
+        Err(e) => format!("{id}\terr\t{}\n", esc(&e)),
+    };
+    if let Some(w) = run.stdin.as_mut() {
+        if w.write_all(line.as_bytes()).and_then(|_| w.flush()).is_err() {
+            run.stdin = None;
+        }
+    }
+}

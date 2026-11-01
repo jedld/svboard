@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=svboard
+GenericName=SystemVerilog Visualizer & Simulator
+Comment=Interactive SystemVerilog circuit-board visualizer and simulator
+# __EXEC__ is replaced by `make install-desktop` with the absolute path to run.sh
+Exec=__EXEC__
+Icon=__ICON__
+Terminal=false
+Categories=Development;Science;Education;
+Keywords=verilog;systemverilog;hardware;simulator;eda;
+StartupWMClass=svboard

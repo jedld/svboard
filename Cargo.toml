@@ -1,0 +1,13 @@
+[package]
+name = "svboard"
+version = "0.1.0"
+edition = "2024"
+description = "Interactive SystemVerilog circuit-board visualizer, simulator and Python testbench host"
+authors = ["Joseph Emmanuel Dayo <joseph.dayo@gmail.com>"]
+repository = "https://github.com/jedld/svboard"
+readme = "README.md"
+
+[dependencies]
+eframe = "0.37.0"
+resvg = "0.49.0"
+rfd = "0.17.2"
