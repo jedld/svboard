@@ -84,6 +84,14 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Drag", "pan the board"),
     ("Double-click a chip", "zoom in to that module"),
     ("Click a port", "toggle an input value / inspect it"),
+    ("Ctrl+S", "save the file in the editor"),
+    ("Ctrl+F / Ctrl+H", "find / find and replace"),
+    ("Ctrl+G", "go to line"),
+    ("Ctrl+/", "toggle line comment"),
+    ("Tab / Shift+Tab", "indent / outdent selected lines"),
+    ("Ctrl+D", "duplicate line"),
+    ("Alt+↑ / Alt+↓", "move line up / down"),
+    ("Ctrl+= / Ctrl+-", "editor font size (Ctrl+0 resets)"),
 ];
 
 /// Which Help window is open.

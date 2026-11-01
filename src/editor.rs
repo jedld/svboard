@@ -1,0 +1,1588 @@
+//! Code editor: syntax highlighting (SystemVerilog / Verilog / Python), editing
+//! commands (auto-indent, indent/outdent, comment toggle, auto-pairing, line
+//! duplication and moving), find & replace, go-to-line and the egui widget that
+//! ties them together.
+//!
+//! The text transformations are pure functions over `char` indices so they can
+//! be unit tested without a GUI.
+use crate::theme::Theme;
+use eframe::egui::{self, Color32, FontId, Key, Modifiers, Pos2, Rect, RichText, Shape, Vec2};
+use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
+
+/// Width of one indentation level, in spaces.
+pub const INDENT: usize = 4;
+
+/// Language of an edited file, chosen from its extension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lang {
+    Python,
+    Verilog,
+    Plain,
+}
+
+/// Pick the language from a file name or path.
+pub fn lang_of(path: &str) -> Lang {
+    let p = path.to_ascii_lowercase();
+    if p.ends_with(".py") {
+        Lang::Python
+    } else if [".sv", ".v", ".svh", ".vh"].iter().any(|e| p.ends_with(e)) {
+        Lang::Verilog
+    } else {
+        Lang::Plain
+    }
+}
+
+// ------------------------------------------------------------------ tokens
+
+/// Syntactic class of a token, mapped to a colour by the theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Plain,
+    Keyword,
+    Type,
+    Number,
+    Str,
+    Comment,
+    Directive,
+    SysTask,
+    Function,
+    Decorator,
+    Builtin,
+}
+
+/// A run of characters `[start, end)` (char indices) of one [`Kind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Token {
+    pub start: usize,
+    pub end: usize,
+    pub kind: Kind,
+}
+
+const SV_KEYWORDS: &[&str] = &[
+    "module",
+    "endmodule",
+    "macromodule",
+    "input",
+    "output",
+    "inout",
+    "ref",
+    "assign",
+    "deassign",
+    "always",
+    "always_ff",
+    "always_comb",
+    "always_latch",
+    "begin",
+    "end",
+    "if",
+    "else",
+    "case",
+    "casez",
+    "casex",
+    "endcase",
+    "default",
+    "for",
+    "foreach",
+    "while",
+    "do",
+    "repeat",
+    "forever",
+    "break",
+    "continue",
+    "return",
+    "generate",
+    "endgenerate",
+    "parameter",
+    "localparam",
+    "defparam",
+    "posedge",
+    "negedge",
+    "edge",
+    "or",
+    "and",
+    "nand",
+    "nor",
+    "xor",
+    "xnor",
+    "not",
+    "buf",
+    "function",
+    "endfunction",
+    "task",
+    "endtask",
+    "automatic",
+    "static",
+    "typedef",
+    "enum",
+    "struct",
+    "union",
+    "packed",
+    "signed",
+    "unsigned",
+    "initial",
+    "final",
+    "import",
+    "export",
+    "package",
+    "endpackage",
+    "interface",
+    "endinterface",
+    "modport",
+    "class",
+    "endclass",
+    "extends",
+    "new",
+    "virtual",
+    "fork",
+    "join",
+    "join_any",
+    "join_none",
+    "wait",
+    "disable",
+    "const",
+    "var",
+    "unique",
+    "priority",
+    "inside",
+    "iff",
+    "assert",
+    "assume",
+    "cover",
+    "property",
+    "endproperty",
+    "sequence",
+    "endsequence",
+    "program",
+    "endprogram",
+    "clocking",
+    "endclocking",
+    "specify",
+    "endspecify",
+    "primitive",
+    "endprimitive",
+    "table",
+    "endtable",
+    "force",
+    "release",
+    "supply0",
+    "supply1",
+    "tri",
+    "void",
+    "null",
+    "this",
+    "super",
+    "local",
+    "protected",
+    "extern",
+    "pure",
+    "with",
+    "matches",
+    "tagged",
+    "type",
+    "config",
+    "endconfig",
+    "design",
+    "instance",
+    "liblist",
+    "use",
+];
+
+const SV_TYPES: &[&str] = &[
+    "logic",
+    "wire",
+    "reg",
+    "bit",
+    "byte",
+    "shortint",
+    "int",
+    "longint",
+    "integer",
+    "time",
+    "real",
+    "realtime",
+    "shortreal",
+    "string",
+    "chandle",
+    "event",
+    "genvar",
+    "uwire",
+    "wand",
+    "wor",
+    "tri0",
+    "tri1",
+    "triand",
+    "trior",
+    "trireg",
+];
+
+const PY_KEYWORDS: &[&str] = &[
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except",
+    "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "match", "case", "nonlocal", "not", "or", "pass", "raise",
+    "return", "try", "while", "with", "yield",
+];
+
+const PY_BUILTINS: &[&str] = &[
+    "self",
+    "cls",
+    "print",
+    "len",
+    "range",
+    "int",
+    "str",
+    "float",
+    "bool",
+    "list",
+    "dict",
+    "set",
+    "tuple",
+    "abs",
+    "min",
+    "max",
+    "sum",
+    "sorted",
+    "enumerate",
+    "zip",
+    "map",
+    "filter",
+    "any",
+    "all",
+    "open",
+    "isinstance",
+    "type",
+    "hex",
+    "bin",
+    "oct",
+    "round",
+    "reversed",
+    "super",
+    "repr",
+    "format",
+    "iter",
+    "next",
+    "bytes",
+    "object",
+    "Exception",
+    "ValueError",
+    "TypeError",
+    "KeyError",
+    "AssertionError",
+    "RuntimeError",
+];
+
+fn is_ident_start(c: char) -> bool {
+    c.is_alphabetic() || c == '_'
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// Split `text` into classified tokens that cover it completely and in order.
+pub fn tokenize(text: &str, lang: Lang) -> Vec<Token> {
+    let b: Vec<char> = text.chars().collect();
+    let mut out: Vec<Token> = Vec::new();
+    let mut push = |start: usize, end: usize, kind: Kind| {
+        if start >= end {
+            return;
+        }
+        match out.last_mut() {
+            Some(t) if t.kind == kind && t.end == start && kind == Kind::Plain => t.end = end,
+            _ => out.push(Token { start, end, kind }),
+        }
+    };
+    if lang == Lang::Plain {
+        push(0, b.len(), Kind::Plain);
+        return out;
+    }
+    let py = lang == Lang::Python;
+    let at = |i: usize| b.get(i).copied();
+    let mut i = 0;
+    // previous significant word, used to colour the name after `def` / `class`
+    let mut prev_word = String::new();
+    while i < b.len() {
+        let c = b[i];
+        let start = i;
+        if (py && c == '#') || (!py && c == '/' && at(i + 1) == Some('/')) {
+            while i < b.len() && b[i] != '\n' {
+                i += 1;
+            }
+            push(start, i, Kind::Comment);
+        } else if !py && c == '/' && at(i + 1) == Some('*') {
+            i += 2;
+            while i < b.len() && !(b[i] == '*' && at(i + 1) == Some('/')) {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            push(start, i, Kind::Comment);
+        } else if c == '"' || (py && c == '\'') {
+            i = scan_string(&b, i, py);
+            push(start, i, Kind::Str);
+        } else if !py && c == '`' && at(i + 1).is_some_and(is_ident_start) {
+            i += 1;
+            while i < b.len() && is_ident_char(b[i]) {
+                i += 1;
+            }
+            push(start, i, Kind::Directive);
+        } else if !py && c == '$' && at(i + 1).is_some_and(is_ident_start) {
+            i += 1;
+            while i < b.len() && is_ident_char(b[i]) {
+                i += 1;
+            }
+            push(start, i, Kind::SysTask);
+        } else if py && c == '@' && b[..i].iter().rev().take_while(|&&x| x != '\n').all(|x| x.is_whitespace()) {
+            i += 1;
+            while i < b.len() && (is_ident_char(b[i]) || b[i] == '.') {
+                i += 1;
+            }
+            push(start, i, Kind::Decorator);
+        } else if c.is_ascii_digit()
+            || (py && c == '.' && at(i + 1).is_some_and(|d| d.is_ascii_digit()))
+            || (!py && c == '\'' && at(i + 1).is_some_and(|d| "sSbBoOdDhH01xXzZ".contains(d)))
+        {
+            i = scan_number(&b, i, py);
+            push(start, i, Kind::Number);
+        } else if is_ident_start(c) {
+            // string prefixes such as f"..", rb'..'
+            if py {
+                let mut j = i;
+                while j < b.len() && j - i < 2 && "rRbBfFuU".contains(b[j]) {
+                    j += 1;
+                }
+                if j > i && matches!(at(j), Some('"') | Some('\'')) {
+                    i = scan_string(&b, j, true);
+                    push(start, i, Kind::Str);
+                    continue;
+                }
+            }
+            while i < b.len() && is_ident_char(b[i]) {
+                i += 1;
+            }
+            let w: String = b[start..i].iter().collect();
+            let next = b[i..].iter().find(|c| !c.is_whitespace() && **c != '\n').copied();
+            let kind = if py {
+                if PY_KEYWORDS.contains(&w.as_str()) {
+                    Kind::Keyword
+                } else if prev_word == "def" || prev_word == "class" {
+                    Kind::Function
+                } else if PY_BUILTINS.contains(&w.as_str()) {
+                    Kind::Builtin
+                } else if next == Some('(') {
+                    Kind::Function
+                } else {
+                    Kind::Plain
+                }
+            } else if SV_KEYWORDS.contains(&w.as_str()) {
+                Kind::Keyword
+            } else if SV_TYPES.contains(&w.as_str()) {
+                Kind::Type
+            } else if next == Some('(') {
+                Kind::Function
+            } else {
+                Kind::Plain
+            };
+            prev_word = w;
+            push(start, i, kind);
+        } else {
+            i += 1;
+            push(start, i, Kind::Plain);
+        }
+    }
+    out
+}
+
+/// End (exclusive) of the string literal starting at `i`.
+fn scan_string(b: &[char], mut i: usize, py: bool) -> usize {
+    let q = b[i];
+    if py && b.get(i + 1) == Some(&q) && b.get(i + 2) == Some(&q) {
+        i += 3;
+        while i < b.len() && !(b[i] == q && b.get(i + 1) == Some(&q) && b.get(i + 2) == Some(&q)) {
+            if b[i] == '\\' {
+                i += 1;
+            }
+            i += 1;
+        }
+        return (i + 3).min(b.len());
+    }
+    i += 1;
+    while i < b.len() && b[i] != q && b[i] != '\n' {
+        if b[i] == '\\' {
+            i += 1;
+        }
+        i += 1;
+    }
+    if i < b.len() && b[i] == q { i + 1 } else { i.min(b.len()) }
+}
+
+/// End (exclusive) of the numeric literal starting at `i` (`8'hFF`, `1_000`, `0x1f`, `1.5e-3`).
+fn scan_number(b: &[char], mut i: usize, py: bool) -> usize {
+    while i < b.len() {
+        let c = b[i];
+        let exp_sign = (c == '+' || c == '-')
+            && i > 0
+            && matches!(b[i - 1], 'e' | 'E')
+            && py
+            && b[..i]
+                .iter()
+                .rev()
+                .take_while(|x| x.is_alphanumeric() || **x == '.')
+                .any(|x| x.is_ascii_digit());
+        let frac = c == '.' && b.get(i + 1).is_some_and(|d| d.is_ascii_digit());
+        if c.is_alphanumeric() || c == '_' || c == '\'' || frac || exp_sign {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Colours used for each token class.
+#[derive(Clone, Copy)]
+struct Palette {
+    plain: Color32,
+    keyword: Color32,
+    ty: Color32,
+    number: Color32,
+    string: Color32,
+    comment: Color32,
+    directive: Color32,
+    systask: Color32,
+    function: Color32,
+    decorator: Color32,
+    builtin: Color32,
+}
+
+fn palette(light: bool) -> Palette {
+    let c = |r, g, b| Color32::from_rgb(r, g, b);
+    if light {
+        Palette {
+            plain: c(0x1f, 0x1f, 0x1f),
+            keyword: c(0x00, 0x00, 0xff),
+            ty: c(0x26, 0x7f, 0x99),
+            number: c(0x09, 0x86, 0x58),
+            string: c(0xa3, 0x15, 0x15),
+            comment: c(0x00, 0x80, 0x00),
+            directive: c(0xaf, 0x00, 0xdb),
+            systask: c(0x79, 0x5e, 0x26),
+            function: c(0x79, 0x5e, 0x26),
+            decorator: c(0x79, 0x5e, 0x26),
+            builtin: c(0x04, 0x51, 0xa5),
+        }
+    } else {
+        Palette {
+            plain: c(0xd4, 0xd4, 0xd4),
+            keyword: c(0xc5, 0x86, 0xc0),
+            ty: c(0x4e, 0xc9, 0xb0),
+            number: c(0xb5, 0xce, 0xa8),
+            string: c(0xce, 0x91, 0x78),
+            comment: c(0x6a, 0x99, 0x55),
+            directive: c(0x9c, 0xdc, 0xfe),
+            systask: c(0xdc, 0xdc, 0xaa),
+            function: c(0xdc, 0xdc, 0xaa),
+            decorator: c(0xdc, 0xdc, 0xaa),
+            builtin: c(0x56, 0x9c, 0xd6),
+        }
+    }
+}
+
+impl Palette {
+    fn of(&self, k: Kind) -> Color32 {
+        match k {
+            Kind::Plain => self.plain,
+            Kind::Keyword => self.keyword,
+            Kind::Type => self.ty,
+            Kind::Number => self.number,
+            Kind::Str => self.string,
+            Kind::Comment => self.comment,
+            Kind::Directive => self.directive,
+            Kind::SysTask => self.systask,
+            Kind::Function => self.function,
+            Kind::Decorator => self.decorator,
+            Kind::Builtin => self.builtin,
+        }
+    }
+}
+
+/// Build a coloured text layout for `text`.
+pub fn highlight(th: &Theme, text: &str, lang: Lang, wrap: f32, size: f32) -> LayoutJob {
+    let pal = palette(th.light);
+    let font = FontId::monospace(size);
+    let chars: Vec<char> = text.chars().collect();
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = wrap;
+    for t in tokenize(text, lang) {
+        let s: String = chars[t.start..t.end].iter().collect();
+        job.append(&s, 0.0, TextFormat::simple(font.clone(), pal.of(t.kind)));
+    }
+    job
+}
+
+// ----------------------------------------------------------- text commands
+
+/// Result of an editing command: the new text and selection (anchor, head).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
+    pub text: String,
+    pub sel: (usize, usize),
+}
+
+fn line_start(b: &[char], i: usize) -> usize {
+    b[..i.min(b.len())].iter().rposition(|&c| c == '\n').map_or(0, |p| p + 1)
+}
+
+fn line_end(b: &[char], i: usize) -> usize {
+    let i = i.min(b.len());
+    b[i..].iter().position(|&c| c == '\n').map_or(b.len(), |p| i + p)
+}
+
+fn leading_ws(s: &str) -> &str {
+    &s[..s.len() - s.trim_start_matches([' ', '\t']).len()]
+}
+
+fn words(s: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    let mut cur = String::new();
+    for c in s.chars() {
+        if is_ident_char(c) {
+            cur.push(c);
+        } else if !cur.is_empty() {
+            v.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        v.push(cur);
+    }
+    v
+}
+
+fn strip_comment(line: &str, lang: Lang) -> &str {
+    let pat = if lang == Lang::Python { "#" } else { "//" };
+    line.find(pat).map_or(line, |p| &line[..p])
+}
+
+/// Whether the next line should be indented one level deeper after `line`.
+fn opens_block(line: &str, lang: Lang) -> bool {
+    let code = strip_comment(line, lang).trim_end();
+    if code.ends_with(['(', '[', '{']) {
+        return true;
+    }
+    match lang {
+        Lang::Python => code.ends_with(':'),
+        Lang::Verilog => {
+            let w = words(code);
+            if w.iter().any(|x| x == "begin") && !w.iter().any(|x| x == "end") {
+                return true;
+            }
+            const OPENERS: &[&str] = &[
+                "module",
+                "interface",
+                "package",
+                "function",
+                "task",
+                "class",
+                "program",
+                "case",
+                "casez",
+                "casex",
+                "generate",
+                "fork",
+                "clocking",
+                "specify",
+                "primitive",
+                "table",
+                "property",
+                "sequence",
+            ];
+            w.first().is_some_and(|f| OPENERS.contains(&f.as_str()))
+        }
+        Lang::Plain => false,
+    }
+}
+
+/// Whether `line` (a complete line) closes a block and should be dedented itself.
+fn closes_block(line: &str, lang: Lang) -> bool {
+    let t = line.trim_start();
+    match lang {
+        Lang::Verilog => {
+            let w = words(strip_comment(t, lang));
+            w.first().is_some_and(|f| f.starts_with("end") || f.starts_with("join")) || t.starts_with(['}', ')', ']'])
+        }
+        _ => t.starts_with(['}', ')', ']']),
+    }
+}
+
+/// Insert a newline at the selection, keeping (and adjusting) the indentation.
+pub fn newline(text: &str, sel: (usize, usize), lang: Lang) -> Edit {
+    let mut b: Vec<char> = text.chars().collect();
+    let (lo, hi) = (sel.0.min(sel.1).min(b.len()), sel.0.max(sel.1).min(b.len()));
+    let ls = line_start(&b, lo);
+    let le = line_end(&b, hi);
+    let before: String = b[ls..lo].iter().collect();
+    let after: String = b[hi..le].iter().collect();
+    let mut indent = leading_ws(&before).to_string();
+    let mut lo = lo;
+    let mut hi = hi;
+
+    // dedent a closing line (`end`, `}`) when Enter is pressed at its end
+    let full_line: String = b[ls..lo].iter().collect();
+    if after.trim().is_empty() && closes_block(&full_line, lang) && indent.len() >= INDENT {
+        b.drain(ls..ls + INDENT);
+        indent.truncate(indent.len() - INDENT);
+        lo -= INDENT;
+        hi -= INDENT;
+    }
+    // Python: the line after return/pass/break/... returns to the outer level
+    let before_now: String = b[line_start(&b, lo)..lo].iter().collect();
+    if lang == Lang::Python {
+        let w = words(strip_comment(&before_now, lang));
+        if w.first()
+            .is_some_and(|f| ["return", "pass", "break", "continue", "raise"].contains(&f.as_str()))
+            && !before_now.trim_end().ends_with(':')
+            && indent.len() >= INDENT
+        {
+            indent.truncate(indent.len() - INDENT);
+        }
+    }
+    let extra = if opens_block(&before_now, lang) {
+        " ".repeat(INDENT)
+    } else {
+        String::new()
+    };
+    let tail_closes = !extra.is_empty() && {
+        let t = after.trim_start();
+        t.starts_with(['}', ')', ']']) || (lang == Lang::Verilog && words(t).first().is_some_and(|f| f.starts_with("end")))
+    };
+
+    let mut ins: Vec<char> = Vec::new();
+    ins.push('\n');
+    ins.extend(indent.chars());
+    ins.extend(extra.chars());
+    let caret = lo + ins.len();
+    if tail_closes {
+        ins.push('\n');
+        ins.extend(indent.chars());
+    }
+    if tail_closes {
+        while b.get(hi).is_some_and(|c| *c == ' ' || *c == '\t') {
+            hi += 1;
+        }
+    }
+    b.splice(lo..hi, ins);
+    Edit {
+        text: b.into_iter().collect(),
+        sel: (caret, caret),
+    }
+}
+
+/// Lines (as `[start, end)` char ranges) touched by the selection; a selection
+/// that ends at the very start of a line does not include that line.
+fn selected_lines(b: &[char], lo: usize, hi: usize) -> Vec<(usize, usize)> {
+    let mut lines = Vec::new();
+    let mut s = line_start(b, lo);
+    loop {
+        let e = line_end(b, s);
+        lines.push((s, e));
+        if e >= hi.max(lo) || e >= b.len() {
+            break;
+        }
+        s = e + 1;
+        if s >= hi && hi > lo {
+            break;
+        }
+    }
+    lines
+}
+
+/// Replace each selected line using `f`, which returns the new line and the
+/// `(column, delta)` where characters were inserted (+) or removed (-); the
+/// selection is shifted to match.
+fn transform_lines(text: &str, sel: (usize, usize), f: impl Fn(&str) -> (String, usize, isize)) -> Edit {
+    let b: Vec<char> = text.chars().collect();
+    let (lo, hi) = (sel.0.min(sel.1).min(b.len()), sel.0.max(sel.1).min(b.len()));
+    let lines = selected_lines(&b, lo, hi);
+    let mut out: Vec<char> = b[..lines[0].0].to_vec();
+    // per line: old start, old end, change column, change delta, accumulated shift before the line
+    let mut info: Vec<(usize, usize, usize, isize, isize)> = Vec::new();
+    let mut shift: isize = 0;
+    for (k, &(s, e)) in lines.iter().enumerate() {
+        let old: String = b[s..e].iter().collect();
+        let (new, col, delta) = f(&old);
+        info.push((s, e, col, delta, shift));
+        shift += new.chars().count() as isize - (e - s) as isize;
+        out.extend(new.chars());
+        if k + 1 < lines.len() {
+            out.push('\n');
+        }
+    }
+    out.extend(b[lines.last().map_or(0, |l| l.1)..].iter());
+    let map = |p: usize| -> usize {
+        let Some(&(s, _, col, delta, before)) = info.iter().find(|x| p >= x.0 && p <= x.1) else {
+            return (p as isize + shift).max(0) as usize;
+        };
+        let c = p - s;
+        let local = if c >= col { delta.max(-((c - col) as isize)) } else { 0 };
+        (p as isize + before + local).max(0) as usize
+    };
+    Edit {
+        text: out.into_iter().collect(),
+        sel: (map(sel.0), map(sel.1)),
+    }
+}
+
+/// Tab key: indent the selected lines, or insert spaces up to the next tab stop.
+pub fn indent(text: &str, sel: (usize, usize)) -> Edit {
+    let b: Vec<char> = text.chars().collect();
+    let (lo, hi) = (sel.0.min(sel.1).min(b.len()), sel.0.max(sel.1).min(b.len()));
+    let multi = b[lo..hi].contains(&'\n');
+    if !multi {
+        let col = lo - line_start(&b, lo);
+        let n = INDENT - col % INDENT;
+        let mut nb = b.clone();
+        nb.splice(lo..hi, std::iter::repeat_n(' ', n));
+        return Edit {
+            text: nb.into_iter().collect(),
+            sel: (lo + n, lo + n),
+        };
+    }
+    transform_lines(text, sel, |l| {
+        if l.trim().is_empty() {
+            (l.to_string(), 0, 0)
+        } else {
+            (format!("{}{l}", " ".repeat(INDENT)), 0, INDENT as isize)
+        }
+    })
+}
+
+/// Shift+Tab: remove one indentation level from the selected lines.
+pub fn outdent(text: &str, sel: (usize, usize)) -> Edit {
+    transform_lines(text, sel, |l| {
+        let n = if l.starts_with('\t') {
+            1
+        } else {
+            l.chars().take(INDENT).take_while(|c| *c == ' ').count()
+        };
+        (l.chars().skip(n).collect(), 0, -(n as isize))
+    })
+}
+
+/// Comment prefix for a language.
+pub fn comment_prefix(lang: Lang) -> &'static str {
+    if lang == Lang::Python { "#" } else { "//" }
+}
+
+/// Toggle line comments on the selected lines.
+pub fn toggle_comment(text: &str, sel: (usize, usize), lang: Lang) -> Edit {
+    let b: Vec<char> = text.chars().collect();
+    let (lo, hi) = (sel.0.min(sel.1).min(b.len()), sel.0.max(sel.1).min(b.len()));
+    let lines = selected_lines(&b, lo, hi);
+    let pre = comment_prefix(lang);
+    let texts: Vec<String> = lines.iter().map(|&(s, e)| b[s..e].iter().collect()).collect();
+    let code: Vec<&String> = texts.iter().filter(|l| !l.trim().is_empty()).collect();
+    let all_commented = !code.is_empty() && code.iter().all(|l| l.trim_start().starts_with(pre));
+    let min_indent = code.iter().map(|l| leading_ws(l).len()).min().unwrap_or(0);
+    transform_lines(text, sel, |l| {
+        if l.trim().is_empty() {
+            (l.to_string(), 0, 0)
+        } else if all_commented {
+            let ws = leading_ws(l).len();
+            let rest = &l[ws + pre.len()..];
+            let space = usize::from(rest.starts_with(' '));
+            (format!("{}{}", &l[..ws], &rest[space..]), ws, -((pre.len() + space) as isize))
+        } else {
+            (
+                format!("{}{pre} {}", &l[..min_indent], &l[min_indent..]),
+                min_indent,
+                pre.len() as isize + 1,
+            )
+        }
+    })
+}
+
+/// Duplicate the lines touched by the selection below themselves.
+pub fn duplicate_lines(text: &str, sel: (usize, usize)) -> Edit {
+    let mut b: Vec<char> = text.chars().collect();
+    let (lo, hi) = (sel.0.min(sel.1).min(b.len()), sel.0.max(sel.1).min(b.len()));
+    let lines = selected_lines(&b, lo, hi);
+    let (s, e) = (lines[0].0, lines.last().unwrap().1);
+    let mut block: Vec<char> = vec!['\n'];
+    block.extend(b[s..e].iter());
+    let n = block.len();
+    b.splice(e..e, block);
+    Edit {
+        text: b.into_iter().collect(),
+        sel: (sel.0 + n, sel.1 + n),
+    }
+}
+
+/// Move the selected lines one line up (`up`) or down; `None` at the edges.
+pub fn move_lines(text: &str, sel: (usize, usize), up: bool) -> Option<Edit> {
+    let b: Vec<char> = text.chars().collect();
+    let (lo, hi) = (sel.0.min(sel.1).min(b.len()), sel.0.max(sel.1).min(b.len()));
+    let lines = selected_lines(&b, lo, hi);
+    let (s, e) = (lines[0].0, lines.last().unwrap().1);
+    let (ns, ne, shift): (usize, usize, isize);
+    if up {
+        if s == 0 {
+            return None;
+        }
+        let ps = line_start(&b, s - 1);
+        (ns, ne, shift) = (ps, e, -((s - ps) as isize));
+        let moved: Vec<char> = b[s..e].iter().chain(['\n'].iter()).chain(b[ps..s - 1].iter()).copied().collect();
+        let mut nb = b.clone();
+        nb.splice(ns..ne, moved);
+        return Some(Edit {
+            text: nb.into_iter().collect(),
+            sel: ((sel.0 as isize + shift) as usize, (sel.1 as isize + shift) as usize),
+        });
+    }
+    if e >= b.len() {
+        return None;
+    }
+    let ne2 = line_end(&b, e + 1);
+    let shift = (ne2 - e) as isize;
+    let moved: Vec<char> = b[e + 1..ne2].iter().chain(['\n'].iter()).chain(b[s..e].iter()).copied().collect();
+    let mut nb = b.clone();
+    nb.splice(s..ne2, moved);
+    Some(Edit {
+        text: nb.into_iter().collect(),
+        sel: ((sel.0 as isize + shift) as usize, (sel.1 as isize + shift) as usize),
+    })
+}
+
+/// Handle a typed bracket/quote: auto-close, wrap the selection, or type over a closing char.
+pub fn auto_pair(text: &str, sel: (usize, usize), typed: char, lang: Lang) -> Option<Edit> {
+    let close = match typed {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '"' => '"',
+        '\'' if lang == Lang::Python => '\'',
+        ')' | ']' | '}' => typed,
+        _ => return None,
+    };
+    let b: Vec<char> = text.chars().collect();
+    let (lo, hi) = (sel.0.min(sel.1).min(b.len()), sel.0.max(sel.1).min(b.len()));
+    let next = b.get(hi).copied();
+    let prev = if lo > 0 { b.get(lo - 1).copied() } else { None };
+    let closing_only = matches!(typed, ')' | ']' | '}');
+    if closing_only || (typed == close && next == Some(typed) && lo == hi) {
+        if next == Some(typed) && lo == hi {
+            return Some(Edit {
+                text: text.to_string(),
+                sel: (lo + 1, lo + 1),
+            });
+        }
+        return None;
+    }
+    if lo != hi {
+        let mut nb = b.clone();
+        nb.insert(hi, close);
+        nb.insert(lo, typed);
+        return Some(Edit {
+            text: nb.into_iter().collect(),
+            sel: (lo + 1, hi + 1),
+        });
+    }
+    let quote = typed == close;
+    if quote && prev.is_some_and(|c| c.is_alphanumeric() || c == '\\') {
+        return None;
+    }
+    if next.is_none_or(|c| c.is_whitespace() || ")]},;".contains(c)) {
+        let mut nb = b.clone();
+        nb.splice(lo..lo, [typed, close]);
+        return Some(Edit {
+            text: nb.into_iter().collect(),
+            sel: (lo + 1, lo + 1),
+        });
+    }
+    None
+}
+
+/// 1-based `(line, column)` of char index `idx`.
+pub fn line_col(text: &str, idx: usize) -> (usize, usize) {
+    let mut line = 1;
+    let mut col = 1;
+    for (i, c) in text.chars().enumerate() {
+        if i >= idx {
+            break;
+        }
+        if c == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+/// Char index of the start of 1-based `line` (clamped to the last line).
+pub fn line_start_index(text: &str, line: usize) -> usize {
+    let mut cur = 1;
+    for (i, c) in text.chars().enumerate() {
+        if cur >= line {
+            return i;
+        }
+        if c == '\n' {
+            cur += 1;
+            if cur >= line {
+                return i + 1;
+            }
+        }
+    }
+    text.chars()
+        .count()
+        .saturating_sub(text.chars().rev().take_while(|c| *c != '\n').count())
+}
+
+// ------------------------------------------------------------ find/replace
+
+/// All non-overlapping matches of `needle` as `(start, end)` char ranges.
+pub fn find_all(text: &str, needle: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let fold = |c: char| if case_sensitive { c } else { c.to_lowercase().next().unwrap_or(c) };
+    let h: Vec<char> = text.chars().map(fold).collect();
+    let n: Vec<char> = needle.chars().map(fold).collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + n.len() <= h.len() {
+        if h[i..i + n.len()] == n[..] {
+            out.push((i, i + n.len()));
+            i += n.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Replace the char range `range` with `with`.
+pub fn replace_range(text: &str, range: (usize, usize), with: &str) -> String {
+    let mut b: Vec<char> = text.chars().collect();
+    b.splice(range.0..range.1.min(b.len()), with.chars());
+    b.into_iter().collect()
+}
+
+/// Replace every match; returns the new text and the number of replacements.
+pub fn replace_all(text: &str, needle: &str, with: &str, case_sensitive: bool) -> (String, usize) {
+    let matches = find_all(text, needle, case_sensitive);
+    let mut out = String::new();
+    let mut last = 0;
+    let b: Vec<char> = text.chars().collect();
+    for &(s, e) in &matches {
+        out.extend(&b[last..s]);
+        out.push_str(with);
+        last = e;
+    }
+    out.extend(&b[last..]);
+    (out, matches.len())
+}
+
+// --------------------------------------------------------------- the widget
+
+/// Editor UI state that persists between frames (shared by all open files).
+#[derive(Clone, Debug)]
+pub struct EditorState {
+    pub find_open: bool,
+    pub replace_open: bool,
+    pub query: String,
+    pub replacement: String,
+    pub case_sensitive: bool,
+    pub goto: String,
+    pub font_size: f32,
+    /// Current match (index into the match list) selected by next/previous.
+    pub match_idx: usize,
+    /// 1-based caret position of the active editor, for the status bar.
+    pub caret: (usize, usize),
+    pub selected_chars: usize,
+    focus_find: bool,
+    focus_goto: bool,
+    scroll_to: Option<usize>,
+}
+
+impl Default for EditorState {
+    fn default() -> Self {
+        EditorState {
+            find_open: false,
+            replace_open: false,
+            query: String::new(),
+            replacement: String::new(),
+            case_sensitive: false,
+            goto: String::new(),
+            font_size: 13.0,
+            match_idx: 0,
+            caret: (1, 1),
+            selected_chars: 0,
+            focus_find: false,
+            focus_goto: false,
+            scroll_to: None,
+        }
+    }
+}
+
+fn editor_id(path: &str) -> egui::Id {
+    egui::Id::new(("svboard-editor", path))
+}
+
+fn set_selection(ctx: &egui::Context, id: egui::Id, sel: (usize, usize)) {
+    let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    st.cursor
+        .set_char_range(Some(CCursorRange::two(CCursor::new(sel.0), CCursor::new(sel.1))));
+    egui::TextEdit::store_state(ctx, id, st);
+}
+
+/// Draw the editor for `text`. Returns `true` when the text was modified.
+pub fn show(ui: &mut egui::Ui, th: &Theme, st: &mut EditorState, path: &str, text: &mut String) -> bool {
+    let ctx = ui.ctx().clone();
+    let lang = lang_of(path);
+    let id = editor_id(path);
+    let mut changed = false;
+
+    // ---- global editor shortcuts
+    let (mut want_find, mut want_replace, mut want_goto, mut zoom) = (false, false, false, 0i32);
+    ctx.input_mut(|i| {
+        want_find = i.consume_key(Modifiers::COMMAND, Key::F);
+        want_replace = i.consume_key(Modifiers::COMMAND, Key::H);
+        want_goto = i.consume_key(Modifiers::COMMAND, Key::G);
+        if i.consume_key(Modifiers::COMMAND, Key::Equals) || i.consume_key(Modifiers::COMMAND, Key::Plus) {
+            zoom = 1;
+        }
+        if i.consume_key(Modifiers::COMMAND, Key::Minus) {
+            zoom = -1;
+        }
+        if i.consume_key(Modifiers::COMMAND, Key::Num0) {
+            zoom = 0;
+            st.font_size = 13.0;
+        }
+    });
+    if want_find || want_replace || want_goto {
+        st.find_open = true;
+        st.replace_open = want_replace || (st.replace_open && !want_find);
+        st.focus_find = want_find || want_replace;
+        st.focus_goto = want_goto;
+    }
+    st.font_size = (st.font_size + zoom as f32).clamp(8.0, 32.0);
+
+    // ---- editing commands (applied before the TextEdit sees the keys)
+    if ctx.memory(|m| m.has_focus(id)) {
+        let range = egui::TextEdit::load_state(&ctx, id).and_then(|s| s.cursor.char_range());
+        if let Some(r) = range {
+            let sel = (r.secondary.index.0, r.primary.index.0);
+            let mut edit: Option<Edit> = None;
+            ctx.input_mut(|i| {
+                if lang != Lang::Plain {
+                    if i.consume_key(Modifiers::COMMAND, Key::Slash) {
+                        edit = Some(toggle_comment(text, sel, lang));
+                    }
+                }
+                if edit.is_none() && i.consume_key(Modifiers::SHIFT, Key::Tab) {
+                    edit = Some(outdent(text, sel));
+                }
+                if edit.is_none() && i.consume_key(Modifiers::NONE, Key::Tab) {
+                    edit = Some(indent(text, sel));
+                }
+                if edit.is_none() && i.consume_key(Modifiers::NONE, Key::Enter) {
+                    edit = Some(newline(text, sel, lang));
+                }
+                if edit.is_none() && i.consume_key(Modifiers::COMMAND, Key::D) {
+                    edit = Some(duplicate_lines(text, sel));
+                }
+                if edit.is_none() && i.consume_key(Modifiers::ALT, Key::ArrowUp) {
+                    edit = move_lines(text, sel, true);
+                }
+                if edit.is_none() && i.consume_key(Modifiers::ALT, Key::ArrowDown) {
+                    edit = move_lines(text, sel, false);
+                }
+                if edit.is_none() && lang != Lang::Plain {
+                    // auto-pairing consumes the typed character
+                    let mut cur = (text.clone(), sel);
+                    let mut handled = false;
+                    i.events.retain(|e| {
+                        if let egui::Event::Text(t) = e {
+                            let mut cs = t.chars();
+                            if let (Some(c), None) = (cs.next(), cs.next()) {
+                                if let Some(ed) = auto_pair(&cur.0, cur.1, c, lang) {
+                                    cur = (ed.text, ed.sel);
+                                    handled = true;
+                                    return false;
+                                }
+                            }
+                        }
+                        true
+                    });
+                    if handled {
+                        edit = Some(Edit { text: cur.0, sel: cur.1 });
+                    }
+                }
+            });
+            if let Some(e) = edit {
+                *text = e.text;
+                set_selection(&ctx, id, e.sel);
+                changed = true;
+            }
+        }
+    }
+
+    // ---- find / replace bar
+    let matches = if st.find_open {
+        find_all(text, &st.query, st.case_sensitive)
+    } else {
+        Vec::new()
+    };
+    if st.find_open {
+        changed |= find_bar(ui, th, st, id, text, &matches);
+    }
+    let matches = if st.find_open && changed {
+        find_all(text, &st.query, st.case_sensitive)
+    } else {
+        matches
+    };
+
+    // ---- the text area with line-number gutter
+    let size = st.font_size;
+    let lines = text.matches('\n').count() + 1;
+    let digits = lines.to_string().len().max(2);
+    let gutter_w = digits as f32 * size * 0.62 + 22.0;
+    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+        let job = highlight(th, buf.as_str(), lang, wrap, size);
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
+    let mut caret_line = 1;
+    let mut scroll_target: Option<Rect> = None;
+    egui::ScrollArea::both()
+        .id_salt(("editor-scroll", path))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let under = ui.painter().add(Shape::Noop);
+            ui.horizontal_top(|ui| {
+                ui.add_space(gutter_w);
+                let out = egui::TextEdit::multiline(text)
+                    .id(id)
+                    .font(FontId::monospace(size))
+                    .frame(egui::Frame::NONE)
+                    .layouter(&mut layouter)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(24)
+                    .lock_focus(true)
+                    .show(ui);
+                changed |= out.response.changed();
+                let galley = &out.galley;
+                let origin = out.galley_pos;
+                let clip = ui.clip_rect();
+                let mut shapes: Vec<Shape> = Vec::new();
+
+                if let Some(r) = out.cursor_range {
+                    st.caret = line_col(text, r.primary.index.0);
+                    st.selected_chars = r.primary.index.0.abs_diff(r.secondary.index.0);
+                    caret_line = st.caret.0;
+                }
+                // current line highlight and find matches go behind the glyphs
+                if out.response.has_focus() || ctx.memory(|m| m.has_focus(id)) {
+                    let r = galley.pos_from_cursor(CCursor::new(out.cursor_range.map_or(0, |c| c.primary.index.0)));
+                    let y = origin.y + r.min.y;
+                    shapes.push(Shape::rect_filled(
+                        Rect::from_min_max(
+                            Pos2::new(clip.left(), y),
+                            Pos2::new(clip.right().max(origin.x + galley.size().x), y + r.height()),
+                        ),
+                        0.0,
+                        th.hover.gamma_multiply(0.45),
+                    ));
+                }
+                let find_col = Color32::from_rgba_unmultiplied(0xea, 0xc0, 0x4a, 70);
+                let cur_col = Color32::from_rgba_unmultiplied(0xf0, 0x8a, 0x24, 120);
+                for (k, &(s, e)) in matches.iter().enumerate().take(5000) {
+                    let a = galley.pos_from_cursor(CCursor::new(s));
+                    let z = galley.pos_from_cursor(CCursor::new(e));
+                    let r = Rect::from_min_max(origin + a.min.to_vec2(), origin + Vec2::new(z.min.x, z.max.y));
+                    if r.max.y < clip.top() - 40.0 || r.min.y > clip.bottom() + 40.0 {
+                        continue;
+                    }
+                    let is_cur = k == st.match_idx;
+                    shapes.push(Shape::rect_filled(r, 2.0, if is_cur { cur_col } else { find_col }));
+                    if is_cur {
+                        scroll_target = Some(r);
+                    }
+                }
+                ui.painter().set(under, Shape::Vec(shapes));
+
+                // line numbers
+                let mut line = 1usize;
+                let mut new_line = true;
+                for row in &galley.rows {
+                    let y = origin.y + row.pos.y;
+                    if new_line && y + 40.0 > clip.top() && y - 40.0 < clip.bottom() {
+                        let col = if line == caret_line { th.text } else { th.dim };
+                        ui.painter().text(
+                            Pos2::new(origin.x - 10.0, y + row.size.y / 2.0),
+                            egui::Align2::RIGHT_CENTER,
+                            line.to_string(),
+                            FontId::monospace(size),
+                            col,
+                        );
+                    }
+                    new_line = row.ends_with_newline;
+                    if new_line {
+                        line += 1;
+                    }
+                }
+                if let Some(target) = st.scroll_to.take() {
+                    let r = galley.pos_from_cursor(CCursor::new(target));
+                    ui.scroll_to_rect(
+                        Rect::from_min_size(origin + r.min.to_vec2(), Vec2::new(40.0, r.height())).expand(30.0),
+                        None,
+                    );
+                }
+            });
+        });
+    let _ = scroll_target;
+    changed
+}
+
+/// The find/replace/go-to-line bar. Returns `true` if it modified the text.
+fn find_bar(ui: &mut egui::Ui, th: &Theme, st: &mut EditorState, id: egui::Id, text: &mut String, matches: &[(usize, usize)]) -> bool {
+    let mut changed = false;
+    let mut close = false;
+    let mut goto_match: Option<usize> = None;
+    egui::Frame::new()
+        .fill(th.sidebar)
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut st.query)
+                        .hint_text("Find")
+                        .desired_width(200.0)
+                        .id(egui::Id::new("svb-find")),
+                );
+                if st.focus_find {
+                    r.request_focus();
+                    st.focus_find = false;
+                }
+                if r.changed() {
+                    st.match_idx = 0;
+                    if let Some(&(s, _)) = find_all(text, &st.query, st.case_sensitive).first() {
+                        st.scroll_to = Some(s);
+                    }
+                }
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                let shift = ui.input(|i| i.modifiers.shift);
+                let n = matches.len();
+                if (enter || ui.small_button("▼").on_hover_text("Next match").clicked()) && n > 0 {
+                    goto_match = Some(if shift && enter {
+                        (st.match_idx + n - 1) % n
+                    } else {
+                        (st.match_idx + 1) % n
+                    });
+                    if enter {
+                        r.request_focus();
+                    }
+                }
+                if ui.small_button("▲").on_hover_text("Previous match").clicked() && n > 0 {
+                    goto_match = Some((st.match_idx + n - 1) % n);
+                }
+                if ui.selectable_label(st.case_sensitive, "Aa").on_hover_text("Match case").clicked() {
+                    st.case_sensitive = !st.case_sensitive;
+                }
+                let label = if st.query.is_empty() {
+                    String::new()
+                } else if n == 0 {
+                    "No results".to_string()
+                } else {
+                    format!("{} of {}", st.match_idx.min(n - 1) + 1, n)
+                };
+                ui.label(RichText::new(label).color(th.dim));
+                ui.separator();
+                ui.label(RichText::new("Go to line").color(th.dim));
+                let g = ui.add(
+                    egui::TextEdit::singleline(&mut st.goto)
+                        .desired_width(48.0)
+                        .id(egui::Id::new("svb-goto")),
+                );
+                if st.focus_goto {
+                    g.request_focus();
+                    st.focus_goto = false;
+                }
+                if g.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    if let Ok(n) = st.goto.trim().parse::<usize>() {
+                        let idx = line_start_index(text, n.max(1));
+                        set_selection(ui.ctx(), id, (idx, idx));
+                        st.scroll_to = Some(idx);
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
+                }
+                if ui.small_button("✕").on_hover_text("Close (Esc)").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    close = true;
+                }
+            });
+            if st.replace_open {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut st.replacement)
+                            .hint_text("Replace")
+                            .desired_width(200.0),
+                    );
+                    if ui.button("Replace").clicked() && !matches.is_empty() {
+                        let m = matches[st.match_idx.min(matches.len() - 1)];
+                        *text = replace_range(text, m, &st.replacement);
+                        changed = true;
+                    }
+                    if ui.button("Replace all").clicked() {
+                        let (t, n) = replace_all(text, &st.query, &st.replacement, st.case_sensitive);
+                        if n > 0 {
+                            *text = t;
+                            changed = true;
+                        }
+                    }
+                });
+            }
+        });
+    if let Some(k) = goto_match {
+        st.match_idx = k;
+        let (s, e) = matches[k];
+        set_selection(ui.ctx(), id, (s, e));
+        st.scroll_to = Some(s);
+    }
+    if close {
+        st.find_open = false;
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(src: &str, lang: Lang) -> Vec<(String, Kind)> {
+        let b: Vec<char> = src.chars().collect();
+        tokenize(src, lang)
+            .into_iter()
+            .filter(|t| t.kind != Kind::Plain)
+            .map(|t| (b[t.start..t.end].iter().collect(), t.kind))
+            .collect()
+    }
+
+    fn has(v: &[(String, Kind)], s: &str, k: Kind) -> bool {
+        v.iter().any(|(t, kk)| t == s && *kk == k)
+    }
+
+    #[test]
+    fn tokens_cover_the_text_exactly() {
+        for (src, lang) in [
+            ("module m; // c\nassign y = 8'hFF;\nendmodule\n", Lang::Verilog),
+            ("def f(x):\n  return 'a' # c\n", Lang::Python),
+        ] {
+            let toks = tokenize(src, lang);
+            let mut pos = 0;
+            for t in &toks {
+                assert_eq!(t.start, pos);
+                pos = t.end;
+            }
+            assert_eq!(pos, src.chars().count());
+        }
+    }
+
+    #[test]
+    fn verilog_classes() {
+        let v = kinds(
+            "module top(input logic [7:0] a);\n  // note\n  assign y = a + 8'hFF; /* b */\n  `define X 1\n  $display(\"hi\");\nendmodule",
+            Lang::Verilog,
+        );
+        assert!(has(&v, "module", Kind::Keyword));
+        assert!(has(&v, "logic", Kind::Type));
+        assert!(has(&v, "8'hFF", Kind::Number));
+        assert!(has(&v, "// note", Kind::Comment));
+        assert!(has(&v, "/* b */", Kind::Comment));
+        assert!(has(&v, "`define", Kind::Directive));
+        assert!(has(&v, "$display", Kind::SysTask));
+        assert!(has(&v, "\"hi\"", Kind::Str));
+        assert!(has(&v, "endmodule", Kind::Keyword));
+    }
+
+    #[test]
+    fn verilog_unsized_literal_and_comment_in_string() {
+        let v = kinds("x = '0; s = \"// not a comment\";", Lang::Verilog);
+        assert!(has(&v, "'0", Kind::Number));
+        assert!(has(&v, "\"// not a comment\"", Kind::Str));
+        assert!(!v.iter().any(|(_, k)| *k == Kind::Comment));
+    }
+
+    #[test]
+    fn python_classes() {
+        let v = kinds(
+            "@sb.check\ndef run(self, n=0x1F):\n    s = f\"v={n}\"  # hi\n    print(s, 1.5e-3)\n",
+            Lang::Python,
+        );
+        assert!(has(&v, "@sb.check", Kind::Decorator));
+        assert!(has(&v, "def", Kind::Keyword));
+        assert!(has(&v, "run", Kind::Function));
+        assert!(has(&v, "self", Kind::Builtin));
+        assert!(has(&v, "0x1F", Kind::Number));
+        assert!(has(&v, "f\"v={n}\"", Kind::Str));
+        assert!(has(&v, "# hi", Kind::Comment));
+        assert!(has(&v, "print", Kind::Builtin));
+        assert!(has(&v, "1.5e-3", Kind::Number));
+    }
+
+    #[test]
+    fn python_triple_quoted_and_unterminated() {
+        let v = kinds("\"\"\"doc\nmore\"\"\"\nx = 'abc", Lang::Python);
+        assert!(has(&v, "\"\"\"doc\nmore\"\"\"", Kind::Str));
+        assert!(has(&v, "'abc", Kind::Str));
+    }
+
+    #[test]
+    fn lang_detection() {
+        assert_eq!(lang_of("a/b/x.SV"), Lang::Verilog);
+        assert_eq!(lang_of("t.v"), Lang::Verilog);
+        assert_eq!(lang_of("t.py"), Lang::Python);
+        assert_eq!(lang_of("notes.txt"), Lang::Plain);
+        assert_eq!(tokenize("abc", Lang::Plain).len(), 1);
+    }
+
+    #[test]
+    fn newline_keeps_indent_and_opens_blocks() {
+        let e = newline("    foo();", (10, 10), Lang::Verilog);
+        assert_eq!(e.text, "    foo();\n    ");
+        assert_eq!(e.sel, (15, 15));
+        let e = newline("always_ff @(posedge clk) begin", (30, 30), Lang::Verilog);
+        assert_eq!(e.text, "always_ff @(posedge clk) begin\n    ");
+        let e = newline("def f():", (8, 8), Lang::Python);
+        assert_eq!(e.text, "def f():\n    ");
+        let e = newline("module m;", (9, 9), Lang::Verilog);
+        assert!(e.text.ends_with("\n    "));
+    }
+
+    #[test]
+    fn newline_splits_begin_end_and_dedents() {
+        let e = newline("begin end", (5, 5), Lang::Verilog);
+        assert_eq!(e.text, "begin\n    \nend");
+        assert_eq!(e.sel, (5 + 1 + 4, 5 + 1 + 4));
+        // closing keyword at end of line dedents itself
+        let e = newline("    x;\n    end", (14, 14), Lang::Verilog);
+        assert_eq!(e.text, "    x;\nend\n");
+        // python: return leaves the block
+        let e = newline("    return 1", (12, 12), Lang::Python);
+        assert_eq!(e.text, "    return 1\n");
+    }
+
+    #[test]
+    fn newline_replaces_selection() {
+        let e = newline("ab cd", (2, 3), Lang::Plain);
+        assert_eq!(e.text, "ab\ncd");
+        assert_eq!(e.sel, (3, 3));
+    }
+
+    #[test]
+    fn indent_and_outdent() {
+        let e = indent("ab", (1, 1));
+        assert_eq!(e.text, "a   b");
+        let e = indent("a\nb\nc", (0, 3));
+        assert_eq!(e.text, "    a\n    b\nc");
+        let e = outdent("    a\n  b\nc", (0, 11));
+        assert_eq!(e.text, "a\nb\nc");
+        let e = outdent("\tx", (1, 1));
+        assert_eq!(e.text, "x");
+        assert_eq!(e.sel, (0, 0));
+    }
+
+    #[test]
+    fn indent_selection_excludes_line_after_trailing_newline() {
+        let e = indent("a\nb\n", (0, 4));
+        assert_eq!(e.text, "    a\n    b\n");
+    }
+
+    #[test]
+    fn comment_toggle_round_trip() {
+        let src = "a = 1\n    b = 2\n";
+        let on = toggle_comment(src, (0, 14), Lang::Python);
+        assert_eq!(on.text, "# a = 1\n#     b = 2\n");
+        let off = toggle_comment(&on.text, (0, 18), Lang::Python);
+        assert_eq!(off.text, src);
+        let v = toggle_comment("assign y = a;", (0, 0), Lang::Verilog);
+        assert_eq!(v.text, "// assign y = a;");
+        assert_eq!(toggle_comment(&v.text, (0, 0), Lang::Verilog).text, "assign y = a;");
+    }
+
+    #[test]
+    fn comment_toggle_skips_blank_lines() {
+        let on = toggle_comment("a\n\nb", (0, 4), Lang::Verilog);
+        assert_eq!(on.text, "// a\n\n// b");
+    }
+
+    #[test]
+    fn duplicate_and_move_lines() {
+        let e = duplicate_lines("a\nb", (0, 0));
+        assert_eq!(e.text, "a\na\nb");
+        assert_eq!(e.sel, (2, 2));
+        let e = move_lines("a\nb\nc", (2, 2), true).unwrap();
+        assert_eq!(e.text, "b\na\nc");
+        assert_eq!(e.sel, (0, 0));
+        let e = move_lines("a\nb\nc", (0, 0), false).unwrap();
+        assert_eq!(e.text, "b\na\nc");
+        assert_eq!(e.sel, (2, 2));
+        assert!(move_lines("a\nb", (0, 0), true).is_none());
+        assert!(move_lines("a\nb", (2, 2), false).is_none());
+    }
+
+    #[test]
+    fn auto_pairing() {
+        let e = auto_pair("", (0, 0), '(', Lang::Verilog).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("()", (1, 1)));
+        // type over the closing bracket
+        let e = auto_pair("()", (1, 1), ')', Lang::Verilog).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("()", (2, 2)));
+        // wrap a selection
+        let e = auto_pair("abc", (0, 3), '[', Lang::Python).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("[abc]", (1, 4)));
+        // no pairing before an identifier or after a letter
+        assert!(auto_pair("x", (0, 0), '(', Lang::Verilog).is_none());
+        assert!(auto_pair("it", (2, 2), '\'', Lang::Python).is_none());
+        // `'` is a literal marker in Verilog, never paired
+        assert!(auto_pair("", (0, 0), '\'', Lang::Verilog).is_none());
+        let e = auto_pair("", (0, 0), '"', Lang::Verilog).unwrap();
+        assert_eq!(e.text, "\"\"");
+    }
+
+    #[test]
+    fn positions() {
+        let t = "ab\ncde\n\nf";
+        assert_eq!(line_col(t, 0), (1, 1));
+        assert_eq!(line_col(t, 4), (2, 2));
+        assert_eq!(line_col(t, 7), (3, 1));
+        assert_eq!(line_start_index(t, 1), 0);
+        assert_eq!(line_start_index(t, 2), 3);
+        assert_eq!(line_start_index(t, 4), 8);
+        assert_eq!(line_start_index(t, 99), 8);
+    }
+
+    #[test]
+    fn find_and_replace() {
+        assert_eq!(find_all("Abab aB", "ab", false), vec![(0, 2), (2, 4), (5, 7)]);
+        assert_eq!(find_all("Abab aB", "ab", true), vec![(2, 4)]);
+        assert!(find_all("abc", "", true).is_empty());
+        assert_eq!(find_all("aaaa", "aa", true), vec![(0, 2), (2, 4)]);
+        assert_eq!(replace_range("hello", (1, 3), "EY"), "hEYlo");
+        assert_eq!(replace_all("a-b-c", "-", "+", true), ("a+b+c".to_string(), 2));
+        assert_eq!(replace_all("abc", "x", "y", true), ("abc".to_string(), 0));
+    }
+
+    #[test]
+    fn unicode_text_is_handled_by_char_index() {
+        let e = indent("é", (1, 1));
+        assert_eq!(e.text, "é   ");
+        assert_eq!(find_all("éé", "é", true), vec![(0, 1), (1, 2)]);
+    }
+
+    #[test]
+    fn highlight_builds_a_layout_for_both_themes() {
+        for th in [Theme::dark(), Theme::light()] {
+            let job = highlight(&th, "module m; endmodule", Lang::Verilog, f32::INFINITY, 13.0);
+            assert_eq!(job.text, "module m; endmodule");
+            assert!(job.sections.len() >= 3);
+        }
+    }
+}

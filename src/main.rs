@@ -1,7 +1,9 @@
 // svboard — interactive SystemVerilog circuit-board visualizer & simulator.
 mod about;
 mod ast;
+mod editor;
 mod export;
+mod files;
 mod gates;
 mod layout;
 mod lexer;
@@ -24,6 +26,14 @@ struct Watch {
     loc: Loc,
     name: String,
     trace: Vec<bool>,
+}
+
+/// Inline Explorer prompt: what the typed name will be used for.
+#[derive(Clone, PartialEq)]
+enum Entry {
+    NewFile,
+    NewFolder,
+    Rename(std::path::PathBuf),
 }
 
 struct App {
@@ -57,8 +67,13 @@ struct App {
     open_files: Vec<String>,
     active_tab: Option<String>,
     src_cache: std::collections::HashMap<String, String>,
+    editor: editor::EditorState,
     browser_path: String,
     path_entry: String,
+    entry: Option<Entry>,
+    entry_name: String,
+    entry_focus: bool,
+    pending_delete: Option<std::path::PathBuf>,
     view_source: bool,
     show_browser: bool,
     need_fit: bool,
@@ -107,8 +122,13 @@ impl App {
             open_files: Vec::new(),
             active_tab: None,
             src_cache: Default::default(),
+            editor: Default::default(),
             browser_path: String::new(),
             path_entry: String::new(),
+            entry: None,
+            entry_name: String::new(),
+            entry_focus: false,
+            pending_delete: None,
             view_source: false,
             show_browser: true,
             need_fit: true,
@@ -398,47 +418,6 @@ impl App {
         }
     }
 
-    fn new_testbench(&mut self) {
-        let mut dlg = rfd::FileDialog::new()
-            .set_title("New Python testbench")
-            .set_file_name("tb_new.py")
-            .add_filter("Python", &["py"]);
-        if let Some(r) = &self.project_root {
-            dlg = dlg.set_directory(r);
-        }
-        let Some(mut p) = dlg.save_file() else { return };
-        if p.extension().is_none() {
-            p.set_extension("py");
-        }
-        let (top, ports) = if self.loaded {
-            let sc = &self.sim.scopes[self.sim.top];
-            let ports = sc
-                .ports
-                .iter()
-                .map(|(n, sid, d)| (n.clone(), d.clone(), self.sim.sigs[*sid].w))
-                .collect::<Vec<_>>();
-            (sc.name.clone(), ports)
-        } else {
-            ("<load a design>".to_string(), Vec::new())
-        };
-        let text = pytb::template(&top, &ports);
-        if !p.exists() {
-            if let Err(e) = std::fs::write(&p, &text) {
-                self.status = format!("cannot create {}: {e}", p.display());
-                return;
-            }
-        }
-        if self.project_root.is_none() {
-            if let Some(d) = p.parent() {
-                self.set_root(d.to_path_buf());
-            }
-        }
-        let ps = p.to_string_lossy().to_string();
-        self.open_file_tab(&ps);
-        self.view_source = true;
-        self.status = format!("created {}", p.display());
-    }
-
     fn load_active_tab(&mut self) {
         if let Some(t) = self.active_tab.clone() {
             if t.ends_with(".sv") || t.ends_with(".v") || t.ends_with(".f") {
@@ -511,6 +490,118 @@ impl App {
         self.load_files(&files, &root.to_string_lossy());
     }
 
+    /// Folder new files are created in: the folder being browsed, else the project root.
+    fn target_dir(&self) -> Option<std::path::PathBuf> {
+        let cur = std::path::PathBuf::from(&self.browser_path);
+        if cur.is_dir() { Some(cur) } else { self.project_root.clone() }
+    }
+
+    fn start_entry(&mut self, kind: Entry, name: &str) {
+        if self.target_dir().is_none() {
+            self.status = "open a folder first".into();
+            return;
+        }
+        self.entry = Some(kind);
+        self.entry_name = name.to_string();
+        self.entry_focus = true;
+    }
+
+    /// Python testbench template for the loaded design (or a placeholder).
+    fn py_template(&self) -> String {
+        let (top, ports) = if self.loaded {
+            let sc = &self.sim.scopes[self.sim.top];
+            let ports = sc.ports.iter().map(|(n, sid, d)| (n.clone(), d.clone(), self.sim.sigs[*sid].w)).collect::<Vec<_>>();
+            (sc.name.clone(), ports)
+        } else {
+            ("<load a design>".to_string(), Vec::new())
+        };
+        pytb::template(&top, &ports)
+    }
+
+    fn commit_entry(&mut self) {
+        let Some(kind) = self.entry.clone() else { return };
+        let name = self.entry_name.trim().to_string();
+        let res: Result<std::path::PathBuf, String> = match &kind {
+            Entry::NewFile => match self.target_dir() {
+                Some(dir) => {
+                    let name = files::with_default_ext(&name);
+                    let content = files::template_for(&name, &self.py_template());
+                    files::create_file(&dir, &name, &content)
+                }
+                None => Err("open a folder first".into()),
+            },
+            Entry::NewFolder => self.target_dir().ok_or_else(|| "open a folder first".to_string()).and_then(|d| files::create_dir(&d, &name)),
+            Entry::Rename(p) => files::rename(p, &name),
+        };
+        match res {
+            Ok(path) => {
+                self.entry = None;
+                let ps = path.to_string_lossy().to_string();
+                match kind {
+                    Entry::NewFile => {
+                        self.open_file_tab(&ps);
+                        self.view_source = true;
+                        self.status = format!("created {}", path.display());
+                    }
+                    Entry::NewFolder => {
+                        self.browser_path = ps;
+                        self.status = format!("created folder {}", path.display());
+                    }
+                    Entry::Rename(old) => {
+                        let old_s = old.to_string_lossy().to_string();
+                        for f in self.open_files.iter_mut().filter(|f| **f == old_s) {
+                            *f = ps.clone();
+                        }
+                        if let Some(t) = self.src_cache.remove(&old_s) {
+                            self.src_cache.insert(ps.clone(), t);
+                        }
+                        if self.dirty.remove(&old_s) {
+                            self.dirty.insert(ps.clone());
+                        }
+                        if self.active_tab.as_deref() == Some(old_s.as_str()) {
+                            self.active_tab = Some(ps);
+                        }
+                        self.status = format!("renamed to {}", path.display());
+                    }
+                }
+            }
+            Err(e) => {
+                self.status = e;
+                self.entry_focus = true;
+            }
+        }
+    }
+
+    fn delete_path(&mut self, path: &std::path::Path) {
+        let ps = path.to_string_lossy().to_string();
+        match files::delete(path) {
+            Ok(()) => {
+                let prefix = format!("{ps}/");
+                let gone: Vec<String> = self.open_files.iter().filter(|f| **f == ps || f.starts_with(&prefix)).cloned().collect();
+                for f in gone {
+                    self.dirty.remove(&f);
+                    self.confirm_close = None;
+                    self.close_tab(&f);
+                }
+                self.status = format!("deleted {}", short_name(&ps));
+            }
+            Err(e) => self.status = format!("cannot delete: {e}"),
+        }
+    }
+
+    fn row_menu(&mut self, r: &egui::Response, path: &std::path::Path, name: &str) {
+        r.context_menu(|ui| {
+            if ui.button("Rename…").clicked() {
+                self.start_entry(Entry::Rename(path.to_path_buf()), name);
+                ui.close();
+            }
+            if ui.button("Delete").clicked() {
+                self.pending_delete = Some(path.to_path_buf());
+                ui.close();
+            }
+        });
+    }
+
     fn file_browser(&mut self, ui: &mut egui::Ui, ctx: &Context) {
         let th = self.th;
         ui.horizontal(|ui| {
@@ -520,8 +611,11 @@ impl App {
             if icon_button(ui, &th, Icon::FileOpen, "Open design file…", 26.0, None).clicked() {
                 self.open_design_dialog();
             }
-            if icon_button(ui, &th, Icon::NewFile, "New Python testbench", 26.0, Some(Color32::from_rgb(0x4b, 0x8b, 0xbe))).clicked() {
-                self.new_testbench();
+            if icon_button(ui, &th, Icon::NewFile, "New file…  (.sv, .v, .py, …)", 26.0, Some(Color32::from_rgb(0x4b, 0x8b, 0xbe))).clicked() {
+                self.start_entry(Entry::NewFile, "");
+            }
+            if icon_button(ui, &th, Icon::Folder, "New folder…", 26.0, Some(th.warn)).clicked() {
+                self.start_entry(Entry::NewFolder, "");
             }
             if self.project_root.is_some() && icon_button(ui, &th, Icon::Play, "Load project (all .sv/.v)", 26.0, Some(th.good)).clicked() {
                 self.load_project();
@@ -559,6 +653,39 @@ impl App {
                 }
                 ui.label(egui::RichText::new(short_path(&cur, &root)).small().weak());
             });
+            if let Some(kind) = self.entry.clone() {
+                let hint = match kind {
+                    Entry::NewFile => "file name (e.g. adder.sv, tb.py)",
+                    Entry::NewFolder => "folder name",
+                    Entry::Rename(_) => "new name",
+                };
+                ui.horizontal(|ui| {
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.entry_name).hint_text(hint).desired_width(ui.available_width() - 56.0));
+                    if self.entry_focus {
+                        r.request_focus();
+                        self.entry_focus = false;
+                    }
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    if ui.small_button("OK").clicked() || enter {
+                        self.commit_entry();
+                    } else if esc || ui.small_button("✕").clicked() {
+                        self.entry = None;
+                    }
+                });
+            }
+            if let Some(p) = self.pending_delete.clone() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(format!("Delete {}?", short_name(&p.to_string_lossy()))).color(th.bad));
+                    if ui.small_button("Delete").clicked() {
+                        self.delete_path(&p);
+                        self.pending_delete = None;
+                    }
+                    if ui.small_button("Cancel").clicked() {
+                        self.pending_delete = None;
+                    }
+                });
+            }
             if let Ok(rd) = std::fs::read_dir(&cur) {
                 let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
                 entries.sort_by_key(|e| {
@@ -570,28 +697,24 @@ impl App {
                         let path = e.path();
                         let name = e.file_name().to_string_lossy().to_string();
                         if path.is_dir() {
-                            if list_row(ui, &th, Icon::Folder, Some(th.warn), &name, false, false).clicked() {
+                            let r = list_row(ui, &th, Icon::Folder, Some(th.warn), &name, false, false);
+                            if r.clicked() {
                                 self.browser_path = path.to_string_lossy().to_string();
                             }
-                        } else if name.ends_with(".sv")
-                            || name.ends_with(".v")
-                            || name.ends_with(".vh")
-                            || name.ends_with(".svh")
-                            || name.ends_with(".f")
-                            || name.ends_with(".py")
-                        {
+                            self.row_menu(&r, &path, &name);
+                        } else {
                             let selected = self.active_tab.as_deref() == Some(path.to_string_lossy().as_ref());
                             let (ic, icol) = file_icon(&name);
                             let r = list_row(ui, &th, ic, icol, &name, selected, false)
-                                .on_hover_text("click: open in editor · double-click: load as design (.sv/.f)");
-                            if r.double_clicked() && !name.ends_with(".py") {
+                                .on_hover_text("click: open in editor · double-click: load as design (.sv/.f) · right-click: rename/delete");
+                            let design = [".sv", ".v", ".vh", ".svh", ".f"].iter().any(|e| name.ends_with(e));
+                            if r.double_clicked() && design {
                                 self.open_design_path(&path);
                             } else if r.clicked() {
                                 self.open_file_tab(&path.to_string_lossy());
                                 self.view_source = true;
                             }
-                        } else {
-                            list_row(ui, &th, Icon::File, None, &name, false, true);
+                            self.row_menu(&r, &path, &name);
                         }
                     }
                 });
@@ -696,8 +819,10 @@ fn file_icon(path: &str) -> (Icon, Option<Color32>) {
         (Icon::Python, None)
     } else if path.ends_with(".f") {
         (Icon::Files, None)
-    } else {
+    } else if [".sv", ".v", ".svh", ".vh"].iter().any(|e| path.ends_with(e)) {
         (Icon::Hdl, Some(Color32::from_rgb(0x4f, 0xa8, 0xe0)))
+    } else {
+        (Icon::File, None)
     }
 }
 
@@ -964,6 +1089,19 @@ impl eframe::App for App {
                 ui.add(egui::Label::new(egui::RichText::new(&self.status).color(white).size(12.0)).truncate());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(if th.light { "Light+" } else { "Dark+" }).color(white).size(12.0));
+                    if self.view_source {
+                        if let Some(t) = &self.active_tab {
+                            let lang = match editor::lang_of(t) {
+                                editor::Lang::Python => "Python",
+                                editor::Lang::Verilog => "SystemVerilog",
+                                editor::Lang::Plain => "Plain Text",
+                            };
+                            ui.label(egui::RichText::new(lang).color(white).size(12.0));
+                            let (l, c) = self.editor.caret;
+                            let sel = if self.editor.selected_chars > 0 { format!(" ({} selected)", self.editor.selected_chars) } else { String::new() };
+                            ui.label(egui::RichText::new(format!("Ln {l}, Col {c}{sel}")).color(white).size(12.0));
+                        }
+                    }
                     ui.label(egui::RichText::new(format!("⚠ {}", self.sim.warnings.len())).color(white).size(12.0));
                     if let Some(ok) = self.last_run_ok {
                         ui.label(egui::RichText::new(if ok { "✔ testbench passed" } else { "✘ testbench failed" }).color(white).size(12.0));
@@ -1153,31 +1291,8 @@ impl eframe::App for App {
                     let text = std::fs::read_to_string(&t).unwrap_or_else(|e| format!("‹cannot read: {e}›"));
                     self.src_cache.insert(t.clone(), text);
                 }
-                let lang = theme::lang_of(&t);
                 let text = self.src_cache.get_mut(&t).unwrap();
-                let lines = text.lines().count().max(1) + 1;
-                let numbers: String = (1..=lines).map(|n| format!("{n}\n")).collect();
-                let mut changed = false;
-                let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| {
-                    let job = theme::highlight(&th, text.as_str(), lang, wrap);
-                    ui.fonts_mut(|f| f.layout_job(job))
-                };
-                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.horizontal_top(|ui| {
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new(numbers.trim_end()).font(egui::FontId::monospace(13.0)).color(th.dim));
-                        let r = ui.add(
-                            egui::TextEdit::multiline(text)
-                                .font(egui::FontId::monospace(13.0))
-                                .frame(egui::Frame::NONE)
-                                .layouter(&mut layouter)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(30)
-                                .lock_focus(true),
-                        );
-                        changed = r.changed();
-                    });
-                });
+                let changed = editor::show(ui, &th, &mut self.editor, &t, text);
                 if changed {
                     self.dirty.insert(t.clone());
                     self.confirm_close = None;

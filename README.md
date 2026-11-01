@@ -86,8 +86,8 @@ SVBOARD_TREE=1 cargo run --release -- --check examples/python/alu.sv   # print s
 | Region | What it does |
 |---|---|
 | **Top bar** | 📂 Open design · 🗂 Project (toggle browser) · ⟲ Reload · ▶ Run / ⏸ Pause · ⏭ Step · ⟲ Reset · clock-rate slider (MHz) · cycle + time counters · warnings |
-| **Left panel** | **Project browser** (📂 native folder/file dialogs, drag-and-drop, or paste a path; 🐍 New testbench): browse `.sv`/`.v` files, ▶ Load project (all sources). Clicking a file opens it in a source tab. |
-| **Center tabs** | tabbed editor strip (double-click / ✕ to close) with a **⚡ Board / Source** toggle; Source view shows the file with line numbers, ▶ load compiles it. |
+| **Left panel** | **Project browser** (📂 native folder/file dialogs, drag-and-drop, or paste a path; **New file / New folder** buttons): browse `.sv`/`.v` files, ▶ Load project (all sources). Clicking a file opens it in a source tab. |
+| **Center tabs** | tabbed editor strip (double-click / ✕ to close) with a **⚡ Board / Source** toggle; Source view is a full code editor (see below), ▶ load compiles it. |
 | **2nd bar** | 🔍 fit · ＋/－ zoom · breadcrumb of the zoom scope chain (`top › u_core › g_pe_rows[0] › …`) |
 | **Canvas** | the circuit board: nested chips, routed wires, live per-port value badges |
 | **Right panel** | Inspector (selected port/net value, set 0/1, text entry) + clickable signal list of the current scope + "add to waveforms" |
@@ -143,6 +143,26 @@ plain storage so their contents can be inspected and set in the Inspector.
   top port named `clk`/`*clk*`.
 - 4-state-ish values are stored as resolved bit vectors; `x`/`z` literals
   read as `0`.
+
+### Creating and editing files
+- In the Explorer, click **New file** (or **New folder**), type a name and press Enter. The file is
+  created in the folder you are browsing (`.sv` is added if you give no extension) and opens in the
+  editor. `.sv`/`.v` files start from a module skeleton, `.py` files from a testbench template for the
+  loaded design. Existing files are never overwritten.
+- Right-click any file or folder for **Rename…** / **Delete**.
+- The editor highlights SystemVerilog/Verilog (keywords, types, `` `directives``, `$system tasks`,
+  sized literals) and Python (keywords, builtins, decorators, f-strings, triple quotes), and supports
+  auto-indent, auto-closing brackets/quotes, and the shortcuts below. Ctrl+S saves.
+
+| Shortcut | Action |
+|---|---|
+| Ctrl+F / Ctrl+H | find / find & replace (Aa = match case, Enter = next) |
+| Ctrl+G | go to line |
+| Ctrl+/ | toggle line comment (`//` or `#`) |
+| Tab / Shift+Tab | indent / outdent (multi-line aware) |
+| Ctrl+D | duplicate line |
+| Alt+↑ / Alt+↓ | move line up / down |
+| Ctrl+= / Ctrl+- / Ctrl+0 | editor font size |
 
 ### Look & feel
 The UI follows VS Code: an activity bar (Explorer, Testbench console, Warnings, theme toggle,
@@ -230,7 +250,9 @@ src/
              value model Val, expr/statement eval, settle/step_half)
   layout.rs  circuit-board placement, port anchors, wire routing
   pytb.rs    Python bridge (line protocol, script process, SDK export)
-  theme.rs   Dark+/Light+ themes, vector icons, tabs, syntax highlighting
+  theme.rs   Dark+/Light+ themes, vector icons, tabs
+  editor.rs  code editor: tokenizer/highlighting, auto-indent, find/replace, line ops
+  files.rs   Explorer file operations (new/rename/delete) and file templates
   gates.rs   gate-level schematic: expression → gates, layout, symbol drawing
   about.rs   Help menu: build info (BuildInfo), About and shortcuts windows
   export.rs  SVG / PNG export of the board (PNG via resvg)
