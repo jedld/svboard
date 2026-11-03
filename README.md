@@ -163,6 +163,18 @@ plain storage so their contents can be inspected and set in the Inspector.
 | Ctrl+D | duplicate line |
 | Alt+↑ / Alt+↓ | move line up / down |
 | Ctrl+= / Ctrl+- / Ctrl+0 | editor font size |
+| Ctrl+\ | split the focused pane **right** (side by side) |
+| Ctrl+Alt+\ | split the focused pane **down** (stacked) |
+| Ctrl+1 … Ctrl+4 | focus editor pane 1…4 (left→right / top→bottom) |
+
+### Pane splitting
+The source editor can be split into multiple panes, like VS Code editor groups.
+**Ctrl+\** splits the focused pane side-by-side; **Ctrl+Alt+\** splits it stacked; the
+⧉ buttons on the right of the action strip (in source view) do the same. Each pane
+has its own tab strip and editor state, so different files (or the same file at a
+different scroll/cursor) can be open side by side. Drag the divider between panes
+to resize; **Ctrl+1…Ctrl+4** focuses a pane. The focused pane is outlined in accent
+blue. Closing the last tab in a pane collapses the split automatically.
 
 ### Look & feel
 The UI follows VS Code: an activity bar (Explorer, Testbench console, Warnings, theme toggle,
@@ -194,8 +206,65 @@ shortcuts and links to this guide, the issue tracker and the commit history. `sv
 build information. Build metadata is captured by `build.rs`.
 
 ### Spacing
-**⚙ Spacing** (second bar) adjusts component gap, port pitch and wire-lane pitch; the
-layout is rebuilt live. Increase them if wires look crowded or labels overlap.
+**⚙ Settings** (gear, or **Ctrl+,**) opens a VS Code–style settings window. The
+**Settings** tab has User / Workspace scope tabs, a search box, grouped rows
+(Appearance, Text Editor, Simulation, Layout) and per-row **reset**. The
+**{ } Settings (JSON)** tab edits the raw JSON. Layout-only controls (component
+gap, pin spacing, wire spacing, logic gates) apply live.
+
+### Settings (JSON) — VS Code-style configuration
+Settings are flat, dotted-key JSON, exactly like VS Code `settings.json`:
+
+| Scope | File | Notes |
+|---|---|---|
+| User | `~/.config/svboard/settings.json` | applies to every project |
+| Workspace | `<folder>/.svboard/settings.json` | overrides User for that folder |
+
+Workspace settings are only used while a folder is open. Both are normal text
+files: use **View → Open Settings (JSON)…** / **Open Workspace Settings (JSON)…**
+to edit them in the source editor; **Ctrl+S** re-applies them immediately.
+
+Example `settings.json`:
+
+```json
+{
+  "window.theme": "dark",
+  "window.showExplorer": true,
+  "window.showInspector": true,
+  "window.showWaveforms": true,
+  "window.showConsole": false,
+  "editor.fontSize": 14,
+  "files.autoSave": "afterDelay",
+  "files.autoSaveDelay": 1000,
+  "simulation.clockRateMHz": 1.0,
+  "simulation.resetBeforeRun": true,
+  "layout.componentGap": 60.0,
+  "layout.pinSpacing": 24.0,
+  "layout.wireSpacing": 7.0,
+  "layout.showLogicGates": true
+}
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `window.theme` | `dark` \| `light` | color theme |
+| `window.showExplorer/showConsole/showInspector/showWaveforms` | bool | panel visibility |
+| `editor.fontSize` | 8–32 | editor font size |
+| `files.autoSave` | `off` \| `afterDelay` \| `onFocusChange` \| `onWindowChange` | autosave mode |
+| `files.autoSaveDelay` | ms | delay for `afterDelay` |
+| `simulation.clockRateMHz` | 0.001–500 | starting clock rate |
+| `simulation.resetBeforeRun` | bool | reset the design before a testbench |
+| `layout.componentGap / pinSpacing / wireSpacing` | number | board layout spacing |
+| `layout.showLogicGates` | bool | draw internal gate schematics |
+
+### Auto save
+`files.autoSave` controls when dirty files are written automatically:
+
+- **`afterDelay`** — a file is saved once it has been idle for `files.autoSaveDelay` ms (the timer restarts on each edit, like VS Code).
+- **`onFocusChange`** — a file is saved when you switch to a different editor tab.
+- **`onWindowChange`** — all dirty files are saved when the svboard window loses focus.
+
+Dirty files still show the unsaved-dot in their tab and `●` in the explorer.
 
 ## Python testbenches
 
@@ -253,6 +322,8 @@ src/
   theme.rs   Dark+/Light+ themes, vector icons, tabs
   editor.rs  code editor: tokenizer/highlighting, auto-indent, find/replace, line ops
   files.rs   Explorer file operations (new/rename/delete) and file templates
+  config.rs  VS Code-style JSON settings (user + workspace scopes, merge,
+             autosave modes, grouped settings UI widgets)
   gates.rs   gate-level schematic: expression → gates, layout, symbol drawing
   about.rs   Help menu: build info (BuildInfo), About and shortcuts windows
   export.rs  SVG / PNG export of the board (PNG via resvg)

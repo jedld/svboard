@@ -1022,8 +1022,14 @@ impl Default for EditorState {
     }
 }
 
-fn editor_id(path: &str) -> egui::Id {
-    egui::Id::new(("svboard-editor", path))
+fn editor_id(path: &str, pane: u32) -> egui::Id {
+    egui::Id::new(("svboard-editor", path, pane))
+}
+
+/// True when the text editor for `path` in pane `pane` currently has keyboard
+/// focus (used to make the focused pane follow editor clicks).
+pub fn has_focus(ctx: &egui::Context, path: &str, pane: u32) -> bool {
+    ctx.memory(|m| m.has_focus(editor_id(path, pane)))
 }
 
 fn set_selection(ctx: &egui::Context, id: egui::Id, sel: (usize, usize)) {
@@ -1033,30 +1039,34 @@ fn set_selection(ctx: &egui::Context, id: egui::Id, sel: (usize, usize)) {
     egui::TextEdit::store_state(ctx, id, st);
 }
 
-/// Draw the editor for `text`. Returns `true` when the text was modified.
-pub fn show(ui: &mut egui::Ui, th: &Theme, st: &mut EditorState, path: &str, text: &mut String) -> bool {
+/// Draw the editor for `text` inside pane `pane`. `active` marks the focused
+/// pane (only it consumes the global find/replace/zoom shortcuts). Returns
+/// `true` when the text was modified.
+pub fn show(ui: &mut egui::Ui, th: &Theme, st: &mut EditorState, path: &str, text: &mut String, pane: u32, active: bool) -> bool {
     let ctx = ui.ctx().clone();
     let lang = lang_of(path);
-    let id = editor_id(path);
+    let id = editor_id(path, pane);
     let mut changed = false;
 
-    // ---- global editor shortcuts
+    // ---- global editor shortcuts (only the active pane reacts)
     let (mut want_find, mut want_replace, mut want_goto, mut zoom) = (false, false, false, 0i32);
-    ctx.input_mut(|i| {
-        want_find = i.consume_key(Modifiers::COMMAND, Key::F);
-        want_replace = i.consume_key(Modifiers::COMMAND, Key::H);
-        want_goto = i.consume_key(Modifiers::COMMAND, Key::G);
-        if i.consume_key(Modifiers::COMMAND, Key::Equals) || i.consume_key(Modifiers::COMMAND, Key::Plus) {
-            zoom = 1;
-        }
-        if i.consume_key(Modifiers::COMMAND, Key::Minus) {
-            zoom = -1;
-        }
-        if i.consume_key(Modifiers::COMMAND, Key::Num0) {
-            zoom = 0;
-            st.font_size = 13.0;
-        }
-    });
+    if active {
+        ctx.input_mut(|i| {
+            want_find = i.consume_key(Modifiers::COMMAND, Key::F);
+            want_replace = i.consume_key(Modifiers::COMMAND, Key::H);
+            want_goto = i.consume_key(Modifiers::COMMAND, Key::G);
+            if i.consume_key(Modifiers::COMMAND, Key::Equals) || i.consume_key(Modifiers::COMMAND, Key::Plus) {
+                zoom = 1;
+            }
+            if i.consume_key(Modifiers::COMMAND, Key::Minus) {
+                zoom = -1;
+            }
+            if i.consume_key(Modifiers::COMMAND, Key::Num0) {
+                zoom = 0;
+                st.font_size = 13.0;
+            }
+        });
+    }
     if want_find || want_replace || want_goto {
         st.find_open = true;
         st.replace_open = want_replace || (st.replace_open && !want_find);
@@ -1152,7 +1162,7 @@ pub fn show(ui: &mut egui::Ui, th: &Theme, st: &mut EditorState, path: &str, tex
     let mut caret_line = 1;
     let mut scroll_target: Option<Rect> = None;
     egui::ScrollArea::both()
-        .id_salt(("editor-scroll", path))
+        .id_salt(("editor-scroll", path, pane))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let under = ui.painter().add(Shape::Noop);

@@ -227,6 +227,8 @@ pub enum Icon {
     Python,
     Hdl,
     Export,
+    SplitCols,
+    SplitRows,
 }
 
 /// Draw `icon` centered in `r`.
@@ -373,6 +375,14 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, col: Color32, bg: Colo
             poly(vec![pt(-0.8, 0.1), pt(-0.8, 0.8), pt(0.8, 0.8), pt(0.8, 0.1)], false);
             line(pt(0.0, -0.8), pt(0.0, 0.35));
             poly(vec![pt(-0.45, -0.35), pt(0.0, -0.85), pt(0.45, -0.35)], false);
+        }
+        Icon::SplitCols => {
+            p.rect_stroke(Rect::from_min_max(pt(-0.85, -0.7), pt(-0.05, 0.7)), 1.0, st, egui::StrokeKind::Middle);
+            p.rect_stroke(Rect::from_min_max(pt(0.05, -0.7), pt(0.85, 0.7)), 1.0, st, egui::StrokeKind::Middle);
+        }
+        Icon::SplitRows => {
+            p.rect_stroke(Rect::from_min_max(pt(-0.8, -0.75), pt(0.8, -0.05)), 1.0, st, egui::StrokeKind::Middle);
+            p.rect_stroke(Rect::from_min_max(pt(-0.8, 0.05), pt(0.8, 0.75)), 1.0, st, egui::StrokeKind::Middle);
         }
         Icon::Python => {
             let b = Color32::from_rgb(0x37, 0x76, 0xab);

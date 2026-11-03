@@ -1,0 +1,630 @@
+//! VS Code–style JSON settings for svboard.
+//!
+//! Settings live in flat *dotted-key* JSON documents (just like VS Code's
+//! `settings.json`):
+//!
+//! * user scope:    `~/.config/svboard/settings.json`
+//! * workspace:     `<project root>/.svboard/settings.json` (wins over user)
+//!
+//! The [`Config`] type loads both scopes, merges them and answers typed
+//! getters through [`Settings`]. The Settings UI drives the merge with
+//! [`set`](Config::set) (or edits the JSON files directly — they are normal
+//! text files opened in the editor and reloaded when saved).
+
+use crate::theme::Theme;
+use eframe::egui::{self, RichText, Ui};
+use serde_json::{Map, Value, json};
+use std::path::{Path, PathBuf};
+
+/// Workspace settings live here (relative to the project root).
+pub const WS_FILE: &str = ".svboard/settings.json";
+
+/// How dirty files are saved automatically (VS Code `files.autoSave`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AutoSave {
+    Off,
+    AfterDelay,
+    OnFocusChange,
+    OnWindowChange,
+}
+
+impl AutoSave {
+    pub fn id(&self) -> &'static str {
+        match self {
+            AutoSave::Off => "off",
+            AutoSave::AfterDelay => "afterDelay",
+            AutoSave::OnFocusChange => "onFocusChange",
+            AutoSave::OnWindowChange => "onWindowChange",
+        }
+    }
+    pub fn parse(s: &str) -> AutoSave {
+        match s {
+            "afterDelay" => AutoSave::AfterDelay,
+            "onFocusChange" => AutoSave::OnFocusChange,
+            "onWindowChange" => AutoSave::OnWindowChange,
+            _ => AutoSave::Off,
+        }
+    }
+    pub fn opts() -> &'static [(&'static str, &'static str)] {
+        AUTOSAVE_OPTS
+    }
+}
+
+/// All supported settings, typed and defaulted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    pub theme_light: bool,
+    pub show_browser: bool,
+    pub show_console: bool,
+    pub show_inspector: bool,
+    pub show_waves: bool,
+    pub font_size: f64,
+    pub auto_save: AutoSave,
+    pub auto_save_delay_ms: f64,
+    pub clock_mhz: f64,
+    pub reset_before_run: bool,
+    pub gap: f32,
+    pub port_pitch: f32,
+    pub lane_pitch: f32,
+    pub logic_gates: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            theme_light: false,
+            show_browser: true,
+            show_console: false,
+            show_inspector: true,
+            show_waves: true,
+            font_size: 13.0,
+            auto_save: AutoSave::Off,
+            auto_save_delay_ms: 1000.0,
+            clock_mhz: 1.0,
+            reset_before_run: true,
+            gap: 60.0,
+            port_pitch: 24.0,
+            lane_pitch: 7.0,
+            logic_gates: true,
+        }
+    }
+}
+
+impl Settings {
+    /// Typed view of a merged settings document (missing keys take defaults).
+    pub fn from_json(v: &Value) -> Settings {
+        let d = Settings::default();
+        Settings {
+            theme_light: get_str(v, "window.theme") == Some("light"),
+            show_browser: get_bool(v, "window.showExplorer").unwrap_or(d.show_browser),
+            show_console: get_bool(v, "window.showConsole").unwrap_or(d.show_console),
+            show_inspector: get_bool(v, "window.showInspector").unwrap_or(d.show_inspector),
+            show_waves: get_bool(v, "window.showWaveforms").unwrap_or(d.show_waves),
+            font_size: get_num(v, "editor.fontSize").unwrap_or(d.font_size),
+            auto_save: AutoSave::parse(get_str(v, "files.autoSave").unwrap_or("off")),
+            auto_save_delay_ms: get_num(v, "files.autoSaveDelay").unwrap_or(d.auto_save_delay_ms),
+            clock_mhz: get_num(v, "simulation.clockRateMHz").unwrap_or(d.clock_mhz),
+            reset_before_run: get_bool(v, "simulation.resetBeforeRun").unwrap_or(d.reset_before_run),
+            gap: get_num(v, "layout.componentGap").unwrap_or(d.gap as f64) as f32,
+            port_pitch: get_num(v, "layout.pinSpacing").unwrap_or(d.port_pitch as f64) as f32,
+            lane_pitch: get_num(v, "layout.wireSpacing").unwrap_or(d.lane_pitch as f64) as f32,
+            logic_gates: get_bool(v, "layout.showLogicGates").unwrap_or(d.logic_gates),
+        }
+    }
+}
+
+// ------------------------------------------------------------- documents
+
+/// The merged user + workspace settings state.
+pub struct Config {
+    /// Merged document (user overlaid by workspace), the source rows read.
+    pub doc: Value,
+    pub merged: Settings,
+    pub user: Value,
+    pub user_path: PathBuf,
+    pub ws: Value,
+    pub ws_path: Option<PathBuf>,
+    /// Parse/IO error for either scope, if any (settings still usable).
+    pub error: Option<String>,
+}
+
+impl Config {
+    /// Load user settings, plus workspace settings under `ws_root` when given.
+    pub fn load(ws_root: Option<&Path>) -> Config {
+        let user_path = user_settings_path();
+        let (user, e1) = read_json(&user_path);
+        let (ws_path, ws, e2) = match ws_root {
+            Some(r) => {
+                let p = r.join(WS_FILE);
+                let (v, e) = read_json(&p);
+                (Some(p), v, e)
+            }
+            None => (None, Value::Object(Map::new()), None),
+        };
+        let mut c = Config {
+            doc: Value::Object(Map::new()),
+            merged: Settings::default(),
+            user,
+            user_path,
+            ws,
+            ws_path,
+            error: e1.or(e2),
+        };
+        c.refresh();
+        c
+    }
+
+    /// Re-read both scope files from disk (after the user edited one in the editor).
+    pub fn reload(&mut self) {
+        let (user, e1) = read_json(&self.user_path.clone());
+        self.user = user;
+        let ws_path = self.ws_path.clone();
+        match ws_path {
+            Some(p) => {
+                let (ws, e2) = read_json(&p);
+                self.ws = ws;
+                if self.error.is_none() {
+                    self.error = e2;
+                }
+            }
+            None => {
+                self.ws = Value::Object(Map::new());
+            }
+        }
+        if self.error.is_none() {
+            self.error = e1;
+        }
+        self.refresh();
+    }
+
+    /// Point workspace settings at `root` (re-reads the file if present).
+    pub fn set_ws(&mut self, root: &Path) {
+        let p = root.join(WS_FILE);
+        let (v, e) = read_json(&p);
+        self.ws = v;
+        self.ws_path = Some(p);
+        if self.error.is_none() {
+            self.error = e;
+        }
+        self.refresh();
+    }
+
+    fn refresh(&mut self) {
+        self.doc = merge_docs(&self.user, &self.ws);
+        self.merged = Settings::from_json(&self.doc);
+    }
+
+    /// Write `key` (or remove it when `val` is `None`) in the chosen scope,
+    /// persist the JSON file and refresh the merge.
+    pub fn set(&mut self, user_scope: bool, key: &str, val: Option<Value>) {
+        let ws_usable = !user_scope && self.ws_path.is_some();
+        let (doc, path): (&mut Value, PathBuf) = if ws_usable {
+            (&mut self.ws, self.ws_path.clone().unwrap())
+        } else {
+            (&mut self.user, self.user_path.clone())
+        };
+        if !doc.is_object() {
+            *doc = Value::Object(Map::new());
+        }
+        match val {
+            Some(v) => set_flat(doc, key, v),
+            None => remove_flat(doc, key),
+        }
+        write_doc(&path, doc);
+        self.refresh();
+    }
+
+    /// Replace a whole scope document and persist it. Errors when the
+    /// workspace scope is requested but no folder is open.
+    pub fn set_doc(&mut self, user_scope: bool, v: Value) -> Result<(), String> {
+        if !v.is_object() {
+            return Err("settings must be a single JSON object".into());
+        }
+        if user_scope {
+            self.user = v;
+            let p = self.user_path.clone();
+            write_doc(&p, &self.user);
+        } else {
+            let p = self.ws_path.clone().ok_or("no folder open — workspace settings unavailable")?;
+            self.ws = v;
+            write_doc(&p, &self.ws);
+        }
+        self.error = None;
+        self.refresh();
+        Ok(())
+    }
+
+    /// Pretty-printed JSON text for one scope's document. An empty scope
+    /// shows every setting with its default value, as a useful template.
+    pub fn doc_text(&self, user_scope: bool) -> String {
+        let doc = if user_scope { &self.user } else { &self.ws };
+        if doc.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+            defaults_json()
+        } else {
+            let s = serde_json::to_string_pretty(doc).unwrap_or_else(|_| "{}".into());
+            format!("{s}\n")
+        }
+    }
+
+    /// True when `path` is one of the settings files (so saves can reload).
+    /// Compares canonical forms when both paths exist, so editor tabs opened
+    /// through symlinks still match.
+    pub fn is_settings_path(&self, path: &str) -> bool {
+        let same = |a: &Path, b: &Path| {
+            a == b || (a.exists() && b.exists() && std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok())
+        };
+        let p = Path::new(path);
+        same(p, &self.user_path) || self.ws_path.as_deref().is_some_and(|w| same(p, w))
+    }
+}
+
+/// Where `settings.json` lives for the user scope.
+pub fn user_settings_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("svboard").join("settings.json")
+}
+
+/// A starter document containing every setting with its default value.
+pub fn defaults_json() -> String {
+    let mut m = Map::new();
+    for d in DEFS {
+        m.insert(d.key.to_string(), default_val(d));
+    }
+    let s = serde_json::to_string_pretty(&Value::Object(m)).unwrap_or_else(|_| "{}".into());
+    format!("{s}\n")
+}
+
+/// Create `path` (and parents) with `content`, ignoring errors.
+pub fn write_starter(path: &Path, content: &str) {
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(path, content);
+}
+
+fn read_json(path: &Path) -> (Value, Option<String>) {
+    if !path.exists() {
+        return (Value::Object(Map::new()), None);
+    }
+    match std::fs::read_to_string(path) {
+        Err(e) => (Value::Object(Map::new()), Some(format!("{}: {e}", path.display()))),
+        Ok(s) if s.trim().is_empty() => (Value::Object(Map::new()), None),
+        Ok(s) => match serde_json::from_str::<Value>(&s) {
+            Ok(v) if v.is_object() => (v, None),
+            Ok(_) => (Value::Object(Map::new()), Some(format!("{}: expected a JSON object", path.display()))),
+            Err(e) => (Value::Object(Map::new()), Some(format!("{}: invalid JSON ({e})", path.display()))),
+        },
+    }
+}
+
+fn write_doc(path: &Path, v: &Value) {
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let s = serde_json::to_string_pretty(v).map(|s| format!("{s}\n")).unwrap_or_else(|_| "{}\n".into());
+    let _ = std::fs::write(path, s);
+}
+
+fn merge_docs(user: &Value, ws: &Value) -> Value {
+    let mut m = Map::new();
+    if let Some(o) = user.as_object() {
+        for (k, v) in o {
+            m.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(o) = ws.as_object() {
+        for (k, v) in o {
+            m.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(m)
+}
+
+/// Look up a dotted key: first as one literal key (VS Code style), then as a
+/// nested path.
+pub fn get_flat<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    if let Some(x) = v.get(key) {
+        return Some(x);
+    }
+    let mut cur = v;
+    for part in key.split('.') {
+        cur = cur.get(part)?;
+    }
+    Some(cur)
+}
+
+fn get_bool(v: &Value, key: &str) -> Option<bool> {
+    get_flat(v, key).and_then(|x| x.as_bool())
+}
+fn get_num(v: &Value, key: &str) -> Option<f64> {
+    get_flat(v, key).and_then(|x| x.as_f64())
+}
+fn get_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    get_flat(v, key).and_then(|x| x.as_str())
+}
+
+fn set_flat(v: &mut Value, key: &str, val: Value) {
+    if !v.is_object() {
+        *v = Value::Object(Map::new());
+    }
+    v.as_object_mut().unwrap().insert(key.to_string(), val);
+}
+
+fn remove_flat(v: &mut Value, key: &str) {
+    if let Some(o) = v.as_object_mut() {
+        o.remove(key);
+    }
+}
+
+// ------------------------------------------------------------- setting defs
+
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Bool,
+    Num { min: f64, max: f64 },
+    Enum(&'static [(&'static str, &'static str)]),
+}
+
+/// Allowed values for `files.autoSave`.
+pub const AUTOSAVE_OPTS: &[(&str, &str)] = &[
+    ("off", "off"),
+    ("afterDelay", "afterDelay"),
+    ("onFocusChange", "onFocusChange"),
+    ("onWindowChange", "onWindowChange"),
+];
+
+pub struct Def {
+    pub key: &'static str,
+    pub category: &'static str,
+    pub label: &'static str,
+    pub desc: &'static str,
+    pub kind: Kind,
+    /// Default value as JSON text (usable in const context).
+    pub default_json: &'static str,
+}
+
+/// Default value of a setting, parsed from [`Def::default_json`].
+pub fn default_val(d: &Def) -> Value {
+    serde_json::from_str(d.default_json).unwrap_or(Value::Null)
+}
+
+/// Every setting the UI can edit, in display order.
+pub const DEFS: &[Def] = &[
+    Def {
+        key: "window.theme",
+        category: "Appearance",
+        label: "Theme",
+        desc: "Color theme used across the whole app.",
+        kind: Kind::Enum(&[("dark", "Dark+"), ("light", "Light+")]),
+        default_json: "\"dark\"",
+    },
+    Def {
+        key: "window.showExplorer",
+        category: "Appearance",
+        label: "Show Explorer",
+        desc: "Show the file explorer panel.",
+        kind: Kind::Bool,
+        default_json: "true",
+    },
+    Def {
+        key: "window.showConsole",
+        category: "Appearance",
+        label: "Show Console",
+        desc: "Show the Python testbench console panel.",
+        kind: Kind::Bool,
+        default_json: "false",
+    },
+    Def {
+        key: "window.showInspector",
+        category: "Appearance",
+        label: "Show Inspector",
+        desc: "Show the signal inspector panel.",
+        kind: Kind::Bool,
+        default_json: "true",
+    },
+    Def {
+        key: "window.showWaveforms",
+        category: "Appearance",
+        label: "Show Waveforms",
+        desc: "Show the waveform panel.",
+        kind: Kind::Bool,
+        default_json: "true",
+    },
+    Def {
+        key: "editor.fontSize",
+        category: "Text Editor",
+        label: "Font Size",
+        desc: "Editor font size, in points.",
+        kind: Kind::Num { min: 8.0, max: 32.0 },
+        default_json: "13.0",
+    },
+    Def {
+        key: "files.autoSave",
+        category: "Text Editor",
+        label: "Auto Save",
+        desc: "Controls auto-saving of dirty files: after a delay, when the editor (tab) loses focus, or when the window loses focus.",
+        kind: Kind::Enum(AUTOSAVE_OPTS),
+        default_json: "\"off\"",
+    },
+    Def {
+        key: "files.autoSaveDelay",
+        category: "Text Editor",
+        label: "Auto Save Delay",
+        desc: "Delay in milliseconds before a dirty file is auto-saved (used by afterDelay).",
+        kind: Kind::Num { min: 100.0, max: 10000.0 },
+        default_json: "1000",
+    },
+    Def {
+        key: "simulation.clockRateMHz",
+        category: "Simulation",
+        label: "Clock Rate",
+        desc: "Starting clock rate for the simulated design, in MHz.",
+        kind: Kind::Num { min: 0.001, max: 500.0 },
+        default_json: "1.0",
+    },
+    Def {
+        key: "simulation.resetBeforeRun",
+        category: "Simulation",
+        label: "Reset Before Run",
+        desc: "Reset the design before running a Python testbench.",
+        kind: Kind::Bool,
+        default_json: "true",
+    },
+    Def {
+        key: "layout.componentGap",
+        category: "Layout",
+        label: "Component Gap",
+        desc: "Minimum space between neighbouring chips.",
+        kind: Kind::Num { min: 30.0, max: 200.0 },
+        default_json: "60.0",
+    },
+    Def {
+        key: "layout.pinSpacing",
+        category: "Layout",
+        label: "Pin Spacing",
+        desc: "Distance between port pins on a chip edge.",
+        kind: Kind::Num { min: 16.0, max: 48.0 },
+        default_json: "24.0",
+    },
+    Def {
+        key: "layout.wireSpacing",
+        category: "Layout",
+        label: "Wire Spacing",
+        desc: "Distance between parallel wire lanes.",
+        kind: Kind::Num { min: 3.0, max: 20.0 },
+        default_json: "7.0",
+    },
+    Def {
+        key: "layout.showLogicGates",
+        category: "Layout",
+        label: "Show Logic Gates",
+        desc: "Draw internal logic gates inside leaf modules.",
+        kind: Kind::Bool,
+        default_json: "true",
+    },
+];
+
+/// A change produced by a settings row.
+pub enum Action {
+    /// Write this value into the selected scope.
+    Set(Value),
+    /// Remove the key (revert to the parent scope / default).
+    Reset,
+}
+
+/// Draw one settings row (label + description + control + reset). Returns the
+/// requested action, if the user changed something.
+pub fn row(ui: &mut Ui, th: &Theme, def: &Def, doc: &Value) -> Option<Action> {
+    let at = get_flat(doc, def.key).cloned();
+    let shown = at.clone().unwrap_or_else(|| default_val(def));
+    let mut act = None;
+    let mut shown = shown;
+    // keep numbers stable across frames when the row was just changed
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            let label = if at.is_some() {
+                RichText::new(format!("● {}", def.label)).strong()
+            } else {
+                RichText::new(def.label).strong()
+            };
+            ui.label(label);
+            ui.label(
+                RichText::new(format!("{} — {}", def.key, def.desc))
+                    .small()
+                    .color(th.dim),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if at.is_some() && ui.small_button("reset").clicked() {
+                act = Some(Action::Reset);
+            }
+            match def.kind {
+                Kind::Bool => {
+                    let mut b = shown.as_bool().unwrap_or(false);
+                    if ui.checkbox(&mut b, "").changed() {
+                        act = Some(Action::Set(json!(b)));
+                    }
+                }
+                Kind::Num { min, max } => {
+                    let mut x = shown.as_f64().unwrap_or(min).clamp(min, max);
+                    if ui.add(egui::Slider::new(&mut x, min..=max)).changed() {
+                        let x = x.clamp(min, max);
+                        shown = json!(x);
+                        act = Some(Action::Set(json!(x)));
+                    }
+                }
+                Kind::Enum(opts) => {
+                    let s = shown.as_str().unwrap_or("").to_string();
+                    for (id, lab) in opts {
+                        if ui.selectable_label(s == *id, *lab).clicked() {
+                            act = Some(Action::Set(json!(id)));
+                        }
+                    }
+                }
+            }
+        });
+    });
+    let _ = &shown;
+    ui.add_space(2.0);
+    ui.separator();
+    act
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_when_missing() {
+        let s = Settings::from_json(&json!({}));
+        let d = Settings::default();
+        assert_eq!(s.font_size, d.font_size);
+        assert_eq!(s.auto_save, AutoSave::Off);
+        assert!(!s.theme_light);
+    }
+
+    #[test]
+    fn dotted_and_nested_keys() {
+        let v = json!({"editor.fontSize": 17.0, "files": {"autoSave": "afterDelay"}});
+        let s = Settings::from_json(&v);
+        assert_eq!(s.font_size, 17.0);
+        assert_eq!(s.auto_save, AutoSave::AfterDelay);
+    }
+
+    #[test]
+    fn merge_workspace_overrides_user() {
+        let user = json!({"window.theme": "dark", "editor.fontSize": 11.0});
+        let ws = json!({"editor.fontSize": 15.0});
+        let m = merge_docs(&user, &ws);
+        let s = Settings::from_json(&m);
+        assert!(!s.theme_light);
+        assert_eq!(s.font_size, 15.0);
+    }
+
+    #[test]
+    fn set_remove_flat_round_trip() {
+        let mut v = json!({"a.b": 1.0});
+        set_flat(&mut v, "a.b", json!(2.0));
+        assert_eq!(get_flat(&v, "a.b").unwrap().as_f64(), Some(2.0));
+        remove_flat(&mut v, "a.b");
+        assert!(get_flat(&v, "a.b").is_none());
+    }
+
+    #[test]
+    fn every_def_parses_from_defaults_json() {
+        let doc: Value = serde_json::from_str(&defaults_json()).unwrap();
+        let s = Settings::from_json(&doc);
+        assert_eq!(s, Settings::default());
+        assert_eq!(DEFS.len(), doc.as_object().unwrap().len());
+    }
+
+    #[test]
+    fn autosave_modes_round_trip() {
+        for m in [AutoSave::Off, AutoSave::AfterDelay, AutoSave::OnFocusChange, AutoSave::OnWindowChange] {
+            assert_eq!(AutoSave::parse(m.id()), m);
+        }
+    }
+}

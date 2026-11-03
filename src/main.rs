@@ -1,6 +1,7 @@
 // svboard — interactive SystemVerilog circuit-board visualizer & simulator.
 mod about;
 mod ast;
+mod config;
 mod editor;
 mod export;
 mod files;
@@ -17,7 +18,7 @@ use eframe::egui;
 use egui::{Color32, Context, Pos2, Rect, Sense, Stroke, Vec2};
 use layout::{Layout, Params, PALETTE};
 use sim::{Loc, Sim, Val};
-use theme::{Icon, Theme, activity_button, header, icon_button, icon_label, list_row};
+use theme::{Icon, Theme, activity_button, header, icon_button, list_row};
 
 const HIST: usize = 1600;
 
@@ -34,6 +35,164 @@ enum Entry {
     NewFile,
     NewFolder,
     Rename(std::path::PathBuf),
+}
+
+/// Direction a split divides its parent's space.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SplitDir {
+    /// Side-by-side panes (VS Code "editorGroup.splitRight").
+    Columns,
+    /// Stacked panes (VS Code "editorGroup.splitDown").
+    Rows,
+}
+
+/// A leaf pane: one editor group with its own tabs + editor state.
+struct Leaf {
+    id: u32,
+    tabs: Vec<String>,
+    active_tab: Option<String>,
+    editor: editor::EditorState,
+}
+
+impl Leaf {
+    fn new(id: u32) -> Leaf {
+        Leaf { id, tabs: Vec::new(), active_tab: None, editor: Default::default() }
+    }
+}
+
+/// A split container dividing its space between two child panes.
+struct Group {
+    id: u32,
+    dir: SplitDir,
+    /// Fraction (0..1) of the parent's cross-axis taken by `first`.
+    split: f32,
+    first: Box<Pane>,
+    second: Box<Pane>,
+}
+
+/// A node in the editor-pane tree (VS Code "editor group").
+enum Pane {
+    Group(Group),
+    Leaf(Leaf),
+}
+
+impl Pane {
+    fn leaf(id: u32) -> Pane {
+        Pane::Leaf(Leaf::new(id))
+    }
+    fn id(&self) -> u32 {
+        match self {
+            Pane::Group(g) => g.id,
+            Pane::Leaf(l) => l.id,
+        }
+    }
+    /// Leaf ids in VS Code order (leftmost/topmost first = depth-first, first-before-second).
+    fn leaf_ids(&self, out: &mut Vec<u32>) {
+        match self {
+            Pane::Group(g) => {
+                g.first.leaf_ids(out);
+                g.second.leaf_ids(out);
+            }
+            Pane::Leaf(l) => out.push(l.id),
+        }
+    }
+    fn find_leaf(&self, id: u32) -> Option<&Leaf> {
+        match self {
+            Pane::Leaf(l) if l.id == id => Some(l),
+            Pane::Group(g) => g.first.find_leaf(id).or_else(|| g.second.find_leaf(id)),
+            _ => None,
+        }
+    }
+    fn find_leaf_mut(&mut self, id: u32) -> Option<&mut Leaf> {
+        match self {
+            Pane::Leaf(l) if l.id == id => Some(l),
+            Pane::Group(g) => g.first.find_leaf_mut(id).or_else(|| g.second.find_leaf_mut(id)),
+            _ => None,
+        }
+    }
+    fn is_empty_leaf(&self) -> bool {
+        matches!(self, Pane::Leaf(l) if l.tabs.is_empty())
+    }
+    fn for_each_leaf_mut(&mut self, f: &mut impl FnMut(&mut Leaf)) {
+        match self {
+            Pane::Group(g) => {
+                g.first.for_each_leaf_mut(f);
+                g.second.for_each_leaf_mut(f);
+            }
+            Pane::Leaf(l) => f(l),
+        }
+    }
+    /// Width/height reserved for a draggable divider between panes.
+    const DIV: f32 = 6.0;
+    /// Recursively split `rect` into leaf rectangles and divider bands.
+    fn collect_rects(
+        &self,
+        rect: Rect,
+        leaves: &mut Vec<(u32, Rect)>,
+        divs: &mut Vec<(u32, SplitDir, f32, f32, f32)>, // (group, dir, axis_start, axis_end, divider_center)
+    ) {
+        match self {
+            Pane::Leaf(l) => leaves.push((l.id, rect)),
+            Pane::Group(g) => {
+                let f = g.split.clamp(0.12, 0.88);
+                match g.dir {
+                    SplitDir::Columns => {
+                        let usable = (rect.width() - Pane::DIV).max(0.0);
+                        let fx = rect.min.x + f * usable;
+                        let r1 = Rect::from_min_max(rect.min, Pos2::new(fx, rect.max.y));
+                        let r2 = Rect::from_min_max(Pos2::new(fx + Pane::DIV, rect.min.y), rect.max);
+                        g.first.collect_rects(r1, leaves, divs);
+                        g.second.collect_rects(r2, leaves, divs);
+                        divs.push((g.id, g.dir, rect.min.x, rect.max.x, fx + Pane::DIV * 0.5));
+                    }
+                    SplitDir::Rows => {
+                        let usable = (rect.height() - Pane::DIV).max(0.0);
+                        let fy = rect.min.y + f * usable;
+                        let r1 = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, fy));
+                        let r2 = Rect::from_min_max(Pos2::new(rect.min.x, fy + Pane::DIV), rect.max);
+                        g.first.collect_rects(r1, leaves, divs);
+                        g.second.collect_rects(r2, leaves, divs);
+                        divs.push((g.id, g.dir, rect.min.y, rect.max.y, fy + Pane::DIV * 0.5));
+                    }
+                }
+            }
+        }
+    }
+    /// Set the split fraction of the group with `id`, in place.
+    fn adjust_split(&mut self, id: u32, f: f32) {
+        match self {
+            Pane::Group(g) if g.id == id => g.split = f,
+            Pane::Group(g) => {
+                g.first.adjust_split(id, f);
+                g.second.adjust_split(id, f);
+            }
+            Pane::Leaf(_) => {}
+        }
+    }
+    /// Collapse empty groups so a pane tree never keeps a group whose children
+    /// are all empty leaves.
+    fn prune(&mut self) {
+        if let Pane::Group(g) = self {
+            g.first.prune();
+            g.second.prune();
+            let fe = g.first.is_empty_leaf();
+            let se = g.second.is_empty_leaf();
+            // Hoist the *actual surviving child* (preserving its tabs + editor
+            // state), instead of recreating an empty leaf — otherwise closing
+            // one pane's last tab would wipe the other pane too.
+            let placeholder = || Box::new(Pane::Leaf(Leaf::new(0)));
+            if fe && se {
+                let first = std::mem::replace(&mut g.first, placeholder());
+                *self = *first;
+            } else if fe {
+                let second = std::mem::replace(&mut g.second, placeholder());
+                *self = *second;
+            } else if se {
+                let first = std::mem::replace(&mut g.first, placeholder());
+                *self = *first;
+            }
+        }
+    }
 }
 
 struct App {
@@ -65,9 +224,12 @@ struct App {
     // IDE-style project browser
     project_root: Option<std::path::PathBuf>,
     open_files: Vec<String>,
-    active_tab: Option<String>,
     src_cache: std::collections::HashMap<String, String>,
-    editor: editor::EditorState,
+    // editor panes (VS Code editor groups): split tree + focus bookkeeping
+    root: Pane,
+    active_pane: u32,
+    next_pane_id: u32,
+    active_tab: Option<String>,
     browser_path: String,
     path_entry: String,
     entry: Option<Entry>,
@@ -88,6 +250,22 @@ struct App {
     confirm_close: Option<String>,
     last_run_ok: Option<bool>,
     console_follow: bool,
+    // VS Code–style JSON settings (user + workspace scopes)
+    cfg: config::Config,
+    settings_scope_user: bool,
+    settings_query: String,
+    settings_json_tab: bool,
+    settings_json: String,
+    settings_json_msg: Option<String>,
+    settings_json_stale: bool,
+    show_inspector: bool,
+    show_waves: bool,
+    pref_light: bool,
+    theme_dirty: bool,
+    // autosave bookkeeping
+    dirty_since: std::collections::HashMap<String, f64>,
+    last_tab: Option<String>,
+    last_focused: bool,
 }
 
 impl App {
@@ -120,9 +298,11 @@ impl App {
             avail: Vec2::new(900.0, 600.0),
             project_root: None,
             open_files: Vec::new(),
-            active_tab: None,
             src_cache: Default::default(),
-            editor: Default::default(),
+            root: Pane::leaf(0),
+            active_pane: 0,
+            next_pane_id: 1,
+            active_tab: None,
             browser_path: String::new(),
             path_entry: String::new(),
             entry: None,
@@ -142,6 +322,20 @@ impl App {
             confirm_close: None,
             last_run_ok: None,
             console_follow: true,
+            cfg: config::Config::load(None),
+            settings_scope_user: true,
+            settings_query: String::new(),
+            settings_json_tab: false,
+            settings_json: String::new(),
+            settings_json_msg: None,
+            settings_json_stale: true,
+            show_inspector: true,
+            show_waves: true,
+            pref_light: false,
+            theme_dirty: false,
+            dirty_since: Default::default(),
+            last_tab: None,
+            last_focused: true,
         }
     }
 }
@@ -158,7 +352,9 @@ impl App {
         a.status = "open a design (.f filelist or .sv), or a folder, to begin".into();
         a.show_browser = true;
         a.need_fit = true;
-        a.th = Theme::by_name(Theme::load_pref());
+        a.pref_light = Theme::load_pref();
+        a.cfg = config::Config::load(None);
+        a.apply_settings();
         a.th.apply(&cc.egui_ctx);
         // If launched with a file argument, open it (and auto-load designs).
         if let Some(f) = std::env::args().nth(1).filter(|f| !f.ends_with(".py")).map(|f| canon(&f)) {
@@ -384,8 +580,196 @@ impl App {
         if !self.open_files.iter().any(|f| f == path) {
             self.open_files.push(path.to_string());
         }
+        if let Some(leaf) = self.root.find_leaf_mut(self.active_pane) {
+            if !leaf.tabs.iter().any(|f| f == path) {
+                leaf.tabs.push(path.to_string());
+            }
+            leaf.active_tab = Some(path.to_string());
+        }
         self.active_tab = Some(path.to_string());
     }
+
+    /// Split the focused pane along `dir` into two leaves (VS Code Ctrl+\ or
+    /// the split buttons). The new pane starts empty, like a fresh group.
+    fn split_active(&mut self, dir: SplitDir) {
+        let id = self.active_pane;
+        let new_id = self.next_pane_id;
+        self.next_pane_id += 1;
+        // VS Code duplicates the current editor into the new group: seed the
+        // new leaf with the focused leaf's open tabs and active tab.
+        let seed = match self.root.find_leaf(id) {
+            Some(l) => {
+                let tabs = l.tabs.clone();
+                let active = l.active_tab.clone();
+                (tabs, active)
+            }
+            None => return,
+        };
+        fn go(p: &mut Pane, id: u32, dir: SplitDir, new_id: u32, seed: &(Vec<String>, Option<String>)) -> bool {
+            match p {
+                Pane::Leaf(l) if l.id == id => {
+                    let old = std::mem::replace(l, Leaf::new(u32::MAX));
+                    let first = Box::new(Pane::Leaf(old));
+                    let mut new_leaf = Leaf::new(new_id);
+                    new_leaf.tabs = seed.0.clone();
+                    new_leaf.active_tab = seed.1.clone();
+                    let second = Box::new(Pane::Leaf(new_leaf));
+                    *p = Pane::Group(Group { id, dir, split: 0.5, first, second });
+                    true
+                }
+                Pane::Group(g) => go(&mut g.first, id, dir, new_id, seed) || go(&mut g.second, id, dir, new_id, seed),
+                _ => false,
+            }
+        }
+        if go(&mut self.root, id, dir, new_id, &seed) {
+            self.active_pane = new_id;
+            self.sync_active_tab();
+        }
+    }
+
+    /// Focus the n-th leaf (1-based) in VS Code order.
+    fn focus_group(&mut self, n: usize) {
+        let mut ids = Vec::new();
+        self.root.leaf_ids(&mut ids);
+        if let Some(&id) = ids.get(n.wrapping_sub(1)) {
+            self.active_pane = id;
+            self.sync_active_tab();
+        }
+    }
+
+    /// Copy the focused leaf's active tab into the global mirror field.
+    fn sync_active_tab(&mut self) {
+        self.active_tab = self
+            .root
+            .find_leaf(self.active_pane)
+            .and_then(|l| l.active_tab.clone());
+    }
+
+    /// Draw the editor-pane tree (one tab bar + editor per leaf) inside the
+    /// available area, with draggable dividers between split panes.
+    fn render_panes(&mut self, ui: &mut egui::Ui, ctx: &Context) {
+        let th = self.th;
+
+        // Phase 1: geometry. Compute each leaf's rect and every divider band.
+        let area = ui.available_rect_before_wrap();
+        let mut leaves: Vec<(u32, Rect)> = Vec::new();
+        let mut divs: Vec<(u32, SplitDir, f32, f32, f32)> = Vec::new();
+        self.root.collect_rects(area, &mut leaves, &mut divs);
+
+        // Phase 2: draw + interact, with disjoint mutable borrows of App fields.
+        let mut to_close: Vec<(u32, String)> = Vec::new();
+        {
+            let Self { root, src_cache, dirty, dirty_since, confirm_close, active_pane, .. } = self;
+            for &(id, r) in &leaves {
+                let mut rui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(r)
+                        .id_salt(("pane", id))
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                rui.spacing_mut().item_spacing = Vec2::ZERO;
+                let leaf = match root.find_leaf_mut(id) {
+                    Some(l) => l,
+                    None => continue,
+                };
+                let pane_active = id == *active_pane;
+                let want_focus = draw_leaf(&mut rui, &th, leaf, src_cache, dirty, dirty_since, confirm_close, ctx, pane_active, &mut to_close);
+                // click-to-focus, and keyboard focus follows the focused editor
+                if want_focus || leaf.active_tab.as_deref().is_some_and(|t| editor::has_focus(ctx, t, id)) {
+                    *active_pane = id;
+                }
+            }
+            // Draggable dividers: adjust each group's split fraction.
+            for &(gid, dir, axis0, axis1, c) in &divs {
+                let (strip, horiz) = match dir {
+                    SplitDir::Columns => (
+                        Rect::from_min_max(Pos2::new(c - Pane::DIV * 0.5, area.min.y), Pos2::new(c + Pane::DIV * 0.5, area.max.y)),
+                        true,
+                    ),
+                    SplitDir::Rows => (
+                        Rect::from_min_max(Pos2::new(area.min.x, c - Pane::DIV * 0.5), Pos2::new(area.max.x, c + Pane::DIV * 0.5)),
+                        false,
+                    ),
+                };
+                let resp = ui.interact(strip, ui.id().with(("svdiv", gid)), Sense::drag());
+                let hot = resp.hovered() || resp.dragged();
+                ui.painter().rect_filled(
+                    Rect::from_min_max(
+                        strip.min + Vec2::new(if horiz { 2.0 } else { 0.0 }, if horiz { 0.0 } else { 2.0 }),
+                        strip.max - Vec2::new(if horiz { 2.0 } else { 0.0 }, if horiz { 0.0 } else { 2.0 }),
+                    ),
+                    0.0,
+                    if hot { th.accent.gamma_multiply(0.6) } else { th.border.gamma_multiply(0.6) },
+                );
+                if resp.hovered() {
+                    ctx.set_cursor_icon(if horiz { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
+                }
+                if resp.dragged() {
+                    let usable = (axis1 - axis0 - Pane::DIV).max(1.0);
+                    let p = resp.interact_pointer_pos().unwrap_or(Pos2::ZERO);
+                    let newf = (if horiz { p.x - axis0 } else { p.y - axis0 }) / usable;
+                    root.adjust_split(gid, newf.clamp(0.1, 0.9));
+                }
+            }
+            // Active-pane border on top of the child UIs.
+            if let Some(&(_, r)) = leaves.iter().find(|(id, _)| *id == *active_pane) {
+                ui.painter().rect_stroke(r, 0.0, Stroke::new(1.0, th.accent), egui::StrokeKind::Middle);
+            }
+        }
+
+        // Phase 3: apply deferred tab closes (full App methods).
+        for (pane, f) in to_close {
+            self.close_tab_in(pane, &f);
+        }
+        self.root.prune();
+        self.sync_active_tab();
+    }
+
+    /// Close a tab in the *given* pane only (VS Code: each group has its own
+    /// open editors). Global state is dropped once no pane still shows `path`.
+    fn close_tab_in(&mut self, pane: u32, path: &str) {
+        if self.dirty.contains(path) && self.confirm_close.as_deref() != Some(path) {
+            self.confirm_close = Some(path.to_string());
+            self.status = format!("{} has unsaved changes — Ctrl+S to save, or close again to discard", short_name(path));
+            return;
+        }
+        self.confirm_close = None;
+        // remove the tab only from the clicked pane
+        if let Some(leaf) = self.root.find_leaf_mut(pane) {
+            let was_active = leaf.active_tab.as_deref() == Some(path);
+            leaf.tabs.retain(|f| f != path);
+            if was_active {
+                leaf.active_tab = leaf.tabs.last().cloned();
+            }
+        }
+        self.root.prune();
+        // keep active_pane valid after pruning
+        let mut ids = Vec::new();
+        self.root.leaf_ids(&mut ids);
+        if !ids.contains(&self.active_pane) {
+            self.active_pane = ids.first().copied().unwrap_or(self.root.id());
+        }
+        // only discard global state if no pane still has this file open
+        if !self.file_open_anywhere(path) {
+            self.dirty.remove(path);
+            self.dirty_since.remove(path);
+            self.open_files.retain(|f| f != path);
+            self.src_cache.remove(path);
+        }
+        self.sync_active_tab();
+    }
+
+    /// True if any leaf still lists `path` among its open tabs.
+    fn file_open_anywhere(&self, path: &str) -> bool {
+        fn go(p: &Pane, path: &str) -> bool {
+            match p {
+                Pane::Leaf(l) => l.tabs.iter().any(|f| f == path),
+                Pane::Group(g) => go(&g.first, path) || go(&g.second, path),
+            }
+        }
+        go(&self.root, path)
+    }
+
     fn close_tab(&mut self, path: &str) {
         if self.dirty.contains(path) && self.confirm_close.as_deref() != Some(path) {
             self.confirm_close = Some(path.to_string());
@@ -394,11 +778,34 @@ impl App {
         }
         self.confirm_close = None;
         self.dirty.remove(path);
+        self.dirty_since.remove(path);
         self.open_files.retain(|f| f != path);
         self.src_cache.remove(path);
-        if self.active_tab.as_deref() == Some(path) {
-            self.active_tab = self.open_files.last().cloned();
+        // remove the tab from every leaf that shows it and fix each leaf's active tab
+        fn drop(p: &mut Pane, path: &str) {
+            match p {
+                Pane::Leaf(l) => {
+                    let was_active = l.active_tab.as_deref() == Some(path);
+                    l.tabs.retain(|f| f != path);
+                    if was_active {
+                        l.active_tab = l.tabs.last().cloned();
+                    }
+                }
+                Pane::Group(g) => {
+                    drop(&mut g.first, path);
+                    drop(&mut g.second, path);
+                }
+            }
         }
+        drop(&mut self.root, path);
+        self.root.prune();
+        // keep active_pane valid after pruning
+        let mut ids = Vec::new();
+        self.root.leaf_ids(&mut ids);
+        if !ids.contains(&self.active_pane) {
+            self.active_pane = ids.first().copied().unwrap_or(self.root.id());
+        }
+        self.sync_active_tab();
     }
 
     fn save_file(&mut self, path: &str) {
@@ -406,7 +813,14 @@ impl App {
         match std::fs::write(path, text) {
             Ok(_) => {
                 self.dirty.remove(path);
+                self.dirty_since.remove(path);
                 self.status = format!("saved {}", short_name(path));
+                if self.cfg.is_settings_path(path) {
+                    self.cfg.reload();
+                    self.apply_settings();
+                    self.settings_json_stale = true;
+                    self.settings_json_msg = Some(format!("saved — {}", short_name(path)));
+                }
             }
             Err(e) => self.status = format!("cannot save {path}: {e}"),
         }
@@ -469,7 +883,9 @@ impl App {
     fn set_root(&mut self, p: std::path::PathBuf) {
         let p = if p.as_os_str().is_empty() { std::path::PathBuf::from(".") } else { p };
         let p = std::fs::canonicalize(&p).unwrap_or(p);
-        self.project_root = Some(p);
+        self.project_root = Some(p.clone());
+        self.cfg.set_ws(&p);
+        self.apply_settings();
         self.browser_path = self
             .project_root
             .as_ref()
@@ -557,10 +973,33 @@ impl App {
                         }
                         if self.dirty.remove(&old_s) {
                             self.dirty.insert(ps.clone());
+                            if let Some(t0) = self.dirty_since.remove(&old_s) {
+                                self.dirty_since.insert(ps.clone(), t0);
+                            }
                         }
                         if self.active_tab.as_deref() == Some(old_s.as_str()) {
-                            self.active_tab = Some(ps);
+                            self.active_tab = Some(ps.clone());
                         }
+                        // retitle the tab in every leaf that shows it
+                        fn retitle(p: &mut Pane, old: &str, new: &str) {
+                            match p {
+                                Pane::Leaf(l) => {
+                                    for f in l.tabs.iter_mut() {
+                                        if f == old {
+                                            *f = new.to_string();
+                                        }
+                                    }
+                                    if l.active_tab.as_deref() == Some(old) {
+                                        l.active_tab = Some(new.to_string());
+                                    }
+                                }
+                                Pane::Group(g) => {
+                                    retitle(&mut g.first, old, new);
+                                    retitle(&mut g.second, old, new);
+                                }
+                            }
+                        }
+                        retitle(&mut self.root, &old_s, &ps);
                         self.status = format!("renamed to {}", path.display());
                     }
                 }
@@ -814,6 +1253,73 @@ fn count_items(items: &[ast::GenItem]) -> usize {
 }
 
 
+/// Draw one leaf pane: its tab strip and the editor for its active tab.
+/// Returns `true` when the user clicked/typed inside it (focus this pane).
+#[allow(clippy::too_many_arguments)]
+fn draw_leaf(
+    ui: &mut egui::Ui,
+    th: &Theme,
+    leaf: &mut Leaf,
+    src_cache: &mut std::collections::HashMap<String, String>,
+    dirty: &mut std::collections::HashSet<String>,
+    dirty_since: &mut std::collections::HashMap<String, f64>,
+    confirm_close: &mut Option<String>,
+    ctx: &Context,
+    pane_active: bool,
+    to_close: &mut Vec<(u32, String)>,
+) -> bool {
+    let mut focus = false;
+    if !leaf.tabs.is_empty() {
+        // tab strip for this pane
+        let tabs = leaf.tabs.clone();
+        egui::Frame::new().fill(th.tab_bar).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            ui.horizontal(|ui| {
+                egui::ScrollArea::horizontal().id_salt(("pane-tabs", leaf.id)).max_width(f32::INFINITY).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for f in tabs {
+                            let name = f.rsplit('/').next().unwrap_or(&f).to_string();
+                            let active = leaf.active_tab.as_deref() == Some(f.as_str());
+                            let (ic, icol) = file_icon(&f);
+                            let (resp, close) = theme::tab(ui, th, ic, icol, &name, active, dirty.contains(&f));
+                            if close {
+                                to_close.push((leaf.id, f));
+                            } else if resp.clicked() {
+                                leaf.active_tab = Some(f);
+                                focus = true;
+                            }
+                        }
+                    });
+                });
+                let y = ui.cursor().min.y;
+                ui.painter().line_segment([Pos2::new(ui.min_rect().min.x, y), Pos2::new(ui.max_rect().max.x, y)], Stroke::new(1.0, th.border));
+            });
+        });
+    }
+    let Some(t) = leaf.active_tab.clone() else {
+        ui.add_space(20.0);
+        ui.vertical_centered(|ui| ui.label(egui::RichText::new("Select a file in the Explorer").color(th.dim)));
+        return focus;
+    };
+    if !src_cache.contains_key(&t) {
+        let text = std::fs::read_to_string(&t).unwrap_or_else(|e| format!("‹cannot read: {e}›"));
+        src_cache.insert(t.clone(), text);
+    }
+    let text = src_cache.get_mut(&t).unwrap();
+    let changed = editor::show(ui, th, &mut leaf.editor, &t, text, leaf.id, pane_active);
+    if changed {
+        // restart the afterDelay timer on every edit (like VS Code)
+        dirty_since.insert(t.clone(), ctx.input(|i| i.time));
+        dirty.insert(t.clone());
+        *confirm_close = None;
+    }
+    if editor::has_focus(ctx, &t, leaf.id) {
+        focus = true;
+    }
+    focus
+}
+
 fn file_icon(path: &str) -> (Icon, Option<Color32>) {
     if path.ends_with(".py") {
         (Icon::Python, None)
@@ -828,9 +1334,278 @@ fn file_icon(path: &str) -> (Icon, Option<Color32>) {
 
 impl App {
     fn set_theme(&mut self, light: bool, ctx: &Context) {
+        self.pref_light = light;
         self.th = Theme::by_name(light);
         self.th.apply(ctx);
         Theme::save_pref(light);
+        self.cfg.set(true, "window.theme", Some(serde_json::json!(if light { "light" } else { "dark" })));
+    }
+
+    /// Copy the merged settings document into live app state.
+    fn apply_settings(&mut self) {
+        let s = self.cfg.merged;
+        let has = |k: &str| config::get_flat(&self.cfg.doc, k).is_some();
+        if let Some(t) = config::get_flat(&self.cfg.doc, "window.theme").and_then(|v| v.as_str()) {
+            self.pref_light = t == "light";
+        }
+        self.th = Theme::by_name(self.pref_light);
+        self.theme_dirty = true;
+        self.show_browser = s.show_browser;
+        self.show_console = s.show_console;
+        self.show_inspector = s.show_inspector;
+        self.show_waves = s.show_waves;
+        if has("editor.fontSize") {
+            let fs = s.font_size as f32;
+            self.root.for_each_leaf_mut(&mut |l| l.editor.font_size = fs);
+        }
+        if has("simulation.clockRateMHz") {
+            self.rate_mhz = s.clock_mhz;
+        }
+        if has("simulation.resetBeforeRun") {
+            self.reset_before_run = s.reset_before_run;
+        }
+        let layout_set = ["layout.componentGap", "layout.pinSpacing", "layout.wireSpacing", "layout.showLogicGates"]
+            .iter()
+            .any(|k| has(k));
+        if layout_set {
+            let p = Params { gap: s.gap, port_pitch: s.port_pitch, lane_pitch: s.lane_pitch, logic: s.logic_gates };
+            if p != self.params {
+                self.params = p;
+                self.relayout();
+            }
+        }
+    }
+
+    /// Autosave: `afterDelay` sweep. Returns seconds until the next due save.
+    fn autosave_tick(&mut self, now: f64) -> Option<f64> {
+        let s = self.cfg.merged;
+        if s.auto_save != config::AutoSave::AfterDelay {
+            return None;
+        }
+        let delay = (s.auto_save_delay_ms / 1000.0).max(0.0);
+        let mut next: Option<f64> = None;
+        let due: Vec<String> = self
+            .dirty
+            .iter()
+            .filter(|f| match self.dirty_since.get(*f) {
+                Some(t) if now - *t >= delay => true,
+                Some(t) => {
+                    let r = delay - (now - *t);
+                    next = Some(next.map_or(r, |n: f64| n.min(r)));
+                    false
+                }
+                None => true,
+            })
+            .cloned()
+            .collect();
+        for f in due {
+            self.save_file(&f);
+        }
+        next
+    }
+
+    /// Open the user or workspace settings file in the editor for direct JSON editing.
+    fn open_settings_file(&mut self) {
+        let path = if self.settings_scope_user {
+            let p = self.cfg.user_path.clone();
+            if !p.exists() {
+                config::write_starter(&p, &config::defaults_json());
+            }
+            p
+        } else {
+            match self.project_root.clone() {
+                Some(r) => {
+                    let p = r.join(config::WS_FILE);
+                    if !p.exists() {
+                        config::write_starter(&p, &config::defaults_json());
+                    }
+                    p
+                }
+                None => {
+                    self.status = "open a folder first to edit workspace settings".into();
+                    return;
+                }
+            }
+        };
+        let ps = canon(&path.to_string_lossy());
+        self.open_file_tab(&ps);
+        self.view_source = true;
+        self.status = "editing settings JSON — Ctrl+S to apply".into();
+    }
+
+    /// VS Code–style settings UI: scope tabs (User / Workspace), a search
+    /// box, grouped setting rows with per-row reset, plus an editable JSON
+    /// tab for direct `settings.json` authoring.
+    fn settings_window(&mut self, ctx: &Context, th: Theme) {
+        let mut open = true;
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .resizable(true)
+            .default_pos([150.0, 80.0])
+            .default_size([820.0, 560.0])
+            .show(ctx, |ui| {
+                // ---- top tabs ----
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(!self.settings_json_tab, "⚙ Settings").clicked() {
+                        self.settings_json_tab = false;
+                        self.settings_json_stale = true;
+                    }
+                    if ui.selectable_label(self.settings_json_tab, "{ } Settings (JSON)").clicked() {
+                        self.settings_json_tab = true;
+                        self.settings_json_stale = true;
+                    }
+                });
+                if !self.settings_json_tab {
+                    // ---- scope + search ----
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(self.settings_scope_user, "User").clicked() {
+                            self.settings_scope_user = true;
+                        }
+                        let ws_on = !self.settings_scope_user && self.project_root.is_some();
+                        let ws = ui.selectable_label(ws_on, "Workspace");
+                        if ws.clicked() {
+                            if self.project_root.is_some() {
+                                self.settings_scope_user = false;
+                            } else {
+                                self.status = "open a folder first to use workspace settings".into();
+                            }
+                        }
+                        if !self.project_root.is_some() {
+                            ui.label(egui::RichText::new("(no folder open)").small().color(th.dim));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Reset all").on_hover_text("remove every setting in this scope").clicked() {
+                                for d in config::DEFS {
+                                    self.cfg.set(self.settings_scope_user, d.key, None);
+                                }
+                                self.apply_settings();
+                            }
+                            ui.label(egui::RichText::new("Search").color(th.dim));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_query)
+                                    .hint_text("search settings")
+                                    .desired_width(180.0),
+                            );
+                        });
+                    });
+                    let scope_path = if self.settings_scope_user {
+                        self.cfg.user_path.to_string_lossy().to_string()
+                    } else {
+                        self.cfg.ws_path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("{} (edited settings are written here)", scope_path))
+                            .small()
+                            .color(th.dim),
+                    );
+                    if let Some(e) = &self.cfg.error {
+                        ui.colored_label(th.bad, format!("settings file problem: {e}"));
+                    }
+                    ui.add_space(4.0);
+                    // ---- grouped rows ----
+                    let q = self.settings_query.trim().to_lowercase();
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(false)
+                        .show(ui, |ui| {
+                            let mut cats: Vec<(&'static str, bool)> = Vec::new();
+                            for d in config::DEFS {
+                                if !cats.iter().any(|(c, _)| *c == d.category) {
+                                    cats.push((d.category, false));
+                                }
+                            }
+                            for (cat, shown_any) in &mut cats {
+                                let matches: Vec<&config::Def> = config::DEFS
+                                    .iter()
+                                    .filter(|d| {
+                                        d.category == *cat
+                                            && (q.is_empty()
+                                                || d.key.to_lowercase().contains(&q)
+                                                || d.label.to_lowercase().contains(&q)
+                                                || d.desc.to_lowercase().contains(&q))
+                                    })
+                                    .collect();
+                                if matches.is_empty() {
+                                    continue;
+                                }
+                                *shown_any = true;
+                                header(ui, &th, cat);
+                                for d in matches {
+                                    if let Some(a) = config::row(ui, &th, d, &self.cfg.doc) {
+                                        match a {
+                                            config::Action::Set(v) => self.cfg.set(self.settings_scope_user, d.key, Some(v)),
+                                            config::Action::Reset => self.cfg.set(self.settings_scope_user, d.key, None),
+                                        }
+                                        self.apply_settings();
+                                    }
+                                }
+                            }
+                            if cats.iter().all(|(_, s)| !s) {
+                                ui.label(egui::RichText::new("no settings match").color(th.dim));
+                            }
+                        });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Open Settings (JSON)…").on_hover_text("edit the settings file in the source editor").clicked() {
+                            self.settings_scope_user = true;
+                            self.open_settings_file();
+                        }
+                        if ui.button("Open Workspace Settings (JSON)…").clicked() {
+                            self.settings_scope_user = false;
+                            self.open_settings_file();
+                        }
+                    });
+                } else {
+                    // ---- JSON tab ----
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(self.settings_scope_user, "User").clicked() {
+                            self.settings_scope_user = true;
+                            self.settings_json_stale = true;
+                        }
+                        if ui.selectable_label(!self.settings_scope_user, "Workspace").clicked() {
+                            if self.project_root.is_some() {
+                                self.settings_scope_user = false;
+                                self.settings_json_stale = true;
+                            } else {
+                                self.status = "open a folder first to use workspace settings".into();
+                            }
+                        }
+                        if self.settings_json_msg.is_some() {
+                            ui.label(egui::RichText::new(self.settings_json_msg.as_ref().unwrap()).small());
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Revert").on_hover_text("reload the editor text from disk").clicked() {
+                                self.settings_json_stale = true;
+                            }
+                            if ui.button("Apply").on_hover_text("parse and write this scope's settings file").clicked() {
+                                match serde_json::from_str::<serde_json::Value>(&self.settings_json) {
+                                    Ok(v) => {
+                                        let scope = self.settings_scope_user;
+                                        let r = self.cfg.set_doc(scope, v);
+                                        self.apply_settings();
+                                        self.settings_json_msg = Some(match r {
+                                            Ok(()) => "✔ applied".to_string(),
+                                            Err(e) => format!("✘ {e}"),
+                                        });
+                                    }
+                                    Err(e) => self.settings_json_msg = Some(format!("✘ invalid JSON: {e}")),
+                                }
+                            }
+                        });
+                    });
+                    if self.settings_json_stale {
+                        self.settings_json = self.cfg.doc_text(self.settings_scope_user);
+                        self.settings_json_stale = false;
+                    }
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.settings_json)
+                            .font(egui::FontId::monospace(13.0))
+                            .desired_rows(20)
+                            .desired_width(f32::INFINITY),
+                    );
+                }
+            });
+        self.settings_open = open;
     }
 
     fn inspector(&mut self, ui: &mut egui::Ui) {
@@ -946,6 +1721,36 @@ impl eframe::App for App {
         if self.pump_script() {
             ctx.request_repaint();
         }
+
+        // ---- autosave: focus / window / delay triggers ----
+        let now = ctx.input(|i| i.time);
+        let focused = ctx.input(|i| i.focused);
+        let mode = self.cfg.merged.auto_save;
+        if mode != config::AutoSave::Off {
+            // onFocusChange: save the tab whose editor lost focus
+            if mode == config::AutoSave::OnFocusChange && self.last_tab != self.active_tab {
+                if let Some(old) = &self.last_tab {
+                    if self.dirty.contains(old) {
+                        let old = old.clone();
+                        self.save_file(&old);
+                    }
+                }
+            }
+            // onWindowChange: save everything when the window loses focus
+            if mode == config::AutoSave::OnWindowChange && self.last_focused && !focused {
+                self.save_all();
+            }
+        }
+        self.last_tab = self.active_tab.clone();
+        self.last_focused = focused;
+        // afterDelay: sweep dirty files whose delay elapsed
+        if let Some(wait) = self.autosave_tick(now) {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait.min(30.0)));
+        }
+        if self.theme_dirty {
+            self.th.apply(&ctx);
+            self.theme_dirty = false;
+        }
         if self.running && self.loaded {
             let dt = ctx.input(|i| i.stable_dt) as f64;
             self.acc += dt;
@@ -984,8 +1789,30 @@ impl eframe::App for App {
                         self.fit_view();
                         ui.close();
                     }
-                    if ui.button("Settings & spacing").clicked() {
+                    if ui.button("Settings (Ctrl+,)").clicked() {
                         self.settings_open = true;
+                        self.settings_json_tab = false;
+                        ui.close();
+                    }
+                    if ui.button("Open Settings (JSON)…").clicked() {
+                        self.settings_scope_user = true;
+                        self.open_settings_file();
+                        ui.close();
+                    }
+                    if self.project_root.is_some() && ui.button("Open Workspace Settings (JSON)…").clicked() {
+                        self.settings_scope_user = false;
+                        self.open_settings_file();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Split right  (Ctrl+\\)").clicked() {
+                        self.view_source = true;
+                        self.split_active(SplitDir::Columns);
+                        ui.close();
+                    }
+                    if ui.button("Split down  (Ctrl+Alt+\\)").clicked() {
+                        self.view_source = true;
+                        self.split_active(SplitDir::Rows);
                         ui.close();
                     }
                     if ui.button(if th.light { "Switch to Dark+" } else { "Switch to Light+" }).clicked() {
@@ -1097,9 +1924,11 @@ impl eframe::App for App {
                                 editor::Lang::Plain => "Plain Text",
                             };
                             ui.label(egui::RichText::new(lang).color(white).size(12.0));
-                            let (l, c) = self.editor.caret;
-                            let sel = if self.editor.selected_chars > 0 { format!(" ({} selected)", self.editor.selected_chars) } else { String::new() };
-                            ui.label(egui::RichText::new(format!("Ln {l}, Col {c}{sel}")).color(white).size(12.0));
+                            if let Some(l) = self.root.find_leaf(self.active_pane) {
+                                let (lc, c) = l.editor.caret;
+                                let sel = if l.editor.selected_chars > 0 { format!(" ({} selected)", l.editor.selected_chars) } else { String::new() };
+                                ui.label(egui::RichText::new(format!("Ln {lc}, Col {c}{sel}")).color(white).size(12.0));
+                            }
                         }
                     }
                     ui.label(egui::RichText::new(format!("⚠ {}", self.sim.warnings.len())).color(white).size(12.0));
@@ -1141,8 +1970,9 @@ impl eframe::App for App {
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.add_space(4.0);
-                    if activity_button(ui, &th, Icon::Gear, "Settings & spacing", self.settings_open, 0).clicked() {
+                    if activity_button(ui, &th, Icon::Gear, "Settings (Ctrl+,)", self.settings_open, 0).clicked() {
                         self.settings_open = !self.settings_open;
+                        self.settings_json_tab = false;
                     }
                     let (ic, tip) = if th.light { (Icon::Moon, "Switch to dark theme") } else { (Icon::Sun, "Switch to light theme") };
                     if activity_button(ui, &th, ic, tip, false, 0).clicked() {
@@ -1210,47 +2040,46 @@ impl eframe::App for App {
         }
 
         // ---- waveform panel ----
-        egui::Panel::bottom("waves").frame(fr(th.editor, 8, 4).stroke(Stroke::new(1.0, th.border))).show_inside(ui, |ui| {
-            header(ui, &th, "WAVEFORMS");
-            let (resp, painter) = ui.allocate_painter(Vec2::new(ui.available_width(), 120.0), Sense::hover());
-            self.paint_waves(&resp, &painter);
-        });
+        if self.show_waves {
+            egui::Panel::bottom("waves").frame(fr(th.editor, 8, 4).stroke(Stroke::new(1.0, th.border))).show_inside(ui, |ui| {
+                header(ui, &th, "WAVEFORMS");
+                let (resp, painter) = ui.allocate_painter(Vec2::new(ui.available_width(), 120.0), Sense::hover());
+                self.paint_waves(&resp, &painter);
+            });
+        }
 
         // ---- inspector ----
-        egui::Panel::right("insp")
-            .frame(fr(th.sidebar, 8, 6).stroke(Stroke::new(1.0, th.border)))
-            .default_size(260.0)
-            .size_range(200.0..=380.0)
-            .show_inside(ui, |ui| {
-                header(ui, &th, "INSPECTOR");
-                self.inspector(ui);
-            });
+        if self.show_inspector {
+            egui::Panel::right("insp")
+                .frame(fr(th.sidebar, 8, 6).stroke(Stroke::new(1.0, th.border)))
+                .default_size(260.0)
+                .size_range(200.0..=380.0)
+                .show_inside(ui, |ui| {
+                    header(ui, &th, "INSPECTOR");
+                    self.inspector(ui);
+                });
+        }
 
-        // ---- central area: tabs + board/source ----
+        // ---- central area: action strip + pane tree / board ----
         egui::CentralPanel::default().frame(fr(th.editor, 0, 0)).show_inside(ui, |ui| {
-            if !self.open_files.is_empty() {
+            if self.view_source || !self.open_files.is_empty() {
                 egui::Frame::new().fill(th.tab_bar).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
                     ui.horizontal(|ui| {
-                        egui::ScrollArea::horizontal().id_salt("tabs").max_width(ui.available_width() - 150.0).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                for f in self.open_files.clone() {
-                                    let name = f.rsplit('/').next().unwrap_or(&f).to_string();
-                                    let active = self.active_tab.as_deref() == Some(f.as_str());
-                                    let (ic, icol) = file_icon(&f);
-                                    let (resp, close) = theme::tab(ui, &th, ic, icol, &name, active, self.dirty.contains(&f));
-                                    if close {
-                                        self.close_tab(&f);
-                                    } else if resp.clicked() {
-                                        self.active_tab = Some(f.clone());
-                                    }
-                                }
-                            });
-                        });
+                        ui.label(egui::RichText::new("").small());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
                             let src = self.view_source;
+                            if src {
+                                // split the focused pane (VS Code Ctrl+\ variants)
+                                if icon_button(ui, &th, Icon::SplitCols, "Split right  (Ctrl+\\)", 26.0, Some(th.dim)).clicked() {
+                                    self.split_active(SplitDir::Columns);
+                                }
+                                if icon_button(ui, &th, Icon::SplitRows, "Split down  (Ctrl+Alt+\\)", 26.0, Some(th.dim)).clicked() {
+                                    self.split_active(SplitDir::Rows);
+                                }
+                            }
                             if icon_button(ui, &th, Icon::Code, "Source editor", 26.0, Some(if src { th.accent } else { th.dim })).clicked() {
                                 self.view_source = true;
                             }
@@ -1282,21 +2111,7 @@ impl eframe::App for App {
             }
 
             if self.view_source {
-                let Some(t) = self.active_tab.clone() else {
-                    ui.add_space(20.0);
-                    ui.vertical_centered(|ui| ui.label(egui::RichText::new("Select a file in the Explorer").color(th.dim)));
-                    return;
-                };
-                if !self.src_cache.contains_key(&t) {
-                    let text = std::fs::read_to_string(&t).unwrap_or_else(|e| format!("‹cannot read: {e}›"));
-                    self.src_cache.insert(t.clone(), text);
-                }
-                let text = self.src_cache.get_mut(&t).unwrap();
-                let changed = editor::show(ui, &th, &mut self.editor, &t, text);
-                if changed {
-                    self.dirty.insert(t.clone());
-                    self.confirm_close = None;
-                }
+                self.render_panes(ui, &ctx);
                 return;
             }
 
@@ -1333,32 +2148,7 @@ impl eframe::App for App {
         }
 
         if self.settings_open {
-            let mut open = true;
-            egui::Window::new("Settings").open(&mut open).resizable(false).default_pos([300.0, 90.0]).show(&ctx, |ui| {
-                header(ui, &th, "COLOR THEME");
-                ui.horizontal(|ui| {
-                    if icon_label(ui, &th, Icon::Moon, "Dark+", !th.light).clicked() {
-                        self.set_theme(false, &ctx);
-                    }
-                    if icon_label(ui, &th, Icon::Sun, "Light+", th.light).clicked() {
-                        self.set_theme(true, &ctx);
-                    }
-                });
-                header(ui, &th, "LAYOUT SPACING");
-                let mut p = self.params;
-                ui.add(egui::Slider::new(&mut p.gap, 30.0..=200.0).text("component gap"));
-                ui.add(egui::Slider::new(&mut p.lane_pitch, 3.0..=20.0).text("wire spacing"));
-                ui.add(egui::Slider::new(&mut p.port_pitch, 16.0..=48.0).text("pin spacing"));
-                ui.checkbox(&mut p.logic, "show internal logic gates");
-                if ui.button("Reset spacing").clicked() {
-                    p = Params::default();
-                }
-                if p != self.params {
-                    self.params = p;
-                    self.relayout();
-                }
-            });
-            self.settings_open = open;
+            self.settings_window(&ctx, th);
         }
 
         if self.warnings_open {
@@ -1380,12 +2170,46 @@ impl eframe::App for App {
             self.warnings_open = wopen;
         }
 
-        let (save, run) = ctx.input(|i| {
+        // Pane splitting / group focus: VS Code Ctrl+\ and Ctrl+1/2/3.
+        let (split_cols, split_rows, focus_group) = ctx.input_mut(|i| {
+            let cols = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Backslash);
+            let rows = i.consume_key(egui::Modifiers::ALT | egui::Modifiers::COMMAND, egui::Key::Backslash);
+            let fg = if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num1) {
+                1
+            } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num2) {
+                2
+            } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num3) {
+                3
+            } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num4) {
+                4
+            } else {
+                0
+            };
+            (cols, rows, fg)
+        });
+        if split_cols {
+            self.view_source = true;
+            self.split_active(SplitDir::Columns);
+        }
+        if split_rows {
+            self.view_source = true;
+            self.split_active(SplitDir::Rows);
+        }
+        if focus_group != 0 {
+            self.focus_group(focus_group);
+        }
+
+        let (save, run, prefs) = ctx.input(|i| {
             (
                 i.modifiers.command && i.key_pressed(egui::Key::S),
                 i.modifiers.command && i.key_pressed(egui::Key::R),
+                i.modifiers.command && i.key_pressed(egui::Key::Comma),
             )
         });
+        if prefs {
+            self.settings_open = !self.settings_open;
+            self.settings_json_tab = false;
+        }
         if save {
             self.save_all();
         }
@@ -1627,6 +2451,12 @@ impl App {
         }
     }
 
+    /// Samples-per-pixel used when drawing the waveform window. Each sample is
+    /// at least this wide, so a 2-samples/clock-period signal renders as a
+    /// crisp square wave instead of a solid block. Older samples scroll off the
+    /// left edge (newest always pinned to the right = "current time").
+    const PX_PER_SAMPLE: f32 = 3.0;
+
     fn paint_waves(&mut self, resp: &egui::Response, painter: &egui::Painter) {
         let th = self.th;
         let r = resp.rect;
@@ -1641,10 +2471,29 @@ impl App {
             );
             return;
         }
-        let row_h = (r.height() - 12.0) / self.watches.len().max(1) as f32;
         let x0 = r.min.x + 140.0;
+        let wpx = (r.max.x - x0 - 12.0).max(10.0);
+        // how many samples fit in the window (newest on the right)
+        let vis = (wpx / Self::PX_PER_SAMPLE).floor() as usize;
+        let row_h = (r.height() - 14.0) / self.watches.len().max(1) as f32;
+
+        // vertical time gridlines every ~56px, anchored to the right edge so a
+        // gridline sits exactly on "now"
+        let gstep = ((56.0 / Self::PX_PER_SAMPLE).floor().max(1.0) as usize).max(1);
+        let gpx = gstep as f32 * Self::PX_PER_SAMPLE;
+        let mut gx = r.max.x - 12.0;
+        while gx > x0 {
+            painter.line_segment(
+                [Pos2::new(gx, r.min.y + 6.0), Pos2::new(gx, r.max.y - 8.0)],
+                Stroke::new(1.0, th.border),
+            );
+            gx -= gpx;
+        }
+
         for (i, w) in self.watches.iter().enumerate() {
             let y = r.min.y + 6.0 + row_h * i as f32;
+            let y_hi = y + 3.0;
+            let y_lo = y + row_h - 5.0;
             let col = th.wire(pal_rgb(i));
             painter.text(
                 Pos2::new(r.min.x + 6.0, y + row_h * 0.5),
@@ -1656,23 +2505,64 @@ impl App {
             if w.trace.len() < 2 {
                 continue;
             }
-            let span = w.trace.len().max(HIST) as f32;
-            let off = span - w.trace.len() as f32;
-            let wpx = r.max.x - x0 - 12.0;
-            let mut pts = Vec::with_capacity(w.trace.len() * 2);
-            let mut prev_hi = w.trace[0];
-            for k in 0..w.trace.len() {
-                let xx = x0 + ((off + k as f32) / span) * wpx;
-                let hi = w.trace[k];
-                let yy = if hi { y + 3.0 } else { y + row_h - 4.0 };
+            let n = w.trace.len();
+            // show the most recent `vis` samples (or fewer if not enough yet)
+            let start = n.saturating_sub(vis);
+            let cnt = n - start;
+            let sw = (wpx / cnt.max(1) as f32).max(1.0); // px per sample
+            // step outline of the whole trace (right-aligned: newest at right edge)
+            let right = r.max.x - 12.0;
+            let x_of = |k: usize| right - (n - start - k) as f32 * sw;
+            let mut pts: Vec<Pos2> = Vec::with_capacity(cnt * 2 + 2);
+            let mut prev_hi = w.trace[start];
+            pts.push(Pos2::new(x_of(0), if prev_hi { y_hi } else { y_lo }));
+            for k in 0..cnt {
+                let idx = start + k;
+                let hi = w.trace[idx];
+                let xx = x_of(k);
                 if k > 0 && hi != prev_hi {
-                    pts.push(Pos2::new(xx, if prev_hi { y + 3.0 } else { y + row_h - 4.0 }));
+                    pts.push(Pos2::new(xx, if prev_hi { y_hi } else { y_lo }));
                 }
-                pts.push(Pos2::new(xx, yy));
+                pts.push(Pos2::new(xx, if hi { y_hi } else { y_lo }));
                 prev_hi = hi;
             }
+            // fill high runs so it reads as a digital waveform, not a thin line
+            let fill = col.gamma_multiply(0.35);
+            let mut run_start: Option<usize> = None;
+            for k in 0..=cnt {
+                let hi = if k < cnt { w.trace[start + k] } else { false };
+                if hi && run_start.is_none() {
+                    run_start = Some(k);
+                } else if !hi && run_start.is_some() {
+                    let s = run_start.take().unwrap();
+                    let x1 = x_of(s);
+                    let x2 = x_of(k).max(x1 + 1.0);
+                    painter.rect_filled(Rect::from_min_max(Pos2::new(x1, y_hi), Pos2::new(x2, y_lo)), 0.0, fill);
+                }
+            }
             painter.add(egui::Shape::line(pts, Stroke::new(1.4, col)));
+            // row baseline
+            painter.line_segment(
+                [Pos2::new(x0, y_lo + 3.0), Pos2::new(right, y_lo + 3.0)],
+                Stroke::new(0.5, th.border),
+            );
         }
+
+        // ---- current-time marker at the right edge of the plot ----
+        let now_x = r.max.x - 12.0;
+        painter.line_segment(
+            [Pos2::new(now_x, r.min.y + 2.0), Pos2::new(now_x, r.max.y - 8.0)],
+            Stroke::new(1.6, th.accent),
+        );
+        let t = self.sim.time_ns;
+        let lbl = if t >= 1000.0 { format!("{:.2} us", t / 1000.0) } else { format!("{:.0} ns", t) };
+        painter.text(
+            Pos2::new(r.max.x - 12.0, r.min.y + 2.0),
+            egui::Align2::RIGHT_TOP,
+            format!("▸ {lbl}"),
+            egui::FontId::proportional(10.5),
+            th.accent,
+        );
     }
 }
 
