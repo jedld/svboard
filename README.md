@@ -377,6 +377,12 @@ matches the folder. The panel can also scaffold the project: a starter
 design's ports to the board's pins (ports are matched by each resource's
 `aliases`; `leds[1]`, `led0`, `led_0` all resolve to bus element 1).
 
+The optional `color` on a resource (LED etc.) is a color name (`red`,
+`green`, `amber`, …) or `#rrggbb` / `0xrrggbb` hex and tints the simulator
+widget: the LED symbol fills and glows in that color and its state label
+shows an explicit `ON` / `OFF` (or `unmapped` when the resource has no
+matching top-level port — every sim-capable resource always gets a row).
+
 ### Example: A7-Lite blinky (`examples/boards/microphase-a7-lite/`)
 
 The bundled `microphase-a7-lite` board definition ships with a complete
