@@ -259,6 +259,11 @@ struct App {
     board_reg: board::Registry,
     board: Option<board::Board>,
     flow: Option<flow::FlowRun>,
+    /// Set by a completed *setup* chain: the board_run mode to resume next.
+    pending_board_run: Option<String>,
+    /// Suppresses the auto-setup branch for the single resumed job, so a setup
+    /// that "succeeded" without making the toolchain findable cannot loop.
+    no_auto_setup: bool,
     show_board: bool,
     /// Resource rows currently shown in the Board panel (recomputed on load).
     board_maps: Vec<board::PortMap>,
@@ -344,6 +349,8 @@ impl App {
             board: None,
             flow: None,
             show_board: false,
+            pending_board_run: None,
+            no_auto_setup: false,
             board_maps: Vec::new(),
             io_hotkeys: Vec::new(),
             io_hotkey_assign: None,
@@ -1992,7 +1999,7 @@ impl App {
                 .small()
                 .color(th.dim),
         );
-        // ---- one-click build / deploy ----
+        // ---- one-click build / deploy (with auto toolchain setup) ----
         ui.add_space(6.0);
         let running = self.flow.as_ref().is_some_and(|f| f.is_running());
         ui.horizontal(|ui| {
@@ -2006,6 +2013,61 @@ impl App {
                 self.board_run("build+deploy");
             }
         });
+        // Toolchain status for this flow. The Board panel shows either:
+        //  - "⚠ <tool> not found" + ⚙ Setup when the toolchain is missing
+        //    (apio auto-installs into .venv; other flows use the board JSON's
+        //    "setup" steps); Build/Deploy also auto-run setup then resume.
+        //  - "✓ apio ready" + ⚙ Setup (to refresh packages) for a working apio.
+        //  - a bare ⚙ Setup for any board that declares "setup" steps, so
+        //    board-specific toolchain bootstrap is always reachable.
+        if let Some(root) = self.project_root.clone() {
+            let has_setup = !b.toolchain.setup_cmds(&root).is_empty();
+            if b.toolchain.needs_setup(&root) {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("⚠ {} not found", b.toolchain.name))
+                            .small()
+                            .color(th.bad),
+                    );
+                    if has_setup
+                        && ui
+                            .add_enabled(!running, egui::Button::new(egui::RichText::new("⚙ Setup").small()))
+                            .on_hover_text(
+                                "install the toolchain for this board (venv + packages; steps come from the board JSON)",
+                            )
+                            .clicked()
+                    {
+                        self.board_run("setup");
+                    }
+                });
+            } else if b.toolchain.name == "apio" {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("✓ apio ready ({})", board::apio_binary(&root, b.toolchain.venv.as_deref())))
+                            .small()
+                            .color(th.good),
+                    );
+                    if ui
+                        .add_enabled(!running, egui::Button::new(egui::RichText::new("⚙ Setup").small()))
+                        .on_hover_text("re-check / refresh the apio tool packages (apio packages install)")
+                        .clicked()
+                    {
+                        self.board_run("setup");
+                    }
+                });
+            } else if has_setup {
+                if ui
+                    .add_enabled(
+                        !running,
+                        egui::Button::new(egui::RichText::new("⚙ Setup toolchain").small()),
+                    )
+                    .on_hover_text("run this board's one-time toolchain setup steps (board JSON \"setup\")")
+                    .clicked()
+                {
+                    self.board_run("setup");
+                }
+            }
+        }
         if running {
             let (label, el) = self.flow.as_ref().map(|f| (f.label().to_string(), f.elapsed())).unwrap_or_default();
             ui.label(egui::RichText::new(format!("{label} running… {el:.0}s")).color(th.info));

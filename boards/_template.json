@@ -10,7 +10,11 @@
       ["make", "synth"],
       ["make", "bitstream"]
     ],
-    "upload": ["make", "program"]
+    "upload": ["make", "program"],
+    "setup": [
+      ["sh", "-c", "test -d .venv || python3 -m venv .venv"],
+      [".venv/bin/pip", "install", "-r", "requirements.txt"]
+    ]
   },
   "resources": [
     {

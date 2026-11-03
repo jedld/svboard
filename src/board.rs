@@ -37,6 +37,11 @@ pub struct Toolchain {
     pub steps: Vec<Vec<String>>,
     /// Literal deploy command array (custom flow).
     pub upload: Option<Vec<String>>,
+    /// Literal one-time *setup* command arrays that install/repair the
+    /// toolchain (venv creation, package download …). Board-specific, so a new
+    /// board can ship its own toolchain bootstrap in JSON; when omitted the
+    /// built-in flows supply sensible defaults (apio auto-installs itself).
+    pub setup: Vec<Vec<String>>,
     /// Extra CLI args appended to the build command.
     pub extra_build_args: Vec<String>,
     /// Extra CLI args appended to the deploy command.
@@ -61,8 +66,61 @@ impl Toolchain {
                 .map(|a| a.iter().map(|s| str_array(Some(s))).collect())
                 .unwrap_or_default(),
             upload: v.get("upload").and_then(|x| Some(str_array(Some(x)))).filter(|a| !a.is_empty()),
+            setup: v
+                .get("setup")
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().map(|s| str_array(Some(s))).collect())
+                .unwrap_or_default(),
             extra_build_args: str_array(v.get("buildArgs")),
             extra_upload_args: str_array(v.get("uploadArgs")),
+        }
+    }
+
+    /// One-time setup/install commands for `project_dir`. If the board JSON
+    /// defines `setup`, those literal steps are used (so any board can declare
+    /// how its toolchain is bootstrapped). Otherwise built-in flows provide
+    /// defaults: **apio** auto-installs itself into a project-local `.venv` and
+    /// downloads its tool packages (idempotent; safe to re-run). Flows with no
+    /// known bootstrap (openFPGA, custom, generic make) return `[]`.
+    pub fn setup_cmds(&self, project_dir: &Path) -> Vec<Vec<String>> {
+        if !self.setup.is_empty() {
+            return self.setup.clone();
+        }
+        match self.name.as_str() {
+            "apio" => {
+                // Already found (project/ancestor venv or system install): just
+                // make sure the tool packages are present (no-op if they are).
+                if apio_ready(project_dir, self.venv.as_deref()) {
+                    let bin = apio_binary(project_dir, self.venv.as_deref());
+                    return vec![vec![bin, "packages".into(), "install".into()]];
+                }
+                // Nothing usable found: bootstrap a project-local `.venv`
+                // (FlowRun runs steps in `project_dir`, so `.venv` is a
+                // relative path), pip-install apio into it, then let apio
+                // download its tool packages. Idempotent and safe to re-run.
+                vec![
+                    vec![python_launcher(), "-m".into(), "venv".into(), ".venv".into()],
+                    vec![
+                        ".venv/bin/python".into(),
+                        "-m".into(),
+                        "pip".into(),
+                        "install".into(),
+                        "--upgrade".into(),
+                        "apio".into(),
+                    ],
+                    vec![".venv/bin/apio".into(), "packages".into(), "install".into()],
+                ]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// True when a build for this flow would likely fail because the toolchain
+    /// binary is not installed (so the UI can auto-run or offer `setup_cmds`).
+    pub fn needs_setup(&self, project_dir: &Path) -> bool {
+        match self.name.as_str() {
+            "apio" => !apio_ready(project_dir, self.venv.as_deref()),
+            _ => false,
         }
     }
 
@@ -125,6 +183,31 @@ impl Toolchain {
             other => format!("make (flow: {other})"),
         }
     }
+}
+
+/// Python interpreter used to bootstrap a venv: `$SVBOARD_PYTHON`, then
+/// `python3`, then `python`.
+fn python_launcher() -> String {
+    if let Some(p) = std::env::var_os("SVBOARD_PYTHON") {
+        return p.to_string_lossy().to_string();
+    }
+    "python3".into()
+}
+
+/// True when a usable apio launcher can be found (project/ancestor venv, a
+/// system install under `~/.local/bin` …, or a bare `apio` on `$PATH`).
+pub fn apio_ready(project_dir: &Path, named_venv: Option<&str>) -> bool {
+    if apio_binary(project_dir, named_venv) != "apio" {
+        return true;
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&paths) {
+            if p.join("apio").is_file() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Resolve the apio launcher. Search order: a `venv` path from the board/
@@ -276,6 +359,7 @@ impl Board {
                 venv: None,
                 steps: vec![],
                 upload: None,
+                setup: vec![],
                 extra_build_args: vec![],
                 extra_upload_args: vec![],
             }),
@@ -643,6 +727,52 @@ mod tests {
         let cmds = b.toolchain.build_cmds(Path::new("."));
         assert_eq!(cmds, vec![vec!["make".to_string(), "synth".to_string()], vec!["make".to_string(), "bit".to_string()]]);
         assert_eq!(b.toolchain.upload_cmd(Path::new(".")), Some(vec!["make".to_string(), "prog".to_string()]));
+    }
+
+    /// A board can declare its own one-time setup steps (extensible per-board
+    /// toolchain bootstrap) — literal command arrays run before the first build.
+    #[test]
+    fn custom_setup_steps_from_json() {
+        let v = json!({"id": "t", "toolchain": {"name": "custom", "setup": [["sh", "-c", "make tools"], ["sh", "-c", "make drivers"]]}});
+        let b = Board::from_json(&v, "test").unwrap();
+        assert_eq!(
+            b.toolchain.setup_cmds(Path::new(".")),
+            vec![vec!["sh", "-c", "make tools"], vec!["sh", "-c", "make drivers"]]
+        );
+        // custom flows are never auto-detected as needing setup
+        assert!(!b.toolchain.needs_setup(Path::new(".")));
+    }
+
+    /// The apio flow bootstraps itself: with no apio found near the project,
+    /// setup creates a project .venv, pip-installs apio, then installs apio's
+    /// tool packages (paths are relative: steps run in the project dir). With
+    /// an apio already available, setup only refreshes packages.
+    #[test]
+    fn apio_self_setup() {
+        let b = Board::from_json(&json!({"id": "t", "toolchain": {"name": "apio"}}), "test").unwrap();
+        let dir = std::env::temp_dir().join(format!("svboard-setup-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let steps = b.toolchain.setup_cmds(&dir);
+        if b.toolchain.needs_setup(&dir) {
+            assert_eq!(steps.len(), 3, "venv + pip install + packages install");
+            assert_eq!(&steps[0][1..], ["-m", "venv", ".venv"]);
+            assert_eq!(&steps[1][1..], ["-m", "pip", "install", "--upgrade", "apio"]);
+            assert_eq!(&steps[2][..], [".venv/bin/apio", "packages", "install"]);
+        } else {
+            assert_eq!(steps.len(), 1);
+            assert_eq!(&steps[0][1..], ["packages", "install"]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A named venv containing bin/apio counts as a ready toolchain.
+    #[test]
+    fn named_venv_counts_as_ready() {
+        let dir = std::env::temp_dir().join(format!("svboard-venv-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/apio"), "#!/bin/sh\n").unwrap();
+        assert!(apio_ready(Path::new("/nonexistent-project-xyz"), Some(dir.to_str().unwrap())));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

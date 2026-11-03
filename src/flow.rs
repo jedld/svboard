@@ -32,6 +32,10 @@ pub struct FlowRun {
     started: Instant,
     running: bool,
     ok: Option<bool>,
+    /// When set, this chain is a *setup* job: on success the App re-runs
+    /// `board_run(mode)` so the real build happens with toolchain paths that
+    /// only exist after setup (e.g. the fresh `.venv/bin/apio`).
+    after_ok: Option<String>,
 }
 
 impl FlowRun {
@@ -53,9 +57,17 @@ impl FlowRun {
             started: Instant::now(),
             running: true,
             ok: None,
+            after_ok: None,
         };
         run.spawn()?;
         Ok(run)
+    }
+
+    /// On successful completion, start `board_run(mode)` again (used to chain
+    /// toolchain setup ahead of a build/deploy that needed it).
+    pub fn then_board_run(mut self, mode: &str) -> Self {
+        self.after_ok = Some(mode.to_string());
+        self
     }
 
     fn spawn(&mut self) -> Result<(), String> {
@@ -143,6 +155,12 @@ impl FlowRun {
         } else {
             app.console_push(Kind::Bad, format!("✘ {} failed after {secs:.1}s", self.label));
         }
+        if ok {
+            if let Some(mode) = self.after_ok.take() {
+                app.console_push(Kind::Info, format!("⚙ toolchain ready — resuming '{mode}'"));
+                app.pending_board_run = Some(mode);
+            }
+        }
         app.board_job_done(&self.label, ok);
     }
 
@@ -198,7 +216,12 @@ fn spawn_reader<R: Read + Send + 'static>(r: Option<R>, tx: Sender<Item>, is_err
 }
 
 impl App {
-    /// Start a board toolchain job: `"build"`, `"deploy"` or `"build+deploy"`.
+    /// Start a board toolchain job: `"build"`, `"deploy"`, `"build+deploy"` or
+    /// `"setup"` (install the toolchain). When a build/deploy is requested but
+    /// the flow's toolchain is not installed (e.g. apio missing), the board's
+    /// one-time **setup** steps run first and the requested job resumes
+    /// automatically afterwards — setup commands come from the board JSON
+    /// (`"setup": [[...], ...]`) or, for built-in flows, sensible defaults.
     pub fn board_run(&mut self, mode: &str) {
         let Some(root) = self.project_root.clone() else {
             self.status = "open a project folder first".into();
@@ -215,8 +238,48 @@ impl App {
         }
         self.save_all();
         self.show_console = true;
-        let mut steps = board.toolchain.build_cmds(&root);
-        if mode != "build" {
+        // auto-setup: toolchain missing → run its install steps first. The
+        // resumed job (after a setup chain) sets no_auto_setup once, so a
+        // setup that "succeeded" without the toolchain becoming findable
+        // cannot loop forever.
+        let suppress_setup = std::mem::take(&mut self.no_auto_setup);
+        if mode != "setup" && !suppress_setup && board.toolchain.needs_setup(&root) {
+            let setup = board.toolchain.setup_cmds(&root);
+            if !setup.is_empty() {
+                self.console_push(
+                    Kind::Info,
+                    format!(
+                        "⚙ {} toolchain not found for board '{}' — running one-time setup, then resuming '{mode}'",
+                        board.toolchain.name, board.id
+                    ),
+                );
+                match FlowRun::start("setup", root, setup).map(|r| r.then_board_run(mode)) {
+                    Ok(run) => {
+                        self.status = format!("setup: installing {} toolchain…", board.toolchain.name);
+                        self.flow = Some(run);
+                    }
+                    Err(e) => {
+                        self.console_push(Kind::Bad, e);
+                        self.status = "setup failed to start".into();
+                    }
+                }
+                return;
+            }
+            self.console_push(
+                Kind::Bad,
+                format!(
+                    "{} toolchain not found for board '{}' and this flow has no setup steps. Install it manually, or add \"setup\" command arrays to the board JSON.",
+                    board.toolchain.name, board.id
+                ),
+            );
+            return;
+        }
+        let mut steps = if mode == "setup" {
+            board.toolchain.setup_cmds(&root)
+        } else {
+            board.toolchain.build_cmds(&root)
+        };
+        if mode != "build" && mode != "setup" {
             match board.toolchain.upload_cmd(&root) {
                 Some(u) => steps.push(u),
                 None if mode == "deploy" => {
@@ -229,6 +292,7 @@ impl App {
         let label = match mode {
             "build" => "build",
             "deploy" => "deploy",
+            "setup" => "setup",
             _ => "build+deploy",
         };
         match FlowRun::start(label, root, steps) {
@@ -266,6 +330,14 @@ impl App {
     pub fn pump_flow(&mut self) -> bool {
         let Some(mut run) = self.flow.take() else { return false };
         let active = run.pump(self, Duration::from_millis(6));
+        if let Some(mode) = self.pending_board_run.take() {
+            // a setup chain finished OK: drop it and start the resumed job,
+            // which re-resolves toolchain paths (the fresh venv now exists).
+            // no_auto_setup guards the resumed run against re-entering setup.
+            self.no_auto_setup = true;
+            self.board_run(&mode);
+            return self.flow.as_ref().is_some_and(|f| f.is_running());
+        }
         self.flow = Some(run);
         active
     }
@@ -286,6 +358,38 @@ mod tests {
     fn unknown_binary_reports_error() {
         let r = FlowRun::start("build", Path::new(".").to_path_buf(), vec![vec!["definitely-not-a-tool-xyz".into()]]);
         assert!(r.is_err());
+    }
+
+    /// A setup chain that succeeds hands off the original mode to the App so
+    /// the real build can re-resolve toolchain paths; a failed chain does not.
+    #[test]
+    fn setup_chain_hands_off_on_success_only() {
+        let dir = std::env::temp_dir().join(format!("svboard-chain-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = crate::App::blank();
+        let mut ok_run = FlowRun::start("setup", dir.clone(), vec![vec!["true".into()]])
+            .unwrap()
+            .then_board_run("build");
+        for _ in 0..200 {
+            if !ok_run.pump(&mut app, Duration::from_millis(50)) {
+                break;
+            }
+        }
+        assert_eq!(ok_run.last_ok(), Some(true));
+        assert_eq!(app.pending_board_run.as_deref(), Some("build"), "resumed mode must be queued");
+
+        app.pending_board_run = None;
+        let mut bad_run = FlowRun::start("setup", dir.clone(), vec![vec!["false".into()]])
+            .unwrap()
+            .then_board_run("build");
+        for _ in 0..200 {
+            if !bad_run.pump(&mut app, Duration::from_millis(50)) {
+                break;
+            }
+        }
+        assert_eq!(bad_run.last_ok(), Some(false));
+        assert_eq!(app.pending_board_run, None, "no resume after a failed setup");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

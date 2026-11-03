@@ -319,7 +319,11 @@ The **Board panel** (FPGA-board chip icon on the activity bar, or the
 - **One-click compile & deploy**: 🔨 / 🚀 on the toolbar (or Build / Deploy /
   Build+Deploy inside the panel) run the board's toolchain commands against
   the open project folder. Output streams live into the console; the running
-  job can be stopped any time.
+  job can be stopped any time. If the toolchain isn't installed, svboard runs
+  the board's one-time **Setup** steps first and then resumes the build
+  automatically (see *Toolchains*). The apio flow bootstraps itself: it finds
+  a project/ancestor `.venv/bin/apio` (or a system install), and otherwise
+  creates a `.venv`, pip-installs apio into it, and fetches its tool packages.
 - **On-board I/O simulator**: every board resource (clock, LEDs, buttons,
   UART, GPIO headers …) that matches a top-level port of the loaded design
   gets an interactive widget — press/release buttons, watch LEDs light up —
@@ -373,6 +377,32 @@ A board is a small JSON file; no code is needed to support new hardware:
 openFPGAPro; `"custom"` runs literal `steps`/`upload` command arrays (Vivado
 tcl scripts, Yosys+nextpnr Makefiles — anything runnable). `buildArgs` /
 `uploadArgs` append extra flags to the built-in flows.
+
+**Toolchain auto-setup** — the optional `"setup"` array in a board's
+`toolchain` declares how to install that board's toolchain (one-time, run
+before the first build, or on demand via the Board panel's **⚙ Setup**
+button). Any board can define its own bootstrap steps; commands run in the
+project folder, so paths can be relative:
+
+```json
+"toolchain": {
+  "name": "custom",
+  "steps": [["make", "synth"]],
+  "upload": ["make", "program"],
+  "setup": [
+    ["sh", "-c", "test -d .venv || python3 -m venv .venv"],
+    [".venv/bin/pip", "install", "-r", "requirements.txt"]
+  ]
+}
+```
+
+For `"apio"` the setup is built in (no JSON needed): if no apio is found,
+svboard creates `.venv`, `pip install --upgrade apio`, then
+`apio packages install`; when apio *is* found, setup just refreshes the tool
+packages (`apio packages install`, idempotent). Flows without a known
+bootstrap (`custom`, `openfpga`) need an explicit `"setup"` array or report a
+clear error when the tool is missing. Build/Deploy auto-run setup when the
+toolchain is absent, then continue with the original request.
 
 **Board detection** for an open project: the `board.id` setting wins, else an
 `apio.ini` `board = …` line names a board, else a JSON under `<root>/boards/`
