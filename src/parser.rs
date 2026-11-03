@@ -216,7 +216,12 @@ impl<'a> Parser<'a> {
             while self.peek().is_some() && !self.is_p(")") {
                 if ansi && (self.is_kw("input") || self.is_kw("output") || self.is_kw("inout")) {
                     let dir = self.word_string().unwrap();
-                    let mut ty = self.parse_type();
+                    // The net type is optional: `input clk` (a bare word
+                    // directly followed by `,` or `)`) must not have its name
+                    // swallowed by parse_type as a user-defined type.
+                    let bare = matches!(self.peek(), Some(Tok::Word(_)))
+                        && matches!(self.peek_at(1), Some(Tok::P(",")) | Some(Tok::P(")")));
+                    let mut ty = if bare { PType::new_logic() } else { self.parse_type() };
                     let pd = self.parse_packed_dims();
                     if !pd.is_empty() {
                         ty.dims = pd;
@@ -229,7 +234,24 @@ impl<'a> Parser<'a> {
                         ty.unpacked.push(e);
                         self.expect_p("]");
                     }
-                    ports.push(Port { dir, ty, name: pname, inline: true });
+                    ports.push(Port { dir: dir.clone(), ty: ty.clone(), name: pname, inline: true });
+                    // extra names sharing the same dir/type: `input a, b, c`
+                    while self.is_p(",") {
+                        let next_is_plain_name = match self.peek_at(1) {
+                            Some(Tok::Word(w)) => {
+                                w != "input" && w != "output" && w != "inout" && w != "parameter" && w != "localparam"
+                            }
+                            _ => false,
+                        };
+                        if !next_is_plain_name {
+                            break;
+                        }
+                        self.pos += 1; // the comma
+                        let n = self.word_string().unwrap_or_default();
+                        if !n.is_empty() {
+                            ports.push(Port { dir: dir.clone(), ty: ty.clone(), name: n, inline: true });
+                        }
+                    }
                     self.eat(",");
                 } else if !ansi {
                     // non-ANSI: bare port name (may be { , name } list)
@@ -1198,4 +1220,40 @@ pub fn parse_package_impl(p: &mut Parser) -> PkgDef {
     p.eat_kw("endpackage");
     let (items, typedefs) = p.extract_typedefs(items);
     PkgDef { name, items, typedefs }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::tokenize;
+
+    fn parse(src: &str) -> ModuleDef {
+        let mut p = Parser::new(tokenize(src), "t.sv");
+        let d = p.parse_design();
+        d.modules.into_iter().next().expect("one module")
+    }
+
+    #[test]
+    fn ansi_ports_without_explicit_net_type() {
+        // `input clk` / `input btn`: the bare word is the port name, not a type
+        let m = parse("module m (input clk, output wire [1:0] leds, input btn); endmodule");
+        let names: Vec<&str> = m.ports.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["clk", "leds", "btn"]);
+        assert_eq!(m.ports[0].dir, "input");
+        assert_eq!(m.ports[1].dir, "output");
+    }
+
+    #[test]
+    fn ansi_ports_with_net_type_and_dims() {
+        let m = parse("module m (input wire clk, output reg [3:0] q, inout [7:0] d); endmodule");
+        let names: Vec<&str> = m.ports.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["clk", "q", "d"]);
+    }
+
+    #[test]
+    fn ansi_ports_sharing_dir_and_type() {
+        let m = parse("module m (input a, b, output wire [3:0] x, y); endmodule");
+        let names: Vec<&str> = m.ports.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b", "x", "y"]);
+    }
 }

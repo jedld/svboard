@@ -85,13 +85,14 @@ SVBOARD_TREE=1 cargo run --release -- --check examples/python/alu.sv   # print s
 
 | Region | What it does |
 |---|---|
-| **Top bar** | 📂 Open design · 🗂 Project (toggle browser) · ⟲ Reload · ▶ Run / ⏸ Pause · ⏭ Step · ⟲ Reset · clock-rate slider (MHz) · cycle + time counters · warnings |
+| **Top bar** | 📂 Open design · 🗂 Project (toggle browser) · ⟲ Reload · ▶ Run / ⏸ Pause · ⏭ Step · ⟲ Reset · 🔨 Build / 🚀 Deploy (FPGA board) · clock-rate slider (MHz) · cycle + time counters · warnings |
 | **Left panel** | **Project browser** (📂 native folder/file dialogs, drag-and-drop, or paste a path; **New file / New folder** buttons): browse `.sv`/`.v` files, ▶ Load project (all sources). Clicking a file opens it in a source tab. |
 | **Center tabs** | tabbed editor strip (double-click / ✕ to close) with a **⚡ Board / Source** toggle; Source view is a full code editor (see below), ▶ load compiles it. |
 | **2nd bar** | 🔍 fit · ＋/－ zoom · breadcrumb of the zoom scope chain (`top › u_core › g_pe_rows[0] › …`) |
 | **Canvas** | the circuit board: nested chips, routed wires, live per-port value badges |
 | **Right panel** | Inspector (selected port/net value, set 0/1, text entry) + clickable signal list of the current scope + "add to waveforms" |
 | **Bottom panel** | digital waveform traces of watched signals |
+| **Board panel** | FPGA-board activity-bar icon (chip): board picker, one-click Build/Deploy, constraint + apio.ini scaffolding, and interactive on-board I/O widgets (see [FPGA board support](#fpga-board-support)) |
 
 ### Controls
 - **Drag** canvas = pan, **scroll** = zoom (centered on cursor).
@@ -248,7 +249,7 @@ Example `settings.json`:
 | Key | Type | Meaning |
 |---|---|---|
 | `window.theme` | `dark` \| `light` | color theme |
-| `window.showExplorer/showConsole/showInspector/showWaveforms` | bool | panel visibility |
+| `window.showExplorer/showConsole/showInspector/showWaveforms/showBoard` | bool | panel visibility |
 | `editor.fontSize` | 8–32 | editor font size |
 | `files.autoSave` | `off` \| `afterDelay` \| `onFocusChange` \| `onWindowChange` | autosave mode |
 | `files.autoSaveDelay` | ms | delay for `afterDelay` |
@@ -256,6 +257,8 @@ Example `settings.json`:
 | `simulation.resetBeforeRun` | bool | reset the design before a testbench |
 | `layout.componentGap / pinSpacing / wireSpacing` | number | board layout spacing |
 | `layout.showLogicGates` | bool | draw internal gate schematics |
+| `board.id` | string | board id for one-click build/deploy + I/O simulator ("" = auto-detect) |
+| `board.autoDetect` | bool | detect the board from apio.ini / a boards/ folder in the project |
 
 ### Auto save
 `files.autoSave` controls when dirty files are written automatically:
@@ -308,6 +311,85 @@ non-zero if any check fails. Use `cargo build --release` for long testbenches
 svboard --run examples/python/tb_01_counter.py examples/python/counter.sv
 ```
 
+## FPGA board support
+
+The **Board panel** (FPGA-board chip icon on the activity bar, or the
+`window.showBoard` setting) turns svboard into a small FPGA IDE:
+
+- **One-click compile & deploy**: 🔨 / 🚀 on the toolbar (or Build / Deploy /
+  Build+Deploy inside the panel) run the board's toolchain commands against
+  the open project folder. Output streams live into the console; the running
+  job can be stopped any time.
+- **On-board I/O simulator**: every board resource (clock, LEDs, buttons,
+  UART, GPIO headers …) that matches a top-level port of the loaded design
+  gets an interactive widget — press/release buttons, watch LEDs light up —
+  wired to the same signals the circuit-board canvas and waveforms show.
+  Widgets use standard schematic symbols: an IEC LED (triangle + cathode bar
+  with emission arrows when lit, click to toggle) and IEC make-contact
+  devices — a hinged-bar normally-open pushbutton (click to press/release)
+  and an SPDT changeover switch.
+
+### Board definitions (JSON — fully extensible)
+
+A board is a small JSON file; no code is needed to support new hardware:
+
+```json
+{
+  "id": "my-board",
+  "name": "My Board",
+  "fpga": "XC7A100T-FGB484",
+  "constraintFormat": "xdc",
+  "defaultIostandard": "LVCMOS33",
+  "toolchain": {
+    "name": "custom",
+    "steps": [["make", "synth"], ["make", "bit"]],
+    "upload": ["make", "program"]
+  },
+  "resources": [
+    { "name": "SYSCLK", "kind": "clock",  "pins": ["J19"],         "aliases": ["clk"] },
+    { "name": "LED0",   "kind": "led",    "pins": ["M18"], "activeLow": true, "aliases": ["led", "leds"] },
+    { "name": "BTN0",   "kind": "button", "pins": ["AA1"], "activeLow": true, "aliases": ["btn"] },
+    { "name": "UART",   "kind": "uart",   "pins": ["V2"],          "aliases": ["tx"] },
+    { "name": "JP1",    "kind": "gpio",   "pins": [],              "aliases": ["gpio"] }
+  ]
+}
+```
+
+| Scope | Where the file lives |
+|---|---|
+| bundled | shipped in the binary — `boards/microphase-a7-lite.json` (A7-Lite starter) |
+| user | `~/.config/svboard/boards/*.json` |
+| workspace | `<project root>/boards/*.json` (overrides the same `id` above) |
+
+`boards/_template.json` is a copy-paste starting point for new hardware.
+
+**Toolchains** decide the Build/Deploy buttons:
+`"name": "apio"` → `apio build` + `apio upload` (uses the project's
+`.venv/bin/apio` when present; `"venv"` picks another); `"openfpga"` →
+openFPGAPro; `"custom"` runs literal `steps`/`upload` command arrays (Vivado
+tcl scripts, Yosys+nextpnr Makefiles — anything runnable). `buildArgs` /
+`uploadArgs` append extra flags to the built-in flows.
+
+**Board detection** for an open project: the `board.id` setting wins, else an
+`apio.ini` `board = …` line names a board, else a JSON under `<root>/boards/`
+matches the folder. The panel can also scaffold the project: a starter
+`apio.ini` and a generated `<id>.xdc` constraint file mapping the loaded
+design's ports to the board's pins (ports are matched by each resource's
+`aliases`; `leds[1]`, `led0`, `led_0` all resolve to bus element 1).
+
+### Example: A7-Lite blinky (`examples/boards/microphase-a7-lite/`)
+
+The bundled `microphase-a7-lite` board definition ships with a complete
+starter project: `main.v` (50 MHz → ~0.75 Hz blink on the active-low LEDs),
+the matching pin constraints, an `apio.ini`, and a Python testbench:
+
+```sh
+cargo run --release -- --run examples/boards/microphase-a7-lite/tb_blinky.py examples/boards/microphase-a7-lite/main.v
+```
+
+Open the folder in the GUI (📂 Project) to get the board auto-detected, then
+hit 🔨 to build with apio or drive the LEDs/buttons widgets while simulating.
+
 ## Source layout
 ```
 src/
@@ -318,6 +400,8 @@ src/
   sim.rs     elaborator + cycle simulator (scopes, signals, Loc = signal+range,
              value model Val, expr/statement eval, settle/step_half)
   layout.rs  circuit-board placement, port anchors, wire routing
+  board.rs   board JSON parsing, discovery, port matching, xdc/apio.ini generation
+  flow.rs    one-click compile/deploy runner (streams toolchain output)
   pytb.rs    Python bridge (line protocol, script process, SDK export)
   theme.rs   Dark+/Light+ themes, vector icons, tabs
   editor.rs  code editor: tokenizer/highlighting, auto-indent, find/replace, line ops

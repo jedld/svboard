@@ -229,6 +229,9 @@ pub enum Icon {
     Export,
     SplitCols,
     SplitRows,
+    Chip,
+    Build,
+    Upload,
 }
 
 /// Draw `icon` centered in `r`.
@@ -383,6 +386,28 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, col: Color32, bg: Colo
         Icon::SplitRows => {
             p.rect_stroke(Rect::from_min_max(pt(-0.8, -0.75), pt(0.8, -0.05)), 1.0, st, egui::StrokeKind::Middle);
             p.rect_stroke(Rect::from_min_max(pt(-0.8, 0.05), pt(0.8, 0.75)), 1.0, st, egui::StrokeKind::Middle);
+        }
+        Icon::Chip => {
+            p.rect_stroke(Rect::from_min_max(pt(-0.5, -0.5), pt(0.5, 0.5)), s * 0.15, st, egui::StrokeKind::Middle);
+            for k in [-0.25f32, 0.25] {
+                line(pt(k, -0.5), pt(k, -0.85));
+                line(pt(k, 0.5), pt(k, 0.85));
+                line(pt(-0.5, k), pt(-0.85, k));
+                line(pt(0.5, k), pt(0.85, k));
+            }
+            p.circle_filled(pt(0.0, 0.0), s * 0.12, col);
+        }
+        Icon::Build => {
+            // hammer: handle + head
+            line(pt(-0.75, 0.75), pt(0.3, -0.3));
+            let head = vec![pt(0.0, -0.15), pt(0.45, -0.6), pt(0.8, -0.25), pt(0.35, 0.2)];
+            p.add(Shape::convex_polygon(head, col, Stroke::NONE));
+        }
+        Icon::Upload => {
+            // board base + up arrow (program the FPGA)
+            poly(vec![pt(-0.8, 0.5), pt(-0.8, 0.85), pt(0.8, 0.85), pt(0.8, 0.5)], false);
+            line(pt(0.0, 0.55), pt(0.0, -0.5));
+            poly(vec![pt(-0.45, -0.1), pt(0.0, -0.55), pt(0.45, -0.1)], false);
         }
         Icon::Python => {
             let b = Color32::from_rgb(0x37, 0x76, 0xab);

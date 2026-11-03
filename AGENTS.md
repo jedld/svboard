@@ -54,6 +54,8 @@ preproc.rs → lexer.rs → parser.rs → ast.rs → sim.rs → layout.rs → pa
 | `ast.rs`     | AST types (`ModuleDef`, `GenItem`, `Stmt`, `Expr`, `PType`) |
 | `sim.rs`     | elaborator + cycle simulator (scopes, signals, `Loc`, `Val`, eval, step) |
 | `layout.rs`  | board placement, port anchors, wire routing; `Params` spacing knobs |
+| `board.rs`   | FPGA board support: board JSON defs (bundled/user/workspace), discovery, resource↔port matching, xdc + apio.ini generation |
+| `flow.rs`    | one-click build/deploy: runs a board toolchain's command chain as child processes, streams output to the console (pump pattern like `pytb.rs`) |
 | `gates.rs`   | expression → gate-level schematic, symbol layout + drawing |
 | `editor.rs`  | code editor: syntax highlight, auto-indent, find/replace, line ops; `EditorState`, `lang_of` |
 | `theme.rs`   | Dark+/Light+ `Theme`, vector `Icon`s, tabs/rows/activity buttons |
@@ -74,6 +76,15 @@ Settings use **flat, dotted-key JSON**, VS Code-style. Two scopes are merged
 
 - User:      `~/.config/svboard/settings.json`
 - Workspace: `<project root>/.svboard/settings.json` (only when a folder is open)
+
+Board definitions are separate flat JSON files (not settings): bundled in
+`boards/*.json` (compiled in via `include_str!`), overridable by
+`~/.config/svboard/boards/*.json` and `<project root>/boards/*.json`; the
+active board is selected by the `board.id` setting or auto-detected from
+`apio.ini`. Adding a board = adding a JSON file (see `boards/_template.json`);
+toolchain flows are `apio` / `openfpga` / `custom` (literal command arrays).
+The Board panel (FPGA-chip activity icon) also drives the on-board I/O
+simulator widgets that map resources (LEDs/buttons/…) onto top-level ports by alias.
 
 `src/config.rs` is the whole system: the `Config` type loads/merges/represents
 the documents, `Settings` is the typed view with defaults, `DEFS` is the table

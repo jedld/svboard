@@ -1,0 +1,650 @@
+//! Board support: board definition files, discovery and port matching.
+//!
+//! A *board* is a JSON description of an FPGA dev board: its part, on-board
+//! resources (clock, LEDs, buttons, UART, GPIO headers …) with FPGA package
+//! pins, and the toolchain commands used to build and program it. Boards are
+//! data, not code — adding one means dropping a JSON file into a boards
+//! directory:
+//!
+//! * bundled:        shipped inside the binary (see `boards/` in the repo)
+//! * user:           `~/.config/svboard/boards/*.json`
+//! * workspace:      `<project root>/boards/*.json`
+//!
+//! The workspace scope can override a bundled board simply by using the same
+//! `"id"`. A toolchain entry picks the one-click compile/deploy commands: the
+//! built-in `"apio"` and `"openfpga"` flows map to known command lines, while
+//! `"custom"` runs literal `steps` / `upload` command arrays.
+//!
+//! The same definitions drive the *board simulator panel*: each resource
+//! (LED, button, clock, …) becomes a widget that drives or reads the matching
+//! top-level port, matched by the port name and each resource's `aliases`.
+
+use crate::sim::Sim;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+/// Board definitions shipped with the binary, in priority order.
+pub const BUNDLED: &[(&str, &str)] = &[("microphase-a7-lite", include_str!("../boards/microphase-a7-lite.json"))];
+
+/// Per-board toolchain: how to compile and deploy a design.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Toolchain {
+    /// Flow name: "apio", "openfpga", "custom", or any unknown name (= generic make).
+    pub name: String,
+    /// Environment name/path of the apio venv to auto-activate (apio-flow only).
+    pub venv: Option<String>,
+    /// Literal build command arrays (custom flow; also usable as overrides).
+    pub steps: Vec<Vec<String>>,
+    /// Literal deploy command array (custom flow).
+    pub upload: Option<Vec<String>>,
+    /// Extra CLI args appended to the build command.
+    pub extra_build_args: Vec<String>,
+    /// Extra CLI args appended to the deploy command.
+    pub extra_upload_args: Vec<String>,
+}
+
+fn str_array(v: Option<&Value>) -> Vec<String> {
+    v.and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|s| s.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default()
+}
+
+impl Toolchain {
+    fn from_json(v: &Value) -> Toolchain {
+        let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("apio").to_string();
+        Toolchain {
+            name,
+            venv: v.get("venv").and_then(|x| x.as_str()).map(|s| s.to_string()),
+            steps: v
+                .get("steps")
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().map(|s| str_array(Some(s))).collect())
+                .unwrap_or_default(),
+            upload: v.get("upload").and_then(|x| Some(str_array(Some(x)))).filter(|a| !a.is_empty()),
+            extra_build_args: str_array(v.get("buildArgs")),
+            extra_upload_args: str_array(v.get("uploadArgs")),
+        }
+    }
+
+    /// Build (compile) commands for `project_dir`. `[]` = nothing runnable found.
+    pub fn build_cmds(&self, project_dir: &Path) -> Vec<Vec<String>> {
+        if !self.steps.is_empty() {
+            return self.steps.clone();
+        }
+        match self.name.as_str() {
+            "apio" => {
+                let bin = apio_binary(project_dir, self.venv.as_deref());
+                let mut cmd = vec![bin, "build".into()];
+                cmd.extend(self.extra_build_args.iter().cloned());
+                vec![cmd]
+            }
+            "openfpga" => {
+                let mut cmd = vec!["openFPGAPro".into(), "-run".into(), "ALL".into()];
+                cmd.extend(self.extra_build_args.iter().cloned());
+                vec![cmd]
+            }
+            _ => {
+                let mut cmd = vec!["make".into()];
+                cmd.extend(self.extra_build_args.iter().cloned());
+                vec![cmd]
+            }
+        }
+    }
+
+    /// Deploy (program) command for `project_dir`; `None` = flow has none.
+    pub fn upload_cmd(&self, project_dir: &Path) -> Option<Vec<String>> {
+        if let Some(u) = &self.upload {
+            return Some(u.clone());
+        }
+        match self.name.as_str() {
+            "apio" => {
+                let bin = apio_binary(project_dir, self.venv.as_deref());
+                let mut cmd = vec![bin, "upload".into()];
+                cmd.extend(self.extra_upload_args.iter().cloned());
+                Some(cmd)
+            }
+            "openfpga" => {
+                let mut cmd = vec!["openFPGAPro".into(), "-run".into(), "BITSTREAM".into(), "-mode".into(), "prog_flash".into()];
+                cmd.extend(self.extra_upload_args.iter().cloned());
+                Some(cmd)
+            }
+            _ => {
+                let mut cmd = vec!["make".into(), "program".into()];
+                cmd.extend(self.extra_upload_args.iter().cloned());
+                Some(cmd)
+            }
+        }
+    }
+
+    /// Human-readable one-liner shown in the board panel.
+    pub fn describe(&self) -> String {
+        match self.name.as_str() {
+            "apio" => "apio build → apio upload".into(),
+            "openfpga" => "openFPGAPro".into(),
+            "custom" => "custom command steps".into(),
+            other => format!("make (flow: {other})"),
+        }
+    }
+}
+
+/// Resolve the apio launcher: project venv first (`.venv/bin/apio`), then a
+/// named venv from the board/toolchain JSON, then any `*venv*/bin/apio` in the
+/// project, then the bare `apio` on PATH.
+pub fn apio_binary(project_dir: &Path, named_venv: Option<&str>) -> String {
+    let local = project_dir.join(".venv/bin/apio");
+    if local.exists() {
+        return local.to_string_lossy().to_string();
+    }
+    if let Some(v) = named_venv {
+        let p = PathBuf::from(v).join("bin/apio");
+        if p.exists() {
+            return p.to_string_lossy().to_string();
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(project_dir) {
+        for e in rd.filter_map(|e| e.ok()) {
+            let p = e.path();
+            if p.is_dir() && p.to_string_lossy().contains("venv") && p.join("bin/apio").exists() {
+                return p.join("bin/apio").to_string_lossy().to_string();
+            }
+        }
+    }
+    "apio".into()
+}
+
+/// One on-board peripheral: its FPGA package pin(s), simulator kind, active
+/// level, and the port-name aliases it matches in a design.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resource {
+    pub name: String,
+    pub kind: String,
+    pub pins: Vec<String>,
+    pub active_low: bool,
+    pub aliases: Vec<String>,
+    pub iostandard: Option<String>,
+    pub note: Option<String>,
+}
+
+/// A complete board definition (parsed from board JSON).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Board {
+    pub id: String,
+    pub name: String,
+    pub fpga: String,
+    pub constraint_format: String,
+    pub default_iostandard: String,
+    pub toolchain: Toolchain,
+    pub resources: Vec<Resource>,
+    /// Where this definition was loaded from ("bundled", or a file path).
+    pub source: String,
+}
+
+impl Board {
+    pub fn from_json(v: &Value, source: &str) -> Option<Board> {
+        let id = v.get("id").and_then(|x| x.as_str())?.to_string();
+        let str_field = |key: &str, dflt: &str| -> String {
+            v.get(key).and_then(|x| x.as_str()).unwrap_or(dflt).to_string()
+        };
+        let resources = v
+            .get("resources")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|r| {
+                        Some(Resource {
+                            name: r.get("name").and_then(|x| x.as_str())?.to_string(),
+                            kind: r.get("kind").and_then(|x| x.as_str()).unwrap_or("gpio").to_string(),
+                            pins: str_array(r.get("pins")),
+                            active_low: r.get("activeLow").and_then(|x| x.as_bool()).unwrap_or(false),
+                            aliases: str_array(r.get("aliases")),
+                            iostandard: r.get("iostandard").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                            note: r.get("note").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Board {
+            name: str_field("name", &id),
+            fpga: str_field("fpga", ""),
+            constraint_format: str_field("constraintFormat", "xdc"),
+            default_iostandard: str_field("defaultIostandard", "LVCMOS33"),
+            toolchain: v.get("toolchain").map(Toolchain::from_json).unwrap_or_else(|| Toolchain {
+                name: "apio".into(),
+                venv: None,
+                steps: vec![],
+                upload: None,
+                extra_build_args: vec![],
+                extra_upload_args: vec![],
+            }),
+            id: id.clone(),
+            resources,
+            source: source.to_string(),
+        })
+    }
+
+    /// Resources that get an interactive simulator widget.
+    pub fn sim_resources(&self) -> impl Iterator<Item = &Resource> {
+        self.resources
+            .iter()
+            .filter(|r| matches!(r.kind.as_str(), "led" | "button" | "clock" | "gpio" | "uart" | "switch" | "dip"))
+    }
+
+    /// Resources that should appear in a generated constraint file (known pins).
+    pub fn constrained_resources(&self) -> impl Iterator<Item = &Resource> {
+        self.resources.iter().filter(|r| !r.pins.is_empty() && r.kind != "gpio")
+    }
+
+    /// True when `port` (a top-level design port name) belongs to this
+    /// resource: exact (alias) match after stripping `[…]`, or alias followed
+    /// by an element number (`led0`, `led_1`, `btn_2`…).
+    pub fn port_matches(res: &Resource, port: &str) -> bool {
+        let p = port.to_lowercase();
+        let p = p.split(['[', '(']).next().unwrap_or(&p).trim_end_matches(['_', '-']);
+        res.aliases.iter().any(|a| {
+            let a = a.to_lowercase();
+            if p == a {
+                return true;
+            }
+            // alias + optional "_" + digits (the rest must be all digits)
+            match p.strip_prefix(&a) {
+                Some(rest) if !rest.is_empty() => {
+                    let digits = rest.strip_prefix('_').unwrap_or(rest);
+                    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// A generated `.xdc` constraint file pinning every design port to this
+    /// board's pins. Ports are matched via each resource's aliases; for a bus
+    /// port, successive matching resources take successive bus elements (so
+    /// `output wire [1:0] leds` covers both LEDs) or an explicit `port[i]`
+    /// element number when the design uses indexed names.
+    pub fn generate_xdc(&self, ports: &[(String, String, usize)]) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "# svboard board constraints — {} ({}), generated {}\n",
+            self.name,
+            self.fpga,
+            simple_date()
+        ));
+        out.push_str("# Edit freely: svboard only writes this when the file is missing.\n\n");
+        for res in self.constrained_resources() {
+            // first matching top-level port, in declaration order
+            let Some((pname, _, width)) = ports.iter().find(|(n, _, _)| Self::port_matches(res, n)) else { continue };
+            let std = res.iostandard.as_deref().unwrap_or(&self.default_iostandard);
+            let idx = match port_index(pname, res) {
+                Some(i) => Some(i),
+                None => {
+                    if *width == 1 {
+                        None // 1-bit port drives the single pin
+                    } else {
+                        // position of this resource among same-kind resources matching this port
+                        let ord = self
+                            .constrained_resources()
+                            .filter(|r| r.kind == res.kind && Self::port_matches(r, pname))
+                            .position(|r| r.name == res.name);
+                        ord
+                    }
+                }
+            };
+            let pin = if res.pins.len() == 1 {
+                res.pins[0].clone()
+            } else {
+                match idx {
+                    Some(i) => match res.pins.get(i) {
+                        Some(p) => p.clone(),
+                        None => continue,
+                    },
+                    None => continue, // bare name + multi-pin resource: ambiguous, skip
+                }
+            };
+            let port_ref = match (idx, *width) {
+                (Some(i), w) if w > 1 => format!("{pname}[{i}]"),
+                _ => pname.clone(),
+            };
+            out.push_str(&format!(
+                "set_property -dict {{ PACKAGE_PIN {pin}   IOSTANDARD {std} }} [get_ports {{ {port_ref} }}]  # {}\n",
+                res.name
+            ));
+        }
+        out
+    }
+
+    /// A minimal board-project `apio.ini` for this board's apio flow.
+    pub fn generate_apio_ini(&self, top: &str) -> String {
+        format!(
+            "# APIO project configuration file, generated by svboard.\n\
+             # Board: {} ({})\n\n\
+             [env:default]\nboard = {}\ntop-module = {}\n",
+            self.name, self.fpga, self.id, top
+        )
+    }
+}
+
+fn simple_date() -> String {
+    // stable, no chrono dependency: second-granularity epoch
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    format!("@{secs}")
+}
+
+/// Index of a port inside a bus: `leds[1]` -> 1; `led1`/`btn_2` -> trailing
+/// digit run after the alias; else `None`.
+pub fn port_index(port: &str, res: &Resource) -> Option<usize> {
+    if let Some(open) = port.find('[') {
+        let rest = &port[open + 1..];
+        if let Some(close) = rest.find(']') {
+            return rest[..close].trim().parse().ok();
+        }
+    }
+    let p = port.to_lowercase();
+    let p = p.split(['[', '(']).next().unwrap_or(&p);
+    let a = res.aliases.iter().map(|a| a.to_lowercase()).filter(|a| p.starts_with(a)).max_by_key(|a| a.len())?;
+    let tail = &p[a.len()..];
+    let digits: String = tail.chars().skip_while(|c| !c.is_ascii_digit()).collect();
+    if digits.is_empty() { None } else { digits.parse().ok() }
+}
+
+// ------------------------------------------------------------------ registry
+
+/// All known boards: bundled definitions, then user and workspace overrides.
+pub struct Registry {
+    pub boards: Vec<Board>,
+}
+
+impl Registry {
+    /// Load bundled boards, then `~/.config/svboard/boards/*.json`, then
+    /// `<ws_root>/boards/*.json` (a later file with the same id replaces an
+    /// earlier definition).
+    pub fn load(ws_root: Option<&Path>) -> Registry {
+        let mut boards: Vec<Board> = Vec::new();
+        let mut add = |b: Board| {
+            if let Some(i) = boards.iter().position(|x| x.id == b.id) {
+                boards[i] = b;
+            } else {
+                boards.push(b);
+            }
+        };
+        for (id, text) in BUNDLED {
+            match serde_json::from_str::<Value>(text).ok().and_then(|v| Board::from_json(&v, "bundled")) {
+                Some(b) => add(b),
+                None => eprintln!("svboard: bundled board {id} is invalid"),
+            }
+        }
+        let user_dir = crate::config::user_settings_path().parent().map(|p| p.join("boards"));
+        for dir in [user_dir, ws_root.map(|r| r.join("boards"))].into_iter().flatten() {
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for e in rd.filter_map(|e| e.ok()) {
+                    let path = e.path();
+                    let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else { continue };
+                    if !name.ends_with(".json") {
+                        continue;
+                    }
+                    let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+                        eprintln!("svboard: bad board file {}: invalid JSON", path.display());
+                        continue;
+                    };
+                    let Some(mut b) = Board::from_json(&v, &path.to_string_lossy()) else { continue };
+                    if b.id == "template" {
+                        // sample file: expose it under the file's own name so it
+                        // never shadows a real board.
+                        b.id = format!("template-{}", name.trim_start_matches('_').trim_end_matches(".json"));
+                    }
+                    add(b);
+                }
+            }
+        }
+        boards.sort_by(|a, b| a.id.cmp(&b.id));
+        Registry { boards }
+    }
+
+    pub fn find(&self, id: &str) -> Option<&Board> {
+        self.boards.iter().find(|b| b.id == id)
+    }
+
+    /// Pick the board for a project folder:
+    /// 1. the configured `board.id` (user or workspace setting),
+    /// 2. an `apio.ini` whose `board =` line names a board,
+    /// 3. a `boards/*.json` definition inside the folder,
+    /// otherwise `None`.
+    pub fn detect(&self, ws_root: Option<&Path>, board_id: Option<&str>) -> Option<&Board> {
+        if let Some(id) = board_id.filter(|i| !i.is_empty()) {
+            if let Some(b) = self.find(id) {
+                return Some(b);
+            }
+        }
+        if let Some(root) = ws_root {
+            if let Ok(text) = std::fs::read_to_string(root.join("apio.ini")) {
+                for line in text.lines() {
+                    let l = line.trim();
+                    if let Some((_, id)) = l.split_once('=')
+                        && l.starts_with("board")
+                    {
+                        if let Some(b) = self.find(id.trim()) {
+                            return Some(b);
+                        }
+                    }
+                }
+            }
+            if let Ok(rd) = std::fs::read_dir(root.join("boards")) {
+                for e in rd.filter_map(|e| e.ok()) {
+                    let path = e.path();
+                    if path.extension().and_then(|x| x.to_str()) != Some("json") {
+                        continue;
+                    }
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        if let Some(v) = serde_json::from_str::<Value>(&text).ok()
+                            && let Some(id) = v.get("id").and_then(|x| x.as_str())
+                            && let Some(b) = self.find(id)
+                        {
+                            return Some(b);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+// ------------------------------------------------- design-port ↔ board matching
+
+/// A board resource linked to a concrete top-level port (or one bit of a bus).
+#[derive(Clone, Debug)]
+pub struct PortMap {
+    pub res: Resource,
+    pub port: String,
+    /// Bit slice of the port this resource controls; `None` = whole port.
+    pub lo: Option<usize>,
+    pub width: usize,
+    pub dir: String,
+}
+
+/// Link every resource in `board` to a matching port of the loaded design's
+/// top scope.
+pub fn map_ports(board: &Board, sim: &Sim) -> Vec<PortMap> {
+    if sim.top == usize::MAX {
+        return Vec::new();
+    }
+    let sc = &sim.scopes[sim.top];
+    let mut out = Vec::new();
+    for res in board.sim_resources() {
+        for (pname, sid, dir) in &sc.ports {
+            if !Board::port_matches(res, pname) {
+                continue;
+            }
+            let w = sim.sigs[*sid].w;
+            if w > 1 {
+                // explicit element (`leds[0]`, `led0`) or positional fallback
+                // (Nth matching same-kind resource drives bit N of the bus).
+                let idx = port_index(pname, res).or_else(|| {
+                    board
+                        .sim_resources()
+                        .filter(|r| r.kind == res.kind)
+                        .position(|r| r.name == res.name)
+                });
+                if let Some(i) = idx.filter(|i| *i < w) {
+                    out.push(PortMap { res: res.clone(), port: pname.clone(), lo: Some(i), width: 1, dir: dir.clone() });
+                }
+            } else {
+                out.push(PortMap { res: res.clone(), port: pname.clone(), lo: None, width: 1, dir: dir.clone() });
+            }
+            break;
+        }
+    }
+    out
+}
+
+/// Bit location of a mapped port inside the simulator.
+pub fn loc_of(sim: &Sim, m: &PortMap) -> Option<crate::sim::Loc> {
+    if sim.top == usize::MAX {
+        return None;
+    }
+    let sc = &sim.scopes[sim.top];
+    let (_, sid, _) = sc.ports.iter().find(|(n, _, _)| n == &m.port)?;
+    Some(crate::sim::Loc { sig: *sid, path: vec![], lo: m.lo.unwrap_or(0), w: m.width })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample() -> Board {
+        let v = json!({
+            "id": "test-board",
+            "name": "Test",
+            "fpga": "XC7A",
+            "resources": [
+                {"name": "CLK", "kind": "clock", "pins": ["J19"], "aliases": ["clk"]},
+                {"name": "LED1", "kind": "led", "pins": ["M18"], "activeLow": true, "aliases": ["led", "leds"]},
+                {"name": "LED2", "kind": "led", "pins": ["N18"], "activeLow": true, "aliases": ["led", "leds"]},
+                {"name": "KEY1", "kind": "button", "pins": ["AA1"], "activeLow": true, "aliases": ["btn"]},
+                {"name": "JP1", "kind": "gpio", "pins": [], "aliases": ["gpio"]}
+            ]
+        });
+        Board::from_json(&v, "test").unwrap()
+    }
+
+    #[test]
+    fn parses_bundled_board() {
+        let (id, text) = BUNDLED[0];
+        let v: Value = serde_json::from_str(text).unwrap();
+        let b = Board::from_json(&v, "bundled").unwrap();
+        assert_eq!(b.id, id);
+        assert!(!b.resources.is_empty());
+        assert!(b.resources.iter().any(|r| r.kind == "clock" && r.pins == vec!["J19".to_string()]));
+    }
+
+    #[test]
+    fn alias_matching() {
+        let b = sample();
+        let led = b.resources.iter().find(|r| r.name == "LED1").unwrap();
+        assert!(Board::port_matches(led, "leds"));
+        assert!(Board::port_matches(led, "leds[1]"));
+        assert!(Board::port_matches(led, "led"));
+        assert!(Board::port_matches(led, "led0"));
+        assert!(Board::port_matches(led, "led_2"));
+        assert!(!Board::port_matches(led, "leds_high"));
+        assert!(!Board::port_matches(led, "clk"));
+    }
+
+    #[test]
+    fn xdc_generation_maps_bus_elements() {
+        let b = sample();
+        let ports =
+            vec![("clk".to_string(), "input".to_string(), 1usize), ("leds".to_string(), "output".to_string(), 2usize)];
+        let x = b.generate_xdc(&ports);
+        assert!(x.contains("PACKAGE_PIN J19"), "{x}");
+        assert!(x.contains("leds[0]") && x.contains("M18"), "{x}");
+        assert!(x.contains("leds[1]") && x.contains("N18"), "{x}");
+        assert!(!x.contains("AA1"), "button not driven in this design: {x}");
+    }
+
+    #[test]
+    fn port_index_extraction() {
+        let b = sample();
+        let led = b.resources.iter().find(|r| r.name == "LED2").unwrap();
+        assert_eq!(port_index("leds[1]", led), Some(1));
+        assert_eq!(port_index("led2", led), Some(2));
+        let clk = b.resources.iter().find(|r| r.kind == "clock").unwrap();
+        assert_eq!(port_index("clk", clk), None);
+    }
+
+    #[test]
+    fn custom_toolchain_steps() {
+        let v = json!({"id": "t", "toolchain": {"name": "custom", "steps": [["make", "synth"], ["make", "bit"]], "upload": ["make", "prog"]}});
+        let b = Board::from_json(&v, "test").unwrap();
+        let cmds = b.toolchain.build_cmds(Path::new("."));
+        assert_eq!(cmds, vec![vec!["make".to_string(), "synth".to_string()], vec!["make".to_string(), "bit".to_string()]]);
+        assert_eq!(b.toolchain.upload_cmd(Path::new(".")), Some(vec!["make".to_string(), "prog".to_string()]));
+    }
+
+    #[test]
+    fn apio_toolchain_defaults() {
+        let v = json!({"id": "t", "toolchain": {"name": "apio"}});
+        let b = Board::from_json(&v, "test").unwrap();
+        let cmds = b.toolchain.build_cmds(Path::new("/nonexistent-project"));
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0][0], "apio");
+        assert_eq!(cmds[0][1], "build");
+        assert_eq!(b.toolchain.upload_cmd(Path::new("/nonexistent")).unwrap()[1], "upload");
+    }
+
+    #[test]
+    fn apio_ini_generation() {
+        let b = sample();
+        let ini = b.generate_apio_ini("main");
+        assert!(ini.contains("board = test-board"));
+        assert!(ini.contains("top-module = main"));
+    }
+
+    #[test]
+    fn detects_board_from_apio_ini() {
+        let dir = std::env::temp_dir().join(format!("svboard-board-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("apio.ini"), "[env:default]\nboard = microphase-a7-lite\ntop-module = main\n").unwrap();
+        let reg = Registry::load(Some(&dir));
+        let b = reg.detect(Some(&dir), None).expect("board detected from apio.ini");
+        assert_eq!(b.id, "microphase-a7-lite");
+        let b2 = reg.detect(Some(&dir), Some("microphase-a7-lite")).unwrap();
+        assert_eq!(b2.id, "microphase-a7-lite");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maps_bundled_board_to_blinky_design() {
+        // parse a blinky-style design and link the bundled board's resources
+        let dir = std::env::temp_dir().join(format!("svboard-map-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("main.v");
+        std::fs::write(
+            &src,
+            "module main (input clk, output wire [1:0] leds, input btn);\n\
+             assign leds = {1'b1, ~clk};\nendmodule\n",
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&src).unwrap();
+        let toks = crate::lexer::tokenize(&text);
+        let src_name = src.to_string_lossy().to_string();
+        let mut p = crate::parser::Parser::new(toks, &src_name);
+        let design = p.parse_design();
+        let mut sim = Sim::new(design);
+        sim.build("main");
+        let reg = Registry::load(None);
+        let b = reg.find("microphase-a7-lite").unwrap();
+        let maps = map_ports(b, &sim);
+        let led0 = maps.iter().find(|m| m.res.name == "LED1 (D6)");
+        let led1 = maps.iter().find(|m| m.res.name == "LED2 (D5)");
+        assert_eq!(led0.map(|m| (m.port.as_str(), m.lo)), Some(("leds", Some(0))));
+        assert_eq!(led1.map(|m| (m.port.as_str(), m.lo)), Some(("leds", Some(1))));
+        assert!(maps.iter().any(|m| m.res.kind == "clock" && m.port == "clk"));
+        // loc_of resolves the bit slices inside the simulator
+        let l0 = loc_of(&sim, led0.unwrap()).unwrap();
+        assert_eq!((l0.lo, l0.w), (0, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

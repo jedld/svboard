@@ -1,4 +1,6 @@
 /target/
+_build/
+.apio/
 *.vcd
 *.fst
 *.hex

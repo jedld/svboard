@@ -1,10 +1,12 @@
 // svboard — interactive SystemVerilog circuit-board visualizer & simulator.
 mod about;
 mod ast;
+mod board;
 mod config;
 mod editor;
 mod export;
 mod files;
+mod flow;
 mod gates;
 mod layout;
 mod lexer;
@@ -252,6 +254,14 @@ struct App {
     console_follow: bool,
     // VS Code–style JSON settings (user + workspace scopes)
     cfg: config::Config,
+    // FPGA board support: registry of board definitions, the active board,
+    // the running build/deploy job, and the Board panel visibility.
+    board_reg: board::Registry,
+    board: Option<board::Board>,
+    flow: Option<flow::FlowRun>,
+    show_board: bool,
+    /// Resource rows currently shown in the Board panel (recomputed on load).
+    board_maps: Vec<board::PortMap>,
     settings_scope_user: bool,
     settings_query: String,
     settings_json_tab: bool,
@@ -323,6 +333,11 @@ impl App {
             last_run_ok: None,
             console_follow: true,
             cfg: config::Config::load(None),
+            board_reg: board::Registry::load(None),
+            board: None,
+            flow: None,
+            show_board: false,
+            board_maps: Vec::new(),
             settings_scope_user: true,
             settings_query: String::new(),
             settings_json_tab: false,
@@ -355,6 +370,8 @@ impl App {
         a.pref_light = Theme::load_pref();
         a.cfg = config::Config::load(None);
         a.apply_settings();
+        a.board_reg = board::Registry::load(a.project_root.as_deref());
+        a.resync_board();
         a.th.apply(&cc.egui_ctx);
         // If launched with a file argument, open it (and auto-load designs).
         if let Some(f) = std::env::args().nth(1).filter(|f| !f.ends_with(".py")).map(|f| canon(&f)) {
@@ -391,6 +408,9 @@ impl App {
                 a.load_file(&f);
             }
         }
+        // board support: (re)scan definitions for the opened project
+        a.board_reg = board::Registry::load(a.project_root.as_deref());
+        a.resync_board();
         a
     }
 
@@ -474,6 +494,15 @@ impl App {
         self.selected = None;
         self.reset_sim();
         self.need_fit = true;
+        self.refresh_board_maps();
+    }
+
+    /// Recompute the Board panel's port mapping for the loaded design.
+    fn refresh_board_maps(&mut self) {
+        self.board_maps = match &self.board {
+            Some(b) if self.loaded => board::map_ports(b, &self.sim),
+            _ => Vec::new(),
+        };
     }
 
     fn relayout(&mut self) {
@@ -886,11 +915,21 @@ impl App {
         self.project_root = Some(p.clone());
         self.cfg.set_ws(&p);
         self.apply_settings();
+        self.board_reg = board::Registry::load(Some(&p));
+        self.resync_board();
         self.browser_path = self
             .project_root
             .as_ref()
             .map(|r| r.to_string_lossy().to_string())
             .unwrap_or_default();
+    }
+
+    /// Re-resolve the active board from settings + the open project.
+    fn resync_board(&mut self) {
+        let id = self.cfg.merged.board_id.clone();
+        let sel = if id.is_empty() { None } else { Some(id.as_str()) };
+        self.board = self.board_reg.detect(self.project_root.as_deref(), sel).cloned();
+        self.refresh_board_maps();
     }
 
     // Recursively load every .sv/.v under the project root as a filelist.
@@ -1320,6 +1359,105 @@ fn draw_leaf(
     focus
 }
 
+// ---- standard schematic symbols for the board I/O widgets ----
+
+/// IEC light-emitting diode: anode→cathode triangle against the cathode bar,
+/// with emission arrows when lit. Clickable.
+fn symbol_led(ui: &mut egui::Ui, th: &Theme, lit: bool) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(32.0, 20.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 3.0, th.hover);
+    }
+    let c = r.center();
+    let col = if lit { th.good } else { th.dim };
+    let st = Stroke::new(1.3, col);
+    let p = ui.painter();
+    // leads
+    p.line_segment([Pos2::new(r.min.x + 1.0, c.y), Pos2::new(c.x - 5.0, c.y)], st);
+    p.line_segment([Pos2::new(c.x + 2.0, c.y), Pos2::new(r.max.x - 1.0, c.y)], st);
+    // triangle (anode) pointing into the cathode bar
+    p.add(egui::Shape::closed_line(
+        vec![
+            Pos2::new(c.x - 5.0, c.y - 5.0),
+            Pos2::new(c.x - 5.0, c.y + 5.0),
+            Pos2::new(c.x + 2.0, c.y),
+        ],
+        st,
+    ));
+    p.line_segment([Pos2::new(c.x + 2.0, c.y - 5.0), Pos2::new(c.x + 2.0, c.y + 5.0)], st);
+    if lit {
+        // two emission arrows off the cathode bar, up-right
+        for k in 0..2 {
+            let x = c.x - 3.0 + k as f32 * 4.0;
+            let a = Pos2::new(x, c.y - 6.5);
+            let b = Pos2::new(x + 4.0, c.y - 10.5);
+            p.line_segment([a, b], st);
+            // arrowhead
+            p.line_segment([b, Pos2::new(b.x - 2.4, b.y + 0.2)], st);
+            p.line_segment([b, Pos2::new(b.x - 0.2, b.y + 2.4)], st);
+        }
+        p.circle_filled(c, 11.0, col.gamma_multiply(0.14));
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("LED — click to toggle the port driving it")
+}
+
+/// IEC pushbutton (make contact): two terminal dots joined by a hinged bar —
+/// closed (horizontal) while pressed, open (hinged up) when released.
+fn symbol_button(ui: &mut egui::Ui, th: &Theme, pressed: bool) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(32.0, 20.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 3.0, th.hover);
+    }
+    let c = r.center();
+    let col = if pressed { th.info } else { th.dim };
+    let st = Stroke::new(1.3, col);
+    let p = ui.painter();
+    let (x0, x1) = (c.x - 7.0, c.x + 7.0);
+    // terminal dots + short leads
+    p.line_segment([Pos2::new(r.min.x + 1.0, c.y), Pos2::new(x0, c.y)], st);
+    p.line_segment([Pos2::new(x1, c.y), Pos2::new(r.max.x - 1.0, c.y)], st);
+    p.circle_filled(Pos2::new(x0, c.y), 1.6, col);
+    p.circle_filled(Pos2::new(x1, c.y), 1.6, col);
+    if pressed {
+        // make contact: bar sits flat across the terminals
+        p.line_segment([Pos2::new(x0, c.y), Pos2::new(x1, c.y)], Stroke::new(1.8, col));
+    } else {
+        // normally open: bar hinged at the left terminal, raised over the right
+        p.line_segment([Pos2::new(x0, c.y), Pos2::new(x1 - 1.5, c.y - 6.5)], st);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("pushbutton (normally open) — click to press/release")
+}
+
+/// IEC changeover switch (SPDT): wiper on the left, two fixed contacts on the
+/// right; the lever throws to the lower contact when on, upper when off.
+fn symbol_switch(ui: &mut egui::Ui, th: &Theme, on: bool) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(32.0, 20.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 3.0, th.hover);
+    }
+    let c = r.center();
+    let col = if on { th.info } else { th.dim };
+    let st = Stroke::new(1.3, col);
+    let p = ui.painter();
+    let (x0, x1) = (c.x - 7.0, c.x + 7.0);
+    let (y_on, y_off) = (c.y + 4.0, c.y - 4.0);
+    // wiper lead from the left
+    p.line_segment([Pos2::new(r.min.x + 1.0, c.y), Pos2::new(x0, c.y)], st);
+    // two fixed contacts on the right, each leading out
+    for y in [y_off, y_on] {
+        p.circle_filled(Pos2::new(x1, y), 1.6, col);
+        p.line_segment([Pos2::new(x1, y), Pos2::new(r.max.x - 1.0, y)], st);
+    }
+    // lever: wiper dot to the thrown contact
+    p.circle_filled(Pos2::new(x0, c.y), 1.6, col);
+    let tip = if on { Pos2::new(x1, y_on) } else { Pos2::new(x1, y_off) };
+    p.line_segment([Pos2::new(x0, c.y), tip], Stroke::new(1.8, col));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("switch (SPDT) — click to flip")
+}
+
 fn file_icon(path: &str) -> (Icon, Option<Color32>) {
     if path.ends_with(".py") {
         (Icon::Python, None)
@@ -1343,7 +1481,13 @@ impl App {
 
     /// Copy the merged settings document into live app state.
     fn apply_settings(&mut self) {
-        let s = self.cfg.merged;
+        let s = self.cfg.merged.clone();
+        if s.show_board != self.show_board {
+            self.show_board = s.show_board;
+        }
+        if s.board_id != self.board.as_ref().map(|b| b.id.clone()).unwrap_or_default() || self.board.is_none() {
+            self.resync_board();
+        }
         let has = |k: &str| config::get_flat(&self.cfg.doc, k).is_some();
         if let Some(t) = config::get_flat(&self.cfg.doc, "window.theme").and_then(|v| v.as_str()) {
             self.pref_light = t == "light";
@@ -1378,7 +1522,7 @@ impl App {
 
     /// Autosave: `afterDelay` sweep. Returns seconds until the next due save.
     fn autosave_tick(&mut self, now: f64) -> Option<f64> {
-        let s = self.cfg.merged;
+        let s = self.cfg.merged.clone();
         if s.auto_save != config::AutoSave::AfterDelay {
             return None;
         }
@@ -1676,6 +1820,281 @@ impl App {
             });
         }
     }
+
+    // ---- FPGA board panel ----
+
+    /// Write the `board.id` setting (workspace scope when a folder is open).
+    fn set_board_setting(&mut self, id: Option<&str>) {
+        let ws_scope = self.project_root.is_some();
+        self.cfg.set(!ws_scope, "board.id", Some(serde_json::json!(id.unwrap_or(""))));
+        self.resync_board();
+    }
+
+    /// Create a starter `apio.ini` for the active board + loaded top module.
+    fn board_write_apio_ini(&mut self) {
+        let (Some(root), Some(b)) = (self.project_root.clone(), self.board.clone()) else { return };
+        let top = if self.loaded && self.sim.top != usize::MAX {
+            self.sim.scopes[self.sim.top].name.clone()
+        } else {
+            "main".to_string()
+        };
+        let path = root.join("apio.ini");
+        match std::fs::write(&path, b.generate_apio_ini(&top)) {
+            Ok(()) => {
+                self.status = format!("created {}", short_name(&path.to_string_lossy()));
+                self.board_reg = board::Registry::load(Some(&root));
+                self.resync_board();
+            }
+            Err(e) => self.status = format!("cannot write apio.ini: {e}"),
+        }
+    }
+
+    /// Write the board's pin constraints for the loaded design as `<board-id>.xdc`.
+    fn board_write_xdc(&mut self) {
+        let (Some(root), Some(b)) = (self.project_root.clone(), self.board.clone()) else { return };
+        if self.sim.top == usize::MAX {
+            self.status = "load a design first".into();
+            return;
+        }
+        self.save_all();
+        let sc = &self.sim.scopes[self.sim.top];
+        let ports: Vec<(String, String, usize)> =
+            sc.ports.iter().map(|(n, sid, d)| (n.clone(), d.clone(), self.sim.sigs[*sid].w)).collect();
+        let text = b.generate_xdc(&ports);
+        let pins = text.matches("set_property").count();
+        let path = root.join(format!("{}.xdc", b.id));
+        match std::fs::write(&path, text) {
+            Ok(()) => self.status = format!("wrote {} ({} pin constraints)", short_name(&path.to_string_lossy()), pins),
+            Err(e) => self.status = format!("cannot write constraints: {e}"),
+        }
+    }
+
+    /// Drive a board resource's mapped port with `v`.
+    fn set_map(&mut self, m: &board::PortMap, v: i128) {
+        if let Some(l) = board::loc_of(&self.sim, m) {
+            self.sim.set_val(&l, Val::from_i128(v, l.w));
+            self.sample_all();
+        }
+    }
+
+    fn board_panel(&mut self, ui: &mut egui::Ui) {
+        let th = self.th;
+        // ---- board picker ----
+        let ids: Vec<(String, String)> = self.board_reg.boards.iter().map(|b| (b.id.clone(), b.name.clone())).collect();
+        let cur = self.board.as_ref().map(|b| b.id.clone());
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("board-select")
+                .selected_text(cur.clone().unwrap_or_else(|| "(auto-detect)".into()))
+                .width(ui.available_width() - 40.0)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(cur.is_none(), "(auto-detect)").clicked() {
+                        self.set_board_setting(None);
+                    }
+                    for (id, name) in &ids {
+                        if ui.selectable_label(cur.as_deref() == Some(id.as_str()), format!("{id} — {name}")).clicked() {
+                            self.set_board_setting(Some(id));
+                        }
+                    }
+                });
+            if icon_button(ui, &th, Icon::Reload, "Re-scan board definitions (~/.config/svboard/boards and <project>/boards)", 24.0, None).clicked() {
+                let root = self.project_root.clone();
+                self.board_reg = board::Registry::load(root.as_deref());
+                self.resync_board();
+            }
+        });
+        let Some(b) = self.board.clone() else {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("No board selected or detected.").color(th.dim));
+            ui.label(
+                egui::RichText::new(
+                    "Pick a board above, or add support by dropping a JSON file\ninto <project>/boards/ or ~/.config/svboard/boards/.\n\nA board declares:\n• part + on-board resources (clk, LEDs, buttons, GPIO) with FPGA pins\n• a toolchain flow for one-click build/deploy (apio, openFPGA, custom commands)",
+                )
+                .small()
+                .color(th.dim),
+            );
+            if self.project_root.is_some() {
+                if ui.button("Create boards/ + sample board JSON").clicked() {
+                    let root = self.project_root.clone().unwrap();
+                    let dir = root.join("boards");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let path = dir.join("_template.json");
+                    if !path.exists() {
+                        let _ = std::fs::write(&path, include_str!("../boards/_template.json"));
+                    }
+                    self.status = format!("edit {}", path.display());
+                    let r = self.project_root.clone();
+                    self.board_reg = board::Registry::load(r.as_deref());
+                }
+            }
+            return;
+        };
+        // ---- board info ----
+        ui.label(egui::RichText::new(format!("{} · {}", b.name, if b.fpga.is_empty() { "—" } else { &b.fpga })).strong());
+        ui.label(
+            egui::RichText::new(format!("flow: {} · definition: {}", b.toolchain.describe(), b.source))
+                .small()
+                .color(th.dim),
+        );
+        // ---- one-click build / deploy ----
+        ui.add_space(6.0);
+        let running = self.flow.as_ref().is_some_and(|f| f.is_running());
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!running, egui::Button::new(egui::RichText::new("Build").small())).on_hover_text("compile the design for the board").clicked() {
+                self.board_run("build");
+            }
+            if ui.add_enabled(!running, egui::Button::new(egui::RichText::new("Deploy").small())).on_hover_text("program the board").clicked() {
+                self.board_run("deploy");
+            }
+            if ui.add_enabled(!running, egui::Button::new(egui::RichText::new("Build + Deploy").small())).on_hover_text("compile then program the board").clicked() {
+                self.board_run("build+deploy");
+            }
+        });
+        if running {
+            let (label, el) = self.flow.as_ref().map(|f| (f.label().to_string(), f.elapsed())).unwrap_or_default();
+            ui.label(egui::RichText::new(format!("{label} running… {el:.0}s")).color(th.info));
+            if ui.button("■ Stop").clicked() {
+                self.board_stop();
+            }
+        } else if let Some(last) = self.flow.as_ref().and_then(|f| f.last_ok()) {
+            ui.label(
+                egui::RichText::new(if last { "✔ last job succeeded" } else { "✘ last job failed (see console)" })
+                    .small()
+                    .color(if last { th.good } else { th.bad }),
+            );
+        }
+        // ---- project scaffolding for the flow ----
+        if let Some(root) = self.project_root.clone() {
+            let has_ini = root.join("apio.ini").exists();
+            let xdc = std::fs::read_dir(&root)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok())
+                .find(|e| e.path().extension().and_then(|x| x.to_str()) == Some("xdc"))
+                .map(|e| e.file_name().to_string_lossy().to_string());
+            ui.horizontal(|ui| {
+                if b.toolchain.name == "apio" {
+                    if has_ini {
+                        ui.label(egui::RichText::new("✓ apio.ini").small().color(th.good));
+                    } else if ui.button("+ apio.ini").on_hover_text("create a project file for this board (apio flow)").clicked() {
+                        self.board_write_apio_ini();
+                    }
+                }
+                if let Some(x) = &xdc {
+                    ui.label(egui::RichText::new(format!("✓ {x}")).small().color(th.good));
+                }
+            });
+            if xdc.is_none() && b.constraint_format == "xdc" {
+                if ui
+                    .small_button(format!("write {}.xdc", b.id))
+                    .on_hover_text("generate pin constraints from the loaded design's ports and this board's pins")
+                    .clicked()
+                {
+                    self.board_write_xdc();
+                }
+            }
+        }
+        // ---- on-board I/O simulator ----
+        ui.add_space(6.0);
+        header(ui, &th, "ON-BOARD I/O");
+        if !self.loaded {
+            ui.label(egui::RichText::new("load a design to connect board pins to top-level ports").small().color(th.dim));
+        } else {
+            let maps = self.board_maps.clone();
+            if maps.is_empty() {
+                ui.label(
+                    egui::RichText::new("no ports match this board's resources.\nname ports after the board aliases (clk, led/leds, btn…) or edit the board JSON.")
+                        .small()
+                        .color(th.dim),
+                );
+            }
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for m in maps {
+                    let r = m.res.clone();
+                    let loc = board::loc_of(&self.sim, &m);
+                    let high = loc.as_ref().map(|l| self.sim.read(l).top()).unwrap_or(false);
+                    let w = loc.as_ref().map(|l| l.w).unwrap_or(m.width);
+                    ui.horizontal(|ui| {
+                        match r.kind.as_str() {
+                            "led" => {
+                                let lit = if r.active_low { !high } else { high };
+                                // IEC LED symbol: anode→cathode triangle + bar,
+                                // light arrows when emitting. Click to toggle.
+                                let sym = symbol_led(ui, &th, lit);
+                                if sym.clicked() {
+                                    self.set_map(&m, if high { 0 } else { 1 });
+                                }
+                                ui.label(egui::RichText::new(&r.name).color(if lit { th.text } else { th.dim }));
+                                if r.active_low {
+                                    ui.label(egui::RichText::new("(active-low)").small().color(th.dim));
+                                }
+                            }
+                            "button" | "switch" | "dip" => {
+                                let active_lvl = if r.active_low { 0 } else { 1 };
+                                let pressed = high == (active_lvl == 1);
+                                // IEC make-contact symbol: normally-open pushbutton
+                                // (hinged bar) or SPDT switch. Click = press/release.
+                                let sym = if r.kind == "switch" || r.kind == "dip" {
+                                    symbol_switch(ui, &th, pressed)
+                                } else {
+                                    symbol_button(ui, &th, pressed)
+                                };
+                                if sym.clicked() {
+                                    self.set_map(&m, if pressed { 1 - active_lvl } else { active_lvl });
+                                }
+                                ui.label(egui::RichText::new(&r.name));
+                                ui.label(
+                                    egui::RichText::new(if pressed { "pressed" } else { "released" })
+                                        .small()
+                                        .color(if pressed { th.info } else { th.dim }),
+                                );
+                            }
+                            "clock" => {
+                                ui.label(egui::RichText::new(&r.name));
+                                ui.label(
+                                    egui::RichText::new(format!("{} MHz (Space/→ run clock)", self.rate_mhz))
+                                        .small()
+                                        .color(th.dim),
+                                );
+                            }
+                            _ => {
+                                ui.label(egui::RichText::new(format!("{} [{}]", r.name, w)));
+                                if ui.small_button("0").clicked() {
+                                    self.set_map(&m, 0);
+                                }
+                                if ui.small_button("1").clicked() {
+                                    self.set_map(&m, 1);
+                                }
+                            }
+                        }
+                        if let Some(l) = loc.clone() {
+                            if ui
+                                .small_button("⌁")
+                                .on_hover_text("add this signal to the waveform panel")
+                                .clicked()
+                            {
+                                let sc_path = self.sim.scopes[self.sim.top].path.clone();
+                                self.add_watch(l, format!("{sc_path}.{}", m.port));
+                            }
+                        }
+                    });
+                }
+            });
+            let unmapped: Vec<&str> = b
+                .sim_resources()
+                .filter(|r| !self.board_maps.iter().any(|m| m.res.name == r.name))
+                .map(|r| r.name.as_str())
+                .collect();
+            if !unmapped.is_empty() {
+                let lab = ui.label(
+                    egui::RichText::new(format!("unmapped: {}", unmapped.join(", ")))
+                        .small()
+                        .color(th.dim),
+                );
+                lab.on_hover_text("these board resources have no matching top-level port in the loaded design");
+            }
+        }
+    }
 }
 
 fn parse_val(s: &str) -> Option<Val> {
@@ -1719,6 +2138,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.pump_script() {
+            ctx.request_repaint();
+        }
+        if self.pump_flow() {
             ctx.request_repaint();
         }
 
@@ -1864,6 +2286,23 @@ impl eframe::App for App {
                         self.load_file(&f);
                     }
                 }
+                // one-click FPGA compile / deploy for the selected board
+                let flow_running = self.flow.as_ref().is_some_and(|f| f.is_running());
+                let bcol = if self.board.is_some() && !flow_running { th.good } else { th.dim };
+                if icon_button(ui, &th, Icon::Build, "Compile design for the selected board", 28.0, Some(bcol)).clicked() {
+                    self.board_run("build");
+                }
+                if icon_button(ui, &th, Icon::Upload, "Program the selected board", 28.0, Some(bcol)).clicked() {
+                    self.board_run("deploy");
+                }
+                if flow_running {
+                    let lbl = self.flow.as_ref().map(|f| f.label().to_string()).unwrap_or_default();
+                    let el = self.flow.as_ref().map(|f| f.elapsed()).unwrap_or(0.0);
+                    ui.label(egui::RichText::new(format!("{lbl} running… {el:.0}s")).color(th.info));
+                    if icon_button(ui, &th, Icon::Stop, "Stop board job", 28.0, Some(th.bad)).clicked() {
+                        self.board_stop();
+                    }
+                }
                 ui.separator();
                 ui.label(egui::RichText::new("Clock").color(th.dim));
                 ui.add(egui::Slider::new(&mut self.rate_mhz, 0.001..=500.0).logarithmic(true).suffix(" MHz"));
@@ -1931,6 +2370,9 @@ impl eframe::App for App {
                             }
                         }
                     }
+                    if let Some(b) = &self.board {
+                        ui.label(egui::RichText::new(format!("board: {}", b.id)).color(white).size(12.0));
+                    }
                     ui.label(egui::RichText::new(format!("⚠ {}", self.sim.warnings.len())).color(white).size(12.0));
                     if let Some(ok) = self.last_run_ok {
                         ui.label(egui::RichText::new(if ok { "✔ testbench passed" } else { "✘ testbench failed" }).color(white).size(12.0));
@@ -1967,6 +2409,10 @@ impl eframe::App for App {
                 }
                 if activity_button(ui, &th, Icon::Warn, "Elaboration warnings", self.warnings_open, self.sim.warnings.len()).clicked() {
                     self.warnings_open = !self.warnings_open;
+                }
+                if activity_button(ui, &th, Icon::Chip, "FPGA board: one-click build/deploy + I/O simulator", self.show_board, 0).clicked() {
+                    self.show_board = !self.show_board;
+                    self.cfg.set(true, "window.showBoard", Some(serde_json::json!(self.show_board)));
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.add_space(4.0);
@@ -2046,6 +2492,18 @@ impl eframe::App for App {
                 let (resp, painter) = ui.allocate_painter(Vec2::new(ui.available_width(), 120.0), Sense::hover());
                 self.paint_waves(&resp, &painter);
             });
+        }
+
+        // ---- FPGA board panel (rightmost) ----
+        if self.show_board {
+            egui::Panel::right("board")
+                .frame(fr(th.sidebar, 8, 6).stroke(Stroke::new(1.0, th.border)))
+                .default_size(300.0)
+                .size_range(230.0..=440.0)
+                .show_inside(ui, |ui| {
+                    header(ui, &th, "FPGA BOARD");
+                    self.board_panel(ui);
+                });
         }
 
         // ---- inspector ----

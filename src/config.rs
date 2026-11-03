@@ -51,13 +51,14 @@ impl AutoSave {
 }
 
 /// All supported settings, typed and defaulted.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub theme_light: bool,
     pub show_browser: bool,
     pub show_console: bool,
     pub show_inspector: bool,
     pub show_waves: bool,
+    pub show_board: bool,
     pub font_size: f64,
     pub auto_save: AutoSave,
     pub auto_save_delay_ms: f64,
@@ -67,6 +68,10 @@ pub struct Settings {
     pub port_pitch: f32,
     pub lane_pitch: f32,
     pub logic_gates: bool,
+    /// Selected board id ("" = auto-detect only).
+    pub board_id: String,
+    /// Auto-detect the board from the project (apio.ini / boards folder).
+    pub board_auto_detect: bool,
 }
 
 impl Default for Settings {
@@ -77,6 +82,7 @@ impl Default for Settings {
             show_console: false,
             show_inspector: true,
             show_waves: true,
+            show_board: false,
             font_size: 13.0,
             auto_save: AutoSave::Off,
             auto_save_delay_ms: 1000.0,
@@ -86,6 +92,8 @@ impl Default for Settings {
             port_pitch: 24.0,
             lane_pitch: 7.0,
             logic_gates: true,
+            board_id: String::new(),
+            board_auto_detect: true,
         }
     }
 }
@@ -100,6 +108,7 @@ impl Settings {
             show_console: get_bool(v, "window.showConsole").unwrap_or(d.show_console),
             show_inspector: get_bool(v, "window.showInspector").unwrap_or(d.show_inspector),
             show_waves: get_bool(v, "window.showWaveforms").unwrap_or(d.show_waves),
+            show_board: get_bool(v, "window.showBoard").unwrap_or(d.show_board),
             font_size: get_num(v, "editor.fontSize").unwrap_or(d.font_size),
             auto_save: AutoSave::parse(get_str(v, "files.autoSave").unwrap_or("off")),
             auto_save_delay_ms: get_num(v, "files.autoSaveDelay").unwrap_or(d.auto_save_delay_ms),
@@ -109,6 +118,8 @@ impl Settings {
             port_pitch: get_num(v, "layout.pinSpacing").unwrap_or(d.port_pitch as f64) as f32,
             lane_pitch: get_num(v, "layout.wireSpacing").unwrap_or(d.lane_pitch as f64) as f32,
             logic_gates: get_bool(v, "layout.showLogicGates").unwrap_or(d.logic_gates),
+            board_id: get_str(v, "board.id").unwrap_or("").to_string(),
+            board_auto_detect: get_bool(v, "board.autoDetect").unwrap_or(d.board_auto_detect),
         }
     }
 }
@@ -361,11 +372,13 @@ fn remove_flat(v: &mut Value, key: &str) {
 
 // ------------------------------------------------------------- setting defs
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Kind {
     Bool,
     Num { min: f64, max: f64 },
     Enum(&'static [(&'static str, &'static str)]),
+    /// Free-form text (single-line).
+    Str,
 }
 
 /// Allowed values for `files.autoSave`.
@@ -505,6 +518,30 @@ pub const DEFS: &[Def] = &[
         kind: Kind::Bool,
         default_json: "true",
     },
+    Def {
+        key: "window.showBoard",
+        category: "Appearance",
+        label: "Show Board Panel",
+        desc: "Show the FPGA board panel (build/deploy + on-board I/O simulation widgets).",
+        kind: Kind::Bool,
+        default_json: "false",
+    },
+    Def {
+        key: "board.id",
+        category: "Board",
+        label: "Board",
+        desc: "Board id used for compile/deploy and the I/O simulator (see the Board panel; leave empty to auto-detect).",
+        kind: Kind::Str,
+        default_json: "\"\"",
+    },
+    Def {
+        key: "board.autoDetect",
+        category: "Board",
+        label: "Auto-Detect Board",
+        desc: "Detect the board from apio.ini / a boards/ folder in the project when no board id is set.",
+        kind: Kind::Bool,
+        default_json: "true",
+    },
 ];
 
 /// A change produced by a settings row.
@@ -541,7 +578,7 @@ pub fn row(ui: &mut Ui, th: &Theme, def: &Def, doc: &Value) -> Option<Action> {
             if at.is_some() && ui.small_button("reset").clicked() {
                 act = Some(Action::Reset);
             }
-            match def.kind {
+            match &def.kind {
                 Kind::Bool => {
                     let mut b = shown.as_bool().unwrap_or(false);
                     if ui.checkbox(&mut b, "").changed() {
@@ -549,6 +586,7 @@ pub fn row(ui: &mut Ui, th: &Theme, def: &Def, doc: &Value) -> Option<Action> {
                     }
                 }
                 Kind::Num { min, max } => {
+                    let (min, max) = (*min, *max);
                     let mut x = shown.as_f64().unwrap_or(min).clamp(min, max);
                     if ui.add(egui::Slider::new(&mut x, min..=max)).changed() {
                         let x = x.clamp(min, max);
@@ -558,10 +596,19 @@ pub fn row(ui: &mut Ui, th: &Theme, def: &Def, doc: &Value) -> Option<Action> {
                 }
                 Kind::Enum(opts) => {
                     let s = shown.as_str().unwrap_or("").to_string();
-                    for (id, lab) in opts {
+                    for (id, lab) in *opts {
                         if ui.selectable_label(s == *id, *lab).clicked() {
                             act = Some(Action::Set(json!(id)));
                         }
+                    }
+                }
+                Kind::Str => {
+                    let before = shown.as_str().unwrap_or("").to_string();
+                    let mut s = before.clone();
+                    let r = ui.add(egui::TextEdit::singleline(&mut s).hint_text("(auto)").desired_width(150.0));
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (r.lost_focus() || enter) && s != before {
+                        act = Some(Action::Set(json!(s)));
                     }
                 }
             }

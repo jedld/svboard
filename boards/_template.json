@@ -1,0 +1,43 @@
+{
+  "id": "template",
+  "name": "My Custom Board",
+  "fpga": "PART-TOP-484",
+  "constraintFormat": "xdc",
+  "defaultIostandard": "LVCMOS33",
+  "toolchain": {
+    "name": "custom",
+    "steps": [
+      ["make", "synth"],
+      ["make", "bitstream"]
+    ],
+    "upload": ["make", "program"]
+  },
+  "resources": [
+    {
+      "name": "SYSCLK",
+      "kind": "clock",
+      "pins": ["W19"],
+      "aliases": ["clk"]
+    },
+    {
+      "name": "LED1",
+      "kind": "led",
+      "pins": ["U16"],
+      "activeLow": true,
+      "aliases": ["led", "leds"]
+    },
+    {
+      "name": "BTN1",
+      "kind": "button",
+      "pins": ["U17"],
+      "activeLow": true,
+      "aliases": ["btn", "buttons"]
+    },
+    {
+      "name": "GPIO0",
+      "kind": "gpio",
+      "pins": ["D18"],
+      "aliases": ["gpio", "io"]
+    }
+  ]
+}

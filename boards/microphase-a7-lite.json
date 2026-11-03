@@ -1,0 +1,70 @@
+{
+  "id": "microphase-a7-lite",
+  "name": "MicroPhase A7-Lite",
+  "fpga": "XC7A200T-FBG484",
+  "constraintFormat": "xdc",
+  "defaultIostandard": "LVCMOS33",
+  "toolchain": { "name": "apio" },
+  "resources": [
+    {
+      "name": "SYSCLK 50 MHz",
+      "kind": "clock",
+      "pins": ["J19"],
+      "aliases": ["clk", "clock", "sys_clk", "sysclk"]
+    },
+    {
+      "name": "LED1 (D6)",
+      "kind": "led",
+      "pins": ["M18"],
+      "activeLow": true,
+      "aliases": ["led", "leds"]
+    },
+    {
+      "name": "LED2 (D5)",
+      "kind": "led",
+      "pins": ["N18"],
+      "activeLow": true,
+      "aliases": ["led", "leds"]
+    },
+    {
+      "name": "KEY1",
+      "kind": "button",
+      "pins": ["AA1"],
+      "activeLow": true,
+      "aliases": ["btn", "keys", "key"]
+    },
+    {
+      "name": "KEY2",
+      "kind": "button",
+      "pins": ["W1"],
+      "activeLow": true,
+      "aliases": ["btn", "keys", "key"]
+    },
+    {
+      "name": "UART TX (CH340)",
+      "kind": "uart",
+      "pins": ["V2"],
+      "aliases": ["uart_tx", "tx", "serial_tx"],
+      "note": "onboard CH340 USB-UART"
+    },
+    {
+      "name": "UART RX (CH340)",
+      "kind": "uart",
+      "pins": ["U2"],
+      "aliases": ["uart_rx", "rx", "serial_rx"],
+      "note": "onboard CH340 USB-UART"
+    },
+    {
+      "name": "Header JP1",
+      "kind": "gpio",
+      "pins": [],
+      "note": "50-pin header, differential-capable pairs (see reference manual)"
+    },
+    {
+      "name": "Header JP2",
+      "kind": "gpio",
+      "pins": [],
+      "note": "50-pin header, differential-capable pairs (see reference manual)"
+    }
+  ]
+}
