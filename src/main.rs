@@ -3002,18 +3002,50 @@ impl App {
             painter.rect_filled(r, 6.0, if dim { fill.gamma_multiply(0.5) } else { fill });
             painter.rect_stroke(r, 6.0, Stroke::new(1.4, th.box_stroke), egui::StrokeKind::Middle);
             if zoom > 0.12 {
-                let label = if b.scope == self.sim.top {
-                    format!("{} : {}", b.label, b.module)
-                } else {
-                    format!("{} : {}", b.label, b.module)
-                };
-                painter.text(
-                    r.min + Vec2::new(8.0, 14.0 * zoom),
-                    egui::Align2::LEFT_TOP,
-                    label,
-                    egui::FontId::proportional(12.5 * zoom),
-                    th.box_label,
-                );
+                // The chip title lives on the header band, but so does the
+                // first port pin on each side edge — its name/value pill is
+                // drawn *inside* the border, so a left-aligned title used to
+                // be obscured by e.g. the clk pill. Center the title and
+                // elide it to the clear space actually left by the pills.
+                let port_font = egui::FontId::monospace(10.0 * zoom);
+                let mut clear_l = 0.0f32;
+                let mut clear_r = 0.0f32;
+                if zoom > 0.45 {
+                    for p in self.lay.ports.iter().filter(|p| p.scope == b.scope) {
+                        let mut txt = p.name.clone();
+                        if p.loc.w > 1 {
+                            let v = self.sim.read(&p.loc).fmt_auto();
+                            let v: String = v.chars().take(13).collect();
+                            txt = format!("{} {}", txt, v);
+                        } else if self.sim.read(&p.loc).top() {
+                            txt = format!("{} ●", txt);
+                        }
+                        let g = painter.layout_no_wrap(txt, port_font.clone(), th.box_label);
+                        // pin sits on the border; pill starts 8 world px in
+                        // and extends by the galley width
+                        let reach =
+                            (8.0 * zoom.max(0.6) + g.rect.width() + 7.0).min(r.width() * 0.42);
+                        if p.dir == "output" {
+                            clear_r = clear_r.max(reach);
+                        } else {
+                            clear_l = clear_l.max(reach);
+                        }
+                    }
+                }
+                let font = egui::FontId::proportional(12.5 * zoom);
+                let mut title = format!("{} : {}", b.label, b.module);
+                let max_w = (r.width() - clear_l - clear_r - 16.0).max(24.0);
+                let mut gal = painter.layout_no_wrap(title.clone(), font.clone(), th.box_label);
+                while gal.rect.width() > max_w && title.chars().count() > 2 {
+                    let n = title.chars().count() - 1;
+                    title = format!("{}…", title.chars().take(n).collect::<String>());
+                    gal = painter.layout_no_wrap(title.clone(), font.clone(), th.box_label);
+                }
+                let tr = egui::Align2::CENTER_TOP
+                    .anchor_size(Pos2::new(r.center().x, r.min.y + 8.0 * zoom), gal.rect.size())
+                    .expand2(Vec2::new(4.0, 1.0));
+                painter.rect_filled(tr, 3.0, th.pill);
+                painter.galley(tr.min + Vec2::new(4.0, 1.0), gal, th.box_label);
             }
         }
 
