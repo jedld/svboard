@@ -153,7 +153,7 @@ pub fn apio_binary(project_dir: &Path, named_venv: Option<&str>) -> String {
 }
 
 /// One on-board peripheral: its FPGA package pin(s), simulator kind, active
-/// level, and the port-name aliases it matches in a design.
+/// level, port-name aliases, and optional display color.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resource {
     pub name: String,
@@ -163,6 +163,46 @@ pub struct Resource {
     pub aliases: Vec<String>,
     pub iostandard: Option<String>,
     pub note: Option<String>,
+    /// Display color for simulator widgets (LEDs etc.): a color name
+    /// (`red`, `green`, `amber`, …) or `#rrggbb` / `0xrrggbb`.
+    pub color: Option<String>,
+}
+
+impl Resource {
+    /// The resource's configured display color as RGB, if set and parseable.
+    pub fn rgb(&self) -> Option<(u8, u8, u8)> {
+        self.color.as_deref().and_then(parse_color)
+    }
+}
+
+/// Parse a board-defined color into RGB. Accepts the common LED colors by
+/// name and `#rrggbb` / `rrggbb` / `0xrrggbb` hex; `None` when unset/unknown.
+pub fn parse_color(s: &str) -> Option<(u8, u8, u8)> {
+    let s = s.trim().to_lowercase();
+    let named: (u8, u8, u8) = match s.as_str() {
+        "red" => (235, 64, 52),
+        "green" => (76, 175, 80),
+        "blue" => (33, 150, 243),
+        "amber" => (255, 179, 0),
+        "yellow" => (255, 213, 79),
+        "orange" => (255, 122, 0),
+        "white" => (236, 236, 236),
+        "cyan" => (0, 188, 212),
+        "magenta" | "pink" => (233, 30, 99),
+        "purple" => (171, 71, 188),
+        _ => {
+            let h = s.strip_prefix('#').or(s.strip_prefix("0x")).unwrap_or(&s);
+            if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+                return None;
+            }
+            (
+                u8::from_str_radix(&h[0..2], 16).ok()?,
+                u8::from_str_radix(&h[2..4], 16).ok()?,
+                u8::from_str_radix(&h[4..6], 16).ok()?,
+            )
+        }
+    };
+    Some(named)
 }
 
 /// A complete board definition (parsed from board JSON).
@@ -199,6 +239,7 @@ impl Board {
                             aliases: str_array(r.get("aliases")),
                             iostandard: r.get("iostandard").and_then(|x| x.as_str()).map(|s| s.to_string()),
                             note: r.get("note").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                            color: r.get("color").and_then(|x| x.as_str()).map(|s| s.to_string()),
                         })
                     })
                     .collect()
@@ -613,6 +654,26 @@ mod tests {
         let b2 = reg.detect(Some(&dir), Some("microphase-a7-lite")).unwrap();
         assert_eq!(b2.id, "microphase-a7-lite");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resource_colors() {
+        let v = json!({
+            "id": "c",
+            "resources": [
+                {"name": "L1", "kind": "led", "pins": ["A1"], "color": "red"},
+                {"name": "L2", "kind": "led", "pins": ["A2"], "color": "#00FF00"},
+                {"name": "L3", "kind": "led", "pins": ["A3"], "color": "0x102030"},
+                {"name": "L4", "kind": "led", "pins": ["A4"]},
+                {"name": "L5", "kind": "led", "pins": ["A5"], "color": "bogus"}
+            ]
+        });
+        let b = Board::from_json(&v, "test").unwrap();
+        assert_eq!(b.resources[0].rgb(), Some((235, 64, 52)));
+        assert_eq!(b.resources[1].rgb(), Some((0, 255, 0)));
+        assert_eq!(b.resources[2].rgb(), Some((16, 32, 48)));
+        assert_eq!(b.resources[3].rgb(), None);
+        assert_eq!(b.resources[4].rgb(), None);
     }
 
     #[test]

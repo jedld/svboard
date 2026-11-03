@@ -347,7 +347,7 @@ A board is a small JSON file; no code is needed to support new hardware:
   },
   "resources": [
     { "name": "SYSCLK", "kind": "clock",  "pins": ["J19"],         "aliases": ["clk"] },
-    { "name": "LED0",   "kind": "led",    "pins": ["M18"], "activeLow": true, "aliases": ["led", "leds"] },
+    { "name": "LED0",   "kind": "led",    "pins": ["M18"], "activeLow": true, "color": "red", "aliases": ["led", "leds"] },
     { "name": "BTN0",   "kind": "button", "pins": ["AA1"], "activeLow": true, "aliases": ["btn"] },
     { "name": "UART",   "kind": "uart",   "pins": ["V2"],          "aliases": ["tx"] },
     { "name": "JP1",    "kind": "gpio",   "pins": [],              "aliases": ["gpio"] }

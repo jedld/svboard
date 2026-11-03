@@ -1362,28 +1362,39 @@ fn draw_leaf(
 // ---- standard schematic symbols for the board I/O widgets ----
 
 /// IEC light-emitting diode: anode→cathode triangle against the cathode bar,
-/// with emission arrows when lit. Clickable.
-fn symbol_led(ui: &mut egui::Ui, th: &Theme, lit: bool) -> egui::Response {
+/// with emission arrows when lit. `rgb` (from the board definition) tints the
+/// lit state; unlit shows the dim outline. Clickable.
+fn symbol_led(ui: &mut egui::Ui, th: &Theme, lit: bool, rgb: Option<(u8, u8, u8)>) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(32.0, 20.0), Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(r, 3.0, th.hover);
     }
     let c = r.center();
-    let col = if lit { th.good } else { th.dim };
+    let col = match (lit, rgb) {
+        (true, Some((rr, gg, bb))) => Color32::from_rgb(rr, gg, bb),
+        (true, None) => th.good,
+        (false, _) => th.dim,
+    };
     let st = Stroke::new(1.3, col);
     let p = ui.painter();
+    if lit {
+        // glow halo behind the symbol
+        p.circle_filled(c, 11.0, col.gamma_multiply(0.18));
+    }
     // leads
     p.line_segment([Pos2::new(r.min.x + 1.0, c.y), Pos2::new(c.x - 5.0, c.y)], st);
     p.line_segment([Pos2::new(c.x + 2.0, c.y), Pos2::new(r.max.x - 1.0, c.y)], st);
-    // triangle (anode) pointing into the cathode bar
-    p.add(egui::Shape::closed_line(
-        vec![
-            Pos2::new(c.x - 5.0, c.y - 5.0),
-            Pos2::new(c.x - 5.0, c.y + 5.0),
-            Pos2::new(c.x + 2.0, c.y),
-        ],
-        st,
-    ));
+    // triangle (anode) pointing into the cathode bar; filled when lit
+    let tri = vec![
+        Pos2::new(c.x - 5.0, c.y - 5.0),
+        Pos2::new(c.x - 5.0, c.y + 5.0),
+        Pos2::new(c.x + 2.0, c.y),
+    ];
+    if lit {
+        p.add(egui::Shape::convex_polygon(tri, col.gamma_multiply(0.55), st));
+    } else {
+        p.add(egui::Shape::closed_line(tri, st));
+    }
     p.line_segment([Pos2::new(c.x + 2.0, c.y - 5.0), Pos2::new(c.x + 2.0, c.y + 5.0)], st);
     if lit {
         // two emission arrows off the cathode bar, up-right
@@ -1396,10 +1407,9 @@ fn symbol_led(ui: &mut egui::Ui, th: &Theme, lit: bool) -> egui::Response {
             p.line_segment([b, Pos2::new(b.x - 2.4, b.y + 0.2)], st);
             p.line_segment([b, Pos2::new(b.x - 0.2, b.y + 2.4)], st);
         }
-        p.circle_filled(c, 11.0, col.gamma_multiply(0.14));
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("LED — click to toggle the port driving it")
+        .on_hover_text(if lit { "LED ON — click to toggle the port driving it" } else { "LED OFF — click to toggle the port driving it" })
 }
 
 /// IEC pushbutton (make contact): two terminal dots joined by a hinged bar —
@@ -1995,43 +2005,78 @@ impl App {
             }
         }
         // ---- on-board I/O simulator ----
+        // Every sim-capable resource on the board gets its own row so the
+        // board's LEDs/buttons/clocks/etc. are always visible; rows whose
+        // resource has no matching top-level port show as dim "unmapped"
+        // placeholders.
         ui.add_space(6.0);
         header(ui, &th, "ON-BOARD I/O");
         if !self.loaded {
             ui.label(egui::RichText::new("load a design to connect board pins to top-level ports").small().color(th.dim));
-        } else {
-            let maps = self.board_maps.clone();
-            if maps.is_empty() {
-                ui.label(
-                    egui::RichText::new("no ports match this board's resources.\nname ports after the board aliases (clk, led/leds, btn…) or edit the board JSON.")
-                        .small()
-                        .color(th.dim),
-                );
-            }
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                for m in maps {
-                    let r = m.res.clone();
-                    let loc = board::loc_of(&self.sim, &m);
+        } else if self.board_maps.is_empty() {
+            ui.label(
+                egui::RichText::new("no ports match this board's resources.\nname ports after the board aliases (clk, led/leds, btn…) or edit the board JSON.")
+                    .small()
+                    .color(th.dim),
+            );
+        }
+        let resources: Vec<board::Resource> = b.sim_resources().cloned().collect();
+        let maps = self.board_maps.clone();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for r in &resources {
+                // this resource's mapped port (if any); a bus resource maps to
+                // one element row per PortMap entry
+                let rows: Vec<Option<&board::PortMap>> =
+                    match maps.iter().filter(|m| m.res.name == r.name).collect::<Vec<_>>().as_slice() {
+                        [] => vec![None],
+                        ms => ms.iter().map(|m| Some(*m)).collect(),
+                    };
+                for m in rows {
+                    let mapped = m.is_some();
+                    let m = m.cloned();
+                    let loc = m.as_ref().and_then(|m| board::loc_of(&self.sim, m));
                     let high = loc.as_ref().map(|l| self.sim.read(l).top()).unwrap_or(false);
-                    let w = loc.as_ref().map(|l| l.w).unwrap_or(m.width);
+                    let w = loc.as_ref().map(|l| l.w).unwrap_or(1);
                     ui.horizontal(|ui| {
                         match r.kind.as_str() {
                             "led" => {
-                                let lit = if r.active_low { !high } else { high };
+                                let lit = mapped && (if r.active_low { !high } else { high });
                                 // IEC LED symbol: anode→cathode triangle + bar,
                                 // light arrows when emitting. Click to toggle.
-                                let sym = symbol_led(ui, &th, lit);
-                                if sym.clicked() {
-                                    self.set_map(&m, if high { 0 } else { 1 });
+                                let rgb = r.rgb();
+                                let sym = symbol_led(ui, &th, lit, rgb);
+                                if mapped && sym.clicked() {
+                                    if let Some(m) = &m {
+                                        self.set_map(m, if high { 0 } else { 1 });
+                                    }
                                 }
                                 ui.label(egui::RichText::new(&r.name).color(if lit { th.text } else { th.dim }));
-                                if r.active_low {
+                                // explicit ON/OFF indication, tinted with the
+                                // color configured on the board definition
+                                let oncol = match rgb {
+                                    Some((rr, gg, bb)) => Color32::from_rgb(rr, gg, bb),
+                                    None => th.good,
+                                };
+                                let state = if !mapped {
+                                    "unmapped"
+                                } else if lit {
+                                    "ON"
+                                } else {
+                                    "OFF"
+                                };
+                                ui.label(
+                                    egui::RichText::new(state)
+                                        .strong()
+                                        .small()
+                                        .color(if lit { oncol } else { th.dim }),
+                                );
+                                if mapped && r.active_low {
                                     ui.label(egui::RichText::new("(active-low)").small().color(th.dim));
                                 }
                             }
                             "button" | "switch" | "dip" => {
                                 let active_lvl = if r.active_low { 0 } else { 1 };
-                                let pressed = high == (active_lvl == 1);
+                                let pressed = mapped && high == (active_lvl == 1);
                                 // IEC make-contact symbol: normally-open pushbutton
                                 // (hinged bar) or SPDT switch. Click = press/release.
                                 let sym = if r.kind == "switch" || r.kind == "dip" {
@@ -2039,18 +2084,21 @@ impl App {
                                 } else {
                                     symbol_button(ui, &th, pressed)
                                 };
-                                if sym.clicked() {
-                                    self.set_map(&m, if pressed { 1 - active_lvl } else { active_lvl });
+                                if mapped && sym.clicked() {
+                                    if let Some(m) = &m {
+                                        self.set_map(m, if pressed { 1 - active_lvl } else { active_lvl });
+                                    }
                                 }
-                                ui.label(egui::RichText::new(&r.name));
+                                ui.label(egui::RichText::new(&r.name).color(if mapped { th.text } else { th.dim }));
+                                let state = if !mapped { "unmapped" } else if pressed { "pressed" } else { "released" };
                                 ui.label(
-                                    egui::RichText::new(if pressed { "pressed" } else { "released" })
+                                    egui::RichText::new(state)
                                         .small()
                                         .color(if pressed { th.info } else { th.dim }),
                                 );
                             }
                             "clock" => {
-                                ui.label(egui::RichText::new(&r.name));
+                                ui.label(egui::RichText::new(&r.name).color(if mapped { th.text } else { th.dim }));
                                 ui.label(
                                     egui::RichText::new(format!("{} MHz (Space/→ run clock)", self.rate_mhz))
                                         .small()
@@ -2058,12 +2106,20 @@ impl App {
                                 );
                             }
                             _ => {
-                                ui.label(egui::RichText::new(format!("{} [{}]", r.name, w)));
-                                if ui.small_button("0").clicked() {
-                                    self.set_map(&m, 0);
-                                }
-                                if ui.small_button("1").clicked() {
-                                    self.set_map(&m, 1);
+                                ui.label(egui::RichText::new(format!("{} [{}]", r.name, w)).color(if mapped { th.text } else { th.dim }));
+                                if mapped {
+                                    if ui.small_button("0").clicked() {
+                                        if let Some(m) = &m {
+                                            self.set_map(m, 0);
+                                        }
+                                    }
+                                    if ui.small_button("1").clicked() {
+                                        if let Some(m) = &m {
+                                            self.set_map(m, 1);
+                                        }
+                                    }
+                                } else {
+                                    ui.label(egui::RichText::new("unmapped").small().color(th.dim));
                                 }
                             }
                         }
@@ -2074,26 +2130,13 @@ impl App {
                                 .clicked()
                             {
                                 let sc_path = self.sim.scopes[self.sim.top].path.clone();
-                                self.add_watch(l, format!("{sc_path}.{}", m.port));
+                                self.add_watch(l, format!("{sc_path}.{}", m.unwrap().port));
                             }
                         }
                     });
                 }
-            });
-            let unmapped: Vec<&str> = b
-                .sim_resources()
-                .filter(|r| !self.board_maps.iter().any(|m| m.res.name == r.name))
-                .map(|r| r.name.as_str())
-                .collect();
-            if !unmapped.is_empty() {
-                let lab = ui.label(
-                    egui::RichText::new(format!("unmapped: {}", unmapped.join(", ")))
-                        .small()
-                        .color(th.dim),
-                );
-                lab.on_hover_text("these board resources have no matching top-level port in the loaded design");
             }
-        }
+        });
     }
 }
 
