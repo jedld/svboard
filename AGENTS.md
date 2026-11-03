@@ -69,6 +69,18 @@ preproc.rs → lexer.rs → parser.rs → ast.rs → sim.rs → layout.rs → pa
 `build.rs` bakes git revision/date/rustc into `about::BUILD` — the About
 dialog and `--version` read it.
 
+Simulator signal model (`sim.rs`): signals are a flat arena of `Sig` nodes
+and a `Loc` (signal + element path + lo/w slice) addresses any bit range.
+Two invariants the bit/part-select paths depend on: (1) a *single* packed
+dimension (`reg [25:0]`) is a bit vector with `elem_w=1`; only *nested*
+packed dims have multi-bit elements. `leaf_of()` must accept packed element
+paths (empty `children` is not an error) or `counter[3]` assigns are
+silently dropped. (2) Any edge-triggered always block — including plain
+`always @(posedge clk)` — must land in `Scope::ffs` (fired once per rising
+edge), never `Scope::combs` (re-run each `settle()` pass, multiplying the
+update); `parser::parse_always` sets kind="ff" whenever an event uses
+posedge/negedge/edge.
+
 ## Settings / configuration
 
 Settings use **flat, dotted-key JSON**, VS Code-style. Two scopes are merged

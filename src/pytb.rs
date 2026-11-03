@@ -196,16 +196,22 @@ impl App {
             pp.push(":");
             pp.push(old);
         }
+        // Run the script from its own folder (so it can open sibling files by
+        // bare name) but pass an absolute script path: with a relative path,
+        // changing the child's cwd would resolve it inside that folder twice.
         let script_path = std::path::Path::new(path);
+        let script_abs = script_path
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(script_path));
         let mut cmd = Command::new(&python);
         cmd.arg("-u")
-            .arg(script_path)
+            .arg(&script_abs)
             .env("PYTHONPATH", pp)
             .env("SVBOARD_RPC", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(d) = script_path.parent().filter(|d| d.is_dir()) {
+        if let Some(d) = script_abs.parent().filter(|d| d.is_dir()) {
             cmd.current_dir(d);
         }
         match cmd.spawn() {

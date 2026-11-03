@@ -862,6 +862,19 @@ impl<'a> Parser<'a> {
                 self.expect_p(")");
             }
         }
+        // Plain Verilog-2001 style `always @(posedge clk)` blocks are
+        // sequential too: treat any edge-triggered block as an FF so the
+        // simulator fires it once per clock edge instead of running it as
+        // combinational logic inside settle() (which would apply the update
+        // once per settle iteration).
+        let kind = if kind == "other"
+            && events.iter().any(|e| {
+                e.starts_with("posedge") || e.starts_with("negedge") || e.starts_with("edge")
+            }) {
+            "ff".to_string()
+        } else {
+            kind
+        };
         let body = self.parse_stmt();
         Some(Always { kind, events, body, name: None })
     }

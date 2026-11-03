@@ -1,13 +1,12 @@
 """svboard testbench for the A7-Lite blinky example.
 
-Headless:  svboard --run tb_blinky.py main.v   (run from this folder)
+Headless:  svboard --run examples/boards/microphase-a7-lite/tb_blinky.py \
+                     examples/boards/microphase-a7-lite/main.v
 In the GUI: open main.v, open this file, press Run (Ctrl+R).
 
-Behavior (LEDs are ACTIVE LOW on the A7-Lite):
-  - counter starts at 0, its bit 25 is 0, so leds[0] = ~0 = 1 -> LED0 OFF
-  - leds[1] is driven constant 1                              -> LED1 ON
-  - the blink toggles every 2^25 cycles (~0.75 Hz @ 50 MHz);
-    a smoke test only checks the counter is free-running.
+The simulator has no `SYNTHESIZE` define, so BLINK_BIT = 3: LED0 (active
+low) is lit while counter[3] is 1, i.e. it blinks once every 16 cycles.
+LED1 is driven constantly high -> off.
 """
 import svboard as sb
 
@@ -16,15 +15,23 @@ dut = sb.dut  # module main: (clk, leds[1:0])
 sb.sim_reset()
 dut.leds.watch()  # add the LED bus to the waveform panel
 
-# right after reset: bit25=0 -> LED0 input high (off), LED1 input high (on)
-sb.expect(dut.leds, 0b10, "leds after reset (LED0 off, LED1 on — active low)")
+# after reset: counter = 0 -> counter[3]=0 -> leds[0]=1 (off), leds[1]=1 (off)
+sb.expect(dut.counter, 0, "counter starts at 0")
+sb.expect(dut.leds, 0b11, "both LEDs off after reset (active-low inputs high)")
 
-# the counter must free-run with the clock, and bit 25 must still be clear
-c0 = dut.counter.value
-sb.step(50)
-c1 = dut.counter.value
-sb.check(c1 > c0, "counter advances with the clock")
-sb.check((c1 >> 25) & 1 == 0, "bit 25 still low (blink phase 0)")
-sb.expect(dut.leds, 0b10, "leds unchanged during phase 0")
+# counter must advance exactly one per clock cycle
+sb.step(5)
+sb.expect(dut.counter, 5, "counter advances 1 per cycle")
+sb.expect(dut.leds, 0b11, "still in blink phase 0 (bit 3 clear)")
 
-sb.log("blinky ok:", hex(dut.leds.value), "at cycle", sb.cycle())
+# run up to cycle 12: bit 3 is set for cycles 8..15 -> LED0 lit (input low)
+sb.step(3)
+sb.expect(dut.counter, 8, "counter at 8")
+sb.expect(dut.leds, 0b10, "LED0 ON at bit 3 (leds=0b10, active-low)")
+
+# and back off in the next phase
+sb.step(8)
+sb.expect(dut.counter, 16, "counter at 16")
+sb.expect(dut.leds, 0b11, "LED0 back OFF (phase wraps)")
+
+sb.log("blinky ok: counter =", dut.counter.value, "leds =", bin(dut.leds.value))

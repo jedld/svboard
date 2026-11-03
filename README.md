@@ -327,7 +327,11 @@ The **Board panel** (FPGA-board chip icon on the activity bar, or the
   Widgets use standard schematic symbols: an IEC LED (triangle + cathode bar
   with emission arrows when lit, click to toggle) and IEC make-contact
   devices — a hinged-bar normally-open pushbutton (click to press/release)
-  and an SPDT changeover switch.
+  and an SPDT changeover switch. Each mapped row also has explicit
+  press/toggle controls and a **hotkey chip**: click it, then press any key
+  to bind that key to the resource. Bound keys work from anywhere: a key held
+  presses a pushbutton (springs back on release), a press flips a switch/LED;
+  Esc or × clears the binding.
 
 ### Board definitions (JSON — fully extensible)
 

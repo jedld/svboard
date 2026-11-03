@@ -320,7 +320,7 @@ impl Sim {
         let env0 = Env { scope: sid, locals: HashMap::new() };
         let mut dims = Vec::new();
         let mut total = 1usize;
-        let mut last_w = 1usize;
+        let mut last_cnt = 1usize;
         for (a, b) in &ty.dims {
             let av = self.eval_const(a, sid).unwrap_or(0);
             let bv = self.eval_const(b, sid).unwrap_or(0);
@@ -328,9 +328,14 @@ impl Sim {
             let cnt = (av - bv).abs() as usize + 1;
             dims.push(cnt);
             total *= cnt;
-            last_w = cnt;
+            last_cnt = cnt;
         }
-        (total.max(1), last_w.max(1), dims, ty.signed, Vec::new())
+        // Element width of the innermost packed dimension: only nested packed
+        // dims have multi-bit elements (e.g. `reg [3:0][7:0]` has 8-bit
+        // elements); a single packed dimension like `reg [25:0]` is a vector
+        // of *bits*, so its elements are 1 bit wide.
+        let elem_w = if dims.len() > 1 { last_cnt.max(1) } else { 1 };
+        (total.max(1), elem_w, dims, ty.signed, Vec::new())
     }
 
     fn eval_const(&self, e: &Expr, sid: usize) -> Option<i128> {
@@ -818,6 +823,10 @@ impl Sim {
         for &p in &l.path {
             if p < self.sigs[s].children.len() {
                 s = self.sigs[s].children[p];
+            } else if self.sigs[s].children.is_empty() {
+                // remaining path entries index packed dims; bit_off() converts
+                // them to a bit offset, so the leaf signal is the current one
+                break;
             } else {
                 return None;
             }
@@ -1385,5 +1394,89 @@ impl Sim {
 
     pub fn read(&self, l: &Loc) -> Val {
         self.read_loc(l)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{lexer, parser};
+
+    fn sim_for(src: &str) -> Sim {
+        let toks = lexer::tokenize(src);
+        let mut p = parser::Parser::new(toks, "test.v");
+        let design = p.parse_design();
+        let mut s = Sim::new(design);
+        s.build("main");
+        s
+    }
+
+    fn sig_id(s: &Sim, name: &str) -> usize {
+        s.scopes[s.top].signals[name]
+    }
+
+    /// Regression: `always @(posedge clk)` (Verilog-2001 style) must be treated
+    /// as sequential: exactly one update per full clock cycle, starting at 0.
+    #[test]
+    fn edge_triggered_always_fires_once_per_cycle() {
+        let mut s = sim_for("module main (input clk); reg [7:0] c; always @(posedge clk) c <= c + 1; endmodule");
+        s.reset();
+        assert_eq!(s.read_loc(&Loc { sig: sig_id(&s, "c"), path: vec![], lo: 0, w: 8 }).as_u64(), 0);
+        for i in 1..=10 {
+            s.full_cycle();
+            assert_eq!(s.read_loc(&Loc { sig: sig_id(&s, "c"), path: vec![], lo: 0, w: 8 }).as_u64(), i);
+        }
+    }
+
+    /// Regression: bit-selects of packed vectors (`counter[3]`) must read and
+    /// write correctly (previously silently dropped, leaving LED outputs stuck).
+    #[test]
+    fn packed_bit_select_reads_and_writes() {
+        let mut s = sim_for(
+            "module main (input clk, output wire [1:0] leds, output wire b3);\n\
+             localparam BLINK_BIT = 3;\n\
+             reg [25:0] counter;\n\
+             always @(posedge clk) counter <= counter + 1;\n\
+             assign b3 = counter[BLINK_BIT];\n\
+             assign leds[0] = ~counter[BLINK_BIT];\n\
+             assign leds[1] = 1'b1;\n\
+             endmodule",
+        );
+        s.reset();
+        let b3 = sig_id(&s, "b3");
+        let leds = sig_id(&s, "leds");
+        let read = |s: &Sim, sig: usize| s.read_loc(&Loc { sig, path: vec![], lo: 0, w: s.sigs[sig].w }).as_u64();
+        assert_eq!(read(&s, b3), 0);
+        assert_eq!(read(&s, leds), 0b11);
+        for _ in 0..8 {
+            s.full_cycle();
+        }
+        // counter == 8: bit 3 set -> b3=1, active-high-ish leds[0]=0
+        assert_eq!(read(&s, b3), 1, "localparam-indexed bit select must follow the bit");
+        assert_eq!(read(&s, leds), 0b10);
+        for _ in 0..8 {
+            s.full_cycle();
+        }
+        assert_eq!(read(&s, b3), 0, "bit 3 clears again at counter=16");
+        // element write via bit-select: force counter[0]=1 through leds is not
+        // a port here; instead exercise an indexed assign target directly
+    }
+
+    /// Packed part-select `[hi:lo]` of a vector still works.
+    #[test]
+    fn packed_part_select() {
+        let mut s = sim_for(
+            "module main (input clk, output wire [3:0] nib);\n\
+             reg [7:0] v;\n\
+             always @(posedge clk) v <= v + 1;\n\
+             assign nib = v[7:4];\n\
+             endmodule",
+        );
+        s.reset();
+        for _ in 0..16 {
+            s.full_cycle();
+        }
+        let nib = sig_id(&s, "nib");
+        assert_eq!(s.read_loc(&Loc { sig: nib, path: vec![], lo: 0, w: 4 }).as_u64(), 1);
     }
 }

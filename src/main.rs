@@ -262,6 +262,13 @@ struct App {
     show_board: bool,
     /// Resource rows currently shown in the Board panel (recomputed on load).
     board_maps: Vec<board::PortMap>,
+    /// Hotkeys assigned in the Board panel: resource name -> key. Buttons are
+    /// pressed while held; switches/LEDs flip on each press.
+    io_hotkeys: Vec<(String, egui::Key)>,
+    /// Resource name currently waiting for a hotkey key capture.
+    io_hotkey_assign: Option<String>,
+    /// Hotkey names whose key was held down last frame (edge detection).
+    io_hotkey_down: Vec<String>,
     settings_scope_user: bool,
     settings_query: String,
     settings_json_tab: bool,
@@ -338,6 +345,9 @@ impl App {
             flow: None,
             show_board: false,
             board_maps: Vec::new(),
+            io_hotkeys: Vec::new(),
+            io_hotkey_assign: None,
+            io_hotkey_down: Vec::new(),
             settings_scope_user: true,
             settings_query: String::new(),
             settings_json_tab: false,
@@ -1361,6 +1371,15 @@ fn draw_leaf(
 
 // ---- standard schematic symbols for the board I/O widgets ----
 
+/// Compact display name for a hotkey (Key::Num1 -> "1", Key::A -> "A").
+fn key_label(k: egui::Key) -> String {
+    let s = format!("{k:?}");
+    match s.strip_prefix("Num") {
+        Some(rest) if !rest.is_empty() => rest.to_string(),
+        _ => s,
+    }
+}
+
 /// IEC light-emitting diode: anode→cathode triangle against the cathode bar,
 /// with emission arrows when lit. `rgb` (from the board definition) tints the
 /// lit state; unlit shows the dim outline. Clickable.
@@ -1887,6 +1906,34 @@ impl App {
         }
     }
 
+    /// Small chip showing a resource's assigned hotkey; click to re-assign
+    /// (the next key press is captured), × to clear.
+    fn hotkey_chip(&mut self, ui: &mut egui::Ui, th: &Theme, name: &str) {
+        let assigned = self.io_hotkeys.iter().find(|(n, _)| n == name).map(|(_, k)| *k);
+        let assigning = self.io_hotkey_assign.as_deref() == Some(name);
+        let label = if assigning {
+            "…"
+        } else if let Some(k) = assigned {
+            &key_label(k)
+        } else {
+            "key"
+        };
+        let tip = if assigning {
+            "press any key to bind it (Esc cancels)"
+        } else {
+            "bind a hotkey to press/toggle this resource from anywhere"
+        };
+        if ui.small_button(label).on_hover_text(tip).clicked() {
+            self.io_hotkey_assign = if assigning { None } else { Some(name.to_string()) };
+        }
+        if assigned.is_some() && !assigning {
+            if ui.small_button("×").on_hover_text("clear hotkey").clicked() {
+                self.io_hotkeys.retain(|(n, _)| n != name);
+            }
+        }
+        let _ = th;
+    }
+
     fn board_panel(&mut self, ui: &mut egui::Ui) {
         let th = self.th;
         // ---- board picker ----
@@ -2073,12 +2120,21 @@ impl App {
                                 if mapped && r.active_low {
                                     ui.label(egui::RichText::new("(active-low)").small().color(th.dim));
                                 }
+                                if mapped {
+                                    if ui.small_button("toggle").clicked() {
+                                        if let Some(m) = &m {
+                                            self.set_map(m, if high { 0 } else { 1 });
+                                        }
+                                    }
+                                    self.hotkey_chip(ui, &th, &r.name);
+                                }
                             }
                             "button" | "switch" | "dip" => {
                                 let active_lvl = if r.active_low { 0 } else { 1 };
                                 let pressed = mapped && high == (active_lvl == 1);
                                 // IEC make-contact symbol: normally-open pushbutton
-                                // (hinged bar) or SPDT switch. Click = press/release.
+                                // (hinged bar) or SPDT switch. Click = press/release;
+                                // a bound hotkey presses (button) or flips (switch).
                                 let sym = if r.kind == "switch" || r.kind == "dip" {
                                     symbol_switch(ui, &th, pressed)
                                 } else {
@@ -2096,6 +2152,17 @@ impl App {
                                         .small()
                                         .color(if pressed { th.info } else { th.dim }),
                                 );
+                                if mapped {
+                                    if ui
+                                        .small_button(if pressed { "release" } else { "press" })
+                                        .clicked()
+                                    {
+                                        if let Some(m) = &m {
+                                            self.set_map(m, if pressed { 1 - active_lvl } else { active_lvl });
+                                        }
+                                    }
+                                    self.hotkey_chip(ui, &th, &r.name);
+                                }
                             }
                             "clock" => {
                                 ui.label(egui::RichText::new(&r.name).color(if mapped { th.text } else { th.dim }));
@@ -2719,6 +2786,74 @@ impl eframe::App for App {
                 self.run_script(&t);
             }
         }
+        // ---- board I/O hotkeys ----
+        // A key bound in the Board panel drives that resource from anywhere:
+        // pushbuttons press while the key is held (released on key-up);
+        // switches/LEDs/GPIO toggle on each press. While assigning a hotkey
+        // the next Key event is captured (Esc cancels) and never reaches the
+        // design or the clock controls.
+        if let Some(name) = self.io_hotkey_assign.clone() {
+            let mut assigned: Option<egui::Key> = None;
+            ctx.input_mut(|i| {
+                i.events.retain(|ev| {
+                    if let egui::Event::Key { key, pressed: true, .. } = ev {
+                        if *key != egui::Key::Escape {
+                            assigned = Some(*key);
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+            });
+            if let Some(k) = assigned {
+                self.io_hotkeys.retain(|(n, _)| n != &name);
+                self.io_hotkeys.push((name.clone(), k));
+                self.io_hotkey_assign = None;
+                // if the key is still physically held after binding, mark it
+                // already-down so binding doesn't count as pressing the input
+                if ctx.input(|i| i.key_down(k)) {
+                    self.io_hotkey_down.push(name);
+                }
+            } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.io_hotkey_assign = None;
+            }
+        } else if self.loaded && !self.board_maps.is_empty() {
+            let hks = self.io_hotkeys.clone();
+            let down_now: Vec<(String, egui::Key, bool)> = ctx.input(|i| {
+                hks.iter().map(|(n, k)| (n.clone(), *k, i.key_down(*k))).collect()
+            });
+            for (name, _key, down) in down_now.iter() {
+                let was_down = self.io_hotkey_down.iter().any(|n| n == name);
+                if *down && !was_down {
+                    // press edge
+                    let rows: Vec<board::PortMap> =
+                        self.board_maps.iter().filter(|m| m.res.name == *name).cloned().collect();
+                    for m in rows {
+                        let kind = m.res.kind.clone();
+                        let al = m.res.active_low;
+                        if kind == "button" {
+                            self.set_map(&m, if al { 0 } else { 1 });
+                        } else if let Some(l) = board::loc_of(&self.sim, &m) {
+                            let high = self.sim.read(&l).top();
+                            self.set_map(&m, if high { 0 } else { 1 });
+                        }
+                    }
+                } else if !down && was_down {
+                    // release edge: buttons spring back to idle
+                    let rows: Vec<board::PortMap> =
+                        self.board_maps.iter().filter(|m| m.res.name == *name).cloned().collect();
+                    for m in rows {
+                        if m.res.kind == "button" {
+                            self.set_map(&m, if m.res.active_low { 1 } else { 0 });
+                        }
+                    }
+                }
+            }
+            // remember which hotkeys are currently held for edge detection
+            self.io_hotkey_down = down_now.iter().filter(|(_, _, d)| *d).map(|(n, _, _)| n.clone()).collect();
+        }
+
         if !ctx.egui_wants_keyboard_input() {
             ctx.input(|i| {
                 if i.key_pressed(egui::Key::Space) {

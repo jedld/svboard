@@ -127,25 +127,46 @@ impl Toolchain {
     }
 }
 
-/// Resolve the apio launcher: project venv first (`.venv/bin/apio`), then a
-/// named venv from the board/toolchain JSON, then any `*venv*/bin/apio` in the
-/// project, then the bare `apio` on PATH.
+/// Resolve the apio launcher. Search order: a `venv` path from the board/
+/// toolchain JSON; `.venv/bin/apio` (or any `*venv*/bin/apio`) in the project
+/// folder *and its ancestors* — so a repo whose parent workspace hosts the
+/// venv (e.g. `ws/.venv` when the project is `ws/svboard`) still finds apio;
+/// then a system-wide install under `~/.local/bin` etc.; finally the bare
+/// `apio` on PATH.
 pub fn apio_binary(project_dir: &Path, named_venv: Option<&str>) -> String {
-    let local = project_dir.join(".venv/bin/apio");
-    if local.exists() {
-        return local.to_string_lossy().to_string();
-    }
     if let Some(v) = named_venv {
         let p = PathBuf::from(v).join("bin/apio");
         if p.exists() {
             return p.to_string_lossy().to_string();
         }
     }
-    if let Ok(rd) = std::fs::read_dir(project_dir) {
-        for e in rd.filter_map(|e| e.ok()) {
-            let p = e.path();
-            if p.is_dir() && p.to_string_lossy().contains("venv") && p.join("bin/apio").exists() {
-                return p.join("bin/apio").to_string_lossy().to_string();
+    let scan = |dir: &Path| -> Option<String> {
+        let local = dir.join(".venv/bin/apio");
+        if local.exists() {
+            return Some(local.to_string_lossy().to_string());
+        }
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.filter_map(|e| e.ok()) {
+                let p = e.path();
+                if p.is_dir() && p.to_string_lossy().contains("venv") && p.join("bin/apio").exists() {
+                    return Some(p.join("bin/apio").to_string_lossy().to_string());
+                }
+            }
+        }
+        None
+    };
+    let mut dir = Some(project_dir.to_path_buf());
+    while let Some(d) = dir {
+        if let Some(found) = scan(&d) {
+            return found;
+        }
+        dir = d.parent().map(|p| p.to_path_buf());
+    }
+    for cand in [".cargo/bin/apio", ".local/bin/apio"] {
+        if let Some(home) = std::env::var_os("HOME") {
+            let p = PathBuf::from(home).join(cand);
+            if p.exists() {
+                return p.to_string_lossy().to_string();
             }
         }
     }
