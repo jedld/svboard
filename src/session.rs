@@ -1,0 +1,271 @@
+//! Project session state and the global "Open Recent" list.
+//!
+//! A project session lives in `<project root>/.svboard/session.json` and
+//! captures everything needed to reopen a project exactly as it was: which
+//! files were open and which was active, source-vs-design view, which docked
+//! panels were visible, the selected FPGA board, the waveform watch list (by
+//! signal name) and the cwd of each terminal tab. It is saved on project
+//! close / quit and, debounced, while you work — so reopening a folder (or
+//! launching svboard again on the last design) restores the whole workspace.
+//!
+//! The "Open Recent" list is global (`~/.config/svboard/recent.json`): the most
+//! recently opened project folders, newest first, so the File menu can offer a
+//! quick jump back. Like `config.rs`, JSON is built and read with plain
+//! `serde_json::Value` (no derive feature in this crate).
+
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+/// The per-project session document.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Session {
+    /// Design entry files (the filelist/top passed to the simulator).
+    pub design: Vec<String>,
+    /// Editor tabs that were open.
+    pub open_files: Vec<String>,
+    /// The tab that had focus.
+    pub active_file: Option<String>,
+    /// True when the focused pane showed source (vs the circuit canvas).
+    pub view_source: bool,
+    /// Active editor pane id (best-effort; panes are rebuilt lazily).
+    pub active_pane: u32,
+    /// Docked panel visibility.
+    pub show_browser: bool,
+    pub show_console: bool,
+    pub show_waves: bool,
+    pub show_inspector: bool,
+    pub show_board: bool,
+    pub show_extensions: bool,
+    /// Selected FPGA board id.
+    pub board_id: Option<String>,
+    /// Waveform signals, by display name, restored against the top scope.
+    pub waveforms: Vec<String>,
+    /// Working directory of each terminal tab.
+    pub terminals: Vec<String>,
+    /// Last used simulation step rate (MHz).
+    pub rate_mhz: Option<f64>,
+}
+
+fn strs(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+fn opt_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str).map(String::from)
+}
+fn boolean(v: Option<&Value>, d: bool) -> bool {
+    v.and_then(Value::as_bool).unwrap_or(d)
+}
+
+impl Session {
+    fn path(root: &Path) -> PathBuf {
+        root.join(".svboard").join("session.json")
+    }
+
+    /// Serialize to a pretty JSON string.
+    pub fn to_json(&self) -> String {
+        let v = json!({
+            "design": self.design,
+            "openFiles": self.open_files,
+            "activeFile": self.active_file,
+            "viewSource": self.view_source,
+            "activePane": self.active_pane,
+            "panels": {
+                "browser": self.show_browser,
+                "console": self.show_console,
+                "waves": self.show_waves,
+                "inspector": self.show_inspector,
+                "board": self.show_board,
+                "extensions": self.show_extensions,
+            },
+            "boardId": self.board_id,
+            "waveforms": self.waveforms,
+            "terminals": self.terminals,
+            "rateMhz": self.rate_mhz,
+        });
+        serde_json::to_string_pretty(&v).unwrap_or_default()
+    }
+
+    /// Parse a session document produced by `to_json`.
+    pub fn from_json(text: &str) -> Option<Session> {
+        let v: Value = serde_json::from_str(text).ok()?;
+        let p = v.get("panels").cloned().unwrap_or(Value::Null);
+        Some(Session {
+            design: strs(v.get("design")),
+            open_files: strs(v.get("openFiles")),
+            active_file: opt_str(v.get("activeFile")),
+            view_source: boolean(v.get("viewSource"), false),
+            active_pane: v.get("activePane").and_then(Value::as_u64).unwrap_or(0) as u32,
+            show_browser: boolean(p.get("browser"), true),
+            show_console: boolean(p.get("console"), false),
+            show_waves: boolean(p.get("waves"), true),
+            show_inspector: boolean(p.get("inspector"), true),
+            show_board: boolean(p.get("board"), false),
+            show_extensions: boolean(p.get("extensions"), false),
+            board_id: opt_str(v.get("boardId")),
+            waveforms: strs(v.get("waveforms")),
+            terminals: strs(v.get("terminals")),
+            rate_mhz: v.get("rateMhz").and_then(Value::as_f64),
+        })
+    }
+
+    /// Write the session under `<root>/.svboard/session.json` (created as needed).
+    pub fn save(root: &Path, s: &Session) -> Result<(), String> {
+        let p = Session::path(root);
+        std::fs::create_dir_all(p.parent().unwrap_or(root)).map_err(|e| format!("mkdir: {e}"))?;
+        std::fs::write(&p, s.to_json()).map_err(|e| format!("write session: {e}"))
+    }
+
+    /// Read a stored session, if present and parseable.
+    pub fn load(root: &Path) -> Option<Session> {
+        Session::from_json(&std::fs::read_to_string(Session::path(root)).ok()?)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recent projects (global)
+// ---------------------------------------------------------------------------
+
+/// One recent entry: a project folder plus the design files last opened there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recent {
+    pub root: String,
+    pub design: Vec<String>,
+}
+
+fn recent_path() -> PathBuf {
+    crate::config::user_settings_path()
+        .parent()
+        .map(|p| p.join("recent.json"))
+        .unwrap_or_else(|| PathBuf::from("svboard-recent.json"))
+}
+
+/// All recent projects, newest first.
+pub fn recent() -> Vec<Recent> {
+    match std::fs::read_to_string(recent_path()) {
+        Ok(t) => {
+            let v: Value = serde_json::from_str(&t).unwrap_or(Value::Array(vec![]));
+            v.as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|e| {
+                            e.get("root").and_then(Value::as_str).map(|root| Recent {
+                                root: root.to_string(),
+                                design: strs(e.get("design")),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Record a project as most-recent (dedup by path, cap 10).
+pub fn push_recent(root: &Path, design: &[String]) {
+    let root = root.to_string_lossy().to_string();
+    let mut list = recent();
+    if let Some(pos) = list.iter().position(|r| r.root == root) {
+        list.remove(pos);
+    }
+    list.insert(
+        0,
+        Recent {
+            root,
+            design: design.to_vec(),
+        },
+    );
+    list.truncate(10);
+    let v: Vec<Value> = list
+        .iter()
+        .map(|r| json!({ "root": r.root, "design": r.design }))
+        .collect();
+    let _ = std::fs::create_dir_all(recent_path().parent().unwrap_or(Path::new(".")));
+    let _ = std::fs::write(
+        recent_path(),
+        serde_json::to_string_pretty(&Value::Array(v)).unwrap_or_default(),
+    );
+}
+
+/// Forget all recent projects.
+pub fn clear_recent() {
+    let _ = std::fs::remove_file(recent_path());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn tmp() -> PathBuf {
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!("svboard-session-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn session_roundtrip() {
+        let s = Session {
+            design: vec!["design.f".into()],
+            open_files: vec!["a.sv".into(), "b.py".into()],
+            active_file: Some("b.py".into()),
+            view_source: true,
+            show_inspector: false,
+            board_id: Some("microphase-a7-lite".into()),
+            waveforms: vec!["clk".into(), "rst_n".into()],
+            terminals: vec!["/tmp/x".into()],
+            rate_mhz: Some(1.0),
+            ..Default::default()
+        };
+        let got = Session::from_json(&s.to_json()).expect("parse");
+        assert_eq!(got, s);
+    }
+
+    #[test]
+    fn session_file_roundtrip_on_disk() {
+        let d = tmp();
+        let s = Session {
+            design: vec!["top.sv".into()],
+            show_waves: false,
+            ..Default::default()
+        };
+        Session::save(&d, &s).expect("save");
+        assert!(Session::path(&d).is_file());
+        let got = Session::load(&d).expect("load");
+        assert_eq!(got, s);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn load_missing_is_none() {
+        let d = tmp();
+        assert!(Session::load(&d).is_none());
+    }
+
+    #[test]
+    fn session_is_underscore_folder() {
+        let d = tmp();
+        Session::save(&d, &Session::default()).unwrap();
+        let rel = Session::path(&d).strip_prefix(&d).unwrap().to_path_buf();
+        assert_eq!(rel, PathBuf::from(".svboard").join("session.json"));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn defaults_when_fields_absent() {
+        let got = Session::from_json("{}").expect("empty parses");
+        assert!(got.show_inspector); // panels default visible
+        assert!(got.waveforms.is_empty());
+        assert_eq!(got.active_file, None);
+    }
+}

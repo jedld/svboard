@@ -55,9 +55,13 @@ preproc.rs → lexer.rs → parser.rs → ast.rs → sim.rs → layout.rs → pa
 | `sim.rs`     | elaborator + cycle simulator (scopes, signals, `Loc`, `Val`, eval, step) |
 | `layout.rs`  | board placement, port anchors, wire routing; `Params` spacing knobs |
 | `board.rs`   | FPGA board support: board JSON defs (bundled/user/workspace), discovery, resource↔port matching, xdc + apio.ini generation |
+| `extensions/` | VS Code-style extension framework: `mod.rs` (registry, manifest discovery, editor/service contribution points, Extensions panel), `pdf.rs` (built-in PDF custom editor), `filewatch.rs` (built-in file-watcher service) |
 | `flow.rs`    | one-click build/deploy: runs a board toolchain's command chain as child processes, streams output to the console (pump pattern like `pytb.rs`) |
 | `gates.rs`   | expression → gate-level schematic, symbol layout + drawing |
-| `editor.rs`  | code editor: syntax highlight, auto-indent, find/replace, line ops; `EditorState`, `lang_of` |
+| `editor.rs`  | code editor: syntax highlight, auto-indent, find/replace, line ops; `EditorState`, `lang_of`; git gutter stripe + overview rail rendering |
+| `git.rs`     | VS Code-style "changed lines": read git baseline (`git show :file`/`HEAD:file`), line diff via `similar`, classify Added/Modified + deletion runs |
+| `term.rs`    | embedded OS terminal: portable-pty PTY + vte parser, VT100 emulator (`Screen`), key encoding, egui grid paint; `Book` = tab book |
+| `session.rs` | per-project session (`<root>/.svboard/session.json`) + global "Open Recent" (`recent.json`); plain `serde_json::Value` (no derive) |
 | `theme.rs`   | Dark+/Light+ `Theme`, vector `Icon`s, tabs/rows/activity buttons |
 | `files.rs`   | Explorer file ops (new/rename/delete) + starter templates |
 | `config.rs`  | VS Code-style JSON settings (see below) |
@@ -97,6 +101,35 @@ active board is selected by the `board.id` setting or auto-detected from
 toolchain flows are `apio` / `openfpga` / `custom` (literal command arrays).
 The Board panel (FPGA-chip activity icon) also drives the on-board I/O
 simulator widgets that map resources (LEDs/buttons/…) onto top-level ports by alias.
+
+## Extensions (VS Code-style framework)
+
+`src/extensions/` is a VS Code-style extension framework. Extensions are
+registered in `BUILTINS` (code is compiled in — Rust can't load native plugins
+at runtime) and reconfigured by **manifests**: `extension.json` files in
+`~/.config/svboard/extensions/<id>/` (user) or
+`<project root>/.svboard/extensions/<id>/` (workspace; wins over user). A
+manifest with a known `id` overrides `name`/`description`/`selector`/`enabled`/
+`icon_color`; an unknown id is listed as unimplemented. On/off state persists
+to `~/.config/svboard/extensions.json`.
+
+Contribution points:
+- `customEditors` (selector glob, e.g. `*.pdf`): the extension renders the tab
+  instead of the text editor. `draw_leaf` asks `Host::handles` / `Host::render`
+  per active tab; `open_file_tab` skips the text cache for handled files;
+  save/dirty/rename/delete/close all route through the `Host`.
+- `services`: polled once per frame from `App::ui()` via
+  `Host::poll_services` (see `extensions::FrameCtx`), plus a `note_saved`
+  event on editor saves. The built-in file watcher reverts clean buffers when
+  files change on disk; dirty buffers are never touched.
+
+Built-ins: `svboard.pdf` (renders PDFs in a tab with `pdf-render`, lazy page
+rasterization + zoom buckets) and `svboard.filewatch`. The Puzzle activity-bar
+icon opens the Extensions panel (enable/disable + selectors); `svboard
+--extensions` lists the merged registry headlessly. Key wiring to remember:
+`App::set_root` → `ext.rescan(root)` re-merges workspace manifests and
+rebuilds services; renaming/deleting open files must call `ext.rename`/
+`ext.close`; extension instances are owned per-path by the `Host`.
 
 `src/config.rs` is the whole system: the `Config` type loads/merges/represents
 the documents, `Settings` is the typed view with defaults, `DEFS` is the table

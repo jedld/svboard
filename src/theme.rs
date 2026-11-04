@@ -138,7 +138,11 @@ impl Theme {
     }
 
     pub fn apply(&self, ctx: &egui::Context) {
-        let mut v = if self.light { egui::Visuals::light() } else { egui::Visuals::dark() };
+        let mut v = if self.light {
+            egui::Visuals::light()
+        } else {
+            egui::Visuals::dark()
+        };
         v.panel_fill = self.sidebar;
         v.window_fill = self.sidebar;
         v.extreme_bg_color = self.input;
@@ -163,7 +167,14 @@ impl Theme {
             w.weak_bg_fill = fill;
             w.bg_fill = fill;
             w.bg_stroke = Stroke::NONE;
-            w.fg_stroke = Stroke::new(1.0, if w.weak_bg_fill == self.accent { Color32::WHITE } else { self.text });
+            w.fg_stroke = Stroke::new(
+                1.0,
+                if w.weak_bg_fill == self.accent {
+                    Color32::WHITE
+                } else {
+                    self.text
+                },
+            );
         }
         v.widgets.hovered.bg_stroke = Stroke::new(1.0, self.border);
         ctx.set_visuals(v);
@@ -175,7 +186,10 @@ impl Theme {
     }
 
     pub fn load_pref() -> bool {
-        pref_path().and_then(|p| std::fs::read_to_string(p).ok()).map(|s| s.trim() == "light").unwrap_or(false)
+        pref_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|s| s.trim() == "light")
+            .unwrap_or(false)
     }
 
     pub fn save_pref(light: bool) {
@@ -191,7 +205,9 @@ impl Theme {
 fn pref_path() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+        })?;
     Some(base.join("svboard").join("theme"))
 }
 
@@ -199,6 +215,7 @@ fn pref_path() -> Option<std::path::PathBuf> {
 pub enum Icon {
     Files,
     Terminal,
+    Console,
     Warn,
     Gear,
     Sun,
@@ -232,6 +249,8 @@ pub enum Icon {
     Chip,
     Build,
     Upload,
+    Puzzle,
+    Wave,
 }
 
 /// Draw `icon` centered in `r`.
@@ -244,7 +263,11 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, col: Color32, bg: Colo
         p.line_segment([a, b], st);
     };
     let poly = |pts: Vec<Pos2>, closed: bool| {
-        p.add(if closed { Shape::closed_line(pts, st) } else { Shape::line(pts, st) });
+        p.add(if closed {
+            Shape::closed_line(pts, st)
+        } else {
+            Shape::line(pts, st)
+        });
     };
     let fill_poly = |pts: Vec<Pos2>| {
         p.add(Shape::convex_polygon(pts, col, Stroke::NONE));
@@ -259,7 +282,16 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, col: Color32, bg: Colo
     };
     match icon {
         Icon::Files | Icon::File | Icon::NewFile | Icon::FileOpen => {
-            poly(vec![pt(-0.55, -0.85), pt(0.2, -0.85), pt(0.6, -0.45), pt(0.6, 0.85), pt(-0.55, 0.85)], true);
+            poly(
+                vec![
+                    pt(-0.55, -0.85),
+                    pt(0.2, -0.85),
+                    pt(0.6, -0.45),
+                    pt(0.6, 0.85),
+                    pt(-0.55, 0.85),
+                ],
+                true,
+            );
             poly(vec![pt(0.2, -0.85), pt(0.2, -0.45), pt(0.6, -0.45)], false);
             if icon == Icon::NewFile {
                 line(pt(-0.2, 0.2), pt(0.25, 0.2));
@@ -271,15 +303,43 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, col: Color32, bg: Colo
             }
         }
         Icon::Folder | Icon::FolderOpen => {
-            poly(vec![pt(-0.9, -0.55), pt(-0.3, -0.55), pt(-0.1, -0.3), pt(0.9, -0.3), pt(0.9, 0.6), pt(-0.9, 0.6)], true);
+            poly(
+                vec![
+                    pt(-0.9, -0.55),
+                    pt(-0.3, -0.55),
+                    pt(-0.1, -0.3),
+                    pt(0.9, -0.3),
+                    pt(0.9, 0.6),
+                    pt(-0.9, 0.6),
+                ],
+                true,
+            );
             if icon == Icon::FolderOpen {
-                poly(vec![pt(-0.9, 0.6), pt(-0.55, -0.05), pt(1.0, -0.05), pt(0.9, 0.6)], false);
+                poly(
+                    vec![
+                        pt(-0.9, 0.6),
+                        pt(-0.55, -0.05),
+                        pt(1.0, -0.05),
+                        pt(0.9, 0.6),
+                    ],
+                    false,
+                );
             }
         }
         Icon::Terminal => {
-            p.rect_stroke(Rect::from_center_size(c, Vec2::splat(s * 1.9)), 2.0, st, egui::StrokeKind::Middle);
+            p.rect_stroke(
+                Rect::from_center_size(c, Vec2::splat(s * 1.9)),
+                2.0,
+                st,
+                egui::StrokeKind::Middle,
+            );
             poly(vec![pt(-0.5, -0.3), pt(-0.1, 0.05), pt(-0.5, 0.4)], false);
             line(pt(0.05, 0.45), pt(0.5, 0.45));
+        }
+        Icon::Console => {
+            // integrated-terminal glyph: a `>` prompt with an underscore caret
+            poly(vec![pt(-0.7, -0.5), pt(-0.05, 0.0), pt(-0.7, 0.5)], false);
+            line(pt(0.1, 0.5), pt(0.75, 0.5));
         }
         Icon::Warn => {
             poly(vec![pt(0.0, -0.85), pt(0.95, 0.75), pt(-0.95, 0.75)], true);
@@ -290,7 +350,10 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, col: Color32, bg: Colo
             p.circle_stroke(c, s * 0.38, st);
             for i in 0..8 {
                 let a = i as f32 * std::f32::consts::TAU / 8.0;
-                line(pt(0.62 * a.cos(), 0.62 * a.sin()), pt(0.92 * a.cos(), 0.92 * a.sin()));
+                line(
+                    pt(0.62 * a.cos(), 0.62 * a.sin()),
+                    pt(0.92 * a.cos(), 0.92 * a.sin()),
+                );
             }
             p.circle_stroke(c, s * 0.68, st);
         }
@@ -298,7 +361,10 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, col: Color32, bg: Colo
             p.circle_stroke(c, s * 0.38, st);
             for i in 0..8 {
                 let a = i as f32 * std::f32::consts::TAU / 8.0;
-                line(pt(0.6 * a.cos(), 0.6 * a.sin()), pt(0.92 * a.cos(), 0.92 * a.sin()));
+                line(
+                    pt(0.6 * a.cos(), 0.6 * a.sin()),
+                    pt(0.92 * a.cos(), 0.92 * a.sin()),
+                );
             }
         }
         Icon::Moon => {
@@ -307,7 +373,11 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, col: Color32, bg: Colo
         }
         Icon::Play => fill_poly(vec![pt(-0.5, -0.8), pt(0.8, 0.0), pt(-0.5, 0.8)]),
         Icon::Pause => {
-            p.rect_filled(Rect::from_min_max(pt(-0.55, -0.7), pt(-0.15, 0.7)), 1.0, col);
+            p.rect_filled(
+                Rect::from_min_max(pt(-0.55, -0.7), pt(-0.15, 0.7)),
+                1.0,
+                col,
+            );
             p.rect_filled(Rect::from_min_max(pt(0.15, -0.7), pt(0.55, 0.7)), 1.0, col);
         }
         Icon::Step => {
@@ -320,13 +390,29 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, col: Color32, bg: Colo
         Icon::Reset | Icon::Reload => {
             poly(arc(0.0, 0.0, 0.7, -2.2, 3.4), false);
             let tip = pt(0.7 * (-2.2f32).cos(), 0.7 * (-2.2f32).sin());
-            fill_poly(vec![tip + Vec2::new(-0.35 * s, -0.05 * s), tip + Vec2::new(0.3 * s, -0.3 * s), tip + Vec2::new(0.3 * s, 0.35 * s)]);
+            fill_poly(vec![
+                tip + Vec2::new(-0.35 * s, -0.05 * s),
+                tip + Vec2::new(0.3 * s, -0.3 * s),
+                tip + Vec2::new(0.3 * s, 0.35 * s),
+            ]);
         }
         Icon::Fit => {
             for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                poly(vec![pt(sx * 0.35, sy * 0.85), pt(sx * 0.85, sy * 0.85), pt(sx * 0.85, sy * 0.35)], false);
+                poly(
+                    vec![
+                        pt(sx * 0.35, sy * 0.85),
+                        pt(sx * 0.85, sy * 0.85),
+                        pt(sx * 0.85, sy * 0.35),
+                    ],
+                    false,
+                );
             }
-            p.rect_stroke(Rect::from_center_size(c, Vec2::splat(s * 0.7)), 1.0, st, egui::StrokeKind::Middle);
+            p.rect_stroke(
+                Rect::from_center_size(c, Vec2::splat(s * 0.7)),
+                1.0,
+                st,
+                egui::StrokeKind::Middle,
+            );
         }
         Icon::ZoomIn | Icon::ZoomOut => {
             p.circle_stroke(pt(-0.15, -0.15), s * 0.6, st);
@@ -343,9 +429,28 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, col: Color32, bg: Colo
             }
         }
         Icon::Save => {
-            poly(vec![pt(-0.8, -0.8), pt(0.55, -0.8), pt(0.8, -0.55), pt(0.8, 0.8), pt(-0.8, 0.8)], true);
-            p.rect_stroke(Rect::from_min_max(pt(-0.45, -0.8), pt(0.3, -0.25)), 0.0, st, egui::StrokeKind::Middle);
-            p.rect_stroke(Rect::from_min_max(pt(-0.5, 0.2), pt(0.5, 0.8)), 0.0, st, egui::StrokeKind::Middle);
+            poly(
+                vec![
+                    pt(-0.8, -0.8),
+                    pt(0.55, -0.8),
+                    pt(0.8, -0.55),
+                    pt(0.8, 0.8),
+                    pt(-0.8, 0.8),
+                ],
+                true,
+            );
+            p.rect_stroke(
+                Rect::from_min_max(pt(-0.45, -0.8), pt(0.3, -0.25)),
+                0.0,
+                st,
+                egui::StrokeKind::Middle,
+            );
+            p.rect_stroke(
+                Rect::from_min_max(pt(-0.5, 0.2), pt(0.5, 0.8)),
+                0.0,
+                st,
+                egui::StrokeKind::Middle,
+            );
         }
         Icon::Close => {
             line(pt(-0.55, -0.55), pt(0.55, 0.55));
@@ -353,11 +458,32 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, col: Color32, bg: Colo
         }
         Icon::Trash => {
             line(pt(-0.8, -0.55), pt(0.8, -0.55));
-            poly(vec![pt(-0.25, -0.55), pt(-0.25, -0.85), pt(0.25, -0.85), pt(0.25, -0.55)], false);
-            poly(vec![pt(-0.6, -0.55), pt(-0.5, 0.85), pt(0.5, 0.85), pt(0.6, -0.55)], false);
+            poly(
+                vec![
+                    pt(-0.25, -0.55),
+                    pt(-0.25, -0.85),
+                    pt(0.25, -0.85),
+                    pt(0.25, -0.55),
+                ],
+                false,
+            );
+            poly(
+                vec![
+                    pt(-0.6, -0.55),
+                    pt(-0.5, 0.85),
+                    pt(0.5, 0.85),
+                    pt(0.6, -0.55),
+                ],
+                false,
+            );
         }
         Icon::Board | Icon::Hdl => {
-            p.rect_stroke(Rect::from_center_size(c, Vec2::splat(s * 1.0)), 1.0, st, egui::StrokeKind::Middle);
+            p.rect_stroke(
+                Rect::from_center_size(c, Vec2::splat(s * 1.0)),
+                1.0,
+                st,
+                egui::StrokeKind::Middle,
+            );
             for k in [-0.3f32, 0.3] {
                 line(pt(k, -0.5), pt(k, -0.9));
                 line(pt(k, 0.5), pt(k, 0.9));
@@ -375,20 +501,51 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, col: Color32, bg: Colo
             line(pt(0.0, -0.4), pt(0.0, 0.7));
         }
         Icon::Export => {
-            poly(vec![pt(-0.8, 0.1), pt(-0.8, 0.8), pt(0.8, 0.8), pt(0.8, 0.1)], false);
+            poly(
+                vec![pt(-0.8, 0.1), pt(-0.8, 0.8), pt(0.8, 0.8), pt(0.8, 0.1)],
+                false,
+            );
             line(pt(0.0, -0.8), pt(0.0, 0.35));
-            poly(vec![pt(-0.45, -0.35), pt(0.0, -0.85), pt(0.45, -0.35)], false);
+            poly(
+                vec![pt(-0.45, -0.35), pt(0.0, -0.85), pt(0.45, -0.35)],
+                false,
+            );
         }
         Icon::SplitCols => {
-            p.rect_stroke(Rect::from_min_max(pt(-0.85, -0.7), pt(-0.05, 0.7)), 1.0, st, egui::StrokeKind::Middle);
-            p.rect_stroke(Rect::from_min_max(pt(0.05, -0.7), pt(0.85, 0.7)), 1.0, st, egui::StrokeKind::Middle);
+            p.rect_stroke(
+                Rect::from_min_max(pt(-0.85, -0.7), pt(-0.05, 0.7)),
+                1.0,
+                st,
+                egui::StrokeKind::Middle,
+            );
+            p.rect_stroke(
+                Rect::from_min_max(pt(0.05, -0.7), pt(0.85, 0.7)),
+                1.0,
+                st,
+                egui::StrokeKind::Middle,
+            );
         }
         Icon::SplitRows => {
-            p.rect_stroke(Rect::from_min_max(pt(-0.8, -0.75), pt(0.8, -0.05)), 1.0, st, egui::StrokeKind::Middle);
-            p.rect_stroke(Rect::from_min_max(pt(-0.8, 0.05), pt(0.8, 0.75)), 1.0, st, egui::StrokeKind::Middle);
+            p.rect_stroke(
+                Rect::from_min_max(pt(-0.8, -0.75), pt(0.8, -0.05)),
+                1.0,
+                st,
+                egui::StrokeKind::Middle,
+            );
+            p.rect_stroke(
+                Rect::from_min_max(pt(-0.8, 0.05), pt(0.8, 0.75)),
+                1.0,
+                st,
+                egui::StrokeKind::Middle,
+            );
         }
         Icon::Chip => {
-            p.rect_stroke(Rect::from_min_max(pt(-0.5, -0.5), pt(0.5, 0.5)), s * 0.15, st, egui::StrokeKind::Middle);
+            p.rect_stroke(
+                Rect::from_min_max(pt(-0.5, -0.5), pt(0.5, 0.5)),
+                s * 0.15,
+                st,
+                egui::StrokeKind::Middle,
+            );
             for k in [-0.25f32, 0.25] {
                 line(pt(k, -0.5), pt(k, -0.85));
                 line(pt(k, 0.5), pt(k, 0.85));
@@ -400,39 +557,96 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, col: Color32, bg: Colo
         Icon::Build => {
             // hammer: handle + head
             line(pt(-0.75, 0.75), pt(0.3, -0.3));
-            let head = vec![pt(0.0, -0.15), pt(0.45, -0.6), pt(0.8, -0.25), pt(0.35, 0.2)];
+            let head = vec![
+                pt(0.0, -0.15),
+                pt(0.45, -0.6),
+                pt(0.8, -0.25),
+                pt(0.35, 0.2),
+            ];
             p.add(Shape::convex_polygon(head, col, Stroke::NONE));
         }
         Icon::Upload => {
             // board base + up arrow (program the FPGA)
-            poly(vec![pt(-0.8, 0.5), pt(-0.8, 0.85), pt(0.8, 0.85), pt(0.8, 0.5)], false);
+            poly(
+                vec![pt(-0.8, 0.5), pt(-0.8, 0.85), pt(0.8, 0.85), pt(0.8, 0.5)],
+                false,
+            );
             line(pt(0.0, 0.55), pt(0.0, -0.5));
             poly(vec![pt(-0.45, -0.1), pt(0.0, -0.55), pt(0.45, -0.1)], false);
         }
         Icon::Python => {
             let b = Color32::from_rgb(0x37, 0x76, 0xab);
             let y = Color32::from_rgb(0xff, 0xd4, 0x3b);
-            p.rect_filled(Rect::from_min_max(pt(-0.85, -0.85), pt(0.25, 0.1)), s * 0.35, b);
-            p.rect_filled(Rect::from_min_max(pt(-0.25, -0.1), pt(0.85, 0.85)), s * 0.35, y);
+            p.rect_filled(
+                Rect::from_min_max(pt(-0.85, -0.85), pt(0.25, 0.1)),
+                s * 0.35,
+                b,
+            );
+            p.rect_filled(
+                Rect::from_min_max(pt(-0.25, -0.1), pt(0.85, 0.85)),
+                s * 0.35,
+                y,
+            );
+        }
+        Icon::Puzzle => {
+            // jigsaw tab (top knob) + square body
+            p.rect_filled(
+                Rect::from_center_size(pt(0.25, 0.35), Vec2::splat(s * 1.0)),
+                s * 0.15,
+                col,
+            );
+            p.rect_filled(
+                Rect::from_min_max(pt(-0.45, -0.55), pt(0.05, -0.15)),
+                s * 0.12,
+                col,
+            );
+            p.circle_filled(pt(-0.2, -0.5), s * 0.28, col);
+            p.rect_filled(Rect::from_min_max(pt(-0.15, 0.0), pt(0.25, 0.35)), 0.0, bg);
+        }
+        Icon::Wave => {
+            // a step waveform (digital trace): high→low→high square wave
+            poly(
+                vec![
+                    pt(-0.9, -0.45),
+                    pt(-0.5, -0.45),
+                    pt(-0.5, 0.45),
+                    pt(0.0, 0.45),
+                    pt(0.0, -0.45),
+                    pt(0.5, -0.45),
+                    pt(0.5, 0.45),
+                    pt(0.9, 0.45),
+                ],
+                false,
+            );
         }
     }
 }
 
 /// Square icon button. `active` shows the VS Code left-accent marker style.
-pub fn icon_button(ui: &mut Ui, th: &Theme, icon: Icon, tip: &str, size: f32, color: Option<Color32>) -> Response {
+pub fn icon_button(
+    ui: &mut Ui,
+    th: &Theme,
+    icon: Icon,
+    tip: &str,
+    size: f32,
+    color: Option<Color32>,
+) -> Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(r, 3.0, th.hover);
     }
     let col = color.unwrap_or(if resp.hovered() { th.text } else { th.dim });
     paint_icon(ui.painter(), r.shrink(size * 0.24), icon, col, th.sidebar);
-    resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp.on_hover_text(tip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Icon + label button (flat, with a hover background).
 pub fn icon_label(ui: &mut Ui, th: &Theme, icon: Icon, label: &str, on: bool) -> Response {
     let font = FontId::proportional(13.0);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, th.text);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, th.text);
     let size = Vec2::new(galley.size().x + 34.0, 24.0);
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     if on {
@@ -441,8 +655,18 @@ pub fn icon_label(ui: &mut Ui, th: &Theme, icon: Icon, label: &str, on: bool) ->
         ui.painter().rect_filled(r, 3.0, th.hover);
     }
     let ir = Rect::from_center_size(Pos2::new(r.min.x + 14.0, r.center().y), Vec2::splat(15.0));
-    paint_icon(ui.painter(), ir, icon, if on { th.text } else { th.dim }, th.sidebar);
-    ui.painter().galley(Pos2::new(r.min.x + 26.0, r.center().y - galley.size().y / 2.0), galley, th.text);
+    paint_icon(
+        ui.painter(),
+        ir,
+        icon,
+        if on { th.text } else { th.dim },
+        th.sidebar,
+    );
+    ui.painter().galley(
+        Pos2::new(r.min.x + 26.0, r.center().y - galley.size().y / 2.0),
+        galley,
+        th.text,
+    );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -456,29 +680,63 @@ pub fn header(ui: &mut Ui, th: &Theme, text: &str) {
 // ---------------------------------------------------------------- widgets
 
 /// VS Code activity-bar button with a left marker when active and optional badge.
-pub fn activity_button(ui: &mut Ui, th: &Theme, icon: Icon, tip: &str, active: bool, badge: usize) -> Response {
+pub fn activity_button(
+    ui: &mut Ui,
+    th: &Theme,
+    icon: Icon,
+    tip: &str,
+    active: bool,
+    badge: usize,
+) -> Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::click());
-    let col = if active || resp.hovered() { th.activity_fg_active } else { th.activity_fg };
+    let col = if active || resp.hovered() {
+        th.activity_fg_active
+    } else {
+        th.activity_fg
+    };
     if active {
-        ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(2.0, r.height())), 0.0, th.activity_fg_active);
+        ui.painter().rect_filled(
+            Rect::from_min_size(r.min, Vec2::new(2.0, r.height())),
+            0.0,
+            th.activity_fg_active,
+        );
     }
-    paint_icon(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(22.0)), icon, col, th.activity);
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(r.center(), Vec2::splat(22.0)),
+        icon,
+        col,
+        th.activity,
+    );
     if badge > 0 {
         let c = r.center() + Vec2::new(9.0, 8.0);
         ui.painter().circle_filled(c, 7.0, th.accent);
         ui.painter().text(
             c,
             egui::Align2::CENTER_CENTER,
-            if badge > 99 { "99+".to_string() } else { badge.to_string() },
+            if badge > 99 {
+                "99+".to_string()
+            } else {
+                badge.to_string()
+            },
             FontId::proportional(9.0),
             Color32::WHITE,
         );
     }
-    resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp.on_hover_text(tip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Full-width list row (explorer entries).
-pub fn list_row(ui: &mut Ui, th: &Theme, icon: Icon, icon_col: Option<Color32>, label: &str, selected: bool, dim: bool) -> Response {
+pub fn list_row(
+    ui: &mut Ui,
+    th: &Theme,
+    icon: Icon,
+    icon_col: Option<Color32>,
+    label: &str,
+    selected: bool,
+    dim: bool,
+) -> Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click());
     if selected {
         ui.painter().rect_filled(r, 2.0, th.select);
@@ -493,13 +751,30 @@ pub fn list_row(ui: &mut Ui, th: &Theme, icon: Icon, icon_col: Option<Color32>, 
         th.sidebar,
     );
     let col = if dim { th.dim } else { th.text };
-    let galley = ui.painter().layout(label.to_string(), FontId::proportional(13.0), col, r.width() - 28.0);
-    ui.painter().galley(Pos2::new(r.min.x + 25.0, r.center().y - galley.size().y / 2.0), galley, col);
+    let galley = ui.painter().layout(
+        label.to_string(),
+        FontId::proportional(13.0),
+        col,
+        r.width() - 28.0,
+    );
+    ui.painter().galley(
+        Pos2::new(r.min.x + 25.0, r.center().y - galley.size().y / 2.0),
+        galley,
+        col,
+    );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Editor tab. Returns (tab response, close clicked).
-pub fn tab(ui: &mut Ui, th: &Theme, icon: Icon, icon_col: Option<Color32>, name: &str, active: bool, dirty: bool) -> (Response, bool) {
+pub fn tab(
+    ui: &mut Ui,
+    th: &Theme,
+    icon: Icon,
+    icon_col: Option<Color32>,
+    name: &str,
+    active: bool,
+    dirty: bool,
+) -> (Response, bool) {
     let font = FontId::proportional(13.0);
     let col = if active { th.text } else { th.dim };
     let galley = ui.painter().layout_no_wrap(name.to_string(), font, col);
@@ -507,14 +782,27 @@ pub fn tab(ui: &mut Ui, th: &Theme, icon: Icon, icon_col: Option<Color32>, name:
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     let p = ui.painter();
     p.rect_filled(r, 0.0, if active { th.editor } else { th.tab_inactive });
-    p.line_segment([r.right_top(), r.right_bottom()], Stroke::new(1.0, th.border));
+    p.line_segment(
+        [r.right_top(), r.right_bottom()],
+        Stroke::new(1.0, th.border),
+    );
     if active {
         p.line_segment([r.left_top(), r.right_top()], Stroke::new(2.0, th.accent));
     } else if resp.hovered() {
         p.rect_filled(r, 0.0, th.hover);
     }
-    paint_icon(p, Rect::from_center_size(Pos2::new(r.min.x + 16.0, r.center().y), Vec2::splat(14.0)), icon, icon_col.unwrap_or(th.dim), th.editor);
-    p.galley(Pos2::new(r.min.x + 30.0, r.center().y - galley.size().y / 2.0), galley, col);
+    paint_icon(
+        p,
+        Rect::from_center_size(Pos2::new(r.min.x + 16.0, r.center().y), Vec2::splat(14.0)),
+        icon,
+        icon_col.unwrap_or(th.dim),
+        th.editor,
+    );
+    p.galley(
+        Pos2::new(r.min.x + 30.0, r.center().y - galley.size().y / 2.0),
+        galley,
+        col,
+    );
     let cr = Rect::from_center_size(Pos2::new(r.max.x - 16.0, r.center().y), Vec2::splat(18.0));
     let cresp = ui.interact(cr, ui.id().with(("tabx", name)), Sense::click());
     let show_x = active || resp.hovered() || cresp.hovered();
@@ -524,7 +812,13 @@ pub fn tab(ui: &mut Ui, th: &Theme, icon: Icon, icon_col: Option<Color32>, name:
     if dirty && !cresp.hovered() {
         ui.painter().circle_filled(cr.center(), 4.0, th.text);
     } else if show_x {
-        paint_icon(ui.painter(), cr.shrink(2.0), Icon::Close, th.text, th.editor);
+        paint_icon(
+            ui.painter(),
+            cr.shrink(2.0),
+            Icon::Close,
+            th.text,
+            th.editor,
+        );
     }
     (resp, cresp.clicked())
 }

@@ -18,7 +18,11 @@ struct Macro {
 
 impl Preproc {
     pub fn new() -> Self {
-        Preproc { macros: HashMap::new(), include_dirs: Vec::new(), depth: 0 }
+        Preproc {
+            macros: HashMap::new(),
+            include_dirs: Vec::new(),
+            depth: 0,
+        }
     }
 
     pub fn add_include_dir(&mut self, d: impl AsRef<Path>) {
@@ -71,10 +75,14 @@ impl Preproc {
                     }
                     "elsif" | "else" if !stack.is_empty() => {
                         let (_, taken) = stack.last_mut().unwrap();
-                        let take = if word == "else" { !*taken } else { !*taken && {
-                            let name = directive_arg(&t);
-                            self.macros.contains_key(&name)
-                        } };
+                        let take = if word == "else" {
+                            !*taken
+                        } else {
+                            !*taken && {
+                                let name = directive_arg(&t);
+                                self.macros.contains_key(&name)
+                            }
+                        };
                         let top = stack.last_mut().unwrap();
                         top.0 = take;
                         if take {
@@ -149,10 +157,8 @@ impl Preproc {
                                     raw_args.push(ch);
                                     k += 1;
                                 }
-                                let vals: Vec<String> = raw_args
-                                    .split(',')
-                                    .map(|s| s.trim().to_string())
-                                    .collect();
+                                let vals: Vec<String> =
+                                    raw_args.split(',').map(|s| s.trim().to_string()).collect();
                                 let mut body = m.body.clone();
                                 for (a, v) in args.iter().zip(vals.iter()) {
                                     body = body.replace(a, v);
@@ -197,7 +203,11 @@ fn directive_word(s: &str) -> String {
 fn directive_arg(s: &str) -> String {
     let w = directive_word(s.trim_start_matches('`'));
     let rest = s.trim_start().strip_prefix(w.as_str()).unwrap_or(s).trim();
-    rest.split_whitespace().next().unwrap_or("").trim_matches('"').to_string()
+    rest.split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches('"')
+        .to_string()
 }
 
 fn split_define(rest: &str) -> (String, Macro) {
@@ -236,7 +246,11 @@ fn split_define(rest: &str) -> (String, Macro) {
         args = Some(argstr.split(',').map(|s| s.trim().to_string()).collect());
         body_start = (k + 1).min(b.len());
     }
-    let body: String = b[body_start..].iter().collect::<String>().trim().to_string();
+    let body: String = b[body_start..]
+        .iter()
+        .collect::<String>()
+        .trim()
+        .to_string();
     (name, Macro { args, body })
 }
 

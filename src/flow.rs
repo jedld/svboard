@@ -6,8 +6,8 @@
 //! channel from reader threads (same pattern as `pytb.rs`) and are pumped from
 //! the UI with a small time budget so the interface stays responsive.
 
-use crate::pytb::Kind;
 use crate::App;
+use crate::pytb::Kind;
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -74,12 +74,18 @@ impl FlowRun {
         let cmd = self.steps[self.step].clone();
         let (prog, args) = (cmd[0].clone(), cmd[1..].to_vec());
         let mut c = Command::new(&prog);
-        c.args(&args).current_dir(&self.dir).stdout(Stdio::piped()).stderr(Stdio::piped());
+        c.args(&args)
+            .current_dir(&self.dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         match c.spawn() {
             Ok(mut child) => {
                 spawn_reader(child.stdout.take(), self.tx.clone(), false);
                 spawn_reader(child.stderr.take(), self.tx.clone(), true);
-                let _ = self.tx.send(Item::Step { index: self.step, cmd });
+                let _ = self.tx.send(Item::Step {
+                    index: self.step,
+                    cmd,
+                });
                 self.child = Some(child);
                 Ok(())
             }
@@ -97,17 +103,27 @@ impl FlowRun {
         loop {
             let item = match self.rx.try_recv() {
                 Ok(m) => m,
-                Err(std::sync::mpsc::TryRecvError::Empty) => match self.rx.recv_timeout(Duration::from_millis(2)) {
-                    Ok(m) => m,
-                    Err(_) => break,
-                },
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    match self.rx.recv_timeout(Duration::from_millis(2)) {
+                        Ok(m) => m,
+                        Err(_) => break,
+                    }
+                }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
             };
             match item {
-                Item::Line { stderr, text } => app.console_push(if stderr { Kind::Err } else { Kind::Out }, text),
+                Item::Line { stderr, text } => {
+                    app.console_push(if stderr { Kind::Err } else { Kind::Out }, text)
+                }
                 Item::Step { index, cmd } => app.console_push(
                     Kind::Info,
-                    format!("▶ [{}] step {}/{}: {}", self.label, index + 1, self.steps.len(), cmd.join(" ")),
+                    format!(
+                        "▶ [{}] step {}/{}: {}",
+                        self.label,
+                        index + 1,
+                        self.steps.len(),
+                        cmd.join(" ")
+                    ),
                 ),
             }
             if t0.elapsed() > budget {
@@ -131,7 +147,13 @@ impl FlowRun {
                             self.finish(app, true);
                         }
                     } else {
-                        app.console_push(Kind::Bad, format!("step '{}' exited with an error", self.steps[self.step].join(" ")));
+                        app.console_push(
+                            Kind::Bad,
+                            format!(
+                                "step '{}' exited with an error",
+                                self.steps[self.step].join(" ")
+                            ),
+                        );
                         self.finish(app, false);
                     }
                 }
@@ -151,9 +173,15 @@ impl FlowRun {
         self.ok = Some(ok);
         let secs = self.started.elapsed().as_secs_f64();
         if ok {
-            app.console_push(Kind::Good, format!("✔ {} finished in {secs:.1}s", self.label));
+            app.console_push(
+                Kind::Good,
+                format!("✔ {} finished in {secs:.1}s", self.label),
+            );
         } else {
-            app.console_push(Kind::Bad, format!("✘ {} failed after {secs:.1}s", self.label));
+            app.console_push(
+                Kind::Bad,
+                format!("✘ {} failed after {secs:.1}s", self.label),
+            );
         }
         if ok {
             if let Some(mode) = self.after_ok.take() {
@@ -202,11 +230,19 @@ fn spawn_reader<R: Read + Send + 'static>(r: Option<R>, tx: Sender<Item>, is_err
             match rd.read_until(b'\n', &mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
-                    let text = String::from_utf8_lossy(&buf).trim_end_matches(['\n', '\r']).to_string();
+                    let text = String::from_utf8_lossy(&buf)
+                        .trim_end_matches(['\n', '\r'])
+                        .to_string();
                     if text.is_empty() {
                         continue;
                     }
-                    if tx.send(Item::Line { stderr: is_err, text }).is_err() {
+                    if tx
+                        .send(Item::Line {
+                            stderr: is_err,
+                            text,
+                        })
+                        .is_err()
+                    {
                         return;
                     }
                 }
@@ -255,7 +291,8 @@ impl App {
                 );
                 match FlowRun::start("setup", root, setup).map(|r| r.then_board_run(mode)) {
                     Ok(run) => {
-                        self.status = format!("setup: installing {} toolchain…", board.toolchain.name);
+                        self.status =
+                            format!("setup: installing {} toolchain…", board.toolchain.name);
                         self.flow = Some(run);
                     }
                     Err(e) => {
@@ -283,7 +320,10 @@ impl App {
             match board.toolchain.upload_cmd(&root) {
                 Some(u) => steps.push(u),
                 None if mode == "deploy" => {
-                    self.console_push(Kind::Bad, format!("board '{}' defines no deploy command", board.id));
+                    self.console_push(
+                        Kind::Bad,
+                        format!("board '{}' defines no deploy command", board.id),
+                    );
                     return;
                 }
                 None => {}
@@ -299,7 +339,11 @@ impl App {
             Ok(mut run) => {
                 self.console_push(
                     Kind::Info,
-                    format!("▶ {label} using board '{}' ({})", board.id, board.toolchain.describe()),
+                    format!(
+                        "▶ {label} using board '{}' ({})",
+                        board.id,
+                        board.toolchain.describe()
+                    ),
                 );
                 self.status = format!("{label}: running {}…", board.name);
                 run.running = true;
@@ -328,7 +372,9 @@ impl App {
 
     /// Pump the board job from the UI loop; returns true while it is active.
     pub fn pump_flow(&mut self) -> bool {
-        let Some(mut run) = self.flow.take() else { return false };
+        let Some(mut run) = self.flow.take() else {
+            return false;
+        };
         let active = run.pump(self, Duration::from_millis(6));
         if let Some(mode) = self.pending_board_run.take() {
             // a setup chain finished OK: drop it and start the resumed job,
@@ -356,7 +402,11 @@ mod tests {
 
     #[test]
     fn unknown_binary_reports_error() {
-        let r = FlowRun::start("build", Path::new(".").to_path_buf(), vec![vec!["definitely-not-a-tool-xyz".into()]]);
+        let r = FlowRun::start(
+            "build",
+            Path::new(".").to_path_buf(),
+            vec![vec!["definitely-not-a-tool-xyz".into()]],
+        );
         assert!(r.is_err());
     }
 
@@ -376,7 +426,11 @@ mod tests {
             }
         }
         assert_eq!(ok_run.last_ok(), Some(true));
-        assert_eq!(app.pending_board_run.as_deref(), Some("build"), "resumed mode must be queued");
+        assert_eq!(
+            app.pending_board_run.as_deref(),
+            Some("build"),
+            "resumed mode must be queued"
+        );
 
         app.pending_board_run = None;
         let mut bad_run = FlowRun::start("setup", dir.clone(), vec![vec!["false".into()]])
@@ -388,7 +442,10 @@ mod tests {
             }
         }
         assert_eq!(bad_run.last_ok(), Some(false));
-        assert_eq!(app.pending_board_run, None, "no resume after a failed setup");
+        assert_eq!(
+            app.pending_board_run, None,
+            "no resume after a failed setup"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -396,7 +453,12 @@ mod tests {
     fn sequential_steps_run_in_order_then_finish() {
         let dir = std::env::temp_dir().join(format!("svboard-flow-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut run = FlowRun::start("build", dir.clone(), vec![vec!["true".into()], vec!["true".into()]]).unwrap();
+        let mut run = FlowRun::start(
+            "build",
+            dir.clone(),
+            vec![vec!["true".into()], vec!["true".into()]],
+        )
+        .unwrap();
         // pump until finished (each command exits near-instantly)
         let mut app = crate::App::blank();
         for _ in 0..200 {
@@ -408,7 +470,12 @@ mod tests {
         assert_eq!(run.last_ok(), Some(true));
         assert_eq!(run.step, 2, "both steps should have executed");
         // failing step stops the chain
-        let mut run2 = FlowRun::start("deploy", dir.clone(), vec![vec!["false".into()], vec!["true".into()]]).unwrap();
+        let mut run2 = FlowRun::start(
+            "deploy",
+            dir.clone(),
+            vec![vec!["false".into()], vec!["true".into()]],
+        )
+        .unwrap();
         for _ in 0..200 {
             if !run2.pump(&mut app, Duration::from_millis(50)) {
                 break;

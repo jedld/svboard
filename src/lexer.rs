@@ -69,7 +69,9 @@ pub fn tokenize(src: &str) -> Vec<Tok> {
                 let nb = if i + 1 < b.len() { b[i + 1] } else { ' ' };
                 if matches!(nb, 'b' | 'B' | 'o' | 'O' | 'h' | 'H' | 'd' | 'D') {
                     i += 2;
-                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == '_' || b[i] == '?') {
+                    while i < b.len()
+                        && (b[i].is_ascii_alphanumeric() || b[i] == '_' || b[i] == '?')
+                    {
                         i += 1;
                     }
                 } else {
@@ -87,7 +89,9 @@ pub fn tokenize(src: &str) -> Vec<Tok> {
             );
             if !prev_is_expr {
                 let nb = if i + 1 < b.len() { b[i + 1] } else { ' ' };
-                if matches!(nb, '0' | '1' | 'x' | 'X' | 'z' | 'Z') && !(i + 2 < b.len() && b[i + 2] == '(') {
+                if matches!(nb, '0' | '1' | 'x' | 'X' | 'z' | 'Z')
+                    && !(i + 2 < b.len() && b[i + 2] == '(')
+                {
                     let mut s = String::new();
                     s.push('\'');
                     s.push(nb.to_ascii_lowercase());
@@ -101,7 +105,10 @@ pub fn tokenize(src: &str) -> Vec<Tok> {
                     s.push(nb.to_ascii_lowercase());
                     i += 1;
                     while i < b.len()
-                        && (b[i].is_ascii_alphanumeric() || b[i] == '_' || b[i] == 'x' || b[i] == 'z')
+                        && (b[i].is_ascii_alphanumeric()
+                            || b[i] == '_'
+                            || b[i] == 'x'
+                            || b[i] == 'z')
                     {
                         s.push(if b[i] == '_' { ' ' } else { b[i] });
                         i += 1;

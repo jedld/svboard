@@ -16,11 +16,17 @@ pub struct Val {
 
 impl Val {
     pub fn zero(n: usize) -> Val {
-        Val { bits: vec![false; n.max(1)], signed: false }
+        Val {
+            bits: vec![false; n.max(1)],
+            signed: false,
+        }
     }
     pub fn from_i128(v: i128, n: usize) -> Val {
         let n = n.max(1);
-        Val { bits: (0..n).map(|i| (v >> i) & 1 == 1).collect(), signed: true }
+        Val {
+            bits: (0..n).map(|i| (v >> i) & 1 == 1).collect(),
+            signed: true,
+        }
     }
     pub fn width(&self) -> usize {
         self.bits.len()
@@ -60,12 +66,19 @@ impl Val {
         let n = n.max(1);
         let mut b = self.bits.clone();
         if b.len() < n {
-            let fill = if signed_fill && self.top() { true } else { false };
+            let fill = if signed_fill && self.top() {
+                true
+            } else {
+                false
+            };
             b.resize(n, fill);
         } else if b.len() > n {
             b.truncate(n);
         }
-        Val { bits: b, signed: self.signed }
+        Val {
+            bits: b,
+            signed: self.signed,
+        }
     }
     pub fn fmt_hex(&self) -> String {
         let mut nibs: Vec<u8> = Vec::new();
@@ -87,16 +100,17 @@ impl Val {
         format!("{}'h{}", self.bits.len(), s)
     }
     pub fn fmt_bin(&self) -> String {
-        let s: String = self.bits.iter().rev().map(|b| if *b { '1' } else { '0' }).collect();
+        let s: String = self
+            .bits
+            .iter()
+            .rev()
+            .map(|b| if *b { '1' } else { '0' })
+            .collect();
         format!("{}'b{}", self.bits.len(), s)
     }
     pub fn fmt_auto(&self) -> String {
         if self.bits.len() <= 1 {
-            if self.top() {
-                "1".into()
-            } else {
-                "0".into()
-            }
+            if self.top() { "1".into() } else { "0".into() }
         } else if self.bits.len() <= 16 {
             if self.signed {
                 self.as_i128().to_string()
@@ -115,10 +129,10 @@ pub struct Sig {
     pub name: String,
     pub w: usize, // total packed bit width
     pub elem_w: usize,
-    pub dims: Vec<usize>,  // packed element multiplicities, outermost first
+    pub dims: Vec<usize>, // packed element multiplicities, outermost first
     pub signed: bool,
-    pub bits: Vec<bool>, // leaf storage
-    pub children: Vec<usize>, // unpacked arrays only; index 0 first
+    pub bits: Vec<bool>,                     // leaf storage
+    pub children: Vec<usize>,                // unpacked arrays only; index 0 first
     pub fields: Vec<(String, usize, usize)>, // struct fields: name, lsb, width
 }
 
@@ -231,7 +245,14 @@ impl Sim {
         self.sigs.len() - 1
     }
 
-    fn add_scope(&mut self, name: &str, path: &str, module: &str, parent: usize, is_gen: bool) -> usize {
+    fn add_scope(
+        &mut self,
+        name: &str,
+        path: &str,
+        module: &str,
+        parent: usize,
+        is_gen: bool,
+    ) -> usize {
         self.scopes.push(Scope {
             name: name.to_string(),
             path: path.to_string(),
@@ -272,7 +293,11 @@ impl Sim {
     }
 
     // returns (w, elem_w, dims, signed, struct fields)
-    fn resolve_type(&mut self, t: &PType, sid: usize) -> (usize, usize, Vec<usize>, bool, Vec<(String, usize, usize)>) {
+    fn resolve_type(
+        &mut self,
+        t: &PType,
+        sid: usize,
+    ) -> (usize, usize, Vec<usize>, bool, Vec<(String, usize, usize)>) {
         let mut ty = t.clone();
         if ty.struct_fields.is_empty() && ty.enum_members.is_empty() && ty.enum_base.is_none() {
             if let Some(last) = ty.pkg_path.last() {
@@ -290,7 +315,11 @@ impl Sim {
         }
         if !ty.struct_fields.is_empty() {
             let mut fields: Vec<(String, usize, usize)> = Vec::new();
-            let total: usize = ty.struct_fields.iter().map(|(_, f)| self.resolve_type(f, sid).0).sum();
+            let total: usize = ty
+                .struct_fields
+                .iter()
+                .map(|(_, f)| self.resolve_type(f, sid).0)
+                .sum();
             let total = total.max(1);
             let mut msb = total;
             for (n, f) in ty.struct_fields.clone() {
@@ -317,7 +346,10 @@ impl Sim {
         if ty.dims.is_empty() {
             return (1, 1, Vec::new(), ty.signed, Vec::new());
         }
-        let env0 = Env { scope: sid, locals: HashMap::new() };
+        let env0 = Env {
+            scope: sid,
+            locals: HashMap::new(),
+        };
         let mut dims = Vec::new();
         let mut total = 1usize;
         let mut last_cnt = 1usize;
@@ -339,7 +371,10 @@ impl Sim {
     }
 
     fn eval_const(&self, e: &Expr, sid: usize) -> Option<i128> {
-        let env = Env { scope: sid, locals: HashMap::new() };
+        let env = Env {
+            scope: sid,
+            locals: HashMap::new(),
+        };
         self.eval_expr(e, &env).ok().map(|v| v.to_int())
     }
 
@@ -400,7 +435,10 @@ impl Sim {
         let fake = self.add_scope("<pkg>", "<pkg>", "<pkg>", NO_PARENT, false);
         for p in &self.design.packages {
             for it in &p.items.clone() {
-                if let GenItem::Decl { kind, name, init, .. } = it {
+                if let GenItem::Decl {
+                    kind, name, init, ..
+                } = it
+                {
                     if (kind == "param" || kind == "localparam") && init.is_some() {
                         let v = self.eval_const(init.as_ref().unwrap(), fake).unwrap_or(0);
                         self.pkg_consts.insert(name.clone(), v);
@@ -417,12 +455,20 @@ impl Sim {
                 self.pkg_types.insert(n.clone(), t.clone());
             }
         }
-        let def = self.design.modules.iter().find(|m| m.name == top_name).cloned();
+        let def = self
+            .design
+            .modules
+            .iter()
+            .find(|m| m.name == top_name)
+            .cloned();
         let Some(def) = def else {
             self.warn(format!("top module '{}' not found", top_name));
             return;
         };
-        let env0 = Env { scope: NO_PARENT, locals: HashMap::new() };
+        let env0 = Env {
+            scope: NO_PARENT,
+            locals: HashMap::new(),
+        };
         let top = self.elaborate(&def, NO_PARENT, &env0, &[], top_name, top_name);
         self.top = top;
         for (pn, sid, _) in self.scopes[top].ports.clone() {
@@ -432,10 +478,16 @@ impl Sim {
         }
         if self.clk_sig == usize::MAX {
             // testbench tops declare clk as a local signal rather than a port
-            let mut names: Vec<(String, usize)> =
-                self.scopes[top].signals.iter().map(|(n, s)| (n.clone(), *s)).collect();
+            let mut names: Vec<(String, usize)> = self.scopes[top]
+                .signals
+                .iter()
+                .map(|(n, s)| (n.clone(), *s))
+                .collect();
             names.sort();
-            if let Some((_, sid)) = names.into_iter().find(|(n, _)| n == "clk" || n.ends_with("clk")) {
+            if let Some((_, sid)) = names
+                .into_iter()
+                .find(|(n, _)| n == "clk" || n.ends_with("clk"))
+            {
                 self.clk_sig = sid;
             }
         }
@@ -475,7 +527,10 @@ impl Sim {
         }
         for p in def.params.clone() {
             if p.is_local {
-                let env = Env { scope: sid, locals: HashMap::new() };
+                let env = Env {
+                    scope: sid,
+                    locals: HashMap::new(),
+                };
                 if let Some(i) = &p.init {
                     let v = self.eval_expr_in(i, &env);
                     self.scopes[sid].params.insert(p.name.clone(), v.max(0));
@@ -489,9 +544,14 @@ impl Sim {
             let id = self.declare_sig(&t, &dims, &port.name, sid);
             self.scopes[sid].signals.insert(port.name.clone(), id);
             self.scopes[sid].sig_order.push(id);
-            self.scopes[sid].ports.push((port.name.clone(), id, port.dir.clone()));
+            self.scopes[sid]
+                .ports
+                .push((port.name.clone(), id, port.dir.clone()));
         }
-        let mut env = Env { scope: sid, locals: HashMap::new() };
+        let mut env = Env {
+            scope: sid,
+            locals: HashMap::new(),
+        };
         self.add_items(&def.items, sid, &mut env);
         sid
     }
@@ -503,7 +563,13 @@ impl Sim {
     fn add_items(&mut self, items: &[GenItem], sid: usize, env: &mut Env) {
         for it in items {
             match it {
-                GenItem::Decl { kind, ty, name, dims, init } => {
+                GenItem::Decl {
+                    kind,
+                    ty,
+                    name,
+                    dims,
+                    init,
+                } => {
                     if kind == "typedef" {
                         for (m, v) in &ty.enum_members {
                             self.scopes[sid].consts.insert(m.clone(), *v);
@@ -512,7 +578,10 @@ impl Sim {
                         continue;
                     }
                     if kind == "param" || kind == "localparam" {
-                        let v = init.as_ref().map(|i| self.eval_expr_in(i, env)).unwrap_or(0);
+                        let v = init
+                            .as_ref()
+                            .map(|i| self.eval_expr_in(i, env))
+                            .unwrap_or(0);
                         self.scopes[sid].params.insert(name.clone(), v.max(0));
                         continue;
                     }
@@ -524,7 +593,9 @@ impl Sim {
                     self.scopes[sid].signals.insert(name.clone(), id);
                     self.scopes[sid].sig_order.push(id);
                     if let Some(i) = init {
-                        self.scopes[sid].assigns.push((Expr::Id(name.clone()), i.clone()));
+                        self.scopes[sid]
+                            .assigns
+                            .push((Expr::Id(name.clone()), i.clone()));
                     }
                 }
                 GenItem::Assign(l, r) => self.scopes[sid].assigns.push((l.clone(), r.clone())),
@@ -535,11 +606,19 @@ impl Sim {
                         self.scopes[sid].combs.push(a.clone());
                     }
                 }
-                GenItem::Inst { module, params, name, conns } => {
+                GenItem::Inst {
+                    module,
+                    params,
+                    name,
+                    conns,
+                } => {
                     let child_def = match self.design.modules.iter().find(|m| m.name == *module) {
                         Some(d) => d.clone(),
                         None => {
-                            self.warn(format!("unknown module '{}' (instance {}.{})", module, self.scopes[sid].path, name));
+                            self.warn(format!(
+                                "unknown module '{}' (instance {}.{})",
+                                module, self.scopes[sid].path, name
+                            ));
                             continue;
                         }
                     };
@@ -553,7 +632,10 @@ impl Sim {
                         anc = self.scopes[anc].parent;
                     }
                     if recursive {
-                        self.warn(format!("recursive instantiation of '{}' at {}.{} skipped", module, self.scopes[sid].path, name));
+                        self.warn(format!(
+                            "recursive instantiation of '{}' at {}.{} skipped",
+                            module, self.scopes[sid].path, name
+                        ));
                         continue;
                     }
                     let p = format!("{}.{}", self.scopes[sid].path, name);
@@ -567,7 +649,11 @@ impl Sim {
                     for (idx, (pn, expr)) in conns.iter().enumerate() {
                         // Resolve positional connections (empty name) by order.
                         let pn: String = if pn.is_empty() {
-                            child_def.ports.get(idx).map(|p| p.name.clone()).unwrap_or_default()
+                            child_def
+                                .ports
+                                .get(idx)
+                                .map(|p| p.name.clone())
+                                .unwrap_or_default()
                         } else {
                             pn.clone()
                         };
@@ -582,7 +668,10 @@ impl Sim {
                                 continue;
                             }
                         };
-                        let dir = declared_dirs.get(&pn).cloned().unwrap_or_else(|| "input".into());
+                        let dir = declared_dirs
+                            .get(&pn)
+                            .cloned()
+                            .unwrap_or_else(|| "input".into());
                         let loc = match self.try_resolve(&expr, env) {
                             Some(l) => l,
                             None => {
@@ -590,13 +679,26 @@ impl Sim {
                                 if let Some(v) = self.eval_expr(&expr, env).ok() {
                                     let lw = self.sigs[port_sig].w;
                                     let rv = v.resize(lw, false);
-                                    self.write_loc(&Loc { sig: port_sig, path: vec![], lo: 0, w: lw }, rv);
+                                    self.write_loc(
+                                        &Loc {
+                                            sig: port_sig,
+                                            path: vec![],
+                                            lo: 0,
+                                            w: lw,
+                                        },
+                                        rv,
+                                    );
                                     // freeze: remove from connectable by marking conn with sig==usize::MAX
                                     self.scopes[cs].conns.push(PortConn {
                                         port: pn.clone(),
                                         dir: "const".into(),
                                         child_sig: port_sig,
-                                        loc: Loc { sig: usize::MAX, path: vec![], lo: 0, w: 0 },
+                                        loc: Loc {
+                                            sig: usize::MAX,
+                                            path: vec![],
+                                            lo: 0,
+                                            w: 0,
+                                        },
                                     });
                                     connected.push(pn.clone());
                                 }
@@ -623,7 +725,12 @@ impl Sim {
                                 port: pn.clone(),
                                 dir,
                                 child_sig: psig,
-                                loc: Loc { sig: parent_sig, path: vec![], lo: 0, w: pw },
+                                loc: Loc {
+                                    sig: parent_sig,
+                                    path: vec![],
+                                    lo: 0,
+                                    w: pw,
+                                },
                             });
                             self.warn(format!(
                                 "{}.{}: port '{}' not connected; auto-linked by name to net '{}'",
@@ -637,7 +744,14 @@ impl Sim {
                         }
                     }
                 }
-                GenItem::ForGen { var, init, cond, step, items, name } => {
+                GenItem::ForGen {
+                    var,
+                    init,
+                    cond,
+                    step,
+                    items,
+                    name,
+                } => {
                     let mut i = self.eval_expr_in(init, env);
                     let mut guard = 0i64;
                     while guard < 100000 {
@@ -661,7 +775,10 @@ impl Sim {
                         self.scopes[sub].consts = cts;
                         self.scopes[sub].signals = sigs;
                         self.scopes[sid].children.push(sub);
-                        let mut e3 = Env { scope: sub, locals: HashMap::new() };
+                        let mut e3 = Env {
+                            scope: sub,
+                            locals: HashMap::new(),
+                        };
                         self.add_items(items, sub, &mut e3);
                         // remove signal map copies that belong to the scope itself
                         // (they alias parent sigs on purpose)
@@ -747,17 +864,31 @@ impl Sim {
                     return None;
                 }
                 let id = self.find_sig(env, n)?;
-                Some(Loc { sig: id, path: vec![], lo: 0, w: self.sigs[id].w })
+                Some(Loc {
+                    sig: id,
+                    path: vec![],
+                    lo: 0,
+                    w: self.sigs[id].w,
+                })
             }
             Expr::Scoped(p) => {
                 let last = p.last()?;
                 let id = self.find_sig(env, last)?;
-                Some(Loc { sig: id, path: vec![], lo: 0, w: self.sigs[id].w })
+                Some(Loc {
+                    sig: id,
+                    path: vec![],
+                    lo: 0,
+                    w: self.sigs[id].w,
+                })
             }
             Expr::Field(inner, f) => {
                 let mut l = self.try_resolve(inner, env)?;
                 let leaf = self.leaf_of(&l)?;
-                let (lsb, fw) = self.sigs[leaf].fields.iter().find(|(n, _, _)| n == f).map(|(_, l, w)| (*l, *w))?;
+                let (lsb, fw) = self.sigs[leaf]
+                    .fields
+                    .iter()
+                    .find(|(n, _, _)| n == f)
+                    .map(|(_, l, w)| (*l, *w))?;
                 l.lo += lsb;
                 l.w = fw;
                 Some(l)
@@ -769,7 +900,12 @@ impl Sim {
                 if !self.sigs[leaf].children.is_empty() {
                     if iv < self.sigs[leaf].children.len() {
                         let c = self.sigs[leaf].children[iv];
-                        return Some(Loc { sig: c, path: vec![], lo: 0, w: self.sigs[c].w });
+                        return Some(Loc {
+                            sig: c,
+                            path: vec![],
+                            lo: 0,
+                            w: self.sigs[c].w,
+                        });
                     }
                     return None;
                 }
@@ -792,7 +928,10 @@ impl Sim {
                 let av = self.eval_expr(a, env).ok()?.to_int();
                 let bv = self.eval_expr(b, env).ok()?.to_int();
                 let (hi, lo) = if av >= bv { (av, bv) } else { (bv, av) };
-                if !self.sigs[leaf].dims.is_empty() && lo == hi && l.path.len() + 1 < self.sigs[leaf].dims.len() {
+                if !self.sigs[leaf].dims.is_empty()
+                    && lo == hi
+                    && l.path.len() + 1 < self.sigs[leaf].dims.len()
+                {
                     l.path.push(lo.max(0) as usize);
                     l.lo = 0;
                     l.w = self.sigs[leaf].elem_w;
@@ -861,10 +1000,18 @@ impl Sim {
             // full unpacked array: element 0 is the first written; LSB side = index 0
             let mut bits: Vec<bool> = Vec::new();
             for c in sig.children.iter() {
-                let cv = self.read_loc(&Loc { sig: *c, path: vec![], lo: 0, w: self.sigs[*c].w });
+                let cv = self.read_loc(&Loc {
+                    sig: *c,
+                    path: vec![],
+                    lo: 0,
+                    w: self.sigs[*c].w,
+                });
                 bits.extend(cv.bits);
             }
-            return Val { bits: if bits.is_empty() { vec![false] } else { bits }, signed: false };
+            return Val {
+                bits: if bits.is_empty() { vec![false] } else { bits },
+                signed: false,
+            };
         }
         let off = self.bit_off(leaf, &l.path);
         let base = off + l.lo;
@@ -875,7 +1022,10 @@ impl Sim {
             }
         }
         let whole = l.path.is_empty() && l.lo == 0 && l.w == sig.w;
-        Val { bits, signed: whole && sig.signed }
+        Val {
+            bits,
+            signed: whole && sig.signed,
+        }
     }
 
     pub fn write_loc(&mut self, l: &Loc, v: Val) -> bool {
@@ -906,7 +1056,18 @@ impl Sim {
                     }
                 }
                 pos += cw2;
-                self.write_loc(&Loc { sig: c, path: vec![], lo: 0, w: cw2 }, Val { bits: slice, signed: false });
+                self.write_loc(
+                    &Loc {
+                        sig: c,
+                        path: vec![],
+                        lo: 0,
+                        w: cw2,
+                    },
+                    Val {
+                        bits: slice,
+                        signed: false,
+                    },
+                );
             }
             return true;
         }
@@ -978,7 +1139,10 @@ impl Sim {
                 for v in vals {
                     bits.extend(v.bits);
                 }
-                Ok(Val { bits: if bits.is_empty() { vec![false] } else { bits }, signed })
+                Ok(Val {
+                    bits: if bits.is_empty() { vec![false] } else { bits },
+                    signed,
+                })
             }
             Expr::Repeat(n, inner) => {
                 let cnt = self.eval_expr(n, env)?.to_int().max(0) as usize;
@@ -987,25 +1151,48 @@ impl Sim {
                 for _ in 0..cnt {
                     bits.extend(v.bits.iter().copied());
                 }
-                Ok(Val { bits: if bits.is_empty() { vec![false] } else { bits }, signed: false })
+                Ok(Val {
+                    bits: if bits.is_empty() { vec![false] } else { bits },
+                    signed: false,
+                })
             }
             Expr::Unary(op, a) => {
                 let v = self.eval_expr(a, env)?;
                 let op: &str = op.as_ref();
                 Ok(match op {
                     "!" => Val::from_i128(if v.as_u64() == 0 { 1 } else { 0 }, 1),
-                    "~" => Val { bits: v.bits.iter().map(|b| !b).collect(), signed: false },
+                    "~" => Val {
+                        bits: v.bits.iter().map(|b| !b).collect(),
+                        signed: false,
+                    },
                     "&" => Val::from_i128(if v.bits.iter().all(|b| *b) { 1 } else { 0 }, 1),
                     "|" => Val::from_i128(if v.bits.iter().any(|b| *b) { 1 } else { 0 }, 1),
-                    "^" => Val::from_i128(if v.bits.iter().fold(false, |a, b| a ^ b) { 1 } else { 0 }, 1),
+                    "^" => Val::from_i128(
+                        if v.bits.iter().fold(false, |a, b| a ^ b) {
+                            1
+                        } else {
+                            0
+                        },
+                        1,
+                    ),
                     "~&" => Val::from_i128(if v.bits.iter().all(|b| *b) { 0 } else { 1 }, 1),
                     "~|" => Val::from_i128(if v.bits.iter().any(|b| *b) { 0 } else { 1 }, 1),
-                    "~^" | "^~" => Val::from_i128(if v.bits.iter().fold(false, |a, b| a ^ b) { 0 } else { 1 }, 1),
+                    "~^" | "^~" => Val::from_i128(
+                        if v.bits.iter().fold(false, |a, b| a ^ b) {
+                            0
+                        } else {
+                            1
+                        },
+                        1,
+                    ),
                     "+" => v,
                     "-" => {
                         let w = v.width();
                         let inv: Vec<bool> = v.bits.iter().map(|b| !b).collect();
-                        let mut iv = Val { bits: inv, signed: false };
+                        let mut iv = Val {
+                            bits: inv,
+                            signed: false,
+                        };
                         // +1
                         let mut carry = true;
                         for b in &mut iv.bits {
@@ -1027,7 +1214,11 @@ impl Sim {
                 let fv = self.eval_expr(f, env)?;
                 let w = tv.width().max(fv.width());
                 let ps = tv.signed && fv.signed;
-                Ok(if cv.as_u64() != 0 { tv.resize(w, ps) } else { fv.resize(w, ps) })
+                Ok(if cv.as_u64() != 0 {
+                    tv.resize(w, ps)
+                } else {
+                    fv.resize(w, ps)
+                })
             }
             Expr::Cast(we, inner) => {
                 let w = self.eval_expr(we, env)?.to_int().max(1) as usize;
@@ -1037,13 +1228,34 @@ impl Sim {
             Expr::PostOp(op, a) => {
                 let v = self.eval_expr(a, env)?;
                 let op: &str = op.as_ref();
-                Ok(if op == "++" { Val::from_i128(v.to_int() + 1, 32) } else { Val::from_i128(v.to_int() - 1, 32) })
+                Ok(if op == "++" {
+                    Val::from_i128(v.to_int() + 1, 32)
+                } else {
+                    Val::from_i128(v.to_int() - 1, 32)
+                })
             }
             Expr::Call(f, args) => {
-                let av: Vec<Val> = args.iter().map(|a| self.eval_expr(a, env)).collect::<Result<_, _>>()?;
+                let av: Vec<Val> = args
+                    .iter()
+                    .map(|a| self.eval_expr(a, env))
+                    .collect::<Result<_, _>>()?;
                 match f.as_str() {
-                    "$signed" => Ok(Val { bits: av.into_iter().next().map(|v| v.bits).unwrap_or_else(|| vec![false]), signed: true }),
-                    "$unsigned" => Ok(Val { bits: av.into_iter().next().map(|v| v.bits).unwrap_or_else(|| vec![false]), signed: false }),
+                    "$signed" => Ok(Val {
+                        bits: av
+                            .into_iter()
+                            .next()
+                            .map(|v| v.bits)
+                            .unwrap_or_else(|| vec![false]),
+                        signed: true,
+                    }),
+                    "$unsigned" => Ok(Val {
+                        bits: av
+                            .into_iter()
+                            .next()
+                            .map(|v| v.bits)
+                            .unwrap_or_else(|| vec![false]),
+                        signed: false,
+                    }),
                     "$clog2" => {
                         let v = av.into_iter().next().map(|x| x.as_u64()).unwrap_or(0);
                         let mut r = 0u32;
@@ -1064,12 +1276,26 @@ impl Sim {
         if op == "&&" {
             let x = self.eval_expr(a, env)?;
             let y = self.eval_expr(b, env)?;
-            return Ok(Val::from_i128(if x.as_u64() != 0 && y.as_u64() != 0 { 1 } else { 0 }, 1));
+            return Ok(Val::from_i128(
+                if x.as_u64() != 0 && y.as_u64() != 0 {
+                    1
+                } else {
+                    0
+                },
+                1,
+            ));
         }
         if op == "||" {
             let x = self.eval_expr(a, env)?;
             let y = self.eval_expr(b, env)?;
-            return Ok(Val::from_i128(if x.as_u64() != 0 || y.as_u64() != 0 { 1 } else { 0 }, 1));
+            return Ok(Val::from_i128(
+                if x.as_u64() != 0 || y.as_u64() != 0 {
+                    1
+                } else {
+                    0
+                },
+                1,
+            ));
         }
         let x = self.eval_expr(a, env)?;
         let y = self.eval_expr(b, env)?;
@@ -1084,10 +1310,38 @@ impl Sim {
         Ok(match op {
             "==" | "===" => Val::from_i128(if xs.bits == ys.bits { 1 } else { 0 }, 1),
             "!=" | "!==" => Val::from_i128(if xs.bits != ys.bits { 1 } else { 0 }, 1),
-            "<" => Val::from_i128(if signed { (sx < sy) as i128 } else { (ux < uy) as i128 }, 1),
-            "<=" => Val::from_i128(if signed { (sx <= sy) as i128 } else { (ux <= uy) as i128 }, 1),
-            ">" => Val::from_i128(if signed { (sx > sy) as i128 } else { (ux > uy) as i128 }, 1),
-            ">=" => Val::from_i128(if signed { (sx >= sy) as i128 } else { (ux >= uy) as i128 }, 1),
+            "<" => Val::from_i128(
+                if signed {
+                    (sx < sy) as i128
+                } else {
+                    (ux < uy) as i128
+                },
+                1,
+            ),
+            "<=" => Val::from_i128(
+                if signed {
+                    (sx <= sy) as i128
+                } else {
+                    (ux <= uy) as i128
+                },
+                1,
+            ),
+            ">" => Val::from_i128(
+                if signed {
+                    (sx > sy) as i128
+                } else {
+                    (ux > uy) as i128
+                },
+                1,
+            ),
+            ">=" => Val::from_i128(
+                if signed {
+                    (sx >= sy) as i128
+                } else {
+                    (ux >= uy) as i128
+                },
+                1,
+            ),
             "+" => Val::from_i128(sx.wrapping_add(sy), w),
             "-" => Val::from_i128(sx.wrapping_sub(sy), w),
             "*" => Val::from_i128(sx.wrapping_mul(sy), w.min(127)),
@@ -1109,9 +1363,33 @@ impl Sim {
                     Val::from_i128((ux % uy) as i128, w)
                 }
             }
-            "&" => Val { bits: xs.bits.iter().zip(ys.bits.iter()).map(|(a, b)| *a && *b).collect(), signed },
-            "|" => Val { bits: xs.bits.iter().zip(ys.bits.iter()).map(|(a, b)| *a || *b).collect(), signed },
-            "^" => Val { bits: xs.bits.iter().zip(ys.bits.iter()).map(|(a, b)| *a ^ *b).collect(), signed },
+            "&" => Val {
+                bits: xs
+                    .bits
+                    .iter()
+                    .zip(ys.bits.iter())
+                    .map(|(a, b)| *a && *b)
+                    .collect(),
+                signed,
+            },
+            "|" => Val {
+                bits: xs
+                    .bits
+                    .iter()
+                    .zip(ys.bits.iter())
+                    .map(|(a, b)| *a || *b)
+                    .collect(),
+                signed,
+            },
+            "^" => Val {
+                bits: xs
+                    .bits
+                    .iter()
+                    .zip(ys.bits.iter())
+                    .map(|(a, b)| *a ^ *b)
+                    .collect(),
+                signed,
+            },
             "<<" => {
                 let sh = uy as usize;
                 let mut bits = vec![false; w];
@@ -1124,7 +1402,11 @@ impl Sim {
             }
             ">>" | ">>>" => {
                 let sh = uy as usize;
-                let fill = if op == ">>>" || signed { xs.top() } else { false };
+                let fill = if op == ">>>" || signed {
+                    xs.top()
+                } else {
+                    false
+                };
                 let mut bits = vec![fill; w];
                 for i in 0..w {
                     if i + sh < xs.width() {
@@ -1198,7 +1480,11 @@ impl Sim {
                     self.exec(env, es, pend.as_deref_mut());
                 }
             }
-            Stmt::Case { expr, items, default } => {
+            Stmt::Case {
+                expr,
+                items,
+                default,
+            } => {
                 let d = self.eval_expr(expr, env).unwrap_or(Val::zero(32));
                 let mut taken = false;
                 for (vals, s) in items {
@@ -1220,7 +1506,13 @@ impl Sim {
                     }
                 }
             }
-            Stmt::For { var, init, cond, step, body } => {
+            Stmt::For {
+                var,
+                init,
+                cond,
+                step,
+                body,
+            } => {
                 if let Some(i) = init {
                     let iv = self.eval_expr(i, env).unwrap_or(Val::zero(32));
                     env.locals.insert(var.clone(), iv.to_int());
@@ -1238,7 +1530,8 @@ impl Sim {
                         Expr::PostOp(op, a) => {
                             if let Expr::Id(n) = a.as_ref() {
                                 let cur = env.locals.get(n).copied().unwrap_or(0);
-                                env.locals.insert(n.clone(), if *op == "++" { cur + 1 } else { cur - 1 });
+                                env.locals
+                                    .insert(n.clone(), if *op == "++" { cur + 1 } else { cur - 1 });
                             }
                         }
                         _ => {
@@ -1280,7 +1573,10 @@ impl Sim {
     }
 
     fn mk_env(&self, s: usize) -> Env {
-        Env { scope: s, locals: HashMap::new() }
+        Env {
+            scope: s,
+            locals: HashMap::new(),
+        }
     }
 
     // ---------------- simulation ----------------
@@ -1309,10 +1605,23 @@ impl Sim {
                         "input" | "inout" => {
                             let v = self.read_loc(&c.loc);
                             let lw = self.sigs[c.child_sig].w;
-                            self.write_loc(&Loc { sig: c.child_sig, path: vec![], lo: 0, w: lw }, v);
+                            self.write_loc(
+                                &Loc {
+                                    sig: c.child_sig,
+                                    path: vec![],
+                                    lo: 0,
+                                    w: lw,
+                                },
+                                v,
+                            );
                         }
                         "output" => {
-                            let v = self.read_loc(&Loc { sig: c.child_sig, path: vec![], lo: 0, w: self.sigs[c.child_sig].w });
+                            let v = self.read_loc(&Loc {
+                                sig: c.child_sig,
+                                path: vec![],
+                                lo: 0,
+                                w: self.sigs[c.child_sig].w,
+                            });
                             self.write_loc(&c.loc, v);
                         }
                         _ => {}
@@ -1352,12 +1661,28 @@ impl Sim {
                 self.write_loc(&l, v);
             }
             self.clk_high = true;
-            self.write_loc(&Loc { sig: self.clk_sig, path: vec![], lo: 0, w: 1 }, Val::from_i128(1, 1));
+            self.write_loc(
+                &Loc {
+                    sig: self.clk_sig,
+                    path: vec![],
+                    lo: 0,
+                    w: 1,
+                },
+                Val::from_i128(1, 1),
+            );
             self.settle();
             true
         } else {
             self.clk_high = false;
-            self.write_loc(&Loc { sig: self.clk_sig, path: vec![], lo: 0, w: 1 }, Val::from_i128(0, 1));
+            self.write_loc(
+                &Loc {
+                    sig: self.clk_sig,
+                    path: vec![],
+                    lo: 0,
+                    w: 1,
+                },
+                Val::from_i128(0, 1),
+            );
             self.settle();
             false
         }
@@ -1419,12 +1744,32 @@ mod tests {
     /// as sequential: exactly one update per full clock cycle, starting at 0.
     #[test]
     fn edge_triggered_always_fires_once_per_cycle() {
-        let mut s = sim_for("module main (input clk); reg [7:0] c; always @(posedge clk) c <= c + 1; endmodule");
+        let mut s = sim_for(
+            "module main (input clk); reg [7:0] c; always @(posedge clk) c <= c + 1; endmodule",
+        );
         s.reset();
-        assert_eq!(s.read_loc(&Loc { sig: sig_id(&s, "c"), path: vec![], lo: 0, w: 8 }).as_u64(), 0);
+        assert_eq!(
+            s.read_loc(&Loc {
+                sig: sig_id(&s, "c"),
+                path: vec![],
+                lo: 0,
+                w: 8
+            })
+            .as_u64(),
+            0
+        );
         for i in 1..=10 {
             s.full_cycle();
-            assert_eq!(s.read_loc(&Loc { sig: sig_id(&s, "c"), path: vec![], lo: 0, w: 8 }).as_u64(), i);
+            assert_eq!(
+                s.read_loc(&Loc {
+                    sig: sig_id(&s, "c"),
+                    path: vec![],
+                    lo: 0,
+                    w: 8
+                })
+                .as_u64(),
+                i
+            );
         }
     }
 
@@ -1445,14 +1790,26 @@ mod tests {
         s.reset();
         let b3 = sig_id(&s, "b3");
         let leds = sig_id(&s, "leds");
-        let read = |s: &Sim, sig: usize| s.read_loc(&Loc { sig, path: vec![], lo: 0, w: s.sigs[sig].w }).as_u64();
+        let read = |s: &Sim, sig: usize| {
+            s.read_loc(&Loc {
+                sig,
+                path: vec![],
+                lo: 0,
+                w: s.sigs[sig].w,
+            })
+            .as_u64()
+        };
         assert_eq!(read(&s, b3), 0);
         assert_eq!(read(&s, leds), 0b11);
         for _ in 0..8 {
             s.full_cycle();
         }
         // counter == 8: bit 3 set -> b3=1, active-high-ish leds[0]=0
-        assert_eq!(read(&s, b3), 1, "localparam-indexed bit select must follow the bit");
+        assert_eq!(
+            read(&s, b3),
+            1,
+            "localparam-indexed bit select must follow the bit"
+        );
         assert_eq!(read(&s, leds), 0b10);
         for _ in 0..8 {
             s.full_cycle();
@@ -1477,6 +1834,15 @@ mod tests {
             s.full_cycle();
         }
         let nib = sig_id(&s, "nib");
-        assert_eq!(s.read_loc(&Loc { sig: nib, path: vec![], lo: 0, w: 4 }).as_u64(), 1);
+        assert_eq!(
+            s.read_loc(&Loc {
+                sig: nib,
+                path: vec![],
+                lo: 0,
+                w: 4
+            })
+            .as_u64(),
+            1
+        );
     }
 }

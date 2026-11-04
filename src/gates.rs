@@ -72,16 +72,25 @@ impl Kind {
             Kind::Const => ("constant", "fixed value baked into the design"),
             Kind::And => ("AND gate", "output high only when every input is high"),
             Kind::Or => ("OR gate", "output high when any input is high"),
-            Kind::Xor => ("XOR gate", "output high when an odd number of inputs are high"),
+            Kind::Xor => (
+                "XOR gate",
+                "output high when an odd number of inputs are high",
+            ),
             Kind::Nand => ("NAND gate", "AND followed by an inverter"),
             Kind::Nor => ("NOR gate", "OR followed by an inverter"),
             Kind::Xnor => ("XNOR gate", "XOR followed by an inverter"),
             Kind::Not => ("NOT / inverter", "output is the inverse of the input"),
             Kind::Buf => ("buffer", "passes the input through unchanged"),
-            Kind::Mux => ("multiplexer", "passes the selected input, chosen by the select line"),
+            Kind::Mux => (
+                "multiplexer",
+                "passes the selected input, chosen by the select line",
+            ),
             Kind::Block => ("logic block", "an expression evaluated as one unit"),
             Kind::Tap => ("signal tap", "branches one signal onto several wires"),
-            Kind::Dff => ("D flip-flop", "clocked storage: captures D on a rising clock edge"),
+            Kind::Dff => (
+                "D flip-flop",
+                "clocked storage: captures D on a rising clock edge",
+            ),
             Kind::Dummy => ("wire junction", "routing waypoint, no logic"),
         }
     }
@@ -1658,9 +1667,22 @@ mod tests {
 
         let long = "26'h04c4b20";
         let mut rec = Rec::default();
-        draw(&n, &mut rec, &Theme::dark(), Color32::BLACK, &|_| Some(Live { high: None, text: long.to_string() }));
-        assert!(rec.texts.iter().any(|t| t == long), "full 26-bit value drawn (got {:?})", rec.texts);
-        assert!(!rec.texts.iter().any(|t| t.ends_with('…')), "no elided text (got {:?})", rec.texts);
+        draw(&n, &mut rec, &Theme::dark(), Color32::BLACK, &|_| {
+            Some(Live {
+                high: None,
+                text: long.to_string(),
+            })
+        });
+        assert!(
+            rec.texts.iter().any(|t| t == long),
+            "full 26-bit value drawn (got {:?})",
+            rec.texts
+        );
+        assert!(
+            !rec.texts.iter().any(|t| t.ends_with('…')),
+            "no elided text (got {:?})",
+            rec.texts
+        );
     }
 
     #[test]

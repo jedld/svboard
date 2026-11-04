@@ -12,19 +12,86 @@ pub struct Parser<'a> {
 }
 
 const KEYWORDS: &[&str] = &[
-    "module", "endmodule", "package", "endpackage", "input", "output", "inout", "logic", "bit",
-    "wire", "reg", "var", "int", "integer", "byte", "shortint", "longint", "real", "string",
-    "signed", "unsigned", "parameter", "localparam", "genvar", "assign", "always", "always_ff",
-    "always_comb", "always_latch", "begin", "end", "if", "else", "case", "casez", "casex",
-    "endcase", "default", "for", "while", "do", "typedef", "enum", "struct", "packed", "union",
-    "import", "generate", "endgenerate", "posedge", "negedge", "or", "edge", "initial", "final",
-    "function", "endfunction", "task", "endtask", "return", "void", "const", "automatic",
-    "default_nettype", "break", "continue", "disable", "wait", "repeat", "posedge",
+    "module",
+    "endmodule",
+    "package",
+    "endpackage",
+    "input",
+    "output",
+    "inout",
+    "logic",
+    "bit",
+    "wire",
+    "reg",
+    "var",
+    "int",
+    "integer",
+    "byte",
+    "shortint",
+    "longint",
+    "real",
+    "string",
+    "signed",
+    "unsigned",
+    "parameter",
+    "localparam",
+    "genvar",
+    "assign",
+    "always",
+    "always_ff",
+    "always_comb",
+    "always_latch",
+    "begin",
+    "end",
+    "if",
+    "else",
+    "case",
+    "casez",
+    "casex",
+    "endcase",
+    "default",
+    "for",
+    "while",
+    "do",
+    "typedef",
+    "enum",
+    "struct",
+    "packed",
+    "union",
+    "import",
+    "generate",
+    "endgenerate",
+    "posedge",
+    "negedge",
+    "or",
+    "edge",
+    "initial",
+    "final",
+    "function",
+    "endfunction",
+    "task",
+    "endtask",
+    "return",
+    "void",
+    "const",
+    "automatic",
+    "default_nettype",
+    "break",
+    "continue",
+    "disable",
+    "wait",
+    "repeat",
+    "posedge",
 ];
 
 impl<'a> Parser<'a> {
     pub fn new(toks: Vec<Tok>, f: &'a str) -> Self {
-        Parser { toks, pos: 0, errors: Vec::new(), _f: f }
+        Parser {
+            toks,
+            pos: 0,
+            errors: Vec::new(),
+            _f: f,
+        }
     }
 
     fn peek(&self) -> Option<&Tok> {
@@ -76,7 +143,8 @@ impl<'a> Parser<'a> {
         if self.eat(p) {
             true
         } else {
-            self.errors.push(format!("expected '{}' near {:?}", p, self.peek()));
+            self.errors
+                .push(format!("expected '{}' near {:?}", p, self.peek()));
             false
         }
     }
@@ -132,7 +200,10 @@ impl<'a> Parser<'a> {
 
     // ---------------- top level ----------------
     pub fn parse_design(&mut self) -> Design {
-        let mut d = Design { modules: Vec::new(), packages: Vec::new() };
+        let mut d = Design {
+            modules: Vec::new(),
+            packages: Vec::new(),
+        };
         while self.peek().is_some() {
             if self.is_kw("module") {
                 let m = self.parse_module();
@@ -141,7 +212,11 @@ impl<'a> Parser<'a> {
                 let p = parse_package_impl(self);
                 d.packages.push(p);
             } else if self.is_kw("function") || self.is_kw("task") {
-                let endk = if self.is_kw("function") { "endfunction" } else { "endtask" };
+                let endk = if self.is_kw("function") {
+                    "endfunction"
+                } else {
+                    "endtask"
+                };
                 self.pos += 1;
                 while self.peek().is_some() && !self.is_kw(endk) {
                     self.pos += 1;
@@ -186,8 +261,17 @@ impl<'a> Parser<'a> {
             }
         }
         let name = self.word_string().unwrap_or_default();
-        let init = if self.eat("=") { Some(self.parse_expr()) } else { None };
-        Param { name, is_local, ty: None, init }
+        let init = if self.eat("=") {
+            Some(self.parse_expr())
+        } else {
+            None
+        };
+        Param {
+            name,
+            is_local,
+            ty: None,
+            init,
+        }
     }
 
     fn parse_module(&mut self) -> ModuleDef {
@@ -221,7 +305,11 @@ impl<'a> Parser<'a> {
                     // swallowed by parse_type as a user-defined type.
                     let bare = matches!(self.peek(), Some(Tok::Word(_)))
                         && matches!(self.peek_at(1), Some(Tok::P(",")) | Some(Tok::P(")")));
-                    let mut ty = if bare { PType::new_logic() } else { self.parse_type() };
+                    let mut ty = if bare {
+                        PType::new_logic()
+                    } else {
+                        self.parse_type()
+                    };
                     let pd = self.parse_packed_dims();
                     if !pd.is_empty() {
                         ty.dims = pd;
@@ -234,12 +322,21 @@ impl<'a> Parser<'a> {
                         ty.unpacked.push(e);
                         self.expect_p("]");
                     }
-                    ports.push(Port { dir: dir.clone(), ty: ty.clone(), name: pname, inline: true });
+                    ports.push(Port {
+                        dir: dir.clone(),
+                        ty: ty.clone(),
+                        name: pname,
+                        inline: true,
+                    });
                     // extra names sharing the same dir/type: `input a, b, c`
                     while self.is_p(",") {
                         let next_is_plain_name = match self.peek_at(1) {
                             Some(Tok::Word(w)) => {
-                                w != "input" && w != "output" && w != "inout" && w != "parameter" && w != "localparam"
+                                w != "input"
+                                    && w != "output"
+                                    && w != "inout"
+                                    && w != "parameter"
+                                    && w != "localparam"
                             }
                             _ => false,
                         };
@@ -249,7 +346,12 @@ impl<'a> Parser<'a> {
                         self.pos += 1; // the comma
                         let n = self.word_string().unwrap_or_default();
                         if !n.is_empty() {
-                            ports.push(Port { dir: dir.clone(), ty: ty.clone(), name: n, inline: true });
+                            ports.push(Port {
+                                dir: dir.clone(),
+                                ty: ty.clone(),
+                                name: n,
+                                inline: true,
+                            });
                         }
                     }
                     self.eat(",");
@@ -257,11 +359,19 @@ impl<'a> Parser<'a> {
                     // non-ANSI: bare port name (may be { , name } list)
                     let pname = self.word_string().unwrap_or_default();
                     if !pname.is_empty() {
-                        ports.push(Port { dir: "pending".into(), ty: PType::new_logic(), name: pname, inline: false });
+                        ports.push(Port {
+                            dir: "pending".into(),
+                            ty: PType::new_logic(),
+                            name: pname,
+                            inline: false,
+                        });
                     }
                     self.eat(",");
                     // skip any stray punctuation
-                    if self.peek().is_some() && !self.is_p(")") && !matches!(self.peek(), Some(Tok::Word(_))) {
+                    if self.peek().is_some()
+                        && !self.is_p(")")
+                        && !matches!(self.peek(), Some(Tok::Word(_)))
+                    {
                         self.pos += 1;
                     }
                 } else {
@@ -292,7 +402,13 @@ impl<'a> Parser<'a> {
             .into_iter()
             .filter(|it| !matches!(it, GenItem::Decl { kind, .. } if kind.starts_with("port:")))
             .collect();
-        ModuleDef { name, params, ports, items, typedefs }
+        ModuleDef {
+            name,
+            params,
+            ports,
+            items,
+            typedefs,
+        }
     }
 
     fn parse_items(&mut self, ends: &[&str]) -> Vec<GenItem> {
@@ -332,7 +448,11 @@ impl<'a> Parser<'a> {
             let p = self.parse_param_decl();
             self.eat(";");
             return Some(GenItem::Decl {
-                kind: if p.is_local { "localparam".into() } else { "param".into() },
+                kind: if p.is_local {
+                    "localparam".into()
+                } else {
+                    "param".into()
+                },
                 ty: PType::new_logic(),
                 name: p.name,
                 dims: Vec::new(),
@@ -381,7 +501,14 @@ impl<'a> Parser<'a> {
             step = self.parse_expr();
             self.expect_p(")");
             let (name, items) = self.parse_labeled_block_items(&["end"]);
-            return Some(GenItem::ForGen { var, init, cond, step, items, name });
+            return Some(GenItem::ForGen {
+                var,
+                init,
+                cond,
+                step,
+                items,
+                name,
+            });
         }
         if self.is_kw("if") {
             self.pos += 1;
@@ -397,7 +524,14 @@ impl<'a> Parser<'a> {
             return Some(GenItem::IfGen { cond, t, e });
         }
         if self.is_kw("initial") || self.is_kw("final") {
-            self.errors.push(format!("ignored '{}' block", if self.is_kw("initial") { "initial" } else { "final" }));
+            self.errors.push(format!(
+                "ignored '{}' block",
+                if self.is_kw("initial") {
+                    "initial"
+                } else {
+                    "final"
+                }
+            ));
             self.pos += 1;
             if self.is_p("#") {
                 self.pos += 1;
@@ -427,7 +561,11 @@ impl<'a> Parser<'a> {
             return None;
         }
         if self.is_kw("function") || self.is_kw("task") {
-            let endk = if self.is_kw("function") { "endfunction" } else { "endtask" };
+            let endk = if self.is_kw("function") {
+                "endfunction"
+            } else {
+                "endtask"
+            };
             self.pos += 1;
             while self.peek().is_some() && !self.is_kw(endk) {
                 self.pos += 1;
@@ -511,9 +649,19 @@ impl<'a> Parser<'a> {
                     let mut ty = PType::new_logic();
                     ty.pkg_path = path.clone();
                     let dims = self.parse_unpacked_dims();
-                    let init = if self.eat("=") { Some(self.parse_expr()) } else { None };
+                    let init = if self.eat("=") {
+                        Some(self.parse_expr())
+                    } else {
+                        None
+                    };
                     self.expect_p(";");
-                    return Some(GenItem::Decl { kind: "logic".into(), ty, name: nm, dims, init });
+                    return Some(GenItem::Decl {
+                        kind: "logic".into(),
+                        ty,
+                        name: nm,
+                        dims,
+                        init,
+                    });
                 }
                 self.pos = save;
                 self.skip_to_semi();
@@ -537,9 +685,19 @@ impl<'a> Parser<'a> {
                     ty.pkg_path = path.clone();
                     // user type: width resolved at elaboration
                     let dims = self.parse_unpacked_dims();
-                    let init = if self.eat("=") { Some(self.parse_expr()) } else { None };
+                    let init = if self.eat("=") {
+                        Some(self.parse_expr())
+                    } else {
+                        None
+                    };
                     self.expect_p(";");
-                    return Some(GenItem::Decl { kind: "logic".into(), ty, name: nm, dims, init });
+                    return Some(GenItem::Decl {
+                        kind: "logic".into(),
+                        ty,
+                        name: nm,
+                        dims,
+                        init,
+                    });
                 }
                 let mut ty = PType::new_logic();
                 {
@@ -555,9 +713,19 @@ impl<'a> Parser<'a> {
                     ty.dims = pd;
                 }
                 let dims = self.parse_unpacked_dims();
-                let init = if self.eat("=") { Some(self.parse_expr()) } else { None };
+                let init = if self.eat("=") {
+                    Some(self.parse_expr())
+                } else {
+                    None
+                };
                 self.expect_p(";");
-                return Some(GenItem::Decl { kind: "logic".into(), ty, name: nm, dims, init });
+                return Some(GenItem::Decl {
+                    kind: "logic".into(),
+                    ty,
+                    name: nm,
+                    dims,
+                    init,
+                });
             }
             self.pos = save;
             self.skip_to_semi();
@@ -571,9 +739,24 @@ impl<'a> Parser<'a> {
         if let Some(Tok::Word(w)) = self.peek() {
             matches!(
                 w.as_str(),
-                "logic" | "reg" | "wire" | "var" | "int" | "integer" | "byte" | "shortint"
-                    | "longint" | "bit" | "real" | "realtime" | "string" | "signed" | "unsigned"
-                    | "input" | "output" | "inout"
+                "logic"
+                    | "reg"
+                    | "wire"
+                    | "var"
+                    | "int"
+                    | "integer"
+                    | "byte"
+                    | "shortint"
+                    | "longint"
+                    | "bit"
+                    | "real"
+                    | "realtime"
+                    | "string"
+                    | "signed"
+                    | "unsigned"
+                    | "input"
+                    | "output"
+                    | "inout"
             )
         } else {
             false
@@ -615,7 +798,11 @@ impl<'a> Parser<'a> {
                 }
             };
             let dims = self.parse_unpacked_dims();
-            let init = if self.eat("=") { Some(self.parse_expr()) } else { None };
+            let init = if self.eat("=") {
+                Some(self.parse_expr())
+            } else {
+                None
+            };
             out.push(GenItem::Decl {
                 kind: kind.clone(),
                 ty: ty.clone(),
@@ -721,7 +908,9 @@ impl<'a> Parser<'a> {
                     if let Some(n) = self.word_string() {
                         let mut v = val;
                         if self.eat("=") {
-                            if let Tok::Num(num) = self.peek().cloned().unwrap_or(Tok::Num("0".into())) {
+                            if let Tok::Num(num) =
+                                self.peek().cloned().unwrap_or(Tok::Num("0".into()))
+                            {
                                 if let Ok(x) = num.parse::<i128>() {
                                     v = x;
                                 }
@@ -785,7 +974,11 @@ impl<'a> Parser<'a> {
         }
         match self.peek().cloned() {
             Some(Tok::Word(w))
-                if ["logic", "bit", "wire", "reg", "var", "int", "integer", "byte", "shortint", "longint", "real", "realtime", "string"].contains(&w.as_str()) =>
+                if [
+                    "logic", "bit", "wire", "reg", "var", "int", "integer", "byte", "shortint",
+                    "longint", "real", "realtime", "string",
+                ]
+                .contains(&w.as_str()) =>
             {
                 self.pos += 1;
                 match w.as_str() {
@@ -794,7 +987,8 @@ impl<'a> Parser<'a> {
                     "string" => ty.is_string = true,
                     _ => {}
                 }
-                ty.signed |= ["integer", "int", "byte", "shortint", "longint"].contains(&w.as_str());
+                ty.signed |=
+                    ["integer", "int", "byte", "shortint", "longint"].contains(&w.as_str());
             }
             Some(Tok::Word(w)) => {
                 self.pos += 1;
@@ -876,7 +1070,12 @@ impl<'a> Parser<'a> {
             kind
         };
         let body = self.parse_stmt();
-        Some(Always { kind, events, body, name: None })
+        Some(Always {
+            kind,
+            events,
+            body,
+            name: None,
+        })
     }
 
     // ---------------- statements ----------------
@@ -913,7 +1112,11 @@ impl<'a> Parser<'a> {
             let c = self.parse_expr();
             self.expect_p(")");
             let t = self.parse_stmt();
-            let e = if self.eat_kw("else") { Some(Box::new(self.parse_stmt())) } else { None };
+            let e = if self.eat_kw("else") {
+                Some(Box::new(self.parse_stmt()))
+            } else {
+                None
+            };
             return Stmt::If(c, Box::new(t), e);
         }
         if self.is_kw("case") || self.is_kw("casez") || self.is_kw("casex") {
@@ -941,7 +1144,11 @@ impl<'a> Parser<'a> {
                 items.push((vals, s));
             }
             self.eat_kw("endcase");
-            return Stmt::Case { expr: e, items, default };
+            return Stmt::Case {
+                expr: e,
+                items,
+                default,
+            };
         }
         if self.is_kw("for") {
             self.pos += 1;
@@ -958,7 +1165,13 @@ impl<'a> Parser<'a> {
             let step = self.parse_expr();
             self.expect_p(")");
             let body = self.parse_stmt();
-            return Stmt::For { var, init, cond, step, body: Box::new(body) };
+            return Stmt::For {
+                var,
+                init,
+                cond,
+                step,
+                body: Box::new(body),
+            };
         }
         if self.is_kw("wait") || self.is_kw("disable") {
             self.pos += 1;
@@ -1232,7 +1445,11 @@ pub fn parse_package_impl(p: &mut Parser) -> PkgDef {
     let items = p.parse_items(&["endpackage"]);
     p.eat_kw("endpackage");
     let (items, typedefs) = p.extract_typedefs(items);
-    PkgDef { name, items, typedefs }
+    PkgDef {
+        name,
+        items,
+        typedefs,
+    }
 }
 
 #[cfg(test)]

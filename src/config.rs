@@ -113,7 +113,8 @@ impl Settings {
             auto_save: AutoSave::parse(get_str(v, "files.autoSave").unwrap_or("off")),
             auto_save_delay_ms: get_num(v, "files.autoSaveDelay").unwrap_or(d.auto_save_delay_ms),
             clock_mhz: get_num(v, "simulation.clockRateMHz").unwrap_or(d.clock_mhz),
-            reset_before_run: get_bool(v, "simulation.resetBeforeRun").unwrap_or(d.reset_before_run),
+            reset_before_run: get_bool(v, "simulation.resetBeforeRun")
+                .unwrap_or(d.reset_before_run),
             gap: get_num(v, "layout.componentGap").unwrap_or(d.gap as f64) as f32,
             port_pitch: get_num(v, "layout.pinSpacing").unwrap_or(d.port_pitch as f64) as f32,
             lane_pitch: get_num(v, "layout.wireSpacing").unwrap_or(d.lane_pitch as f64) as f32,
@@ -236,7 +237,10 @@ impl Config {
             let p = self.user_path.clone();
             write_doc(&p, &self.user);
         } else {
-            let p = self.ws_path.clone().ok_or("no folder open — workspace settings unavailable")?;
+            let p = self
+                .ws_path
+                .clone()
+                .ok_or("no folder open — workspace settings unavailable")?;
             self.ws = v;
             write_doc(&p, &self.ws);
         }
@@ -262,7 +266,10 @@ impl Config {
     /// through symlinks still match.
     pub fn is_settings_path(&self, path: &str) -> bool {
         let same = |a: &Path, b: &Path| {
-            a == b || (a.exists() && b.exists() && std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok())
+            a == b
+                || (a.exists()
+                    && b.exists()
+                    && std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok())
         };
         let p = Path::new(path);
         same(p, &self.user_path) || self.ws_path.as_deref().is_some_and(|w| same(p, w))
@@ -301,12 +308,21 @@ fn read_json(path: &Path) -> (Value, Option<String>) {
         return (Value::Object(Map::new()), None);
     }
     match std::fs::read_to_string(path) {
-        Err(e) => (Value::Object(Map::new()), Some(format!("{}: {e}", path.display()))),
+        Err(e) => (
+            Value::Object(Map::new()),
+            Some(format!("{}: {e}", path.display())),
+        ),
         Ok(s) if s.trim().is_empty() => (Value::Object(Map::new()), None),
         Ok(s) => match serde_json::from_str::<Value>(&s) {
             Ok(v) if v.is_object() => (v, None),
-            Ok(_) => (Value::Object(Map::new()), Some(format!("{}: expected a JSON object", path.display()))),
-            Err(e) => (Value::Object(Map::new()), Some(format!("{}: invalid JSON ({e})", path.display()))),
+            Ok(_) => (
+                Value::Object(Map::new()),
+                Some(format!("{}: expected a JSON object", path.display())),
+            ),
+            Err(e) => (
+                Value::Object(Map::new()),
+                Some(format!("{}: invalid JSON ({e})", path.display())),
+            ),
         },
     }
 }
@@ -315,7 +331,9 @@ fn write_doc(path: &Path, v: &Value) {
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let s = serde_json::to_string_pretty(v).map(|s| format!("{s}\n")).unwrap_or_else(|_| "{}\n".into());
+    let s = serde_json::to_string_pretty(v)
+        .map(|s| format!("{s}\n"))
+        .unwrap_or_else(|_| "{}\n".into());
     let _ = std::fs::write(path, s);
 }
 
@@ -375,7 +393,10 @@ fn remove_flat(v: &mut Value, key: &str) {
 #[derive(Clone)]
 pub enum Kind {
     Bool,
-    Num { min: f64, max: f64 },
+    Num {
+        min: f64,
+        max: f64,
+    },
     Enum(&'static [(&'static str, &'static str)]),
     /// Free-form text (single-line).
     Str,
@@ -451,7 +472,10 @@ pub const DEFS: &[Def] = &[
         category: "Text Editor",
         label: "Font Size",
         desc: "Editor font size, in points.",
-        kind: Kind::Num { min: 8.0, max: 32.0 },
+        kind: Kind::Num {
+            min: 8.0,
+            max: 32.0,
+        },
         default_json: "13.0",
     },
     Def {
@@ -467,7 +491,10 @@ pub const DEFS: &[Def] = &[
         category: "Text Editor",
         label: "Auto Save Delay",
         desc: "Delay in milliseconds before a dirty file is auto-saved (used by afterDelay).",
-        kind: Kind::Num { min: 100.0, max: 10000.0 },
+        kind: Kind::Num {
+            min: 100.0,
+            max: 10000.0,
+        },
         default_json: "1000",
     },
     Def {
@@ -475,7 +502,10 @@ pub const DEFS: &[Def] = &[
         category: "Simulation",
         label: "Clock Rate",
         desc: "Starting clock rate for the simulated design, in MHz.",
-        kind: Kind::Num { min: 0.001, max: 500.0 },
+        kind: Kind::Num {
+            min: 0.001,
+            max: 500.0,
+        },
         default_json: "1.0",
     },
     Def {
@@ -491,7 +521,10 @@ pub const DEFS: &[Def] = &[
         category: "Layout",
         label: "Component Gap",
         desc: "Minimum space between neighbouring chips.",
-        kind: Kind::Num { min: 30.0, max: 200.0 },
+        kind: Kind::Num {
+            min: 30.0,
+            max: 200.0,
+        },
         default_json: "60.0",
     },
     Def {
@@ -499,7 +532,10 @@ pub const DEFS: &[Def] = &[
         category: "Layout",
         label: "Pin Spacing",
         desc: "Distance between port pins on a chip edge.",
-        kind: Kind::Num { min: 16.0, max: 48.0 },
+        kind: Kind::Num {
+            min: 16.0,
+            max: 48.0,
+        },
         default_json: "24.0",
     },
     Def {
@@ -507,7 +543,10 @@ pub const DEFS: &[Def] = &[
         category: "Layout",
         label: "Wire Spacing",
         desc: "Distance between parallel wire lanes.",
-        kind: Kind::Num { min: 3.0, max: 20.0 },
+        kind: Kind::Num {
+            min: 3.0,
+            max: 20.0,
+        },
         default_json: "7.0",
     },
     Def {
@@ -605,7 +644,11 @@ pub fn row(ui: &mut Ui, th: &Theme, def: &Def, doc: &Value) -> Option<Action> {
                 Kind::Str => {
                     let before = shown.as_str().unwrap_or("").to_string();
                     let mut s = before.clone();
-                    let r = ui.add(egui::TextEdit::singleline(&mut s).hint_text("(auto)").desired_width(150.0));
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut s)
+                            .hint_text("(auto)")
+                            .desired_width(150.0),
+                    );
                     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if (r.lost_focus() || enter) && s != before {
                         act = Some(Action::Set(json!(s)));
@@ -670,7 +713,12 @@ mod tests {
 
     #[test]
     fn autosave_modes_round_trip() {
-        for m in [AutoSave::Off, AutoSave::AfterDelay, AutoSave::OnFocusChange, AutoSave::OnWindowChange] {
+        for m in [
+            AutoSave::Off,
+            AutoSave::AfterDelay,
+            AutoSave::OnFocusChange,
+            AutoSave::OnWindowChange,
+        ] {
             assert_eq!(AutoSave::parse(m.id()), m);
         }
     }

@@ -6,7 +6,9 @@
 //! The text transformations are pure functions over `char` indices so they can
 //! be unit tested without a GUI.
 use crate::theme::Theme;
-use eframe::egui::{self, Color32, FontId, Key, Modifiers, Pos2, Rect, RichText, Shape, Vec2};
+use eframe::egui::{
+    self, Color32, FontId, Key, Modifiers, Pos2, Rect, RichText, Shape, Stroke, Vec2,
+};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
 
 /// Width of one indentation level, in spaces.
@@ -216,9 +218,10 @@ const SV_TYPES: &[&str] = &[
 ];
 
 const PY_KEYWORDS: &[&str] = &[
-    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except",
-    "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "match", "case", "nonlocal", "not", "or", "pass", "raise",
-    "return", "try", "while", "with", "yield",
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "match", "case", "nonlocal", "not", "or", "pass", "raise", "return",
+    "try", "while", "with", "yield",
 ];
 
 const PY_BUILTINS: &[&str] = &[
@@ -329,7 +332,14 @@ pub fn tokenize(text: &str, lang: Lang) -> Vec<Token> {
                 i += 1;
             }
             push(start, i, Kind::SysTask);
-        } else if py && c == '@' && b[..i].iter().rev().take_while(|&&x| x != '\n').all(|x| x.is_whitespace()) {
+        } else if py
+            && c == '@'
+            && b[..i]
+                .iter()
+                .rev()
+                .take_while(|&&x| x != '\n')
+                .all(|x| x.is_whitespace())
+        {
             i += 1;
             while i < b.len() && (is_ident_char(b[i]) || b[i] == '.') {
                 i += 1;
@@ -358,7 +368,10 @@ pub fn tokenize(text: &str, lang: Lang) -> Vec<Token> {
                 i += 1;
             }
             let w: String = b[start..i].iter().collect();
-            let next = b[i..].iter().find(|c| !c.is_whitespace() && **c != '\n').copied();
+            let next = b[i..]
+                .iter()
+                .find(|c| !c.is_whitespace() && **c != '\n')
+                .copied();
             let kind = if py {
                 if PY_KEYWORDS.contains(&w.as_str()) {
                     Kind::Keyword
@@ -410,7 +423,11 @@ fn scan_string(b: &[char], mut i: usize, py: bool) -> usize {
         }
         i += 1;
     }
-    if i < b.len() && b[i] == q { i + 1 } else { i.min(b.len()) }
+    if i < b.len() && b[i] == q {
+        i + 1
+    } else {
+        i.min(b.len())
+    }
 }
 
 /// End (exclusive) of the numeric literal starting at `i` (`8'hFF`, `1_000`, `0x1f`, `1.5e-3`).
@@ -527,12 +544,18 @@ pub struct Edit {
 }
 
 fn line_start(b: &[char], i: usize) -> usize {
-    b[..i.min(b.len())].iter().rposition(|&c| c == '\n').map_or(0, |p| p + 1)
+    b[..i.min(b.len())]
+        .iter()
+        .rposition(|&c| c == '\n')
+        .map_or(0, |p| p + 1)
 }
 
 fn line_end(b: &[char], i: usize) -> usize {
     let i = i.min(b.len());
-    b[i..].iter().position(|&c| c == '\n').map_or(b.len(), |p| i + p)
+    b[i..]
+        .iter()
+        .position(|&c| c == '\n')
+        .map_or(b.len(), |p| i + p)
 }
 
 fn leading_ws(s: &str) -> &str {
@@ -605,7 +628,9 @@ fn closes_block(line: &str, lang: Lang) -> bool {
     match lang {
         Lang::Verilog => {
             let w = words(strip_comment(t, lang));
-            w.first().is_some_and(|f| f.starts_with("end") || f.starts_with("join")) || t.starts_with(['}', ')', ']'])
+            w.first()
+                .is_some_and(|f| f.starts_with("end") || f.starts_with("join"))
+                || t.starts_with(['}', ')', ']'])
         }
         _ => t.starts_with(['}', ')', ']']),
     }
@@ -650,7 +675,8 @@ pub fn newline(text: &str, sel: (usize, usize), lang: Lang) -> Edit {
     };
     let tail_closes = !extra.is_empty() && {
         let t = after.trim_start();
-        t.starts_with(['}', ')', ']']) || (lang == Lang::Verilog && words(t).first().is_some_and(|f| f.starts_with("end")))
+        t.starts_with(['}', ')', ']'])
+            || (lang == Lang::Verilog && words(t).first().is_some_and(|f| f.starts_with("end")))
     };
 
     let mut ins: Vec<char> = Vec::new();
@@ -696,7 +722,11 @@ fn selected_lines(b: &[char], lo: usize, hi: usize) -> Vec<(usize, usize)> {
 /// Replace each selected line using `f`, which returns the new line and the
 /// `(column, delta)` where characters were inserted (+) or removed (-); the
 /// selection is shifted to match.
-fn transform_lines(text: &str, sel: (usize, usize), f: impl Fn(&str) -> (String, usize, isize)) -> Edit {
+fn transform_lines(
+    text: &str,
+    sel: (usize, usize),
+    f: impl Fn(&str) -> (String, usize, isize),
+) -> Edit {
     let b: Vec<char> = text.chars().collect();
     let (lo, hi) = (sel.0.min(sel.1).min(b.len()), sel.0.max(sel.1).min(b.len()));
     let lines = selected_lines(&b, lo, hi);
@@ -720,7 +750,11 @@ fn transform_lines(text: &str, sel: (usize, usize), f: impl Fn(&str) -> (String,
             return (p as isize + shift).max(0) as usize;
         };
         let c = p - s;
-        let local = if c >= col { delta.max(-((c - col) as isize)) } else { 0 };
+        let local = if c >= col {
+            delta.max(-((c - col) as isize))
+        } else {
+            0
+        };
         (p as isize + before + local).max(0) as usize
     };
     Edit {
@@ -776,7 +810,10 @@ pub fn toggle_comment(text: &str, sel: (usize, usize), lang: Lang) -> Edit {
     let (lo, hi) = (sel.0.min(sel.1).min(b.len()), sel.0.max(sel.1).min(b.len()));
     let lines = selected_lines(&b, lo, hi);
     let pre = comment_prefix(lang);
-    let texts: Vec<String> = lines.iter().map(|&(s, e)| b[s..e].iter().collect()).collect();
+    let texts: Vec<String> = lines
+        .iter()
+        .map(|&(s, e)| b[s..e].iter().collect())
+        .collect();
     let code: Vec<&String> = texts.iter().filter(|l| !l.trim().is_empty()).collect();
     let all_commented = !code.is_empty() && code.iter().all(|l| l.trim_start().starts_with(pre));
     let min_indent = code.iter().map(|l| leading_ws(l).len()).min().unwrap_or(0);
@@ -787,7 +824,11 @@ pub fn toggle_comment(text: &str, sel: (usize, usize), lang: Lang) -> Edit {
             let ws = leading_ws(l).len();
             let rest = &l[ws + pre.len()..];
             let space = usize::from(rest.starts_with(' '));
-            (format!("{}{}", &l[..ws], &rest[space..]), ws, -((pre.len() + space) as isize))
+            (
+                format!("{}{}", &l[..ws], &rest[space..]),
+                ws,
+                -((pre.len() + space) as isize),
+            )
         } else {
             (
                 format!("{}{pre} {}", &l[..min_indent], &l[min_indent..]),
@@ -827,12 +868,20 @@ pub fn move_lines(text: &str, sel: (usize, usize), up: bool) -> Option<Edit> {
         }
         let ps = line_start(&b, s - 1);
         (ns, ne, shift) = (ps, e, -((s - ps) as isize));
-        let moved: Vec<char> = b[s..e].iter().chain(['\n'].iter()).chain(b[ps..s - 1].iter()).copied().collect();
+        let moved: Vec<char> = b[s..e]
+            .iter()
+            .chain(['\n'].iter())
+            .chain(b[ps..s - 1].iter())
+            .copied()
+            .collect();
         let mut nb = b.clone();
         nb.splice(ns..ne, moved);
         return Some(Edit {
             text: nb.into_iter().collect(),
-            sel: ((sel.0 as isize + shift) as usize, (sel.1 as isize + shift) as usize),
+            sel: (
+                (sel.0 as isize + shift) as usize,
+                (sel.1 as isize + shift) as usize,
+            ),
         });
     }
     if e >= b.len() {
@@ -840,12 +889,20 @@ pub fn move_lines(text: &str, sel: (usize, usize), up: bool) -> Option<Edit> {
     }
     let ne2 = line_end(&b, e + 1);
     let shift = (ne2 - e) as isize;
-    let moved: Vec<char> = b[e + 1..ne2].iter().chain(['\n'].iter()).chain(b[s..e].iter()).copied().collect();
+    let moved: Vec<char> = b[e + 1..ne2]
+        .iter()
+        .chain(['\n'].iter())
+        .chain(b[s..e].iter())
+        .copied()
+        .collect();
     let mut nb = b.clone();
     nb.splice(s..ne2, moved);
     Some(Edit {
         text: nb.into_iter().collect(),
-        sel: ((sel.0 as isize + shift) as usize, (sel.1 as isize + shift) as usize),
+        sel: (
+            (sel.0 as isize + shift) as usize,
+            (sel.1 as isize + shift) as usize,
+        ),
     })
 }
 
@@ -942,7 +999,13 @@ pub fn find_all(text: &str, needle: &str, case_sensitive: bool) -> Vec<(usize, u
     if needle.is_empty() {
         return Vec::new();
     }
-    let fold = |c: char| if case_sensitive { c } else { c.to_lowercase().next().unwrap_or(c) };
+    let fold = |c: char| {
+        if case_sensitive {
+            c
+        } else {
+            c.to_lowercase().next().unwrap_or(c)
+        }
+    };
     let h: Vec<char> = text.chars().map(fold).collect();
     let n: Vec<char> = needle.chars().map(fold).collect();
     let mut out = Vec::new();
@@ -1034,15 +1097,26 @@ pub fn has_focus(ctx: &egui::Context, path: &str, pane: u32) -> bool {
 
 fn set_selection(ctx: &egui::Context, id: egui::Id, sel: (usize, usize)) {
     let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
-    st.cursor
-        .set_char_range(Some(CCursorRange::two(CCursor::new(sel.0), CCursor::new(sel.1))));
+    st.cursor.set_char_range(Some(CCursorRange::two(
+        CCursor::new(sel.0),
+        CCursor::new(sel.1),
+    )));
     egui::TextEdit::store_state(ctx, id, st);
 }
 
 /// Draw the editor for `text` inside pane `pane`. `active` marks the focused
 /// pane (only it consumes the global find/replace/zoom shortcuts). Returns
 /// `true` when the text was modified.
-pub fn show(ui: &mut egui::Ui, th: &Theme, st: &mut EditorState, path: &str, text: &mut String, pane: u32, active: bool) -> bool {
+pub fn show(
+    ui: &mut egui::Ui,
+    th: &Theme,
+    st: &mut EditorState,
+    path: &str,
+    text: &mut String,
+    pane: u32,
+    active: bool,
+    gutter: Option<&crate::git::Gutter>,
+) -> bool {
     let ctx = ui.ctx().clone();
     let lang = lang_of(path);
     let id = editor_id(path, pane);
@@ -1055,7 +1129,9 @@ pub fn show(ui: &mut egui::Ui, th: &Theme, st: &mut EditorState, path: &str, tex
             want_find = i.consume_key(Modifiers::COMMAND, Key::F);
             want_replace = i.consume_key(Modifiers::COMMAND, Key::H);
             want_goto = i.consume_key(Modifiers::COMMAND, Key::G);
-            if i.consume_key(Modifiers::COMMAND, Key::Equals) || i.consume_key(Modifiers::COMMAND, Key::Plus) {
+            if i.consume_key(Modifiers::COMMAND, Key::Equals)
+                || i.consume_key(Modifiers::COMMAND, Key::Plus)
+            {
                 zoom = 1;
             }
             if i.consume_key(Modifiers::COMMAND, Key::Minus) {
@@ -1123,7 +1199,10 @@ pub fn show(ui: &mut egui::Ui, th: &Theme, st: &mut EditorState, path: &str, tex
                         true
                     });
                     if handled {
-                        edit = Some(Edit { text: cur.0, sel: cur.1 });
+                        edit = Some(Edit {
+                            text: cur.0,
+                            sel: cur.1,
+                        });
                     }
                 }
             });
@@ -1190,7 +1269,9 @@ pub fn show(ui: &mut egui::Ui, th: &Theme, st: &mut EditorState, path: &str, tex
                 }
                 // current line highlight and find matches go behind the glyphs
                 if out.response.has_focus() || ctx.memory(|m| m.has_focus(id)) {
-                    let r = galley.pos_from_cursor(CCursor::new(out.cursor_range.map_or(0, |c| c.primary.index.0)));
+                    let r = galley.pos_from_cursor(CCursor::new(
+                        out.cursor_range.map_or(0, |c| c.primary.index.0),
+                    ));
                     let y = origin.y + r.min.y;
                     shapes.push(Shape::rect_filled(
                         Rect::from_min_max(
@@ -1206,12 +1287,19 @@ pub fn show(ui: &mut egui::Ui, th: &Theme, st: &mut EditorState, path: &str, tex
                 for (k, &(s, e)) in matches.iter().enumerate().take(5000) {
                     let a = galley.pos_from_cursor(CCursor::new(s));
                     let z = galley.pos_from_cursor(CCursor::new(e));
-                    let r = Rect::from_min_max(origin + a.min.to_vec2(), origin + Vec2::new(z.min.x, z.max.y));
+                    let r = Rect::from_min_max(
+                        origin + a.min.to_vec2(),
+                        origin + Vec2::new(z.min.x, z.max.y),
+                    );
                     if r.max.y < clip.top() - 40.0 || r.min.y > clip.bottom() + 40.0 {
                         continue;
                     }
                     let is_cur = k == st.match_idx;
-                    shapes.push(Shape::rect_filled(r, 2.0, if is_cur { cur_col } else { find_col }));
+                    shapes.push(Shape::rect_filled(
+                        r,
+                        2.0,
+                        if is_cur { cur_col } else { find_col },
+                    ));
                     if is_cur {
                         scroll_target = Some(r);
                     }
@@ -1238,10 +1326,114 @@ pub fn show(ui: &mut egui::Ui, th: &Theme, st: &mut EditorState, path: &str, tex
                         line += 1;
                     }
                 }
+
+                // ---- git "changed lines" gutter (VS Code style) ------------
+                // A thin mark sits at the left edge of the gutter, beside the
+                // line number (green = added, amber = modified, red bar = a run
+                // of removed lines). The same marks are mirrored on a slim
+                // overview rail at the right edge so changes are visible even
+                // when the corresponding lines are scrolled out of view.
+                if let Some(g) = gutter {
+                    use crate::git::Mark;
+                    let (green, yellow, red) = (th.good, th.warn, th.bad);
+                    // 1) collect every line's vertical geometry once
+                    let mut line_y: Vec<(usize, f32, f32)> = Vec::new(); // line, y, h
+                    {
+                        let mut ln = 1usize;
+                        let mut new_line = true;
+                        for row in &galley.rows {
+                            if new_line {
+                                line_y.push((ln, origin.y + row.pos.y, row.size.y));
+                                ln += 1;
+                            }
+                            new_line = row.ends_with_newline;
+                        }
+                    }
+                    let nlines = line_y.len().max(1) as f32;
+                    let rail_x = clip.right() - 3.0;
+                    // map a 1-based line number to a 0..1 overview coordinate
+                    let frac =
+                        |line: usize| ((line.saturating_sub(1)) as f32 / nlines).clamp(0.0, 1.0);
+                    // 2) per-line gutter stripes (only lines currently visible)
+                    for (ln, y, h) in &line_y {
+                        if y + 40.0 <= clip.top() || y - 40.0 >= clip.bottom() {
+                            continue;
+                        }
+                        if let Some(mk) = g.marks.get(ln).copied() {
+                            let col = match mk {
+                                Mark::Added => green,
+                                Mark::Modified => yellow,
+                            };
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(
+                                    Pos2::new(origin.x - gutter_w + 2.0, *y),
+                                    Pos2::new(origin.x - gutter_w + 6.0, *y + *h),
+                                ),
+                                0.0,
+                                col,
+                            );
+                        }
+                    }
+                    // 3) overview rail for added/modified (every line)
+                    for (ln, _, _) in &line_y {
+                        if let Some(mk) = g.marks.get(ln) {
+                            let col = match mk {
+                                Mark::Added => green,
+                                Mark::Modified => yellow,
+                            };
+                            let t = frac(*ln);
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(
+                                    Pos2::new(rail_x, clip.top() + clip.height() * t),
+                                    Pos2::new(
+                                        rail_x + 3.0,
+                                        clip.top() + clip.height() * (t + 1.0 / nlines),
+                                    ),
+                                ),
+                                0.0,
+                                col,
+                            );
+                        }
+                    }
+                    // 4) deletions: red bar after the anchor line + red rail tick
+                    for (anchor, count) in &g.deletions {
+                        let ay = line_y
+                            .iter()
+                            .find(|(l, _, _)| *l == *anchor)
+                            .map(|(_, y, _)| *y);
+                        if let Some(y) = ay
+                            && y + 40.0 > clip.top()
+                            && y - 40.0 < clip.bottom()
+                        {
+                            let h = (size * (*count as f32).min(4.0)).max(size);
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(origin.x - gutter_w + 4.0, y + size),
+                                    Pos2::new(origin.x - gutter_w + 4.0, y + size + h),
+                                ],
+                                Stroke::new(2.0, red),
+                            );
+                        }
+                        let t = frac(*anchor);
+                        ui.painter().rect_filled(
+                            Rect::from_min_max(
+                                Pos2::new(rail_x, clip.top() + clip.height() * t),
+                                Pos2::new(
+                                    rail_x + 3.0,
+                                    clip.top() + clip.height() * (t + 1.0 / nlines),
+                                ),
+                            ),
+                            0.0,
+                            red,
+                        );
+                    }
+                }
+
                 if let Some(target) = st.scroll_to.take() {
                     let r = galley.pos_from_cursor(CCursor::new(target));
                     ui.scroll_to_rect(
-                        Rect::from_min_size(origin + r.min.to_vec2(), Vec2::new(40.0, r.height())).expand(30.0),
+                        Rect::from_min_size(origin + r.min.to_vec2(), Vec2::new(40.0, r.height()))
+                            .expand(30.0),
                         None,
                     );
                 }
@@ -1252,7 +1444,14 @@ pub fn show(ui: &mut egui::Ui, th: &Theme, st: &mut EditorState, path: &str, tex
 }
 
 /// The find/replace/go-to-line bar. Returns `true` if it modified the text.
-fn find_bar(ui: &mut egui::Ui, th: &Theme, st: &mut EditorState, id: egui::Id, text: &mut String, matches: &[(usize, usize)]) -> bool {
+fn find_bar(
+    ui: &mut egui::Ui,
+    th: &Theme,
+    st: &mut EditorState,
+    id: egui::Id,
+    text: &mut String,
+    matches: &[(usize, usize)],
+) -> bool {
     let mut changed = false;
     let mut close = false;
     let mut goto_match: Option<usize> = None;
@@ -1280,7 +1479,8 @@ fn find_bar(ui: &mut egui::Ui, th: &Theme, st: &mut EditorState, id: egui::Id, t
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 let shift = ui.input(|i| i.modifiers.shift);
                 let n = matches.len();
-                if (enter || ui.small_button("▼").on_hover_text("Next match").clicked()) && n > 0 {
+                if (enter || ui.small_button("▼").on_hover_text("Next match").clicked()) && n > 0
+                {
                     goto_match = Some(if shift && enter {
                         (st.match_idx + n - 1) % n
                     } else {
@@ -1290,10 +1490,19 @@ fn find_bar(ui: &mut egui::Ui, th: &Theme, st: &mut EditorState, id: egui::Id, t
                         r.request_focus();
                     }
                 }
-                if ui.small_button("▲").on_hover_text("Previous match").clicked() && n > 0 {
+                if ui
+                    .small_button("▲")
+                    .on_hover_text("Previous match")
+                    .clicked()
+                    && n > 0
+                {
                     goto_match = Some((st.match_idx + n - 1) % n);
                 }
-                if ui.selectable_label(st.case_sensitive, "Aa").on_hover_text("Match case").clicked() {
+                if ui
+                    .selectable_label(st.case_sensitive, "Aa")
+                    .on_hover_text("Match case")
+                    .clicked()
+                {
                     st.case_sensitive = !st.case_sensitive;
                 }
                 let label = if st.query.is_empty() {
@@ -1323,7 +1532,9 @@ fn find_bar(ui: &mut egui::Ui, th: &Theme, st: &mut EditorState, id: egui::Id, t
                         ui.memory_mut(|m| m.request_focus(id));
                     }
                 }
-                if ui.small_button("✕").on_hover_text("Close (Esc)").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                if ui.small_button("✕").on_hover_text("Close (Esc)").clicked()
+                    || ui.input(|i| i.key_pressed(Key::Escape))
+                {
                     close = true;
                 }
             });
@@ -1340,7 +1551,8 @@ fn find_bar(ui: &mut egui::Ui, th: &Theme, st: &mut EditorState, id: egui::Id, t
                         changed = true;
                     }
                     if ui.button("Replace all").clicked() {
-                        let (t, n) = replace_all(text, &st.query, &st.replacement, st.case_sensitive);
+                        let (t, n) =
+                            replace_all(text, &st.query, &st.replacement, st.case_sensitive);
                         if n > 0 {
                             *text = t;
                             changed = true;
@@ -1382,7 +1594,10 @@ mod tests {
     #[test]
     fn tokens_cover_the_text_exactly() {
         for (src, lang) in [
-            ("module m; // c\nassign y = 8'hFF;\nendmodule\n", Lang::Verilog),
+            (
+                "module m; // c\nassign y = 8'hFF;\nendmodule\n",
+                Lang::Verilog,
+            ),
             ("def f(x):\n  return 'a' # c\n", Lang::Python),
         ] {
             let toks = tokenize(src, lang);
@@ -1514,7 +1729,10 @@ mod tests {
         assert_eq!(off.text, src);
         let v = toggle_comment("assign y = a;", (0, 0), Lang::Verilog);
         assert_eq!(v.text, "// assign y = a;");
-        assert_eq!(toggle_comment(&v.text, (0, 0), Lang::Verilog).text, "assign y = a;");
+        assert_eq!(
+            toggle_comment(&v.text, (0, 0), Lang::Verilog).text,
+            "assign y = a;"
+        );
     }
 
     #[test]
@@ -1571,12 +1789,18 @@ mod tests {
 
     #[test]
     fn find_and_replace() {
-        assert_eq!(find_all("Abab aB", "ab", false), vec![(0, 2), (2, 4), (5, 7)]);
+        assert_eq!(
+            find_all("Abab aB", "ab", false),
+            vec![(0, 2), (2, 4), (5, 7)]
+        );
         assert_eq!(find_all("Abab aB", "ab", true), vec![(2, 4)]);
         assert!(find_all("abc", "", true).is_empty());
         assert_eq!(find_all("aaaa", "aa", true), vec![(0, 2), (2, 4)]);
         assert_eq!(replace_range("hello", (1, 3), "EY"), "hEYlo");
-        assert_eq!(replace_all("a-b-c", "-", "+", true), ("a+b+c".to_string(), 2));
+        assert_eq!(
+            replace_all("a-b-c", "-", "+", true),
+            ("a+b+c".to_string(), 2)
+        );
         assert_eq!(replace_all("abc", "x", "y", true), ("abc".to_string(), 0));
     }
 
@@ -1590,7 +1814,13 @@ mod tests {
     #[test]
     fn highlight_builds_a_layout_for_both_themes() {
         for th in [Theme::dark(), Theme::light()] {
-            let job = highlight(&th, "module m; endmodule", Lang::Verilog, f32::INFINITY, 13.0);
+            let job = highlight(
+                &th,
+                "module m; endmodule",
+                Lang::Verilog,
+                f32::INFINITY,
+                13.0,
+            );
             assert_eq!(job.text, "module m; endmodule");
             assert!(job.sections.len() >= 3);
         }

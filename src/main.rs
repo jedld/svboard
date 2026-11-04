@@ -5,21 +5,26 @@ mod board;
 mod config;
 mod editor;
 mod export;
+mod extensions;
 mod files;
 mod flow;
 mod gates;
+mod git;
 mod layout;
 mod lexer;
 mod parser;
 mod preproc;
 mod pytb;
+mod session;
 mod sim;
+mod term;
 mod theme;
 
 use eframe::egui;
 use egui::{Color32, Context, Pos2, Rect, Sense, Stroke, Vec2};
-use layout::{Layout, Params, PALETTE};
+use layout::{Layout, PALETTE, Params};
 use sim::{Loc, Sim, Val};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use theme::{Icon, Theme, activity_button, header, icon_button, list_row};
 
@@ -61,7 +66,12 @@ struct Leaf {
 
 impl Leaf {
     fn new(id: u32) -> Leaf {
-        Leaf { id, tabs: Vec::new(), active_tab: None, editor: Default::default() }
+        Leaf {
+            id,
+            tabs: Vec::new(),
+            active_tab: None,
+            editor: Default::default(),
+        }
     }
 }
 
@@ -111,7 +121,10 @@ impl Pane {
     fn find_leaf_mut(&mut self, id: u32) -> Option<&mut Leaf> {
         match self {
             Pane::Leaf(l) if l.id == id => Some(l),
-            Pane::Group(g) => g.first.find_leaf_mut(id).or_else(|| g.second.find_leaf_mut(id)),
+            Pane::Group(g) => g
+                .first
+                .find_leaf_mut(id)
+                .or_else(|| g.second.find_leaf_mut(id)),
             _ => None,
         }
     }
@@ -145,7 +158,8 @@ impl Pane {
                         let usable = (rect.width() - Pane::DIV).max(0.0);
                         let fx = rect.min.x + f * usable;
                         let r1 = Rect::from_min_max(rect.min, Pos2::new(fx, rect.max.y));
-                        let r2 = Rect::from_min_max(Pos2::new(fx + Pane::DIV, rect.min.y), rect.max);
+                        let r2 =
+                            Rect::from_min_max(Pos2::new(fx + Pane::DIV, rect.min.y), rect.max);
                         g.first.collect_rects(r1, leaves, divs);
                         g.second.collect_rects(r2, leaves, divs);
                         divs.push((g.id, g.dir, rect.min.x, rect.max.x, fx + Pane::DIV * 0.5));
@@ -154,7 +168,8 @@ impl Pane {
                         let usable = (rect.height() - Pane::DIV).max(0.0);
                         let fy = rect.min.y + f * usable;
                         let r1 = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, fy));
-                        let r2 = Rect::from_min_max(Pos2::new(rect.min.x, fy + Pane::DIV), rect.max);
+                        let r2 =
+                            Rect::from_min_max(Pos2::new(rect.min.x, fy + Pane::DIV), rect.max);
                         g.first.collect_rects(r1, leaves, divs);
                         g.second.collect_rects(r2, leaves, divs);
                         divs.push((g.id, g.dir, rect.min.y, rect.max.y, fy + Pane::DIV * 0.5));
@@ -202,6 +217,12 @@ impl Pane {
 
 struct App {
     sim: Sim,
+    // per-path git gutter cache: path -> (text hash, computed markers). The
+    // pristine baseline is re-fetched only when the file is (re)opened or saved;
+    // the line diff is recomputed only when the buffer text changes.
+    gutter_cache: std::collections::HashMap<String, (u64, Option<git::Gutter>)>,
+    // pristine git baseline per path (None = untracked / not a repo)
+    git_baseline: std::collections::HashMap<String, Option<String>>,
     lay: Layout,
     cam: Vec2,
     zoom: f32,
@@ -237,12 +258,17 @@ struct App {
     logo: Option<egui::TextureHandle>,
     th: Theme,
     edit_buf: String,
+    // inspector "signals in scope" filter box (VS Code-style virtualized list)
+    sig_filter: String,
     loaded: bool,
     avail: Vec2,
     // IDE-style project browser
     project_root: Option<std::path::PathBuf>,
     open_files: Vec<String>,
     src_cache: std::collections::HashMap<String, String>,
+    // VS Code-style extension framework: registry + custom editors + services
+    ext: extensions::Host,
+    show_extensions: bool,
     // editor panes (VS Code editor groups): split tree + focus bookkeeping
     root: Pane,
     active_pane: u32,
@@ -300,6 +326,13 @@ struct App {
     show_waves: bool,
     pref_light: bool,
     theme_dirty: bool,
+    // embedded OS terminal (VS Code integrated terminal) with tab support
+    term: term::Book,
+    show_term: bool,
+    term_font: f32,
+    term_focused: bool,
+    // project session (.svboard/session.json) + global recent folders
+    last_session_saved: f64,
     // autosave bookkeeping
     dirty_since: std::collections::HashMap<String, f64>,
     last_tab: Option<String>,
@@ -309,8 +342,13 @@ struct App {
 impl App {
     fn blank() -> App {
         App {
-            sim: Sim::new(ast::Design { modules: vec![], packages: vec![] }),
+            sim: Sim::new(ast::Design {
+                modules: vec![],
+                packages: vec![],
+            }),
             lay: Layout::default(),
+            gutter_cache: Default::default(),
+            git_baseline: Default::default(),
             cam: Vec2::new(20.0, 20.0),
             zoom: 1.0,
             files: Vec::new(),
@@ -336,11 +374,14 @@ impl App {
             logo: None,
             th: Theme::dark(),
             edit_buf: String::new(),
+            sig_filter: String::new(),
             loaded: false,
             avail: Vec2::new(900.0, 600.0),
             project_root: None,
             open_files: Vec::new(),
             src_cache: Default::default(),
+            ext: extensions::Host::load(None),
+            show_extensions: false,
             root: Pane::leaf(0),
             active_pane: 0,
             next_pane_id: 1,
@@ -364,6 +405,11 @@ impl App {
             confirm_close: None,
             last_run_ok: None,
             console_follow: true,
+            term: term::Book::new(),
+            show_term: false,
+            term_font: 13.0,
+            term_focused: false,
+            last_session_saved: 0.0,
             cfg: config::Config::load(None),
             board_reg: board::Registry::load(None),
             board: None,
@@ -399,8 +445,16 @@ fn loc_key(l: &Loc) -> String {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut a = App::blank();
-        a.files = std::env::args().skip(2).filter(|f| !f.ends_with(".py")).map(|f| canon(&f)).collect();
-        let scripts: Vec<String> = std::env::args().skip(1).filter(|f| f.ends_with(".py")).map(|f| canon(&f)).collect();
+        a.files = std::env::args()
+            .skip(2)
+            .filter(|f| !f.ends_with(".py"))
+            .map(|f| canon(&f))
+            .collect();
+        let scripts: Vec<String> = std::env::args()
+            .skip(1)
+            .filter(|f| f.ends_with(".py"))
+            .map(|f| canon(&f))
+            .collect();
         a.status = "open a design (.f filelist or .sv), or a folder, to begin".into();
         a.show_browser = true;
         a.need_fit = true;
@@ -411,15 +465,18 @@ impl App {
         a.resync_board();
         a.th.apply(&cc.egui_ctx);
         // If launched with a file argument, open it (and auto-load designs).
-        if let Some(f) = std::env::args().nth(1).filter(|f| !f.ends_with(".py")).map(|f| canon(&f)) {
+        if let Some(f) = std::env::args()
+            .nth(1)
+            .filter(|f| !f.ends_with(".py"))
+            .map(|f| canon(&f))
+        {
             if std::path::Path::new(&f).exists() {
                 a.open_file_tab(&f);
                 if f.ends_with(".sv") || f.ends_with(".v") || f.ends_with(".f") {
                     let ff = f.clone();
                     a.load_file(&ff);
                     if let Some(r) = std::path::Path::new(&f).parent().map(|p| p.to_path_buf()) {
-                        a.browser_path = r.to_string_lossy().to_string();
-                        a.project_root = Some(r);
+                        a.set_root(r);
                     }
                 }
             }
@@ -434,7 +491,10 @@ impl App {
             }
         }
         if a.files.is_empty() {
-            for c in ["examples/python/counter.sv", "svboard/examples/python/counter.sv"] {
+            for c in [
+                "examples/python/counter.sv",
+                "svboard/examples/python/counter.sv",
+            ] {
                 if std::path::Path::new(c).exists() {
                     a.load_file(c);
                     break;
@@ -484,10 +544,16 @@ impl App {
 
     fn load_files(&mut self, files_in: &[String], path: &str) {
         let files: Vec<String> = files_in.to_vec();
-        let mut design = ast::Design { modules: Vec::new(), packages: Vec::new() };
+        let mut design = ast::Design {
+            modules: Vec::new(),
+            packages: Vec::new(),
+        };
         let mut pp = preproc::Preproc::new();
         for f in &files {
-            let dir = std::path::Path::new(f).parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            let dir = std::path::Path::new(f)
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_default();
             pp.add_include_dir(&dir);
             let t = std::fs::read_to_string(f).unwrap_or_default();
             let t = pp.run(&t, &dir);
@@ -511,9 +577,16 @@ impl App {
         self.sim = Sim::new(design);
         self.sim.build(&top);
         if std::env::var("SVBOARD_TREE").is_ok() {
-            println!("[tree] top={} scopes={}", self.sim.top, self.sim.scopes.len());
+            println!(
+                "[tree] top={} scopes={}",
+                self.sim.top,
+                self.sim.scopes.len()
+            );
             for (i, s) in self.sim.scopes.iter().enumerate() {
-                println!("[tree] {} parent={} mod={} name={} children={:?}", i, s.parent, s.module, s.name, s.children);
+                println!(
+                    "[tree] {} parent={} mod={} name={} children={:?}",
+                    i, s.parent, s.module, s.name, s.children
+                );
             }
         }
         let l = layout::build_layout(&self.sim, &self.params);
@@ -522,7 +595,11 @@ impl App {
         self.path_chain = vec![self.sim.top];
         self.status = format!(
             "loaded: {} — top: {}",
-            files.iter().map(|f| f.rsplit('/').next().unwrap_or(f)).collect::<Vec<_>>().join(", "),
+            files
+                .iter()
+                .map(|f| f.rsplit('/').next().unwrap_or(f))
+                .collect::<Vec<_>>()
+                .join(", "),
             top
         );
         self.loaded = true;
@@ -547,7 +624,10 @@ impl App {
             return;
         }
         self.lay = layout::build_layout(&self.sim, &self.params);
-        if self.focus != usize::MAX && self.focus != self.sim.top && self.focus < self.sim.scopes.len() {
+        if self.focus != usize::MAX
+            && self.focus != self.sim.top
+            && self.focus < self.sim.scopes.len()
+        {
             let f = self.focus;
             self.zoom_to(f);
         } else {
@@ -591,7 +671,9 @@ impl App {
                 if n.kind != gates::Kind::Dff {
                     continue;
                 }
-                let Some(lv) = gates::live_value(&self.sim, sid, n) else { continue };
+                let Some(lv) = gates::live_value(&self.sim, sid, n) else {
+                    continue;
+                };
                 let key = (sid, ni);
                 let prev = self.node_val.insert(key, lv.text.clone());
                 if prev.is_some_and(|p| p != lv.text) {
@@ -608,7 +690,11 @@ impl App {
     }
 
     fn add_watch(&mut self, loc: Loc, name: String) {
-        if self.watches.iter().any(|w| loc_key(&w.loc) == loc_key(&loc)) {
+        if self
+            .watches
+            .iter()
+            .any(|w| loc_key(&w.loc) == loc_key(&loc))
+        {
             return;
         }
         let v = self.sim.read(&loc);
@@ -626,10 +712,16 @@ impl App {
     }
 
     fn to_screen(&self, p: Pos2) -> Pos2 {
-        Pos2::new(p.x * self.zoom + self.cam.x + self.origin.x, p.y * self.zoom + self.cam.y + self.origin.y)
+        Pos2::new(
+            p.x * self.zoom + self.cam.x + self.origin.x,
+            p.y * self.zoom + self.cam.y + self.origin.y,
+        )
     }
     fn to_world(&self, p: Pos2) -> Pos2 {
-        Pos2::new((p.x - self.cam.x - self.origin.x) / self.zoom, (p.y - self.cam.y - self.origin.y) / self.zoom)
+        Pos2::new(
+            (p.x - self.cam.x - self.origin.x) / self.zoom,
+            (p.y - self.cam.y - self.origin.y) / self.zoom,
+        )
     }
 
     fn fit_view(&mut self) {
@@ -641,11 +733,16 @@ impl App {
         let zx = (a.x - 40.0) / b[2];
         let zy = (a.y - 40.0) / b[3];
         self.zoom = zx.min(zy).min(1.6).max(0.05);
-        self.cam = Vec2::new((a.x - b[2] * self.zoom) * 0.5, (a.y - b[3] * self.zoom) * 0.5);
+        self.cam = Vec2::new(
+            (a.x - b[2] * self.zoom) * 0.5,
+            (a.y - b[3] * self.zoom) * 0.5,
+        );
     }
 
     fn zoom_to(&mut self, scope: usize) {
-        let Some(r) = self.lay.scope_rect(scope) else { return };
+        let Some(r) = self.lay.scope_rect(scope) else {
+            return;
+        };
         let a = self.avail;
         let w = r[2] - r[0];
         let h = r[3] - r[1];
@@ -673,16 +770,25 @@ impl App {
 
     fn find_port_for(&self, loc: &Loc) -> Option<usize> {
         self.lay.ports.iter().position(|p| {
-            p.dir != "output" && p.loc.sig == loc.sig && p.loc.w == loc.w && p.loc.lo == loc.lo && p.loc.path == loc.path
+            p.dir != "output"
+                && p.loc.sig == loc.sig
+                && p.loc.w == loc.w
+                && p.loc.lo == loc.lo
+                && p.loc.path == loc.path
         })
     }
 
     // ---- project / tabs ----
     fn open_file_tab(&mut self, path: &str) {
-        if !self.dirty.contains(path) {
+        // Files owned by a custom-editor extension (e.g. PDF) are not read as text.
+        if !self.dirty.contains(path) && !self.ext.handles(path) {
             if let Ok(t) = std::fs::read_to_string(path) {
                 self.src_cache.insert(path.to_string(), t);
             }
+            // refresh the git baseline on (re)open so external commits/stashes
+            // made elsewhere are reflected in the gutter.
+            self.gutter_cache.remove(path);
+            self.git_baseline.remove(path);
         }
         if !self.open_files.iter().any(|f| f == path) {
             self.open_files.push(path.to_string());
@@ -712,7 +818,13 @@ impl App {
             }
             None => return,
         };
-        fn go(p: &mut Pane, id: u32, dir: SplitDir, new_id: u32, seed: &(Vec<String>, Option<String>)) -> bool {
+        fn go(
+            p: &mut Pane,
+            id: u32,
+            dir: SplitDir,
+            new_id: u32,
+            seed: &(Vec<String>, Option<String>),
+        ) -> bool {
             match p {
                 Pane::Leaf(l) if l.id == id => {
                     let old = std::mem::replace(l, Leaf::new(u32::MAX));
@@ -721,10 +833,19 @@ impl App {
                     new_leaf.tabs = seed.0.clone();
                     new_leaf.active_tab = seed.1.clone();
                     let second = Box::new(Pane::Leaf(new_leaf));
-                    *p = Pane::Group(Group { id, dir, split: 0.5, first, second });
+                    *p = Pane::Group(Group {
+                        id,
+                        dir,
+                        split: 0.5,
+                        first,
+                        second,
+                    });
                     true
                 }
-                Pane::Group(g) => go(&mut g.first, id, dir, new_id, seed) || go(&mut g.second, id, dir, new_id, seed),
+                Pane::Group(g) => {
+                    go(&mut g.first, id, dir, new_id, seed)
+                        || go(&mut g.second, id, dir, new_id, seed)
+                }
                 _ => false,
             }
         }
@@ -766,7 +887,18 @@ impl App {
         // Phase 2: draw + interact, with disjoint mutable borrows of App fields.
         let mut to_close: Vec<(u32, String)> = Vec::new();
         {
-            let Self { root, src_cache, dirty, dirty_since, confirm_close, active_pane, .. } = self;
+            let Self {
+                root,
+                src_cache,
+                dirty,
+                dirty_since,
+                confirm_close,
+                active_pane,
+                ext,
+                gutter_cache,
+                git_baseline,
+                ..
+            } = self;
             for &(id, r) in &leaves {
                 let mut rui = ui.new_child(
                     egui::UiBuilder::new()
@@ -780,9 +912,28 @@ impl App {
                     None => continue,
                 };
                 let pane_active = id == *active_pane;
-                let want_focus = draw_leaf(&mut rui, &th, leaf, src_cache, dirty, dirty_since, confirm_close, ctx, pane_active, &mut to_close);
+                let want_focus = draw_leaf(
+                    &mut rui,
+                    &th,
+                    leaf,
+                    src_cache,
+                    dirty,
+                    dirty_since,
+                    confirm_close,
+                    ext,
+                    ctx,
+                    pane_active,
+                    &mut to_close,
+                    gutter_cache,
+                    git_baseline,
+                );
                 // click-to-focus, and keyboard focus follows the focused editor
-                if want_focus || leaf.active_tab.as_deref().is_some_and(|t| editor::has_focus(ctx, t, id)) {
+                if want_focus
+                    || leaf
+                        .active_tab
+                        .as_deref()
+                        .is_some_and(|t| editor::has_focus(ctx, t, id))
+                {
                     *active_pane = id;
                 }
             }
@@ -790,11 +941,17 @@ impl App {
             for &(gid, dir, axis0, axis1, c) in &divs {
                 let (strip, horiz) = match dir {
                     SplitDir::Columns => (
-                        Rect::from_min_max(Pos2::new(c - Pane::DIV * 0.5, area.min.y), Pos2::new(c + Pane::DIV * 0.5, area.max.y)),
+                        Rect::from_min_max(
+                            Pos2::new(c - Pane::DIV * 0.5, area.min.y),
+                            Pos2::new(c + Pane::DIV * 0.5, area.max.y),
+                        ),
                         true,
                     ),
                     SplitDir::Rows => (
-                        Rect::from_min_max(Pos2::new(area.min.x, c - Pane::DIV * 0.5), Pos2::new(area.max.x, c + Pane::DIV * 0.5)),
+                        Rect::from_min_max(
+                            Pos2::new(area.min.x, c - Pane::DIV * 0.5),
+                            Pos2::new(area.max.x, c + Pane::DIV * 0.5),
+                        ),
                         false,
                     ),
                 };
@@ -802,14 +959,30 @@ impl App {
                 let hot = resp.hovered() || resp.dragged();
                 ui.painter().rect_filled(
                     Rect::from_min_max(
-                        strip.min + Vec2::new(if horiz { 2.0 } else { 0.0 }, if horiz { 0.0 } else { 2.0 }),
-                        strip.max - Vec2::new(if horiz { 2.0 } else { 0.0 }, if horiz { 0.0 } else { 2.0 }),
+                        strip.min
+                            + Vec2::new(
+                                if horiz { 2.0 } else { 0.0 },
+                                if horiz { 0.0 } else { 2.0 },
+                            ),
+                        strip.max
+                            - Vec2::new(
+                                if horiz { 2.0 } else { 0.0 },
+                                if horiz { 0.0 } else { 2.0 },
+                            ),
                     ),
                     0.0,
-                    if hot { th.accent.gamma_multiply(0.6) } else { th.border.gamma_multiply(0.6) },
+                    if hot {
+                        th.accent.gamma_multiply(0.6)
+                    } else {
+                        th.border.gamma_multiply(0.6)
+                    },
                 );
                 if resp.hovered() {
-                    ctx.set_cursor_icon(if horiz { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
+                    ctx.set_cursor_icon(if horiz {
+                        egui::CursorIcon::ResizeHorizontal
+                    } else {
+                        egui::CursorIcon::ResizeVertical
+                    });
                 }
                 if resp.dragged() {
                     let usable = (axis1 - axis0 - Pane::DIV).max(1.0);
@@ -820,7 +993,12 @@ impl App {
             }
             // Active-pane border on top of the child UIs.
             if let Some(&(_, r)) = leaves.iter().find(|(id, _)| *id == *active_pane) {
-                ui.painter().rect_stroke(r, 0.0, Stroke::new(1.0, th.accent), egui::StrokeKind::Middle);
+                ui.painter().rect_stroke(
+                    r,
+                    0.0,
+                    Stroke::new(1.0, th.accent),
+                    egui::StrokeKind::Middle,
+                );
             }
         }
 
@@ -837,7 +1015,10 @@ impl App {
     fn close_tab_in(&mut self, pane: u32, path: &str) {
         if self.dirty.contains(path) && self.confirm_close.as_deref() != Some(path) {
             self.confirm_close = Some(path.to_string());
-            self.status = format!("{} has unsaved changes — Ctrl+S to save, or close again to discard", short_name(path));
+            self.status = format!(
+                "{} has unsaved changes — Ctrl+S to save, or close again to discard",
+                short_name(path)
+            );
             return;
         }
         self.confirm_close = None;
@@ -862,6 +1043,7 @@ impl App {
             self.dirty_since.remove(path);
             self.open_files.retain(|f| f != path);
             self.src_cache.remove(path);
+            self.ext.close(path);
         }
         self.sync_active_tab();
     }
@@ -880,7 +1062,10 @@ impl App {
     fn close_tab(&mut self, path: &str) {
         if self.dirty.contains(path) && self.confirm_close.as_deref() != Some(path) {
             self.confirm_close = Some(path.to_string());
-            self.status = format!("{} has unsaved changes — Ctrl+S to save, or close again to discard", short_name(path));
+            self.status = format!(
+                "{} has unsaved changes — Ctrl+S to save, or close again to discard",
+                short_name(path)
+            );
             return;
         }
         self.confirm_close = None;
@@ -888,6 +1073,7 @@ impl App {
         self.dirty_since.remove(path);
         self.open_files.retain(|f| f != path);
         self.src_cache.remove(path);
+        self.ext.close(path);
         // remove the tab from every leaf that shows it and fix each leaf's active tab
         fn drop(p: &mut Pane, path: &str) {
             match p {
@@ -916,12 +1102,17 @@ impl App {
     }
 
     fn save_file(&mut self, path: &str) {
-        let Some(text) = self.src_cache.get(path) else { return };
+        let Some(text) = self.src_cache.get(path) else {
+            return;
+        };
         match std::fs::write(path, text) {
             Ok(_) => {
                 self.dirty.remove(path);
                 self.dirty_since.remove(path);
+                self.gutter_cache.remove(path);
+                self.git_baseline.remove(path);
                 self.status = format!("saved {}", short_name(path));
+                self.ext.note_saved(path);
                 if self.cfg.is_settings_path(path) {
                     self.cfg.reload();
                     self.apply_settings();
@@ -970,10 +1161,16 @@ impl App {
         self.open_file_tab(&ps);
         if ps.ends_with(".py") {
             self.view_source = true;
+            if let Some(r) = self.project_root.clone() {
+                session::push_recent(&r, &self.files.clone());
+            }
             return;
         }
         self.load_file(&ps);
         self.view_source = false;
+        if let Some(r) = self.project_root.clone() {
+            session::push_recent(&r, &self.files.clone());
+        }
     }
 
     fn open_folder_dialog(&mut self) {
@@ -987,13 +1184,152 @@ impl App {
         }
     }
 
+    /// Open a project folder as the workspace root and restore its saved
+    /// session (tabs, design, board, waveforms, panels, terminals). Used by
+    /// Open Folder / Open Recent / drag-drop, so reopening a project feels
+    /// like VS Code restoring the last session.
+    fn open_folder(&mut self, p: std::path::PathBuf) {
+        self.save_session(); // snapshot outgoing project first
+        self.set_root(p.clone());
+        session::push_recent(&p, &self.files.clone());
+        self.restore_session(&p);
+    }
+
+    /// Capture the current workspace into a `.svboard/session.json` document.
+    fn snapshot_session(&self) -> session::Session {
+        session::Session {
+            design: self.files.clone(),
+            open_files: self.open_files.clone(),
+            active_file: self.active_tab.clone(),
+            view_source: self.view_source,
+            active_pane: self.active_pane,
+            show_browser: self.show_browser,
+            show_console: self.show_console,
+            show_waves: self.show_waves,
+            show_inspector: self.show_inspector,
+            show_board: self.show_board,
+            show_extensions: self.show_extensions,
+            board_id: self.board.as_ref().map(|b| b.id.clone()),
+            waveforms: self.watches.iter().map(|w| w.name.clone()).collect(),
+            terminals: self
+                .term
+                .tabs
+                .iter()
+                .map(|t| t.cwd().to_string_lossy().into_owned())
+                .collect(),
+            rate_mhz: Some(self.rate_mhz),
+        }
+    }
+
+    /// Write the current session to disk (no-op with no project root).
+    fn save_session(&mut self) {
+        if let Some(r) = self.project_root.clone() {
+            let snap = self.snapshot_session();
+            let _ = session::Session::save(&r, &snap);
+        }
+    }
+
+    /// Load and apply a project's stored session (if any).
+    fn restore_session(&mut self, root: &Path) {
+        let Some(s) = session::Session::load(root) else {
+            return;
+        };
+        // Panels.
+        self.show_browser = s.show_browser;
+        self.show_console = s.show_console;
+        self.show_waves = s.show_waves;
+        self.show_inspector = s.show_inspector;
+        self.show_board = s.show_board;
+        self.show_extensions = s.show_extensions;
+        self.view_source = s.view_source;
+        if let Some(r) = s.rate_mhz {
+            self.rate_mhz = r;
+        }
+        // Board selection.
+        if let Some(id) = &s.board_id {
+            self.cfg.set(true, "board.id", Some(serde_json::json!(id)));
+            self.resync_board();
+        }
+        // Design + editor tabs (open non-extension files through the normal path).
+        if !s.design.is_empty() {
+            let files = s.design.clone();
+            let path = files[0].clone();
+            self.load_files(&files, &path);
+        }
+        for f in &s.open_files {
+            self.open_file_tab(f);
+        }
+        if let Some(a) = &s.active_file {
+            if self.open_files.iter().any(|f| f == a) {
+                self.active_tab = Some(a.clone());
+            }
+        }
+        // Waveforms by name, resolved against the freshly loaded design.
+        self.restore_waveforms(&s.waveforms);
+        // Terminal tabs.
+        self.term = term::Book::new();
+        if !s.terminals.is_empty() {
+            self.show_term = true;
+            for cwd in &s.terminals {
+                self.term.open(PathBuf::from(cwd), None).ok();
+            }
+        }
+    }
+
+    /// Add waveform watches for named signals (`scope.path.name`) that still
+    /// exist in the current simulation.
+    fn restore_waveforms(&mut self, names: &[String]) {
+        for name in names {
+            // split "scopepath.sig" into scope + signal
+            let (scope, sig) = match name.rsplit_once('.') {
+                Some((s, g)) => (s.to_string(), g.to_string()),
+                None => (
+                    self.sim
+                        .scopes
+                        .get(self.sim.top)
+                        .map(|x| x.path.clone())
+                        .unwrap_or_default(),
+                    name.clone(),
+                ),
+            };
+            if let Some(sc) = self.sim.scopes.iter().find(|x| x.path == scope)
+                && let Some(&sid) = sc.signals.get(&sig)
+            {
+                let loc = Loc {
+                    sig: sid,
+                    path: vec![],
+                    lo: 0,
+                    w: self.sim.sigs[sid].w,
+                };
+                self.add_watch(loc, name.clone());
+            }
+        }
+    }
+
+    /// Open a new terminal tab in the project root (or home dir).
+    fn new_terminal(&mut self) {
+        let cwd = self
+            .project_root
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        if let Err(e) = self.term.open(cwd, None) {
+            self.status = format!("terminal: {e}");
+        }
+        self.show_term = true;
+    }
+
     fn set_root(&mut self, p: std::path::PathBuf) {
-        let p = if p.as_os_str().is_empty() { std::path::PathBuf::from(".") } else { p };
+        let p = if p.as_os_str().is_empty() {
+            std::path::PathBuf::from(".")
+        } else {
+            p
+        };
         let p = std::fs::canonicalize(&p).unwrap_or(p);
         self.project_root = Some(p.clone());
         self.cfg.set_ws(&p);
         self.apply_settings();
         self.board_reg = board::Registry::load(Some(&p));
+        self.ext.rescan(Some(&p));
         self.resync_board();
         self.browser_path = self
             .project_root
@@ -1005,14 +1341,23 @@ impl App {
     /// Re-resolve the active board from settings + the open project.
     fn resync_board(&mut self) {
         let id = self.cfg.merged.board_id.clone();
-        let sel = if id.is_empty() { None } else { Some(id.as_str()) };
-        self.board = self.board_reg.detect(self.project_root.as_deref(), sel).cloned();
+        let sel = if id.is_empty() {
+            None
+        } else {
+            Some(id.as_str())
+        };
+        self.board = self
+            .board_reg
+            .detect(self.project_root.as_deref(), sel)
+            .cloned();
         self.refresh_board_maps();
     }
 
     // Recursively load every .sv/.v under the project root as a filelist.
     fn load_project(&mut self) {
-        let Some(root) = self.project_root.clone() else { return };
+        let Some(root) = self.project_root.clone() else {
+            return;
+        };
         let mut files: Vec<String> = Vec::new();
         collect_verilog(&root, &mut files, 0);
         files.sort();
@@ -1026,7 +1371,11 @@ impl App {
     /// Folder new files are created in: the folder being browsed, else the project root.
     fn target_dir(&self) -> Option<std::path::PathBuf> {
         let cur = std::path::PathBuf::from(&self.browser_path);
-        if cur.is_dir() { Some(cur) } else { self.project_root.clone() }
+        if cur.is_dir() {
+            Some(cur)
+        } else {
+            self.project_root.clone()
+        }
     }
 
     fn start_entry(&mut self, kind: Entry, name: &str) {
@@ -1043,7 +1392,11 @@ impl App {
     fn py_template(&self) -> String {
         let (top, ports) = if self.loaded {
             let sc = &self.sim.scopes[self.sim.top];
-            let ports = sc.ports.iter().map(|(n, sid, d)| (n.clone(), d.clone(), self.sim.sigs[*sid].w)).collect::<Vec<_>>();
+            let ports = sc
+                .ports
+                .iter()
+                .map(|(n, sid, d)| (n.clone(), d.clone(), self.sim.sigs[*sid].w))
+                .collect::<Vec<_>>();
             (sc.name.clone(), ports)
         } else {
             ("<load a design>".to_string(), Vec::new())
@@ -1052,7 +1405,9 @@ impl App {
     }
 
     fn commit_entry(&mut self) {
-        let Some(kind) = self.entry.clone() else { return };
+        let Some(kind) = self.entry.clone() else {
+            return;
+        };
         let name = self.entry_name.trim().to_string();
         let res: Result<std::path::PathBuf, String> = match &kind {
             Entry::NewFile => match self.target_dir() {
@@ -1063,7 +1418,10 @@ impl App {
                 }
                 None => Err("open a folder first".into()),
             },
-            Entry::NewFolder => self.target_dir().ok_or_else(|| "open a folder first".to_string()).and_then(|d| files::create_dir(&d, &name)),
+            Entry::NewFolder => self
+                .target_dir()
+                .ok_or_else(|| "open a folder first".to_string())
+                .and_then(|d| files::create_dir(&d, &name)),
             Entry::Rename(p) => files::rename(p, &name),
         };
         match res {
@@ -1117,6 +1475,7 @@ impl App {
                             }
                         }
                         retitle(&mut self.root, &old_s, &ps);
+                        self.ext.rename(&old_s, &ps);
                         self.status = format!("renamed to {}", path.display());
                     }
                 }
@@ -1133,11 +1492,17 @@ impl App {
         match files::delete(path) {
             Ok(()) => {
                 let prefix = format!("{ps}/");
-                let gone: Vec<String> = self.open_files.iter().filter(|f| **f == ps || f.starts_with(&prefix)).cloned().collect();
+                let gone: Vec<String> = self
+                    .open_files
+                    .iter()
+                    .filter(|f| **f == ps || f.starts_with(&prefix))
+                    .cloned()
+                    .collect();
                 for f in gone {
                     self.dirty.remove(&f);
                     self.confirm_close = None;
                     self.close_tab(&f);
+                    self.ext.close(&f);
                 }
                 self.status = format!("deleted {}", short_name(&ps));
             }
@@ -1167,13 +1532,32 @@ impl App {
             if icon_button(ui, &th, Icon::FileOpen, "Open design file…", 26.0, None).clicked() {
                 self.open_design_dialog();
             }
-            if icon_button(ui, &th, Icon::NewFile, "New file…  (.sv, .v, .py, …)", 26.0, Some(Color32::from_rgb(0x4b, 0x8b, 0xbe))).clicked() {
+            if icon_button(
+                ui,
+                &th,
+                Icon::NewFile,
+                "New file…  (.sv, .v, .py, …)",
+                26.0,
+                Some(Color32::from_rgb(0x4b, 0x8b, 0xbe)),
+            )
+            .clicked()
+            {
                 self.start_entry(Entry::NewFile, "");
             }
             if icon_button(ui, &th, Icon::Folder, "New folder…", 26.0, Some(th.warn)).clicked() {
                 self.start_entry(Entry::NewFolder, "");
             }
-            if self.project_root.is_some() && icon_button(ui, &th, Icon::Play, "Load project (all .sv/.v)", 26.0, Some(th.good)).clicked() {
+            if self.project_root.is_some()
+                && icon_button(
+                    ui,
+                    &th,
+                    Icon::Play,
+                    "Load project (all .sv/.v)",
+                    26.0,
+                    Some(th.good),
+                )
+                .clicked()
+            {
                 self.load_project();
             }
         });
@@ -1203,7 +1587,10 @@ impl App {
             ui.horizontal(|ui| {
                 if cur.parent().is_some() && cur != root {
                     if icon_button(ui, &th, Icon::Up, "Parent folder", 22.0, None).clicked() {
-                        let up = cur.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| root.clone());
+                        let up = cur
+                            .parent()
+                            .map(|p| p.to_path_buf())
+                            .unwrap_or_else(|| root.clone());
                         self.browser_path = up.to_string_lossy().to_string();
                     }
                 }
@@ -1216,7 +1603,11 @@ impl App {
                     Entry::Rename(_) => "new name",
                 };
                 ui.horizontal(|ui| {
-                    let r = ui.add(egui::TextEdit::singleline(&mut self.entry_name).hint_text(hint).desired_width(ui.available_width() - 56.0));
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.entry_name)
+                            .hint_text(hint)
+                            .desired_width(ui.available_width() - 56.0),
+                    );
                     if self.entry_focus {
                         r.request_focus();
                         self.entry_focus = false;
@@ -1232,7 +1623,13 @@ impl App {
             }
             if let Some(p) = self.pending_delete.clone() {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new(format!("Delete {}?", short_name(&p.to_string_lossy()))).color(th.bad));
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Delete {}?",
+                            short_name(&p.to_string_lossy())
+                        ))
+                        .color(th.bad),
+                    );
                     if ui.small_button("Delete").clicked() {
                         self.delete_path(&p);
                         self.pending_delete = None;
@@ -1260,7 +1657,7 @@ impl App {
                             self.row_menu(&r, &path, &name);
                         } else {
                             let selected = self.active_tab.as_deref() == Some(path.to_string_lossy().as_ref());
-                            let (ic, icol) = file_icon(&name);
+                            let (ic, icol) = self.ext.reg.icon_for(&name).unwrap_or_else(|| file_icon(&name));
                             let r = list_row(ui, &th, ic, icol, &name, selected, false)
                                 .on_hover_text("click: open in editor · double-click: load as design (.sv/.f) · right-click: rename/delete");
                             let design = [".sv", ".v", ".vh", ".svh", ".f"].iter().any(|e| name.ends_with(e));
@@ -1290,7 +1687,9 @@ impl App {
 }
 
 fn canon(p: &str) -> String {
-    std::fs::canonicalize(p).map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|_| p.to_string())
+    std::fs::canonicalize(p)
+        .map(|x| x.to_string_lossy().to_string())
+        .unwrap_or_else(|_| p.to_string())
 }
 
 fn short_name(p: &str) -> String {
@@ -1341,7 +1740,11 @@ fn pick_top(design: &ast::Design) -> String {
             }
         }
     }
-    let roots: Vec<&ast::ModuleDef> = design.modules.iter().filter(|m| !instantiated.contains(&m.name)).collect();
+    let roots: Vec<&ast::ModuleDef> = design
+        .modules
+        .iter()
+        .filter(|m| !instantiated.contains(&m.name))
+        .collect();
     if let Some(tb) = roots.iter().find(|m| m.name.starts_with("tb_")) {
         return tb.name.clone();
     }
@@ -1369,7 +1772,6 @@ fn count_items(items: &[ast::GenItem]) -> usize {
         .sum()
 }
 
-
 /// Draw one leaf pane: its tab strip and the editor for its active tab.
 /// Returns `true` when the user clicked/typed inside it (focus this pane).
 #[allow(clippy::too_many_arguments)]
@@ -1381,9 +1783,12 @@ fn draw_leaf(
     dirty: &mut std::collections::HashSet<String>,
     dirty_since: &mut std::collections::HashMap<String, f64>,
     confirm_close: &mut Option<String>,
+    ext: &mut extensions::Host,
     ctx: &Context,
     pane_active: bool,
     to_close: &mut Vec<(u32, String)>,
+    gutter_cache: &mut std::collections::HashMap<String, (u64, Option<git::Gutter>)>,
+    git_baseline: &mut std::collections::HashMap<String, Option<String>>,
 ) -> bool {
     let mut focus = false;
     if !leaf.tabs.is_empty() {
@@ -1393,38 +1798,93 @@ fn draw_leaf(
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             ui.horizontal(|ui| {
-                egui::ScrollArea::horizontal().id_salt(("pane-tabs", leaf.id)).max_width(f32::INFINITY).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for f in tabs {
-                            let name = f.rsplit('/').next().unwrap_or(&f).to_string();
-                            let active = leaf.active_tab.as_deref() == Some(f.as_str());
-                            let (ic, icol) = file_icon(&f);
-                            let (resp, close) = theme::tab(ui, th, ic, icol, &name, active, dirty.contains(&f));
-                            if close {
-                                to_close.push((leaf.id, f));
-                            } else if resp.clicked() {
-                                leaf.active_tab = Some(f);
-                                focus = true;
+                egui::ScrollArea::horizontal()
+                    .id_salt(("pane-tabs", leaf.id))
+                    .max_width(f32::INFINITY)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for f in tabs {
+                                let name = f.rsplit('/').next().unwrap_or(&f).to_string();
+                                let active = leaf.active_tab.as_deref() == Some(f.as_str());
+                                let (ic, icol) =
+                                    ext.reg.icon_for(&f).unwrap_or_else(|| file_icon(&f));
+                                let (resp, close) =
+                                    theme::tab(ui, th, ic, icol, &name, active, dirty.contains(&f));
+                                if close {
+                                    to_close.push((leaf.id, f));
+                                } else if resp.clicked() {
+                                    leaf.active_tab = Some(f);
+                                    focus = true;
+                                }
                             }
-                        }
+                        });
                     });
-                });
                 let y = ui.cursor().min.y;
-                ui.painter().line_segment([Pos2::new(ui.min_rect().min.x, y), Pos2::new(ui.max_rect().max.x, y)], Stroke::new(1.0, th.border));
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(ui.min_rect().min.x, y),
+                        Pos2::new(ui.max_rect().max.x, y),
+                    ],
+                    Stroke::new(1.0, th.border),
+                );
             });
         });
     }
     let Some(t) = leaf.active_tab.clone() else {
         ui.add_space(20.0);
-        ui.vertical_centered(|ui| ui.label(egui::RichText::new("Select a file in the Explorer").color(th.dim)));
+        ui.vertical_centered(|ui| {
+            ui.label(egui::RichText::new("Select a file in the Explorer").color(th.dim))
+        });
         return focus;
     };
+    // custom-editor extensions (VS Code "customEditors") take over the pane
+    if ext.handles(&t)
+        && let Some(want) = ext.render(&t, ui, th, ctx)
+    {
+        return want;
+    }
     if !src_cache.contains_key(&t) {
         let text = std::fs::read_to_string(&t).unwrap_or_else(|e| format!("‹cannot read: {e}›"));
         src_cache.insert(t.clone(), text);
     }
     let text = src_cache.get_mut(&t).unwrap();
-    let changed = editor::show(ui, th, &mut leaf.editor, &t, text, leaf.id, pane_active);
+    // VS Code-style git gutter: recompute markers only when the buffer text
+    // changed; re-fetch the pristine baseline only when (re)opened or saved.
+    let h = {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in text.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        h
+    };
+    if let Some((ch, _)) = gutter_cache.get(&t)
+        && *ch == h
+    {
+        // markers already up to date; just borrow the cached gutter
+    } else {
+        // (re)compute baseline + diff for this text
+        let base = if let Some(b) = git_baseline.get(&t) {
+            b.clone()
+        } else {
+            let b = git::baseline(Path::new(&t));
+            git_baseline.insert(t.clone(), b.clone());
+            b
+        };
+        let g = base.map(|b| git::gutter(&b, text));
+        gutter_cache.insert(t.clone(), (h, g));
+    }
+    let gptr = gutter_cache.get(&t).and_then(|(_, g)| g.as_ref());
+    let changed = editor::show(
+        ui,
+        th,
+        &mut leaf.editor,
+        &t,
+        text,
+        leaf.id,
+        pane_active,
+        gptr,
+    );
     if changed {
         // restart the afterDelay timer on every edit (like VS Code)
         dirty_since.insert(t.clone(), ctx.input(|i| i.time));
@@ -1451,7 +1911,12 @@ fn key_label(k: egui::Key) -> String {
 /// IEC light-emitting diode: anode→cathode triangle against the cathode bar,
 /// with emission arrows when lit. `rgb` (from the board definition) tints the
 /// lit state; unlit shows the dim outline. Clickable.
-fn symbol_led(ui: &mut egui::Ui, th: &Theme, lit: bool, rgb: Option<(u8, u8, u8)>) -> egui::Response {
+fn symbol_led(
+    ui: &mut egui::Ui,
+    th: &Theme,
+    lit: bool,
+    rgb: Option<(u8, u8, u8)>,
+) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(32.0, 20.0), Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(r, 3.0, th.hover);
@@ -1469,8 +1934,14 @@ fn symbol_led(ui: &mut egui::Ui, th: &Theme, lit: bool, rgb: Option<(u8, u8, u8)
         p.circle_filled(c, 11.0, col.gamma_multiply(0.18));
     }
     // leads
-    p.line_segment([Pos2::new(r.min.x + 1.0, c.y), Pos2::new(c.x - 5.0, c.y)], st);
-    p.line_segment([Pos2::new(c.x + 2.0, c.y), Pos2::new(r.max.x - 1.0, c.y)], st);
+    p.line_segment(
+        [Pos2::new(r.min.x + 1.0, c.y), Pos2::new(c.x - 5.0, c.y)],
+        st,
+    );
+    p.line_segment(
+        [Pos2::new(c.x + 2.0, c.y), Pos2::new(r.max.x - 1.0, c.y)],
+        st,
+    );
     // triangle (anode) pointing into the cathode bar; filled when lit
     let tri = vec![
         Pos2::new(c.x - 5.0, c.y - 5.0),
@@ -1478,11 +1949,21 @@ fn symbol_led(ui: &mut egui::Ui, th: &Theme, lit: bool, rgb: Option<(u8, u8, u8)
         Pos2::new(c.x + 2.0, c.y),
     ];
     if lit {
-        p.add(egui::Shape::convex_polygon(tri, col.gamma_multiply(0.55), st));
+        p.add(egui::Shape::convex_polygon(
+            tri,
+            col.gamma_multiply(0.55),
+            st,
+        ));
     } else {
         p.add(egui::Shape::closed_line(tri, st));
     }
-    p.line_segment([Pos2::new(c.x + 2.0, c.y - 5.0), Pos2::new(c.x + 2.0, c.y + 5.0)], st);
+    p.line_segment(
+        [
+            Pos2::new(c.x + 2.0, c.y - 5.0),
+            Pos2::new(c.x + 2.0, c.y + 5.0),
+        ],
+        st,
+    );
     if lit {
         // two emission arrows off the cathode bar, up-right
         for k in 0..2 {
@@ -1496,7 +1977,11 @@ fn symbol_led(ui: &mut egui::Ui, th: &Theme, lit: bool, rgb: Option<(u8, u8, u8)
         }
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(if lit { "LED ON — click to toggle the port driving it" } else { "LED OFF — click to toggle the port driving it" })
+        .on_hover_text(if lit {
+            "LED ON — click to toggle the port driving it"
+        } else {
+            "LED OFF — click to toggle the port driving it"
+        })
 }
 
 /// IEC pushbutton (make contact): two terminal dots joined by a hinged bar —
@@ -1518,7 +2003,10 @@ fn symbol_button(ui: &mut egui::Ui, th: &Theme, pressed: bool) -> egui::Response
     p.circle_filled(Pos2::new(x1, c.y), 1.6, col);
     if pressed {
         // make contact: bar sits flat across the terminals
-        p.line_segment([Pos2::new(x0, c.y), Pos2::new(x1, c.y)], Stroke::new(1.8, col));
+        p.line_segment(
+            [Pos2::new(x0, c.y), Pos2::new(x1, c.y)],
+            Stroke::new(1.8, col),
+        );
     } else {
         // normally open: bar hinged at the left terminal, raised over the right
         p.line_segment([Pos2::new(x0, c.y), Pos2::new(x1 - 1.5, c.y - 6.5)], st);
@@ -1549,7 +2037,11 @@ fn symbol_switch(ui: &mut egui::Ui, th: &Theme, on: bool) -> egui::Response {
     }
     // lever: wiper dot to the thrown contact
     p.circle_filled(Pos2::new(x0, c.y), 1.6, col);
-    let tip = if on { Pos2::new(x1, y_on) } else { Pos2::new(x1, y_off) };
+    let tip = if on {
+        Pos2::new(x1, y_on)
+    } else {
+        Pos2::new(x1, y_off)
+    };
     p.line_segment([Pos2::new(x0, c.y), tip], Stroke::new(1.8, col));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text("switch (SPDT) — click to flip")
@@ -1560,7 +2052,10 @@ fn file_icon(path: &str) -> (Icon, Option<Color32>) {
         (Icon::Python, None)
     } else if path.ends_with(".f") {
         (Icon::Files, None)
-    } else if [".sv", ".v", ".svh", ".vh"].iter().any(|e| path.ends_with(e)) {
+    } else if [".sv", ".v", ".svh", ".vh"]
+        .iter()
+        .any(|e| path.ends_with(e))
+    {
         (Icon::Hdl, Some(Color32::from_rgb(0x4f, 0xa8, 0xe0)))
     } else {
         (Icon::File, None)
@@ -1573,7 +2068,11 @@ impl App {
         self.th = Theme::by_name(light);
         self.th.apply(ctx);
         Theme::save_pref(light);
-        self.cfg.set(true, "window.theme", Some(serde_json::json!(if light { "light" } else { "dark" })));
+        self.cfg.set(
+            true,
+            "window.theme",
+            Some(serde_json::json!(if light { "light" } else { "dark" })),
+        );
     }
 
     /// Copy the merged settings document into live app state.
@@ -1582,7 +2081,14 @@ impl App {
         if s.show_board != self.show_board {
             self.show_board = s.show_board;
         }
-        if s.board_id != self.board.as_ref().map(|b| b.id.clone()).unwrap_or_default() || self.board.is_none() {
+        if s.board_id
+            != self
+                .board
+                .as_ref()
+                .map(|b| b.id.clone())
+                .unwrap_or_default()
+            || self.board.is_none()
+        {
             self.resync_board();
         }
         let has = |k: &str| config::get_flat(&self.cfg.doc, k).is_some();
@@ -1597,7 +2103,8 @@ impl App {
         self.show_waves = s.show_waves;
         if has("editor.fontSize") {
             let fs = s.font_size as f32;
-            self.root.for_each_leaf_mut(&mut |l| l.editor.font_size = fs);
+            self.root
+                .for_each_leaf_mut(&mut |l| l.editor.font_size = fs);
         }
         if has("simulation.clockRateMHz") {
             self.rate_mhz = s.clock_mhz;
@@ -1605,11 +2112,21 @@ impl App {
         if has("simulation.resetBeforeRun") {
             self.reset_before_run = s.reset_before_run;
         }
-        let layout_set = ["layout.componentGap", "layout.pinSpacing", "layout.wireSpacing", "layout.showLogicGates"]
-            .iter()
-            .any(|k| has(k));
+        let layout_set = [
+            "layout.componentGap",
+            "layout.pinSpacing",
+            "layout.wireSpacing",
+            "layout.showLogicGates",
+        ]
+        .iter()
+        .any(|k| has(k));
         if layout_set {
-            let p = Params { gap: s.gap, port_pitch: s.port_pitch, lane_pitch: s.lane_pitch, logic: s.logic_gates };
+            let p = Params {
+                gap: s.gap,
+                port_pitch: s.port_pitch,
+                lane_pitch: s.lane_pitch,
+                logic: s.logic_gates,
+            };
             if p != self.params {
                 self.params = p;
                 self.relayout();
@@ -1687,11 +2204,17 @@ impl App {
             .show(ctx, |ui| {
                 // ---- top tabs ----
                 ui.horizontal(|ui| {
-                    if ui.selectable_label(!self.settings_json_tab, "⚙ Settings").clicked() {
+                    if ui
+                        .selectable_label(!self.settings_json_tab, "⚙ Settings")
+                        .clicked()
+                    {
                         self.settings_json_tab = false;
                         self.settings_json_stale = true;
                     }
-                    if ui.selectable_label(self.settings_json_tab, "{ } Settings (JSON)").clicked() {
+                    if ui
+                        .selectable_label(self.settings_json_tab, "{ } Settings (JSON)")
+                        .clicked()
+                    {
                         self.settings_json_tab = true;
                         self.settings_json_stale = true;
                     }
@@ -1699,7 +2222,10 @@ impl App {
                 if !self.settings_json_tab {
                     // ---- scope + search ----
                     ui.horizontal(|ui| {
-                        if ui.selectable_label(self.settings_scope_user, "User").clicked() {
+                        if ui
+                            .selectable_label(self.settings_scope_user, "User")
+                            .clicked()
+                        {
                             self.settings_scope_user = true;
                         }
                         let ws_on = !self.settings_scope_user && self.project_root.is_some();
@@ -1708,14 +2234,23 @@ impl App {
                             if self.project_root.is_some() {
                                 self.settings_scope_user = false;
                             } else {
-                                self.status = "open a folder first to use workspace settings".into();
+                                self.status =
+                                    "open a folder first to use workspace settings".into();
                             }
                         }
                         if !self.project_root.is_some() {
-                            ui.label(egui::RichText::new("(no folder open)").small().color(th.dim));
+                            ui.label(
+                                egui::RichText::new("(no folder open)")
+                                    .small()
+                                    .color(th.dim),
+                            );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Reset all").on_hover_text("remove every setting in this scope").clicked() {
+                            if ui
+                                .button("Reset all")
+                                .on_hover_text("remove every setting in this scope")
+                                .clicked()
+                            {
                                 for d in config::DEFS {
                                     self.cfg.set(self.settings_scope_user, d.key, None);
                                 }
@@ -1732,12 +2267,19 @@ impl App {
                     let scope_path = if self.settings_scope_user {
                         self.cfg.user_path.to_string_lossy().to_string()
                     } else {
-                        self.cfg.ws_path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+                        self.cfg
+                            .ws_path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default()
                     };
                     ui.label(
-                        egui::RichText::new(format!("{} (edited settings are written here)", scope_path))
-                            .small()
-                            .color(th.dim),
+                        egui::RichText::new(format!(
+                            "{} (edited settings are written here)",
+                            scope_path
+                        ))
+                        .small()
+                        .color(th.dim),
                     );
                     if let Some(e) = &self.cfg.error {
                         ui.colored_label(th.bad, format!("settings file problem: {e}"));
@@ -1774,8 +2316,14 @@ impl App {
                                 for d in matches {
                                     if let Some(a) = config::row(ui, &th, d, &self.cfg.doc) {
                                         match a {
-                                            config::Action::Set(v) => self.cfg.set(self.settings_scope_user, d.key, Some(v)),
-                                            config::Action::Reset => self.cfg.set(self.settings_scope_user, d.key, None),
+                                            config::Action::Set(v) => self.cfg.set(
+                                                self.settings_scope_user,
+                                                d.key,
+                                                Some(v),
+                                            ),
+                                            config::Action::Reset => {
+                                                self.cfg.set(self.settings_scope_user, d.key, None)
+                                            }
                                         }
                                         self.apply_settings();
                                     }
@@ -1787,7 +2335,11 @@ impl App {
                         });
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("Open Settings (JSON)…").on_hover_text("edit the settings file in the source editor").clicked() {
+                        if ui
+                            .button("Open Settings (JSON)…")
+                            .on_hover_text("edit the settings file in the source editor")
+                            .clicked()
+                        {
                             self.settings_scope_user = true;
                             self.open_settings_file();
                         }
@@ -1799,27 +2351,46 @@ impl App {
                 } else {
                     // ---- JSON tab ----
                     ui.horizontal(|ui| {
-                        if ui.selectable_label(self.settings_scope_user, "User").clicked() {
+                        if ui
+                            .selectable_label(self.settings_scope_user, "User")
+                            .clicked()
+                        {
                             self.settings_scope_user = true;
                             self.settings_json_stale = true;
                         }
-                        if ui.selectable_label(!self.settings_scope_user, "Workspace").clicked() {
+                        if ui
+                            .selectable_label(!self.settings_scope_user, "Workspace")
+                            .clicked()
+                        {
                             if self.project_root.is_some() {
                                 self.settings_scope_user = false;
                                 self.settings_json_stale = true;
                             } else {
-                                self.status = "open a folder first to use workspace settings".into();
+                                self.status =
+                                    "open a folder first to use workspace settings".into();
                             }
                         }
                         if self.settings_json_msg.is_some() {
-                            ui.label(egui::RichText::new(self.settings_json_msg.as_ref().unwrap()).small());
+                            ui.label(
+                                egui::RichText::new(self.settings_json_msg.as_ref().unwrap())
+                                    .small(),
+                            );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Revert").on_hover_text("reload the editor text from disk").clicked() {
+                            if ui
+                                .button("Revert")
+                                .on_hover_text("reload the editor text from disk")
+                                .clicked()
+                            {
                                 self.settings_json_stale = true;
                             }
-                            if ui.button("Apply").on_hover_text("parse and write this scope's settings file").clicked() {
-                                match serde_json::from_str::<serde_json::Value>(&self.settings_json) {
+                            if ui
+                                .button("Apply")
+                                .on_hover_text("parse and write this scope's settings file")
+                                .clicked()
+                            {
+                                match serde_json::from_str::<serde_json::Value>(&self.settings_json)
+                                {
                                     Ok(v) => {
                                         let scope = self.settings_scope_user;
                                         let r = self.cfg.set_doc(scope, v);
@@ -1829,7 +2400,10 @@ impl App {
                                             Err(e) => format!("✘ {e}"),
                                         });
                                     }
-                                    Err(e) => self.settings_json_msg = Some(format!("✘ invalid JSON: {e}")),
+                                    Err(e) => {
+                                        self.settings_json_msg =
+                                            Some(format!("✘ invalid JSON: {e}"))
+                                    }
                                 }
                             }
                         });
@@ -1881,7 +2455,11 @@ impl App {
                     self.edit_buf.clear();
                 }
             }
-            ui.label(egui::RichText::new("hex (0x..), binary (0b..) or decimal").small().color(th.dim));
+            ui.label(
+                egui::RichText::new("hex (0x..), binary (0b..) or decimal")
+                    .small()
+                    .color(th.dim),
+            );
             ui.add_space(4.0);
             if ui.button("+ Add to waveforms").clicked() {
                 self.add_watch(loc.clone(), self.sel_name.clone());
@@ -1893,28 +2471,104 @@ impl App {
             );
         }
         ui.add_space(6.0);
-        header(ui, &th, "SIGNALS IN SCOPE");
         if self.loaded && self.focus != usize::MAX {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                let sc = self.focus;
-                let mut rows: Vec<(String, usize)> = self.sim.scopes[sc]
-                    .sig_order
-                    .iter()
-                    .map(|&sid| (self.sim.sigs[sid].name.clone(), sid))
-                    .collect();
-                rows.sort();
-                for (n, sid) in rows {
-                    let w = self.sim.sigs[sid].w;
-                    let v = self.sim.read(&Loc { sig: sid, path: vec![], lo: 0, w });
-                    let cur = self.selected.as_ref().is_some_and(|l| l.sig == sid && l.path.is_empty());
-                    let r = list_row(ui, &th, Icon::Hdl, Some(th.in_body), &format!("{n} = {}", v.fmt_auto()), cur, false);
-                    if r.clicked() {
-                        self.selected = Some(Loc { sig: sid, path: vec![], lo: 0, w });
-                        self.sel_name = format!("{}.{}", self.sim.scopes[sc].path, n);
-                        self.edit_buf.clear();
-                    }
-                }
+            let sc = self.focus;
+            // Build the sorted (name, sid) list once, then narrow by the filter
+            // box. For large scopes (e.g. a testbench top with thousands of
+            // unpacked-array signals) the list is virtualized with show_rows so
+            // only the visible slice is built and laid out per frame.
+            let mut rows: Vec<(String, usize)> = self.sim.scopes[sc]
+                .sig_order
+                .iter()
+                .map(|&sid| (self.sim.sigs[sid].name.clone(), sid))
+                .collect();
+            rows.sort();
+            let total = rows.len();
+
+            let q = self.sig_filter.trim().to_lowercase();
+            let vis: Vec<(String, usize)> = if q.is_empty() {
+                rows
+            } else {
+                rows.into_iter()
+                    .filter(|(n, _)| n.to_lowercase().contains(&q))
+                    .collect()
+            };
+            let shown = vis.len();
+
+            // header + filter box + count
+            ui.horizontal(|ui| {
+                header(ui, &th, "SIGNALS IN SCOPE");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{shown}/{total}"))
+                            .small()
+                            .color(th.dim),
+                    );
+                });
             });
+            if total > 40 || !q.is_empty() {
+                let f = &mut self.sig_filter;
+                egui::TextEdit::singleline(f)
+                    .hint_text("filter signals…")
+                    .desired_width(ui.available_width())
+                    .font(egui::FontId::proportional(12.0))
+                    .show(ui);
+                if !q.is_empty()
+                    && icon_button(ui, &th, Icon::Close, "clear filter", 18.0, None).clicked()
+                {
+                    self.sig_filter.clear();
+                }
+            }
+            if total == 0 {
+                ui.label(egui::RichText::new("no signals").small().color(th.dim));
+                return;
+            }
+            if shown == 0 {
+                ui.label(egui::RichText::new("no matches").small().color(th.dim));
+                return;
+            }
+
+            // virtualized rows (row height = 22.0, matches theme::list_row)
+            egui::ScrollArea::vertical()
+                .id_salt(("signals-list", sc))
+                .auto_shrink([false, false])
+                .show_rows(ui, 22.0, shown, |ui, range| {
+                    let scpath = self.sim.scopes[sc].path.clone();
+                    for &(ref n, sid) in &vis[range] {
+                        let w = self.sim.sigs[sid].w;
+                        let v = self.sim.read(&Loc {
+                            sig: sid,
+                            path: vec![],
+                            lo: 0,
+                            w,
+                        });
+                        let cur = self
+                            .selected
+                            .as_ref()
+                            .is_some_and(|l| l.sig == sid && l.path.is_empty());
+                        let r = list_row(
+                            ui,
+                            &th,
+                            Icon::Hdl,
+                            Some(th.in_body),
+                            &format!("{n} = {}", v.fmt_auto()),
+                            cur,
+                            false,
+                        );
+                        if r.clicked() {
+                            self.selected = Some(Loc {
+                                sig: sid,
+                                path: vec![],
+                                lo: 0,
+                                w,
+                            });
+                            self.sel_name = format!("{scpath}.{n}");
+                            self.edit_buf.clear();
+                        }
+                    }
+                });
+        } else {
+            header(ui, &th, "SIGNALS IN SCOPE");
         }
     }
 
@@ -1923,13 +2577,19 @@ impl App {
     /// Write the `board.id` setting (workspace scope when a folder is open).
     fn set_board_setting(&mut self, id: Option<&str>) {
         let ws_scope = self.project_root.is_some();
-        self.cfg.set(!ws_scope, "board.id", Some(serde_json::json!(id.unwrap_or(""))));
+        self.cfg.set(
+            !ws_scope,
+            "board.id",
+            Some(serde_json::json!(id.unwrap_or(""))),
+        );
         self.resync_board();
     }
 
     /// Create a starter `apio.ini` for the active board + loaded top module.
     fn board_write_apio_ini(&mut self) {
-        let (Some(root), Some(b)) = (self.project_root.clone(), self.board.clone()) else { return };
+        let (Some(root), Some(b)) = (self.project_root.clone(), self.board.clone()) else {
+            return;
+        };
         let top = if self.loaded && self.sim.top != usize::MAX {
             self.sim.scopes[self.sim.top].name.clone()
         } else {
@@ -1948,20 +2608,31 @@ impl App {
 
     /// Write the board's pin constraints for the loaded design as `<board-id>.xdc`.
     fn board_write_xdc(&mut self) {
-        let (Some(root), Some(b)) = (self.project_root.clone(), self.board.clone()) else { return };
+        let (Some(root), Some(b)) = (self.project_root.clone(), self.board.clone()) else {
+            return;
+        };
         if self.sim.top == usize::MAX {
             self.status = "load a design first".into();
             return;
         }
         self.save_all();
         let sc = &self.sim.scopes[self.sim.top];
-        let ports: Vec<(String, String, usize)> =
-            sc.ports.iter().map(|(n, sid, d)| (n.clone(), d.clone(), self.sim.sigs[*sid].w)).collect();
+        let ports: Vec<(String, String, usize)> = sc
+            .ports
+            .iter()
+            .map(|(n, sid, d)| (n.clone(), d.clone(), self.sim.sigs[*sid].w))
+            .collect();
         let text = b.generate_xdc(&ports);
         let pins = text.matches("set_property").count();
         let path = root.join(format!("{}.xdc", b.id));
         match std::fs::write(&path, text) {
-            Ok(()) => self.status = format!("wrote {} ({} pin constraints)", short_name(&path.to_string_lossy()), pins),
+            Ok(()) => {
+                self.status = format!(
+                    "wrote {} ({} pin constraints)",
+                    short_name(&path.to_string_lossy()),
+                    pins
+                )
+            }
             Err(e) => self.status = format!("cannot write constraints: {e}"),
         }
     }
@@ -1977,7 +2648,11 @@ impl App {
     /// Small chip showing a resource's assigned hotkey; click to re-assign
     /// (the next key press is captured), × to clear.
     fn hotkey_chip(&mut self, ui: &mut egui::Ui, th: &Theme, name: &str) {
-        let assigned = self.io_hotkeys.iter().find(|(n, _)| n == name).map(|(_, k)| *k);
+        let assigned = self
+            .io_hotkeys
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, k)| *k);
         let assigning = self.io_hotkey_assign.as_deref() == Some(name);
         let label = if assigning {
             "…"
@@ -1992,7 +2667,11 @@ impl App {
             "bind a hotkey to press/toggle this resource from anywhere"
         };
         if ui.small_button(label).on_hover_text(tip).clicked() {
-            self.io_hotkey_assign = if assigning { None } else { Some(name.to_string()) };
+            self.io_hotkey_assign = if assigning {
+                None
+            } else {
+                Some(name.to_string())
+            };
         }
         if assigned.is_some() && !assigning {
             if ui.small_button("×").on_hover_text("clear hotkey").clicked() {
@@ -2005,23 +2684,46 @@ impl App {
     fn board_panel(&mut self, ui: &mut egui::Ui) {
         let th = self.th;
         // ---- board picker ----
-        let ids: Vec<(String, String)> = self.board_reg.boards.iter().map(|b| (b.id.clone(), b.name.clone())).collect();
+        let ids: Vec<(String, String)> = self
+            .board_reg
+            .boards
+            .iter()
+            .map(|b| (b.id.clone(), b.name.clone()))
+            .collect();
         let cur = self.board.as_ref().map(|b| b.id.clone());
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("board-select")
                 .selected_text(cur.clone().unwrap_or_else(|| "(auto-detect)".into()))
                 .width(ui.available_width() - 40.0)
                 .show_ui(ui, |ui| {
-                    if ui.selectable_label(cur.is_none(), "(auto-detect)").clicked() {
+                    if ui
+                        .selectable_label(cur.is_none(), "(auto-detect)")
+                        .clicked()
+                    {
                         self.set_board_setting(None);
                     }
                     for (id, name) in &ids {
-                        if ui.selectable_label(cur.as_deref() == Some(id.as_str()), format!("{id} — {name}")).clicked() {
+                        if ui
+                            .selectable_label(
+                                cur.as_deref() == Some(id.as_str()),
+                                format!("{id} — {name}"),
+                            )
+                            .clicked()
+                        {
                             self.set_board_setting(Some(id));
                         }
                     }
                 });
-            if icon_button(ui, &th, Icon::Reload, "Re-scan board definitions (~/.config/svboard/boards and <project>/boards)", 24.0, None).clicked() {
+            if icon_button(
+                ui,
+                &th,
+                Icon::Reload,
+                "Re-scan board definitions (~/.config/svboard/boards and <project>/boards)",
+                24.0,
+                None,
+            )
+            .clicked()
+            {
                 let root = self.project_root.clone();
                 self.board_reg = board::Registry::load(root.as_deref());
                 self.resync_board();
@@ -2054,23 +2756,55 @@ impl App {
             return;
         };
         // ---- board info ----
-        ui.label(egui::RichText::new(format!("{} · {}", b.name, if b.fpga.is_empty() { "—" } else { &b.fpga })).strong());
         ui.label(
-            egui::RichText::new(format!("flow: {} · definition: {}", b.toolchain.describe(), b.source))
-                .small()
-                .color(th.dim),
+            egui::RichText::new(format!(
+                "{} · {}",
+                b.name,
+                if b.fpga.is_empty() { "—" } else { &b.fpga }
+            ))
+            .strong(),
+        );
+        ui.label(
+            egui::RichText::new(format!(
+                "flow: {} · definition: {}",
+                b.toolchain.describe(),
+                b.source
+            ))
+            .small()
+            .color(th.dim),
         );
         // ---- one-click build / deploy (with auto toolchain setup) ----
         ui.add_space(6.0);
         let running = self.flow.as_ref().is_some_and(|f| f.is_running());
         ui.horizontal(|ui| {
-            if ui.add_enabled(!running, egui::Button::new(egui::RichText::new("Build").small())).on_hover_text("compile the design for the board").clicked() {
+            if ui
+                .add_enabled(
+                    !running,
+                    egui::Button::new(egui::RichText::new("Build").small()),
+                )
+                .on_hover_text("compile the design for the board")
+                .clicked()
+            {
                 self.board_run("build");
             }
-            if ui.add_enabled(!running, egui::Button::new(egui::RichText::new("Deploy").small())).on_hover_text("program the board").clicked() {
+            if ui
+                .add_enabled(
+                    !running,
+                    egui::Button::new(egui::RichText::new("Deploy").small()),
+                )
+                .on_hover_text("program the board")
+                .clicked()
+            {
                 self.board_run("deploy");
             }
-            if ui.add_enabled(!running, egui::Button::new(egui::RichText::new("Build + Deploy").small())).on_hover_text("compile then program the board").clicked() {
+            if ui
+                .add_enabled(
+                    !running,
+                    egui::Button::new(egui::RichText::new("Build + Deploy").small()),
+                )
+                .on_hover_text("compile then program the board")
+                .clicked()
+            {
                 self.board_run("build+deploy");
             }
         });
@@ -2104,13 +2838,21 @@ impl App {
             } else if b.toolchain.name == "apio" {
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(format!("✓ apio ready ({})", board::apio_binary(&root, b.toolchain.venv.as_deref())))
-                            .small()
-                            .color(th.good),
+                        egui::RichText::new(format!(
+                            "✓ apio ready ({})",
+                            board::apio_binary(&root, b.toolchain.venv.as_deref())
+                        ))
+                        .small()
+                        .color(th.good),
                     );
                     if ui
-                        .add_enabled(!running, egui::Button::new(egui::RichText::new("⚙ Setup").small()))
-                        .on_hover_text("re-check / refresh the apio tool packages (apio packages install)")
+                        .add_enabled(
+                            !running,
+                            egui::Button::new(egui::RichText::new("⚙ Setup").small()),
+                        )
+                        .on_hover_text(
+                            "re-check / refresh the apio tool packages (apio packages install)",
+                        )
                         .clicked()
                     {
                         self.board_run("setup");
@@ -2122,7 +2864,9 @@ impl App {
                         !running,
                         egui::Button::new(egui::RichText::new("⚙ Setup toolchain").small()),
                     )
-                    .on_hover_text("run this board's one-time toolchain setup steps (board JSON \"setup\")")
+                    .on_hover_text(
+                        "run this board's one-time toolchain setup steps (board JSON \"setup\")",
+                    )
                     .clicked()
                 {
                     self.board_run("setup");
@@ -2130,16 +2874,24 @@ impl App {
             }
         }
         if running {
-            let (label, el) = self.flow.as_ref().map(|f| (f.label().to_string(), f.elapsed())).unwrap_or_default();
+            let (label, el) = self
+                .flow
+                .as_ref()
+                .map(|f| (f.label().to_string(), f.elapsed()))
+                .unwrap_or_default();
             ui.label(egui::RichText::new(format!("{label} running… {el:.0}s")).color(th.info));
             if ui.button("■ Stop").clicked() {
                 self.board_stop();
             }
         } else if let Some(last) = self.flow.as_ref().and_then(|f| f.last_ok()) {
             ui.label(
-                egui::RichText::new(if last { "✔ last job succeeded" } else { "✘ last job failed (see console)" })
-                    .small()
-                    .color(if last { th.good } else { th.bad }),
+                egui::RichText::new(if last {
+                    "✔ last job succeeded"
+                } else {
+                    "✘ last job failed (see console)"
+                })
+                .small()
+                .color(if last { th.good } else { th.bad }),
             );
         }
         // ---- project scaffolding for the flow ----
@@ -2156,7 +2908,11 @@ impl App {
                 if b.toolchain.name == "apio" {
                     if has_ini {
                         ui.label(egui::RichText::new("✓ apio.ini").small().color(th.good));
-                    } else if ui.button("+ apio.ini").on_hover_text("create a project file for this board (apio flow)").clicked() {
+                    } else if ui
+                        .button("+ apio.ini")
+                        .on_hover_text("create a project file for this board (apio flow)")
+                        .clicked()
+                    {
                         self.board_write_apio_ini();
                     }
                 }
@@ -2182,7 +2938,11 @@ impl App {
         ui.add_space(6.0);
         header(ui, &th, "ON-BOARD I/O");
         if !self.loaded {
-            ui.label(egui::RichText::new("load a design to connect board pins to top-level ports").small().color(th.dim));
+            ui.label(
+                egui::RichText::new("load a design to connect board pins to top-level ports")
+                    .small()
+                    .color(th.dim),
+            );
         } else if self.board_maps.is_empty() {
             ui.label(
                 egui::RichText::new("no ports match this board's resources.\nname ports after the board aliases (clk, led/leds, btn…) or edit the board JSON.")
@@ -2192,141 +2952,193 @@ impl App {
         }
         let resources: Vec<board::Resource> = b.sim_resources().cloned().collect();
         let maps = self.board_maps.clone();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for r in &resources {
-                // this resource's mapped port (if any); a bus resource maps to
-                // one element row per PortMap entry
-                let rows: Vec<Option<&board::PortMap>> =
-                    match maps.iter().filter(|m| m.res.name == r.name).collect::<Vec<_>>().as_slice() {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for r in &resources {
+                    // this resource's mapped port (if any); a bus resource maps to
+                    // one element row per PortMap entry
+                    let rows: Vec<Option<&board::PortMap>> = match maps
+                        .iter()
+                        .filter(|m| m.res.name == r.name)
+                        .collect::<Vec<_>>()
+                        .as_slice()
+                    {
                         [] => vec![None],
                         ms => ms.iter().map(|m| Some(*m)).collect(),
                     };
-                for m in rows {
-                    let mapped = m.is_some();
-                    let m = m.cloned();
-                    let loc = m.as_ref().and_then(|m| board::loc_of(&self.sim, m));
-                    let high = loc.as_ref().map(|l| self.sim.read(l).top()).unwrap_or(false);
-                    let w = loc.as_ref().map(|l| l.w).unwrap_or(1);
-                    ui.horizontal(|ui| {
-                        match r.kind.as_str() {
-                            "led" => {
-                                let lit = mapped && (if r.active_low { !high } else { high });
-                                // IEC LED symbol: anode→cathode triangle + bar,
-                                // light arrows when emitting. Click to toggle.
-                                let rgb = r.rgb();
-                                let sym = symbol_led(ui, &th, lit, rgb);
-                                if mapped && sym.clicked() {
-                                    if let Some(m) = &m {
-                                        self.set_map(m, if high { 0 } else { 1 });
-                                    }
-                                }
-                                ui.label(egui::RichText::new(&r.name).color(if lit { th.text } else { th.dim }));
-                                // explicit ON/OFF indication, tinted with the
-                                // color configured on the board definition
-                                let oncol = match rgb {
-                                    Some((rr, gg, bb)) => Color32::from_rgb(rr, gg, bb),
-                                    None => th.good,
-                                };
-                                let state = if !mapped {
-                                    "unmapped"
-                                } else if lit {
-                                    "ON"
-                                } else {
-                                    "OFF"
-                                };
-                                ui.label(
-                                    egui::RichText::new(state)
-                                        .strong()
-                                        .small()
-                                        .color(if lit { oncol } else { th.dim }),
-                                );
-                                if mapped && r.active_low {
-                                    ui.label(egui::RichText::new("(active-low)").small().color(th.dim));
-                                }
-                                if mapped {
-                                    if ui.small_button("toggle").clicked() {
+                    for m in rows {
+                        let mapped = m.is_some();
+                        let m = m.cloned();
+                        let loc = m.as_ref().and_then(|m| board::loc_of(&self.sim, m));
+                        let high = loc
+                            .as_ref()
+                            .map(|l| self.sim.read(l).top())
+                            .unwrap_or(false);
+                        let w = loc.as_ref().map(|l| l.w).unwrap_or(1);
+                        ui.horizontal(|ui| {
+                            match r.kind.as_str() {
+                                "led" => {
+                                    let lit = mapped && (if r.active_low { !high } else { high });
+                                    // IEC LED symbol: anode→cathode triangle + bar,
+                                    // light arrows when emitting. Click to toggle.
+                                    let rgb = r.rgb();
+                                    let sym = symbol_led(ui, &th, lit, rgb);
+                                    if mapped && sym.clicked() {
                                         if let Some(m) = &m {
                                             self.set_map(m, if high { 0 } else { 1 });
                                         }
                                     }
-                                    self.hotkey_chip(ui, &th, &r.name);
-                                }
-                            }
-                            "button" | "switch" | "dip" => {
-                                let active_lvl = if r.active_low { 0 } else { 1 };
-                                let pressed = mapped && high == (active_lvl == 1);
-                                // IEC make-contact symbol: normally-open pushbutton
-                                // (hinged bar) or SPDT switch. Click = press/release;
-                                // a bound hotkey presses (button) or flips (switch).
-                                let sym = if r.kind == "switch" || r.kind == "dip" {
-                                    symbol_switch(ui, &th, pressed)
-                                } else {
-                                    symbol_button(ui, &th, pressed)
-                                };
-                                if mapped && sym.clicked() {
-                                    if let Some(m) = &m {
-                                        self.set_map(m, if pressed { 1 - active_lvl } else { active_lvl });
+                                    ui.label(egui::RichText::new(&r.name).color(if lit {
+                                        th.text
+                                    } else {
+                                        th.dim
+                                    }));
+                                    // explicit ON/OFF indication, tinted with the
+                                    // color configured on the board definition
+                                    let oncol = match rgb {
+                                        Some((rr, gg, bb)) => Color32::from_rgb(rr, gg, bb),
+                                        None => th.good,
+                                    };
+                                    let state = if !mapped {
+                                        "unmapped"
+                                    } else if lit {
+                                        "ON"
+                                    } else {
+                                        "OFF"
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(state).strong().small().color(if lit {
+                                            oncol
+                                        } else {
+                                            th.dim
+                                        }),
+                                    );
+                                    if mapped && r.active_low {
+                                        ui.label(
+                                            egui::RichText::new("(active-low)")
+                                                .small()
+                                                .color(th.dim),
+                                        );
+                                    }
+                                    if mapped {
+                                        if ui.small_button("toggle").clicked() {
+                                            if let Some(m) = &m {
+                                                self.set_map(m, if high { 0 } else { 1 });
+                                            }
+                                        }
+                                        self.hotkey_chip(ui, &th, &r.name);
                                     }
                                 }
-                                ui.label(egui::RichText::new(&r.name).color(if mapped { th.text } else { th.dim }));
-                                let state = if !mapped { "unmapped" } else if pressed { "pressed" } else { "released" };
-                                ui.label(
-                                    egui::RichText::new(state)
-                                        .small()
-                                        .color(if pressed { th.info } else { th.dim }),
-                                );
-                                if mapped {
-                                    if ui
-                                        .small_button(if pressed { "release" } else { "press" })
-                                        .clicked()
-                                    {
+                                "button" | "switch" | "dip" => {
+                                    let active_lvl = if r.active_low { 0 } else { 1 };
+                                    let pressed = mapped && high == (active_lvl == 1);
+                                    // IEC make-contact symbol: normally-open pushbutton
+                                    // (hinged bar) or SPDT switch. Click = press/release;
+                                    // a bound hotkey presses (button) or flips (switch).
+                                    let sym = if r.kind == "switch" || r.kind == "dip" {
+                                        symbol_switch(ui, &th, pressed)
+                                    } else {
+                                        symbol_button(ui, &th, pressed)
+                                    };
+                                    if mapped && sym.clicked() {
                                         if let Some(m) = &m {
-                                            self.set_map(m, if pressed { 1 - active_lvl } else { active_lvl });
+                                            self.set_map(
+                                                m,
+                                                if pressed { 1 - active_lvl } else { active_lvl },
+                                            );
                                         }
                                     }
-                                    self.hotkey_chip(ui, &th, &r.name);
+                                    ui.label(egui::RichText::new(&r.name).color(if mapped {
+                                        th.text
+                                    } else {
+                                        th.dim
+                                    }));
+                                    let state = if !mapped {
+                                        "unmapped"
+                                    } else if pressed {
+                                        "pressed"
+                                    } else {
+                                        "released"
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(state).small().color(if pressed {
+                                            th.info
+                                        } else {
+                                            th.dim
+                                        }),
+                                    );
+                                    if mapped {
+                                        if ui
+                                            .small_button(if pressed { "release" } else { "press" })
+                                            .clicked()
+                                        {
+                                            if let Some(m) = &m {
+                                                self.set_map(
+                                                    m,
+                                                    if pressed {
+                                                        1 - active_lvl
+                                                    } else {
+                                                        active_lvl
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        self.hotkey_chip(ui, &th, &r.name);
+                                    }
                                 }
-                            }
-                            "clock" => {
-                                ui.label(egui::RichText::new(&r.name).color(if mapped { th.text } else { th.dim }));
-                                ui.label(
-                                    egui::RichText::new(format!("{} MHz (Space/→ run clock)", self.rate_mhz))
+                                "clock" => {
+                                    ui.label(egui::RichText::new(&r.name).color(if mapped {
+                                        th.text
+                                    } else {
+                                        th.dim
+                                    }));
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} MHz (Space/→ run clock)",
+                                            self.rate_mhz
+                                        ))
                                         .small()
                                         .color(th.dim),
-                                );
-                            }
-                            _ => {
-                                ui.label(egui::RichText::new(format!("{} [{}]", r.name, w)).color(if mapped { th.text } else { th.dim }));
-                                if mapped {
-                                    if ui.small_button("0").clicked() {
-                                        if let Some(m) = &m {
-                                            self.set_map(m, 0);
+                                    );
+                                }
+                                _ => {
+                                    ui.label(
+                                        egui::RichText::new(format!("{} [{}]", r.name, w))
+                                            .color(if mapped { th.text } else { th.dim }),
+                                    );
+                                    if mapped {
+                                        if ui.small_button("0").clicked() {
+                                            if let Some(m) = &m {
+                                                self.set_map(m, 0);
+                                            }
                                         }
-                                    }
-                                    if ui.small_button("1").clicked() {
-                                        if let Some(m) = &m {
-                                            self.set_map(m, 1);
+                                        if ui.small_button("1").clicked() {
+                                            if let Some(m) = &m {
+                                                self.set_map(m, 1);
+                                            }
                                         }
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new("unmapped").small().color(th.dim),
+                                        );
                                     }
-                                } else {
-                                    ui.label(egui::RichText::new("unmapped").small().color(th.dim));
                                 }
                             }
-                        }
-                        if let Some(l) = loc.clone() {
-                            if ui
-                                .small_button("⌁")
-                                .on_hover_text("add this signal to the waveform panel")
-                                .clicked()
-                            {
-                                let sc_path = self.sim.scopes[self.sim.top].path.clone();
-                                self.add_watch(l, format!("{sc_path}.{}", m.unwrap().port));
+                            if let Some(l) = loc.clone() {
+                                if ui
+                                    .small_button("⌁")
+                                    .on_hover_text("add this signal to the waveform panel")
+                                    .clicked()
+                                {
+                                    let sc_path = self.sim.scopes[self.sim.top].path.clone();
+                                    self.add_watch(l, format!("{sc_path}.{}", m.unwrap().port));
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
                 }
-            }
-        });
+            });
     }
 }
 
@@ -2368,17 +3180,45 @@ fn pal_rgb(i: usize) -> Color32 {
 }
 
 impl eframe::App for App {
+    /// Persist the project session (tabs, design, board, waveforms, terminals,
+    /// panels) on shutdown and every auto-save interval.
+    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
+        self.save_session();
+    }
+
+    fn auto_save_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(4)
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Reset per-frame focus flag until the terminal panel repaints it.
+        self.term_focused = false;
         if self.pump_script() {
             ctx.request_repaint();
         }
         if self.pump_flow() {
             ctx.request_repaint();
         }
+        if self.term.pump(600) {
+            ctx.request_repaint();
+        }
 
         // ---- autosave: focus / window / delay triggers ----
         let now = ctx.input(|i| i.time);
+
+        // ---- extension services (file watcher, …): poll once per frame ----
+        {
+            let mut cx = extensions::FrameCtx {
+                now,
+                egui: &ctx,
+                open_files: &self.open_files,
+                dirty: &self.dirty,
+                src_cache: &mut self.src_cache,
+                status: &mut self.status,
+            };
+            self.ext.poll_services(&mut cx);
+        }
         let focused = ctx.input(|i| i.focused);
         let mode = self.cfg.merged.auto_save;
         if mode != config::AutoSave::Off {
@@ -2425,198 +3265,404 @@ impl eframe::App for App {
         }
 
         let th = self.th;
-        let fr = |fill: Color32, mx: i8, my: i8| egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(mx, my));
+        let fr = |fill: Color32, mx: i8, my: i8| {
+            egui::Frame::new()
+                .fill(fill)
+                .inner_margin(egui::Margin::symmetric(mx, my))
+        };
 
         // ---- menu bar ----
-        egui::Panel::top("menubar").frame(fr(th.tab_bar, 6, 2)).show_inside(ui, |ui| {
-            egui::containers::menu::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("File", |ui| {
-                    if ui.button("Export circuit as SVG / PNG…").clicked() {
-                        self.export_dialog();
-                        ui.close();
-                    }
-                    if ui.button("Quit").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                });
-                ui.menu_button("View", |ui| {
-                    if ui.button("Fit design to view").clicked() {
-                        self.fit_view();
-                        ui.close();
-                    }
-                    if ui.button("Settings (Ctrl+,)").clicked() {
-                        self.settings_open = true;
-                        self.settings_json_tab = false;
-                        ui.close();
-                    }
-                    if ui.button("Open Settings (JSON)…").clicked() {
-                        self.settings_scope_user = true;
-                        self.open_settings_file();
-                        ui.close();
-                    }
-                    if self.project_root.is_some() && ui.button("Open Workspace Settings (JSON)…").clicked() {
-                        self.settings_scope_user = false;
-                        self.open_settings_file();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Split right  (Ctrl+\\)").clicked() {
-                        self.view_source = true;
-                        self.split_active(SplitDir::Columns);
-                        ui.close();
-                    }
-                    if ui.button("Split down  (Ctrl+Alt+\\)").clicked() {
-                        self.view_source = true;
-                        self.split_active(SplitDir::Rows);
-                        ui.close();
-                    }
-                    if ui.button(if th.light { "Switch to Dark+" } else { "Switch to Light+" }).clicked() {
-                        self.set_theme(!th.light, &ctx);
-                        ui.close();
-                    }
-                });
-                ui.menu_button("Help", |ui| {
-                    if ui.button("About svboard").clicked() {
-                        self.help = about::HelpWindow::About;
-                        ui.close();
-                    }
-                    if ui.button("Keyboard & mouse shortcuts").clicked() {
-                        self.help = about::HelpWindow::Shortcuts;
-                        ui.close();
-                    }
-                    ui.separator();
-                    ui.hyperlink_to("User guide (README)", format!("{}#readme", about::BUILD.repository));
-                    ui.hyperlink_to("Report an issue", format!("{}/issues", about::BUILD.repository));
-                    ui.hyperlink_to("Source & version history", format!("{}/commits", about::BUILD.repository));
-                    ui.separator();
-                    if ui.button("Copy build info").clicked() {
-                        ctx.copy_text(about::BUILD.report());
-                        ui.close();
-                    }
-                    ui.label(egui::RichText::new(about::BUILD.short()).small().color(th.dim));
+        egui::Panel::top("menubar")
+            .frame(fr(th.tab_bar, 6, 2))
+            .show_inside(ui, |ui| {
+                egui::containers::menu::MenuBar::new().ui(ui, |ui| {
+                    ui.menu_button("File", |ui| {
+                        if ui.button("Open Design…").clicked() {
+                            self.open_design_dialog();
+                            ui.close();
+                        }
+                        if ui.button("Open Folder…").clicked() {
+                            self.open_folder_dialog();
+                            ui.close();
+                        }
+                        if ui
+                            .button(format!("Open Recent  ({})", session::recent().len()))
+                            .clicked()
+                        {
+                            let recents = session::recent();
+                            let mut pick: Option<PathBuf> = None;
+                            let mut clear = false;
+                            for r in &recents {
+                                let name = Path::new(&r.root)
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| r.root.clone());
+                                if ui.button(format!("{name}   ·   {}", r.root)).clicked() {
+                                    pick = Some(PathBuf::from(&r.root));
+                                    break;
+                                }
+                            }
+                            if !recents.is_empty() {
+                                ui.separator();
+                                if ui.button("Clear Recently Opened").clicked() {
+                                    clear = true;
+                                }
+                            }
+                            if clear {
+                                session::clear_recent();
+                            }
+                            if let Some(p) = pick {
+                                self.open_folder(p);
+                            }
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Export circuit as SVG / PNG…").clicked() {
+                            self.export_dialog();
+                            ui.close();
+                        }
+                        if ui.button("Quit").clicked() {
+                            self.save_session();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+                    ui.menu_button("View", |ui| {
+                        if ui.button("Fit design to view").clicked() {
+                            self.fit_view();
+                            ui.close();
+                        }
+                        if ui.button("Settings (Ctrl+,)").clicked() {
+                            self.settings_open = true;
+                            self.settings_json_tab = false;
+                            ui.close();
+                        }
+                        if ui.button("Open Settings (JSON)…").clicked() {
+                            self.settings_scope_user = true;
+                            self.open_settings_file();
+                            ui.close();
+                        }
+                        if self.project_root.is_some()
+                            && ui.button("Open Workspace Settings (JSON)…").clicked()
+                        {
+                            self.settings_scope_user = false;
+                            self.open_settings_file();
+                            ui.close();
+                        }
+                        if ui.button("Extensions…").clicked() {
+                            self.show_extensions = true;
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Split right  (Ctrl+\\)").clicked() {
+                            self.view_source = true;
+                            self.split_active(SplitDir::Columns);
+                            ui.close();
+                        }
+                        if ui.button("Split down  (Ctrl+Alt+\\)").clicked() {
+                            self.view_source = true;
+                            self.split_active(SplitDir::Rows);
+                            ui.close();
+                        }
+                        if ui
+                            .button(if th.light {
+                                "Switch to Dark+"
+                            } else {
+                                "Switch to Light+"
+                            })
+                            .clicked()
+                        {
+                            self.set_theme(!th.light, &ctx);
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button("Help", |ui| {
+                        if ui.button("About svboard").clicked() {
+                            self.help = about::HelpWindow::About;
+                            ui.close();
+                        }
+                        if ui.button("Keyboard & mouse shortcuts").clicked() {
+                            self.help = about::HelpWindow::Shortcuts;
+                            ui.close();
+                        }
+                        ui.separator();
+                        ui.hyperlink_to(
+                            "User guide (README)",
+                            format!("{}#readme", about::BUILD.repository),
+                        );
+                        ui.hyperlink_to(
+                            "Report an issue",
+                            format!("{}/issues", about::BUILD.repository),
+                        );
+                        ui.hyperlink_to(
+                            "Source & version history",
+                            format!("{}/commits", about::BUILD.repository),
+                        );
+                        ui.separator();
+                        if ui.button("Copy build info").clicked() {
+                            ctx.copy_text(about::BUILD.report());
+                            ui.close();
+                        }
+                        ui.label(
+                            egui::RichText::new(about::BUILD.short())
+                                .small()
+                                .color(th.dim),
+                        );
+                    });
                 });
             });
-        });
 
         // ---- toolbar ----
-        egui::Panel::top("top").frame(fr(th.tab_bar, 8, 4)).show_inside(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (ic, tip) = if self.running { (Icon::Pause, "Pause (Space)") } else { (Icon::Play, "Run simulation (Space)") };
-                if icon_button(ui, &th, ic, tip, 28.0, Some(th.good)).clicked() {
-                    self.running = !self.running;
-                    ctx.request_repaint();
-                }
-                if icon_button(ui, &th, Icon::Step, "Step one clock cycle (→)", 28.0, Some(th.info)).clicked() {
-                    self.sim.full_cycle();
-                    self.sample_all();
-                }
-                if icon_button(ui, &th, Icon::Reset, "Reset the design", 28.0, Some(th.warn)).clicked() {
-                    self.reset_sim();
-                }
-                if icon_button(ui, &th, Icon::Reload, "Reload design from disk", 28.0, None).clicked() {
-                    if let Some(f) = self.files.first().cloned() {
-                        self.src_cache.clear();
-                        self.load_file(&f);
+        egui::Panel::top("top")
+            .frame(fr(th.tab_bar, 8, 4))
+            .show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (ic, tip) = if self.running {
+                        (Icon::Pause, "Pause (Space)")
+                    } else {
+                        (Icon::Play, "Run simulation (Space)")
+                    };
+                    if icon_button(ui, &th, ic, tip, 28.0, Some(th.good)).clicked() {
+                        self.running = !self.running;
+                        ctx.request_repaint();
                     }
-                }
-                // one-click FPGA compile / deploy for the selected board
-                let flow_running = self.flow.as_ref().is_some_and(|f| f.is_running());
-                let bcol = if self.board.is_some() && !flow_running { th.good } else { th.dim };
-                if icon_button(ui, &th, Icon::Build, "Compile design for the selected board", 28.0, Some(bcol)).clicked() {
-                    self.board_run("build");
-                }
-                if icon_button(ui, &th, Icon::Upload, "Program the selected board", 28.0, Some(bcol)).clicked() {
-                    self.board_run("deploy");
-                }
-                if flow_running {
-                    let lbl = self.flow.as_ref().map(|f| f.label().to_string()).unwrap_or_default();
-                    let el = self.flow.as_ref().map(|f| f.elapsed()).unwrap_or(0.0);
-                    ui.label(egui::RichText::new(format!("{lbl} running… {el:.0}s")).color(th.info));
-                    if icon_button(ui, &th, Icon::Stop, "Stop board job", 28.0, Some(th.bad)).clicked() {
-                        self.board_stop();
+                    if icon_button(
+                        ui,
+                        &th,
+                        Icon::Step,
+                        "Step one clock cycle (→)",
+                        28.0,
+                        Some(th.info),
+                    )
+                    .clicked()
+                    {
+                        self.sim.full_cycle();
+                        self.sample_all();
                     }
-                }
-                ui.separator();
-                ui.label(egui::RichText::new("Clock").color(th.dim));
-                ui.add(egui::Slider::new(&mut self.rate_mhz, 0.001..=500.0).logarithmic(true).suffix(" MHz"));
-                ui.label(egui::RichText::new(format!("{:.1} ns", 1000.0 / self.rate_mhz)).color(th.dim));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.loaded {
-                        ui.label(egui::RichText::new(format!("t = {:.1} ns", self.sim.time_ns)).monospace());
+                    if icon_button(
+                        ui,
+                        &th,
+                        Icon::Reset,
+                        "Reset the design",
+                        28.0,
+                        Some(th.warn),
+                    )
+                    .clicked()
+                    {
+                        self.reset_sim();
                     }
-                    ui.label(egui::RichText::new(format!("cycle {}", self.sim.cycles)).monospace());
-                });
-            });
-            ui.horizontal(|ui| {
-                let chain = self.path_chain.clone();
-                for (i, s) in chain.iter().enumerate() {
-                    if i > 0 {
-                        ui.label(egui::RichText::new("›").color(th.dim));
-                    }
-                    let name = self.sim.scopes[*s].name.clone();
-                    let cur = self.focus == *s;
-                    let t = egui::RichText::new(name).color(if cur { th.text } else { th.dim });
-                    if ui.add(egui::Button::new(t).fill(Color32::TRANSPARENT).stroke(Stroke::NONE)).clicked() {
-                        self.set_chain(*s);
-                        self.zoom_to(*s);
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_button(ui, &th, Icon::Export, "Export circuit as SVG / PNG", 24.0, None).clicked() {
-                        self.export_dialog();
-                    }
-                    if icon_button(ui, &th, Icon::Sliders, "Layout spacing & settings", 24.0, None).clicked() {
-                        self.settings_open = !self.settings_open;
-                    }
-                    if icon_button(ui, &th, Icon::ZoomOut, "Zoom out", 24.0, None).clicked() {
-                        self.zoom = (self.zoom / 1.25).max(0.08);
-                    }
-                    if icon_button(ui, &th, Icon::ZoomIn, "Zoom in", 24.0, None).clicked() {
-                        self.zoom = (self.zoom * 1.25).min(4.0);
-                    }
-                    if icon_button(ui, &th, Icon::Fit, "Fit design to view", 24.0, None).clicked() {
-                        self.fit_view();
-                    }
-                });
-            });
-        });
-
-        // ---- status bar ----
-        egui::Panel::bottom("status").frame(fr(th.accent, 10, 2)).show_inside(ui, |ui| {
-            ui.horizontal(|ui| {
-                let white = Color32::WHITE;
-                ui.add(egui::Label::new(egui::RichText::new(&self.status).color(white).size(12.0)).truncate());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(if th.light { "Light+" } else { "Dark+" }).color(white).size(12.0));
-                    if self.view_source {
-                        if let Some(t) = &self.active_tab {
-                            let lang = match editor::lang_of(t) {
-                                editor::Lang::Python => "Python",
-                                editor::Lang::Verilog => "SystemVerilog",
-                                editor::Lang::Plain => "Plain Text",
-                            };
-                            ui.label(egui::RichText::new(lang).color(white).size(12.0));
-                            if let Some(l) = self.root.find_leaf(self.active_pane) {
-                                let (lc, c) = l.editor.caret;
-                                let sel = if l.editor.selected_chars > 0 { format!(" ({} selected)", l.editor.selected_chars) } else { String::new() };
-                                ui.label(egui::RichText::new(format!("Ln {lc}, Col {c}{sel}")).color(white).size(12.0));
-                            }
+                    if icon_button(ui, &th, Icon::Reload, "Reload design from disk", 28.0, None)
+                        .clicked()
+                    {
+                        if let Some(f) = self.files.first().cloned() {
+                            self.src_cache.clear();
+                            self.load_file(&f);
                         }
                     }
-                    if let Some(b) = &self.board {
-                        ui.label(egui::RichText::new(format!("board: {}", b.id)).color(white).size(12.0));
+                    // one-click FPGA compile / deploy for the selected board
+                    let flow_running = self.flow.as_ref().is_some_and(|f| f.is_running());
+                    let bcol = if self.board.is_some() && !flow_running {
+                        th.good
+                    } else {
+                        th.dim
+                    };
+                    if icon_button(
+                        ui,
+                        &th,
+                        Icon::Build,
+                        "Compile design for the selected board",
+                        28.0,
+                        Some(bcol),
+                    )
+                    .clicked()
+                    {
+                        self.board_run("build");
                     }
-                    ui.label(egui::RichText::new(format!("⚠ {}", self.sim.warnings.len())).color(white).size(12.0));
-                    if let Some(ok) = self.last_run_ok {
-                        ui.label(egui::RichText::new(if ok { "✔ testbench passed" } else { "✘ testbench failed" }).color(white).size(12.0));
+                    if icon_button(
+                        ui,
+                        &th,
+                        Icon::Upload,
+                        "Program the selected board",
+                        28.0,
+                        Some(bcol),
+                    )
+                    .clicked()
+                    {
+                        self.board_run("deploy");
                     }
+                    if flow_running {
+                        let lbl = self
+                            .flow
+                            .as_ref()
+                            .map(|f| f.label().to_string())
+                            .unwrap_or_default();
+                        let el = self.flow.as_ref().map(|f| f.elapsed()).unwrap_or(0.0);
+                        ui.label(
+                            egui::RichText::new(format!("{lbl} running… {el:.0}s")).color(th.info),
+                        );
+                        if icon_button(ui, &th, Icon::Stop, "Stop board job", 28.0, Some(th.bad))
+                            .clicked()
+                        {
+                            self.board_stop();
+                        }
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("Clock").color(th.dim));
+                    ui.add(
+                        egui::Slider::new(&mut self.rate_mhz, 0.001..=500.0)
+                            .logarithmic(true)
+                            .suffix(" MHz"),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("{:.1} ns", 1000.0 / self.rate_mhz))
+                            .color(th.dim),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.loaded {
+                            ui.label(
+                                egui::RichText::new(format!("t = {:.1} ns", self.sim.time_ns))
+                                    .monospace(),
+                            );
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("cycle {}", self.sim.cycles)).monospace(),
+                        );
+                    });
+                });
+                ui.horizontal(|ui| {
+                    let chain = self.path_chain.clone();
+                    for (i, s) in chain.iter().enumerate() {
+                        if i > 0 {
+                            ui.label(egui::RichText::new("›").color(th.dim));
+                        }
+                        let name = self.sim.scopes[*s].name.clone();
+                        let cur = self.focus == *s;
+                        let t = egui::RichText::new(name).color(if cur { th.text } else { th.dim });
+                        if ui
+                            .add(
+                                egui::Button::new(t)
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            self.set_chain(*s);
+                            self.zoom_to(*s);
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(
+                            ui,
+                            &th,
+                            Icon::Export,
+                            "Export circuit as SVG / PNG",
+                            24.0,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            self.export_dialog();
+                        }
+                        if icon_button(
+                            ui,
+                            &th,
+                            Icon::Sliders,
+                            "Layout spacing & settings",
+                            24.0,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            self.settings_open = !self.settings_open;
+                        }
+                        if icon_button(ui, &th, Icon::ZoomOut, "Zoom out", 24.0, None).clicked() {
+                            self.zoom = (self.zoom / 1.25).max(0.08);
+                        }
+                        if icon_button(ui, &th, Icon::ZoomIn, "Zoom in", 24.0, None).clicked() {
+                            self.zoom = (self.zoom * 1.25).min(4.0);
+                        }
+                        if icon_button(ui, &th, Icon::Fit, "Fit design to view", 24.0, None)
+                            .clicked()
+                        {
+                            self.fit_view();
+                        }
+                    });
                 });
             });
-        });
+
+        // ---- status bar ----
+        egui::Panel::bottom("status")
+            .frame(fr(th.accent, 10, 2))
+            .show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let white = Color32::WHITE;
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&self.status).color(white).size(12.0))
+                            .truncate(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(if th.light { "Light+" } else { "Dark+" })
+                                .color(white)
+                                .size(12.0),
+                        );
+                        if self.view_source {
+                            if let Some(t) = &self.active_tab {
+                                let lang = match editor::lang_of(t) {
+                                    editor::Lang::Python => "Python",
+                                    editor::Lang::Verilog => "SystemVerilog",
+                                    editor::Lang::Plain => "Plain Text",
+                                };
+                                ui.label(egui::RichText::new(lang).color(white).size(12.0));
+                                if let Some(l) = self.root.find_leaf(self.active_pane) {
+                                    let (lc, c) = l.editor.caret;
+                                    let sel = if l.editor.selected_chars > 0 {
+                                        format!(" ({} selected)", l.editor.selected_chars)
+                                    } else {
+                                        String::new()
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(format!("Ln {lc}, Col {c}{sel}"))
+                                            .color(white)
+                                            .size(12.0),
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(b) = &self.board {
+                            ui.label(
+                                egui::RichText::new(format!("board: {}", b.id))
+                                    .color(white)
+                                    .size(12.0),
+                            );
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("⚠ {}", self.sim.warnings.len()))
+                                .color(white)
+                                .size(12.0),
+                        );
+                        if let Some(ok) = self.last_run_ok {
+                            ui.label(
+                                egui::RichText::new(if ok {
+                                    "✔ testbench passed"
+                                } else {
+                                    "✘ testbench failed"
+                                })
+                                .color(white)
+                                .size(12.0),
+                            );
+                        }
+                    });
+                });
+            });
 
         // drag & drop a file or folder to open it
-        let dropped: Vec<std::path::PathBuf> =
-            ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
         if let Some(p) = dropped.first() {
             if p.is_dir() {
                 self.set_root(p.clone());
@@ -2634,26 +3680,121 @@ impl eframe::App for App {
             .show_inside(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 ui.add_space(4.0);
-                if activity_button(ui, &th, Icon::Files, "Explorer", self.show_browser, 0).clicked() {
+                if activity_button(ui, &th, Icon::Files, "Explorer", self.show_browser, 0).clicked()
+                {
                     self.show_browser = !self.show_browser;
+                    self.cfg.set(
+                        true,
+                        "window.showExplorer",
+                        Some(serde_json::json!(self.show_browser)),
+                    );
                 }
-                if activity_button(ui, &th, Icon::Terminal, "Testbench console", self.show_console, 0).clicked() {
+                if activity_button(ui, &th, Icon::Wave, "Waveforms", self.show_waves, 0).clicked() {
+                    self.show_waves = !self.show_waves;
+                    self.cfg.set(
+                        true,
+                        "window.showWaveforms",
+                        Some(serde_json::json!(self.show_waves)),
+                    );
+                }
+                if activity_button(ui, &th, Icon::Sliders, "Inspector", self.show_inspector, 0)
+                    .clicked()
+                {
+                    self.show_inspector = !self.show_inspector;
+                    self.cfg.set(
+                        true,
+                        "window.showInspector",
+                        Some(serde_json::json!(self.show_inspector)),
+                    );
+                }
+                if activity_button(
+                    ui,
+                    &th,
+                    Icon::Terminal,
+                    "Testbench console",
+                    self.show_console,
+                    0,
+                )
+                .clicked()
+                {
                     self.show_console = !self.show_console;
                 }
-                if activity_button(ui, &th, Icon::Warn, "Elaboration warnings", self.warnings_open, self.sim.warnings.len()).clicked() {
+                if activity_button(
+                    ui,
+                    &th,
+                    Icon::Console,
+                    "Terminal (Ctrl+`)",
+                    self.show_term,
+                    0,
+                )
+                .clicked()
+                {
+                    self.show_term = !self.show_term;
+                    if self.show_term && self.term.is_empty() {
+                        self.new_terminal();
+                    }
+                }
+                if activity_button(
+                    ui,
+                    &th,
+                    Icon::Warn,
+                    "Elaboration warnings",
+                    self.warnings_open,
+                    self.sim.warnings.len(),
+                )
+                .clicked()
+                {
                     self.warnings_open = !self.warnings_open;
                 }
-                if activity_button(ui, &th, Icon::Chip, "FPGA board: one-click build/deploy + I/O simulator", self.show_board, 0).clicked() {
+                if activity_button(
+                    ui,
+                    &th,
+                    Icon::Chip,
+                    "FPGA board: one-click build/deploy + I/O simulator",
+                    self.show_board,
+                    0,
+                )
+                .clicked()
+                {
                     self.show_board = !self.show_board;
-                    self.cfg.set(true, "window.showBoard", Some(serde_json::json!(self.show_board)));
+                    self.cfg.set(
+                        true,
+                        "window.showBoard",
+                        Some(serde_json::json!(self.show_board)),
+                    );
+                }
+                if activity_button(
+                    ui,
+                    &th,
+                    Icon::Puzzle,
+                    "Extensions (custom editors, services)",
+                    self.show_extensions,
+                    0,
+                )
+                .clicked()
+                {
+                    self.show_extensions = !self.show_extensions;
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.add_space(4.0);
-                    if activity_button(ui, &th, Icon::Gear, "Settings (Ctrl+,)", self.settings_open, 0).clicked() {
+                    if activity_button(
+                        ui,
+                        &th,
+                        Icon::Gear,
+                        "Settings (Ctrl+,)",
+                        self.settings_open,
+                        0,
+                    )
+                    .clicked()
+                    {
                         self.settings_open = !self.settings_open;
                         self.settings_json_tab = false;
                     }
-                    let (ic, tip) = if th.light { (Icon::Moon, "Switch to dark theme") } else { (Icon::Sun, "Switch to light theme") };
+                    let (ic, tip) = if th.light {
+                        (Icon::Moon, "Switch to dark theme")
+                    } else {
+                        (Icon::Sun, "Switch to light theme")
+                    };
                     if activity_button(ui, &th, ic, tip, false, 0).clicked() {
                         self.set_theme(!th.light, &ctx);
                     }
@@ -2667,7 +3808,28 @@ impl eframe::App for App {
                 .default_size(240.0)
                 .size_range(170.0..=320.0)
                 .show_inside(ui, |ui| {
-                    header(ui, &th, "EXPLORER");
+                    ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("EXPLORER")
+                                .size(11.0)
+                                .strong()
+                                .color(th.dim),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(ui, &th, Icon::Close, "Hide Explorer", 20.0, None)
+                                .clicked()
+                            {
+                                self.show_browser = false;
+                                self.cfg.set(
+                                    true,
+                                    "window.showExplorer",
+                                    Some(serde_json::json!(false)),
+                                );
+                            }
+                        });
+                    });
+                    ui.add_space(2.0);
                     self.file_browser(ui, &ctx);
                 });
         }
@@ -2680,66 +3842,182 @@ impl eframe::App for App {
                 .default_size(150.0)
                 .show_inside(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("TESTBENCH CONSOLE").size(11.0).strong().color(th.dim));
+                        ui.label(
+                            egui::RichText::new("TESTBENCH CONSOLE")
+                                .size(11.0)
+                                .strong()
+                                .color(th.dim),
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_button(ui, &th, Icon::Close, "Hide console", 22.0, None).clicked() {
+                            if icon_button(ui, &th, Icon::Close, "Hide console", 22.0, None)
+                                .clicked()
+                            {
                                 self.show_console = false;
                             }
-                            if icon_button(ui, &th, Icon::Trash, "Clear console", 22.0, None).clicked() {
+                            if icon_button(ui, &th, Icon::Trash, "Clear console", 22.0, None)
+                                .clicked()
+                            {
                                 self.console.clear();
                             }
-                            if icon_button(ui, &th, Icon::Save, "Export svboard.py next to your scripts (editor completion)", 22.0, None).clicked() {
-                                let dir = self.project_root.clone().unwrap_or_else(|| std::path::PathBuf::from("."));
+                            if icon_button(
+                                ui,
+                                &th,
+                                Icon::Save,
+                                "Export svboard.py next to your scripts (editor completion)",
+                                22.0,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                let dir = self
+                                    .project_root
+                                    .clone()
+                                    .unwrap_or_else(|| std::path::PathBuf::from("."));
                                 self.export_sdk(&dir);
                             }
                             ui.checkbox(&mut self.reset_before_run, "reset before run");
                             if self.script_running() {
-                                if icon_button(ui, &th, Icon::Stop, "Stop script", 22.0, Some(th.bad)).clicked() {
+                                if icon_button(
+                                    ui,
+                                    &th,
+                                    Icon::Stop,
+                                    "Stop script",
+                                    22.0,
+                                    Some(th.bad),
+                                )
+                                .clicked()
+                                {
                                     self.stop_script();
                                 }
-                            } else if let Some(t) = self.active_tab.clone().filter(|t| t.ends_with(".py")) {
-                                if icon_button(ui, &th, Icon::Play, "Run script (Ctrl+R)", 22.0, Some(th.good)).clicked() {
+                            } else if let Some(t) =
+                                self.active_tab.clone().filter(|t| t.ends_with(".py"))
+                            {
+                                if icon_button(
+                                    ui,
+                                    &th,
+                                    Icon::Play,
+                                    "Run script (Ctrl+R)",
+                                    22.0,
+                                    Some(th.good),
+                                )
+                                .clicked()
+                                {
                                     self.run_script(&t);
                                 }
                             }
                         });
                     });
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-                        for (k, t) in &self.console {
-                            let col = match k {
-                                pytb::Kind::Out => th.text,
-                                pytb::Kind::Err | pytb::Kind::Bad => th.bad,
-                                pytb::Kind::Info => th.info,
-                                pytb::Kind::Good => th.good,
-                            };
-                            ui.label(egui::RichText::new(t).monospace().color(col));
-                        }
-                    });
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for (k, t) in &self.console {
+                                let col = match k {
+                                    pytb::Kind::Out => th.text,
+                                    pytb::Kind::Err | pytb::Kind::Bad => th.bad,
+                                    pytb::Kind::Info => th.info,
+                                    pytb::Kind::Good => th.good,
+                                };
+                                ui.label(egui::RichText::new(t).monospace().color(col));
+                            }
+                        });
                 });
         }
 
         // ---- waveform panel ----
         if self.show_waves {
-            egui::Panel::bottom("waves").frame(fr(th.editor, 8, 4).stroke(Stroke::new(1.0, th.border))).show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    header(ui, &th, "WAVEFORMS");
-                    if !self.watches.is_empty() {
+            egui::Panel::bottom("waves")
+                .frame(fr(th.editor, 8, 4).stroke(Stroke::new(1.0, th.border)))
+                .show_inside(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        header(ui, &th, "WAVEFORMS");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("clear")
-                                .on_hover_text("remove every signal from the waveform panel")
+                            if icon_button(ui, &th, Icon::Close, "Hide Waveforms", 22.0, None)
                                 .clicked()
+                            {
+                                self.show_waves = false;
+                                self.cfg.set(
+                                    true,
+                                    "window.showWaveforms",
+                                    Some(serde_json::json!(false)),
+                                );
+                            }
+                            if !self.watches.is_empty()
+                                && ui
+                                    .small_button("clear")
+                                    .on_hover_text("remove every signal from the waveform panel")
+                                    .clicked()
                             {
                                 self.watches.clear();
                                 self.status = "waveforms cleared".into();
                             }
                         });
+                    });
+                    let (resp, painter) =
+                        ui.allocate_painter(Vec2::new(ui.available_width(), 120.0), Sense::hover());
+                    self.paint_waves(&resp, &painter);
+                    self.wave_row_controls(&resp, &ctx);
+                });
+        }
+
+        // ---- integrated terminal panel (with tabs) ----
+        if self.show_term {
+            egui::Panel::bottom("terminal")
+                .frame(fr(th.editor, 8, 4).stroke(Stroke::new(1.0, th.border)))
+                .resizable(true)
+                .default_size(220.0)
+                .show_inside(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        header(ui, &th, "TERMINAL");
+                        // tab strip
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(ui, &th, Icon::Close, "Hide Terminal", 22.0, None)
+                                .clicked()
+                            {
+                                self.show_term = false;
+                            }
+                            if icon_button(ui, &th, Icon::NewFile, "New terminal", 22.0, None)
+                                .clicked()
+                            {
+                                self.new_terminal();
+                            }
+                        });
+                        let active = self.term.active;
+                        let mut close: Option<usize> = None;
+                        let mut select: Option<usize> = None;
+                        for (i, t) in self.term.tabs.iter().enumerate() {
+                            let name = t.title.clone();
+                            let dead = t.dead;
+                            let (r, xc) =
+                                theme::tab(ui, &th, Icon::Terminal, None, &name, i == active, dead);
+                            if r.clicked() {
+                                select = Some(i);
+                            }
+                            if xc {
+                                close = Some(i);
+                            }
+                        }
+                        if let Some(i) = select {
+                            self.term.active = i;
+                        }
+                        if let Some(i) = close {
+                            self.term.close(i);
+                        }
+                    });
+                    ui.separator();
+                    if self.term.is_empty() {
+                        if ui.button("Open a terminal").clicked() {
+                            self.new_terminal();
+                        }
+                    } else {
+                        let a = self.term.active.min(self.term.tabs.len() - 1);
+                        let focused = term::paint(ui, &th, &mut self.term.tabs[a], self.term_font);
+                        self.term_focused = focused;
+                        if focused || self.term.tabs[a].dead {
+                            ctx.request_repaint();
+                        }
                     }
                 });
-                let (resp, painter) = ui.allocate_painter(Vec2::new(ui.available_width(), 120.0), Sense::hover());
-                self.paint_waves(&resp, &painter);
-                self.wave_row_controls(&resp, &ctx);
-            });
         }
 
         // ---- FPGA board panel (rightmost) ----
@@ -2761,83 +4039,194 @@ impl eframe::App for App {
                 .default_size(260.0)
                 .size_range(200.0..=380.0)
                 .show_inside(ui, |ui| {
-                    header(ui, &th, "INSPECTOR");
+                    ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("INSPECTOR")
+                                .size(11.0)
+                                .strong()
+                                .color(th.dim),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(ui, &th, Icon::Close, "Hide Inspector", 20.0, None)
+                                .clicked()
+                            {
+                                self.show_inspector = false;
+                                self.cfg.set(
+                                    true,
+                                    "window.showInspector",
+                                    Some(serde_json::json!(false)),
+                                );
+                            }
+                        });
+                    });
+                    ui.add_space(2.0);
                     self.inspector(ui);
                 });
         }
 
         // ---- central area: action strip + pane tree / board ----
-        egui::CentralPanel::default().frame(fr(th.editor, 0, 0)).show_inside(ui, |ui| {
-            if self.view_source || !self.open_files.is_empty() {
-                egui::Frame::new().fill(th.tab_bar).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("").small());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
-                            let src = self.view_source;
-                            if src {
-                                // split the focused pane (VS Code Ctrl+\ variants)
-                                if icon_button(ui, &th, Icon::SplitCols, "Split right  (Ctrl+\\)", 26.0, Some(th.dim)).clicked() {
-                                    self.split_active(SplitDir::Columns);
-                                }
-                                if icon_button(ui, &th, Icon::SplitRows, "Split down  (Ctrl+Alt+\\)", 26.0, Some(th.dim)).clicked() {
-                                    self.split_active(SplitDir::Rows);
-                                }
-                            }
-                            if icon_button(ui, &th, Icon::Code, "Source editor", 26.0, Some(if src { th.accent } else { th.dim })).clicked() {
-                                self.view_source = true;
-                            }
-                            if icon_button(ui, &th, Icon::Board, "Circuit board", 26.0, Some(if !src { th.accent } else { th.dim })).clicked() {
-                                self.view_source = false;
-                            }
-                            if src {
-                                let t = self.active_tab.clone().unwrap_or_default();
-                                if icon_button(ui, &th, Icon::Save, "Save (Ctrl+S)", 26.0, Some(if self.dirty.contains(&t) { th.text } else { th.dim })).clicked() {
-                                    self.save_file(&t);
-                                }
-                                if t.ends_with(".py") {
-                                    if self.script_running() {
-                                        if icon_button(ui, &th, Icon::Stop, "Stop script", 26.0, Some(th.bad)).clicked() {
-                                            self.stop_script();
+        egui::CentralPanel::default()
+            .frame(fr(th.editor, 0, 0))
+            .show_inside(ui, |ui| {
+                if self.view_source || !self.open_files.is_empty() {
+                    egui::Frame::new().fill(th.tab_bar).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("").small());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                                    let src = self.view_source;
+                                    if src {
+                                        // split the focused pane (VS Code Ctrl+\ variants)
+                                        if icon_button(
+                                            ui,
+                                            &th,
+                                            Icon::SplitCols,
+                                            "Split right  (Ctrl+\\)",
+                                            26.0,
+                                            Some(th.dim),
+                                        )
+                                        .clicked()
+                                        {
+                                            self.split_active(SplitDir::Columns);
                                         }
-                                    } else if icon_button(ui, &th, Icon::Play, "Run script (Ctrl+R)", 26.0, Some(th.good)).clicked() {
-                                        self.run_script(&t);
+                                        if icon_button(
+                                            ui,
+                                            &th,
+                                            Icon::SplitRows,
+                                            "Split down  (Ctrl+Alt+\\)",
+                                            26.0,
+                                            Some(th.dim),
+                                        )
+                                        .clicked()
+                                        {
+                                            self.split_active(SplitDir::Rows);
+                                        }
                                     }
-                                } else if icon_button(ui, &th, Icon::Reload, "Load this file as the design", 26.0, Some(th.good)).clicked() {
-                                    self.load_active_tab();
-                                }
-                            }
+                                    if icon_button(
+                                        ui,
+                                        &th,
+                                        Icon::Code,
+                                        "Source editor",
+                                        26.0,
+                                        Some(if src { th.accent } else { th.dim }),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.view_source = true;
+                                    }
+                                    if icon_button(
+                                        ui,
+                                        &th,
+                                        Icon::Board,
+                                        "Circuit board",
+                                        26.0,
+                                        Some(if !src { th.accent } else { th.dim }),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.view_source = false;
+                                    }
+                                    if src {
+                                        let t = self.active_tab.clone().unwrap_or_default();
+                                        if icon_button(
+                                            ui,
+                                            &th,
+                                            Icon::Save,
+                                            "Save (Ctrl+S)",
+                                            26.0,
+                                            Some(if self.dirty.contains(&t) {
+                                                th.text
+                                            } else {
+                                                th.dim
+                                            }),
+                                        )
+                                        .clicked()
+                                        {
+                                            self.save_file(&t);
+                                        }
+                                        if t.ends_with(".py") {
+                                            if self.script_running() {
+                                                if icon_button(
+                                                    ui,
+                                                    &th,
+                                                    Icon::Stop,
+                                                    "Stop script",
+                                                    26.0,
+                                                    Some(th.bad),
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.stop_script();
+                                                }
+                                            } else if icon_button(
+                                                ui,
+                                                &th,
+                                                Icon::Play,
+                                                "Run script (Ctrl+R)",
+                                                26.0,
+                                                Some(th.good),
+                                            )
+                                            .clicked()
+                                            {
+                                                self.run_script(&t);
+                                            }
+                                        } else if icon_button(
+                                            ui,
+                                            &th,
+                                            Icon::Reload,
+                                            "Load this file as the design",
+                                            26.0,
+                                            Some(th.good),
+                                        )
+                                        .clicked()
+                                        {
+                                            self.load_active_tab();
+                                        }
+                                    }
+                                },
+                            );
                         });
                     });
-                });
-                let y = ui.cursor().min.y;
-                ui.painter().line_segment([Pos2::new(ui.min_rect().min.x, y), Pos2::new(ui.max_rect().max.x, y)], Stroke::new(1.0, th.border));
-            }
+                    let y = ui.cursor().min.y;
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(ui.min_rect().min.x, y),
+                            Pos2::new(ui.max_rect().max.x, y),
+                        ],
+                        Stroke::new(1.0, th.border),
+                    );
+                }
 
-            if self.view_source {
-                self.render_panes(ui, &ctx);
-                return;
-            }
+                if self.view_source {
+                    self.render_panes(ui, &ctx);
+                    return;
+                }
 
-            self.avail = ui.available_size();
-            if self.need_fit {
-                self.fit_view();
-            }
-            let (resp, painter) = ui.allocate_painter(self.avail, Sense::click_and_drag());
-            let rect = resp.rect;
-            self.origin = rect.min.to_vec2();
-            painter.rect_filled(rect, 0.0, th.board);
-            self.paint_board(&resp, &painter, rect, &ctx);
-        });
+                self.avail = ui.available_size();
+                if self.need_fit {
+                    self.fit_view();
+                }
+                let (resp, painter) = ui.allocate_painter(self.avail, Sense::click_and_drag());
+                let rect = resp.rect;
+                self.origin = rect.min.to_vec2();
+                painter.rect_filled(rect, 0.0, th.board);
+                self.paint_board(&resp, &painter, rect, &ctx);
+            });
 
         match self.help {
             about::HelpWindow::About => {
                 let logo = self
                     .logo
                     .get_or_insert_with(|| {
-                        let img = egui::ColorImage::from_rgba_unmultiplied([256, 256], include_bytes!("../assets/icon.rgba"));
+                        let img = egui::ColorImage::from_rgba_unmultiplied(
+                            [256, 256],
+                            include_bytes!("../assets/icon.rgba"),
+                        );
                         ctx.load_texture("svboard-logo", img, egui::TextureOptions::LINEAR)
                     })
                     .clone();
@@ -2857,6 +4246,28 @@ impl eframe::App for App {
             self.settings_window(&ctx, th);
         }
 
+        if self.show_extensions {
+            let mut eopen = true;
+            egui::Window::new("Extensions")
+                .open(&mut eopen)
+                .resizable(true)
+                .default_pos([160.0, 110.0])
+                .default_size([620.0, 360.0])
+                .show(&ctx, |ui| {
+                    ui.label(
+                        "Enable/disable installed extensions here. A manifest can reconfigure any\n\
+                         extension: ~/.config/svboard/extensions/<id>/extension.json (user) or\n\
+                         <root>/.svboard/extensions/<id>/extension.json (workspace).\n\
+                         Keys: id, name, description, selector (glob), enabled, icon_color.",
+                    );
+                    ui.separator();
+                    self.ext.panel(ui, &th);
+                });
+            if !eopen {
+                self.show_extensions = false;
+            }
+        }
+
         if self.warnings_open {
             let mut wopen = true;
             egui::Window::new("Elaboration notes & warnings")
@@ -2864,22 +4275,38 @@ impl eframe::App for App {
                 .resizable(true)
                 .default_pos([140.0, 70.0])
                 .show(&ctx, |ui| {
-                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                        if self.sim.warnings.is_empty() {
-                            ui.label("none");
-                        }
-                        for w in &self.sim.warnings {
-                            ui.label(w);
-                        }
-                    });
+                    egui::ScrollArea::vertical()
+                        .max_height(420.0)
+                        .show(ui, |ui| {
+                            if self.sim.warnings.is_empty() {
+                                ui.label("none");
+                            }
+                            for w in &self.sim.warnings {
+                                ui.label(w);
+                            }
+                        });
                 });
             self.warnings_open = wopen;
+        }
+
+        // Terminal toggle: Ctrl+` (only when the terminal itself isn't focused,
+        // so a focused terminal sends the backtick to the shell instead).
+        if !self.term_focused
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Backtick))
+        {
+            self.show_term = !self.show_term;
+            if self.show_term && self.term.is_empty() {
+                self.new_terminal();
+            }
         }
 
         // Pane splitting / group focus: VS Code Ctrl+\ and Ctrl+1/2/3.
         let (split_cols, split_rows, focus_group) = ctx.input_mut(|i| {
             let cols = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Backslash);
-            let rows = i.consume_key(egui::Modifiers::ALT | egui::Modifiers::COMMAND, egui::Key::Backslash);
+            let rows = i.consume_key(
+                egui::Modifiers::ALT | egui::Modifiers::COMMAND,
+                egui::Key::Backslash,
+            );
             let fg = if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num1) {
                 1
             } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num2) {
@@ -2934,7 +4361,10 @@ impl eframe::App for App {
             let mut assigned: Option<egui::Key> = None;
             ctx.input_mut(|i| {
                 i.events.retain(|ev| {
-                    if let egui::Event::Key { key, pressed: true, .. } = ev {
+                    if let egui::Event::Key {
+                        key, pressed: true, ..
+                    } = ev
+                    {
                         if *key != egui::Key::Escape {
                             assigned = Some(*key);
                         }
@@ -2959,14 +4389,20 @@ impl eframe::App for App {
         } else if self.loaded && !self.board_maps.is_empty() {
             let hks = self.io_hotkeys.clone();
             let down_now: Vec<(String, egui::Key, bool)> = ctx.input(|i| {
-                hks.iter().map(|(n, k)| (n.clone(), *k, i.key_down(*k))).collect()
+                hks.iter()
+                    .map(|(n, k)| (n.clone(), *k, i.key_down(*k)))
+                    .collect()
             });
             for (name, _key, down) in down_now.iter() {
                 let was_down = self.io_hotkey_down.iter().any(|n| n == name);
                 if *down && !was_down {
                     // press edge
-                    let rows: Vec<board::PortMap> =
-                        self.board_maps.iter().filter(|m| m.res.name == *name).cloned().collect();
+                    let rows: Vec<board::PortMap> = self
+                        .board_maps
+                        .iter()
+                        .filter(|m| m.res.name == *name)
+                        .cloned()
+                        .collect();
                     for m in rows {
                         let kind = m.res.kind.clone();
                         let al = m.res.active_low;
@@ -2979,8 +4415,12 @@ impl eframe::App for App {
                     }
                 } else if !down && was_down {
                     // release edge: buttons spring back to idle
-                    let rows: Vec<board::PortMap> =
-                        self.board_maps.iter().filter(|m| m.res.name == *name).cloned().collect();
+                    let rows: Vec<board::PortMap> = self
+                        .board_maps
+                        .iter()
+                        .filter(|m| m.res.name == *name)
+                        .cloned()
+                        .collect();
                     for m in rows {
                         if m.res.kind == "button" {
                             self.set_map(&m, if m.res.active_low { 1 } else { 0 });
@@ -2989,7 +4429,11 @@ impl eframe::App for App {
                 }
             }
             // remember which hotkeys are currently held for edge detection
-            self.io_hotkey_down = down_now.iter().filter(|(_, _, d)| *d).map(|(n, _, _)| n.clone()).collect();
+            self.io_hotkey_down = down_now
+                .iter()
+                .filter(|(_, _, d)| *d)
+                .map(|(n, _, _)| n.clone())
+                .collect();
         }
 
         if !ctx.egui_wants_keyboard_input() {
@@ -3007,7 +4451,13 @@ impl eframe::App for App {
 }
 
 impl App {
-    fn paint_board(&mut self, resp: &egui::Response, painter: &egui::Painter, rect: Rect, ctx: &Context) {
+    fn paint_board(
+        &mut self,
+        resp: &egui::Response,
+        painter: &egui::Painter,
+        rect: Rect,
+        ctx: &Context,
+    ) {
         let zoom = self.zoom;
         let th = self.th;
         if resp.dragged() {
@@ -3057,7 +4507,12 @@ impl App {
             if zoom > 0.3 {
                 let mut best: Option<(usize, usize, usize)> = None; // (scope, node, depth)
                 for b in &self.lay.boxes {
-                    let (Some(net), Some(o)) = (self.lay.gates.get(&b.scope), self.lay.gate_origin.get(&b.scope)) else { continue };
+                    let (Some(net), Some(o)) = (
+                        self.lay.gates.get(&b.scope),
+                        self.lay.gate_origin.get(&b.scope),
+                    ) else {
+                        continue;
+                    };
                     let ox = wp.x - o[0];
                     let oy = wp.y - o[1];
                     if ox < -2.0 || oy < -2.0 || ox > net.w + 2.0 || oy > net.h + 2.0 {
@@ -3085,10 +4540,7 @@ impl App {
             }
             // module / generate box: fallback when nothing more specific is
             // under the pointer; the shallowest (outermost) box wins
-            if self.hover_port.is_none()
-                && self.hover_net.is_none()
-                && self.hover_gate.is_none()
-            {
+            if self.hover_port.is_none() && self.hover_net.is_none() && self.hover_gate.is_none() {
                 let mut best: Option<(usize, usize)> = None; // (scope, depth)
                 for b in &self.lay.boxes {
                     if b.rect[0] <= wp.x
@@ -3157,7 +4609,10 @@ impl App {
                 let wp = self.to_world(pp);
                 let mut best: Option<(usize, usize)> = None; // (scope, depth)
                 for b in self.lay.boxes.iter().filter(|b| !b.is_gen) {
-                    let r = Rect::from_min_max(Pos2::new(b.rect[0], b.rect[1]), Pos2::new(b.rect[2], b.rect[3]));
+                    let r = Rect::from_min_max(
+                        Pos2::new(b.rect[0], b.rect[1]),
+                        Pos2::new(b.rect[2], b.rect[3]),
+                    );
                     if r.contains(wp) && best.map(|(_, d)| b.depth > d).unwrap_or(true) {
                         best = Some((b.scope, b.depth));
                     }
@@ -3177,11 +4632,20 @@ impl App {
                 self.to_screen(Pos2::new(b.rect[0], b.rect[1])),
                 self.to_screen(Pos2::new(b.rect[2], b.rect[3])),
             );
-            if r.max.x < rect.min.x || r.min.x > rect.max.x || r.max.y < rect.min.y || r.min.y > rect.max.y {
+            if r.max.x < rect.min.x
+                || r.min.x > rect.max.x
+                || r.max.y < rect.min.y
+                || r.min.y > rect.max.y
+            {
                 continue;
             }
             if b.is_gen {
-                painter.rect_stroke(r, 4.0, Stroke::new(1.0, th.gen_stroke), egui::StrokeKind::Middle);
+                painter.rect_stroke(
+                    r,
+                    4.0,
+                    Stroke::new(1.0, th.gen_stroke),
+                    egui::StrokeKind::Middle,
+                );
                 if zoom > 0.3 {
                     painter.text(
                         r.min + Vec2::new(6.0, 11.0),
@@ -3196,7 +4660,12 @@ impl App {
             let dim = zoom < 0.12;
             let fill = if b.leaf { th.box_leaf } else { th.box_node };
             painter.rect_filled(r, 6.0, if dim { fill.gamma_multiply(0.5) } else { fill });
-            painter.rect_stroke(r, 6.0, Stroke::new(1.4, th.box_stroke), egui::StrokeKind::Middle);
+            painter.rect_stroke(
+                r,
+                6.0,
+                Stroke::new(1.4, th.box_stroke),
+                egui::StrokeKind::Middle,
+            );
             if zoom > 0.12 {
                 // The chip title lives on the header band, but so does the
                 // first port pin on each side edge — its name/value pill is
@@ -3236,7 +4705,10 @@ impl App {
                     gal = painter.layout_no_wrap(title.clone(), font.clone(), th.box_label);
                 }
                 let tr = egui::Align2::CENTER_TOP
-                    .anchor_size(Pos2::new(r.center().x, r.min.y + 8.0 * zoom), gal.rect.size())
+                    .anchor_size(
+                        Pos2::new(r.center().x, r.min.y + 8.0 * zoom),
+                        gal.rect.size(),
+                    )
                     .expand2(Vec2::new(4.0, 1.0));
                 painter.rect_filled(tr, 3.0, th.pill);
                 painter.galley(tr.min + Vec2::new(4.0, 1.0), gal, th.box_label);
@@ -3247,7 +4719,11 @@ impl App {
         if zoom > 0.3 {
             let scopes: Vec<usize> = self.lay.gates.keys().copied().collect();
             for sid in scopes {
-                let (Some(net), Some(o)) = (self.lay.gates.get(&sid), self.lay.gate_origin.get(&sid)) else { continue };
+                let (Some(net), Some(o)) =
+                    (self.lay.gates.get(&sid), self.lay.gate_origin.get(&sid))
+                else {
+                    continue;
+                };
                 let r = Rect::from_min_max(
                     self.to_screen(Pos2::new(o[0], o[1])),
                     self.to_screen(Pos2::new(o[0] + net.w, o[1] + net.h)),
@@ -3256,9 +4732,19 @@ impl App {
                     continue;
                 }
                 let sim = &self.sim;
-                let bg = if self.lay.gate_on_leaf(sid) { th.box_leaf } else { th.box_node };
-                let mut canvas = EguiCanvas { painter, origin: r.min, k: zoom };
-                gates::draw(net, &mut canvas, &th, bg, &|i| gates::live_value(sim, sid, &net.nodes[i]));
+                let bg = if self.lay.gate_on_leaf(sid) {
+                    th.box_leaf
+                } else {
+                    th.box_node
+                };
+                let mut canvas = EguiCanvas {
+                    painter,
+                    origin: r.min,
+                    k: zoom,
+                };
+                gates::draw(net, &mut canvas, &th, bg, &|i| {
+                    gates::live_value(sim, sid, &net.nodes[i])
+                });
                 // subtle blink: a pulsing ring around state symbols (FFs) for
                 // ~1.2 s after their stored value changes, so a counter or
                 // register updating during a run is easy to spot
@@ -3266,7 +4752,9 @@ impl App {
                     if n.kind != gates::Kind::Dff {
                         continue;
                     }
-                    let Some(t0) = self.node_blink.get(&(sid, ni)).copied() else { continue };
+                    let Some(t0) = self.node_blink.get(&(sid, ni)).copied() else {
+                        continue;
+                    };
                     let age = t0.elapsed().as_secs_f32();
                     if age > 1.2 {
                         continue;
@@ -3293,10 +4781,18 @@ impl App {
         let sel_key = self.selected.as_ref().map(|l| loc_key(l));
         for (i, w) in self.lay.wires.iter().enumerate() {
             let col = th.wire(pal_rgb(w.color));
-            let hot = self.hover_net == Some(i) || sel_key.as_deref() == Some(loc_key(&w.loc).as_str());
-            let pts: Vec<Pos2> = w.pts.iter().map(|p| self.to_screen(Pos2::new(p.x, p.y))).collect();
+            let hot =
+                self.hover_net == Some(i) || sel_key.as_deref() == Some(loc_key(&w.loc).as_str());
+            let pts: Vec<Pos2> = w
+                .pts
+                .iter()
+                .map(|p| self.to_screen(Pos2::new(p.x, p.y)))
+                .collect();
             if pts.len() >= 2 {
-                painter.add(egui::Shape::line(pts, Stroke::new(if hot { 2.8 } else { 1.2 }, col)));
+                painter.add(egui::Shape::line(
+                    pts,
+                    Stroke::new(if hot { 2.8 } else { 1.2 }, col),
+                ));
             }
         }
         for d in &self.lay.dots {
@@ -3315,7 +4811,11 @@ impl App {
                 painter.circle_filled(sp, if hot { 4.6 } else { 3.4 }, bc);
             } else {
                 let body = if is_out { th.out_body } else { th.in_body };
-                painter.circle_filled(sp, if hot { 4.6 } else { 3.4 }, if hot { th.text } else { body });
+                painter.circle_filled(
+                    sp,
+                    if hot { 4.6 } else { 3.4 },
+                    if hot { th.text } else { body },
+                );
             }
             if zoom > 0.45 {
                 let mut txt = p.name.clone();
@@ -3327,7 +4827,11 @@ impl App {
                     txt = format!("{} ●", p.name);
                 }
                 let col = if is_out { th.out_text } else { th.in_text };
-                let align = if is_out { egui::Align2::RIGHT_CENTER } else { egui::Align2::LEFT_CENTER };
+                let align = if is_out {
+                    egui::Align2::RIGHT_CENTER
+                } else {
+                    egui::Align2::LEFT_CENTER
+                };
                 let font = egui::FontId::monospace(10.0 * zoom);
                 let anchor = sp + Vec2::new(-(p.side as f32) * 8.0 * zoom.max(0.6), 0.0);
                 let galley = painter.layout_no_wrap(txt, font, col);
@@ -3340,13 +4844,19 @@ impl App {
         // hover identification: outline the hovered gate symbol so it is
         // clear which element the tooltip describes
         if let Some((sid, ni)) = self.hover_gate {
-            if let (Some(net), Some(o)) = (self.lay.gates.get(&sid), self.lay.gate_origin.get(&sid)) {
+            if let (Some(net), Some(o)) = (self.lay.gates.get(&sid), self.lay.gate_origin.get(&sid))
+            {
                 let n = &net.nodes[ni];
                 let r = Rect::from_min_max(
                     self.to_screen(Pos2::new(o[0] + n.x - 2.5, o[1] + n.y - 2.5)),
                     self.to_screen(Pos2::new(o[0] + n.x + n.w + 2.5, o[1] + n.y + n.h + 2.5)),
                 );
-                painter.rect_stroke(r, 3.0, Stroke::new(1.2, th.accent), egui::StrokeKind::Middle);
+                painter.rect_stroke(
+                    r,
+                    3.0,
+                    Stroke::new(1.2, th.accent),
+                    egui::StrokeKind::Middle,
+                );
             }
         }
         if let Some(hp) = resp.hover_pos() {
@@ -3361,12 +4871,18 @@ impl App {
         let th = self.th;
         let mut lines: Vec<(String, String)> = Vec::new();
         if let Some((sid, ni)) = self.hover_gate {
-            let Some(net) = self.lay.gates.get(&sid) else { return };
+            let Some(net) = self.lay.gates.get(&sid) else {
+                return;
+            };
             let Some(n) = net.nodes.get(ni) else { return };
             let (what, why) = n.kind.describe();
             let mut title = match n.kind {
                 gates::Kind::Input | gates::Kind::Output | gates::Kind::Tap => {
-                    format!("{} — {}", what, if n.label.is_empty() { "?" } else { &n.label })
+                    format!(
+                        "{} — {}",
+                        what,
+                        if n.label.is_empty() { "?" } else { &n.label }
+                    )
                 }
                 _ => what.to_string(),
             };
@@ -3401,13 +4917,23 @@ impl App {
                 ));
             } else if sc.children.is_empty() {
                 lines.push((
-                    format!("module instance — {}", if sc.module == sc.name { sc.module.clone() } else { format!("{}.{}", sc.name, sc.module) }),
+                    format!(
+                        "module instance — {}",
+                        if sc.module == sc.name {
+                            sc.module.clone()
+                        } else {
+                            format!("{}.{}", sc.name, sc.module)
+                        }
+                    ),
                     format!("{} port(s) · double-click to dive in", sc.ports.len()),
                 ));
             } else {
                 lines.push((
                     format!("module instance — {}.{}", sc.name, sc.module),
-                    format!("contains {} sub-instance(s) · double-click to dive in", sc.children.len()),
+                    format!(
+                        "contains {} sub-instance(s) · double-click to dive in",
+                        sc.children.len()
+                    ),
                 ));
             }
         }
@@ -3464,7 +4990,10 @@ impl App {
         let right = r.max.x - 12.0;
         // label gutter divider + how far back the fixed-width window reaches
         painter.line_segment(
-            [Pos2::new(x0 - 6.0, r.min.y + 4.0), Pos2::new(x0 - 6.0, r.max.y - 6.0)],
+            [
+                Pos2::new(x0 - 6.0, r.min.y + 4.0),
+                Pos2::new(x0 - 6.0, r.max.y - 6.0),
+            ],
             Stroke::new(1.0, th.border),
         );
         painter.text(
@@ -3499,7 +5028,9 @@ impl App {
                 let nm = w.name.rsplit('.').next().unwrap_or(&w.name);
                 nm.chars().take(15).collect::<String>()
             };
-            let short = if short.chars().count() < w.name.rsplit('.').next().unwrap_or("").chars().count() {
+            let short = if short.chars().count()
+                < w.name.rsplit('.').next().unwrap_or("").chars().count()
+            {
                 format!("{short}…")
             } else {
                 short
@@ -3547,7 +5078,11 @@ impl App {
                     let s = run_start.take().unwrap();
                     let x1 = x_of(s);
                     let x2 = x_of(k).max(x1 + 1.0);
-                    painter.rect_filled(Rect::from_min_max(Pos2::new(x1, y_hi), Pos2::new(x2, y_lo)), 0.0, fill);
+                    painter.rect_filled(
+                        Rect::from_min_max(Pos2::new(x1, y_hi), Pos2::new(x2, y_lo)),
+                        0.0,
+                        fill,
+                    );
                 }
             }
             painter.add(egui::Shape::line(pts, Stroke::new(1.4, col)));
@@ -3561,11 +5096,18 @@ impl App {
         // ---- current-time marker at the right edge of the plot ----
         let now_x = r.max.x - 12.0;
         painter.line_segment(
-            [Pos2::new(now_x, r.min.y + 2.0), Pos2::new(now_x, r.max.y - 8.0)],
+            [
+                Pos2::new(now_x, r.min.y + 2.0),
+                Pos2::new(now_x, r.max.y - 8.0),
+            ],
             Stroke::new(1.6, th.accent),
         );
         let t = self.sim.time_ns;
-        let lbl = if t >= 1000.0 { format!("{:.2} us", t / 1000.0) } else { format!("{:.0} ns", t) };
+        let lbl = if t >= 1000.0 {
+            format!("{:.2} us", t / 1000.0)
+        } else {
+            format!("{:.0} ns", t)
+        };
         painter.text(
             Pos2::new(r.max.x - 12.0, r.min.y + 2.0),
             egui::Align2::RIGHT_TOP,
@@ -3596,8 +5138,14 @@ impl App {
                     let cy = r.min.y + 6.0 + row_h * (i as f32 + 0.5);
                     let rect = Rect::from_center_size(Pos2::new(bx, cy), Vec2::splat(13.0));
                     let resp = ui
-                        .put(rect, egui::Button::new(egui::RichText::new("×").small()).frame(false))
-                        .on_hover_text(format!("remove {} from the waveform panel", self.watches[i].name));
+                        .put(
+                            rect,
+                            egui::Button::new(egui::RichText::new("×").small()).frame(false),
+                        )
+                        .on_hover_text(format!(
+                            "remove {} from the waveform panel",
+                            self.watches[i].name
+                        ));
                     if resp.hovered() {
                         ui.painter().circle_filled(rect.center(), 7.5, th.pill);
                     }
@@ -3628,19 +5176,37 @@ impl EguiCanvas<'_> {
 impl gates::Canvas for EguiCanvas<'_> {
     fn line(&mut self, pts: &[(f32, f32)], width: f32, color: Color32) {
         let v: Vec<Pos2> = pts.iter().map(|&q| self.p(q)).collect();
-        self.painter.add(egui::Shape::line(v, Stroke::new((width * self.k).max(0.8), color)));
+        self.painter.add(egui::Shape::line(
+            v,
+            Stroke::new((width * self.k).max(0.8), color),
+        ));
     }
     fn poly(&mut self, pts: &[(f32, f32)], fill: Option<Color32>, stroke: Option<(f32, Color32)>) {
         let v: Vec<Pos2> = pts.iter().map(|&q| self.p(q)).collect();
-        let st = stroke.map(|(w, c)| Stroke::new((w * self.k).max(0.8), c)).unwrap_or(Stroke::NONE);
+        let st = stroke
+            .map(|(w, c)| Stroke::new((w * self.k).max(0.8), c))
+            .unwrap_or(Stroke::NONE);
         match fill {
             Some(f) => self.painter.add(egui::Shape::convex_polygon(v, f, st)),
             None => self.painter.add(egui::Shape::closed_line(v, st)),
         };
     }
-    fn circle(&mut self, c: (f32, f32), r: f32, fill: Option<Color32>, stroke: Option<(f32, Color32)>) {
-        let st = stroke.map(|(w, col)| Stroke::new((w * self.k).max(0.8), col)).unwrap_or(Stroke::NONE);
-        self.painter.add(egui::epaint::CircleShape { center: self.p(c), radius: r * self.k, fill: fill.unwrap_or(Color32::TRANSPARENT), stroke: st });
+    fn circle(
+        &mut self,
+        c: (f32, f32),
+        r: f32,
+        fill: Option<Color32>,
+        stroke: Option<(f32, Color32)>,
+    ) {
+        let st = stroke
+            .map(|(w, col)| Stroke::new((w * self.k).max(0.8), col))
+            .unwrap_or(Stroke::NONE);
+        self.painter.add(egui::epaint::CircleShape {
+            center: self.p(c),
+            radius: r * self.k,
+            fill: fill.unwrap_or(Color32::TRANSPARENT),
+            stroke: st,
+        });
     }
     fn text(&mut self, p: (f32, f32), s: &str, size: f32, color: Color32, anchor: gates::Anchor) {
         let px = size * self.k;
@@ -3652,7 +5218,8 @@ impl gates::Canvas for EguiCanvas<'_> {
             gates::Anchor::Center => egui::Align2::CENTER_CENTER,
             gates::Anchor::Right => egui::Align2::RIGHT_CENTER,
         };
-        self.painter.text(self.p(p), al, s, egui::FontId::monospace(px), color);
+        self.painter
+            .text(self.p(p), al, s, egui::FontId::monospace(px), color);
     }
 }
 
@@ -3689,7 +5256,10 @@ fn hex_b(h: &str) -> u8 {
 }
 
 fn default_design() -> String {
-    for c in ["examples/python/counter.sv", "svboard/examples/python/counter.sv"] {
+    for c in [
+        "examples/python/counter.sv",
+        "svboard/examples/python/counter.sv",
+    ] {
         if std::path::Path::new(c).exists() {
             return c.to_string();
         }
@@ -3707,9 +5277,18 @@ fn main() -> eframe::Result {
         println!("status: {}", a.status);
         println!("top: {}", a.sim.top);
         for (i, s) in a.sim.scopes.iter().enumerate().take(40) {
-            println!("scope {} parent={} mod={} name={} children={:?}", i, s.parent, s.module, s.name, s.children);
+            println!(
+                "scope {} parent={} mod={} name={} children={:?}",
+                i, s.parent, s.module, s.name, s.children
+            );
         }
-        println!("scopes: {}  sigs: {}  boxes: {}  wires: {}", a.sim.scopes.len(), a.sim.sigs.len(), a.lay.boxes.len(), a.lay.wires.len());
+        println!(
+            "scopes: {}  sigs: {}  boxes: {}  wires: {}",
+            a.sim.scopes.len(),
+            a.sim.sigs.len(),
+            a.lay.boxes.len(),
+            a.lay.wires.len()
+        );
         for w in &a.sim.warnings {
             println!("warn: {}", w);
         }
@@ -3719,7 +5298,12 @@ fn main() -> eframe::Result {
         println!("after 20 cycles, top scope signals:");
         if a.sim.top != usize::MAX {
             for &sid in &a.sim.scopes[a.sim.top].sig_order {
-                let v = a.sim.read(&Loc { sig: sid, path: vec![], lo: 0, w: a.sim.sigs[sid].w });
+                let v = a.sim.read(&Loc {
+                    sig: sid,
+                    path: vec![],
+                    lo: 0,
+                    w: a.sim.sigs[sid].w,
+                });
                 println!("  {:<24} = {}", a.sim.sigs[sid].name, v.fmt_auto());
             }
         }
@@ -3728,6 +5312,30 @@ fn main() -> eframe::Result {
     }
     if args.len() > 1 && matches!(args[1].as_str(), "--version" | "-V") {
         print!("{}", about::BUILD.report());
+        return Ok(());
+    }
+    if args.len() > 1 && matches!(args[1].as_str(), "--extensions" | "-X") {
+        // headless: list every known extension and the scope that defines it
+        let ws = args.get(2).map(std::path::PathBuf::from);
+        let reg = extensions::Registry::load(ws.as_deref());
+        for x in &reg.exts {
+            let src = match x.source {
+                extensions::Source::Builtin => "built-in",
+                extensions::Source::User => "user",
+                extensions::Source::Workspace => "workspace",
+            };
+            let sel = x.selector.as_deref().unwrap_or("-");
+            let state = if x.enabled { "on" } else { "off" };
+            let impl_ = if x.unimplemented {
+                " (no implementation)"
+            } else {
+                ""
+            };
+            println!(
+                "{:<22} {:<10} {:<10} sel={:<18} {state}{impl_}",
+                x.id, src, x.name, sel
+            );
+        }
         return Ok(());
     }
     if args.len() > 1 && args[1] == "--export" {
@@ -3784,7 +5392,11 @@ fn main() -> eframe::Result {
             .with_inner_size([1280.0, 760.0])
             .with_title("svboard — SystemVerilog circuit-board simulator")
             .with_app_id("svboard")
-            .with_icon(egui::IconData { rgba: include_bytes!("../assets/icon.rgba").to_vec(), width: 256, height: 256 }),
+            .with_icon(egui::IconData {
+                rgba: include_bytes!("../assets/icon.rgba").to_vec(),
+                width: 256,
+                height: 256,
+            }),
         ..Default::default()
     };
     eframe::run_native("svboard", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))

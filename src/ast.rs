@@ -51,7 +51,7 @@ pub enum Expr {
     Cast(Box<Expr>, Box<Expr>), // SIZE'(expr): width-expr, value
     Call(String, Vec<Expr>),
     PostOp(&'static str, Box<Expr>), // i++ / i-- (step position)
-    SizedNum(usize, String), // width, digits-string (radix decoded at eval)
+    SizedNum(usize, String),         // width, digits-string (radix decoded at eval)
 }
 
 #[derive(Clone, Debug)]
@@ -155,4 +155,3 @@ pub struct Design {
     pub modules: Vec<ModuleDef>,
     pub packages: Vec<PkgDef>,
 }
-

@@ -145,6 +145,37 @@ plain storage so their contents can be inspected and set in the Inspector.
 - 4-state-ish values are stored as resolved bit vectors; `x`/`z` literals
   read as `0`.
 
+### Opening projects — sessions & "Open Recent"
+File **→ Open Folder…** (or drag a folder onto the window) opens a project folder
+as the workspace: the Explorer roots there and the board / extensions scanners
+pick up the project. **File → Open Design…** opens a single design file.
+**File → Open Recent** lists the last 10 folders/designs (newest first,
+*Clear Recently Opened* to forget).
+
+Reopening a project restores how you left it. svboard saves a small session file
+at **`<project root>/.svboard/session.json`** capturing the open editor tabs and
+active file, the design filelist, source-vs-design view, which docked panels were
+visible, the selected FPGA board, the waveform watch list (by signal name), the
+working directory of each terminal tab, and the step rate. It is written on quit
+and every few seconds while you work, so the workspace comes back exactly as it
+was. (`session.json` is machine-local and git-ignored.)
+
+### Integrated terminal
+Press **Ctrl+`** (or the `>_` icon in the activity bar) for a real OS shell,
+VS Code-style: a true PTY (works with vim, ssh, curses TUIs), colored output,
+resize, and **tabs** with `+`/close buttons and title. Each tab's working
+directory is saved in the project session. The integrated terminal is the
+**Terminal** panel in the activity bar; the **Testbench console** (the simulator
+script console) is separate.
+
+### Git "changed lines" gutters
+For files tracked by **git**, the editor shows VS Code–style change markers in
+the line-number gutter beside each line — **green** = added, **amber** =
+modified, a **red bar** = removed lines — and mirrors them on a slim overview
+rail next to the scrollbar so edits are visible even when scrolled away. The
+baseline comes from the git index (falling back to `HEAD`); untracked files show
+no gutter. Markers refresh when you reopen a tab or save the file.
+
 ### Creating and editing files
 - In the Explorer, click **New file** (or **New folder**), type a name and press Enter. The file is
   created in the folder you are browsing (`.sv` is added if you give no extension) and opens in the
@@ -176,6 +207,31 @@ has its own tab strip and editor state, so different files (or the same file at 
 different scroll/cursor) can be open side by side. Drag the divider between panes
 to resize; **Ctrl+1…Ctrl+4** focuses a pane. The focused pane is outlined in accent
 blue. Closing the last tab in a pane collapses the split automatically.
+
+### Opening PDFs (and other file types) — the extension framework
+Some files aren't text and need a dedicated viewer. **PDFs open rendered inside an
+editor tab** (page navigation, zoom / fit-width, reload) — the same machinery a
+VS Code *custom editor* uses. It is not special-cased in the app: it ships as a
+built-in **extension**, and the framework it plugs into is the general way svboard
+gains new file types and background features.
+
+- **Built-in extensions**: `svboard.pdf` (renders `.pdf` via a pure-Rust rasterizer)
+  and `svboard.filewatch` (auto-reverts clean buffers when a file changes on disk).
+- The **Extensions panel** (puzzle icon in the activity bar, or View → Extensions)
+  lists every extension with an enable/disable toggle and its active selector.
+- `svboard --extensions` prints the merged registry from the command line.
+- A manifest can **reconfigure** any built-in — `~/.config/svboard/extensions/<id>/extension.json`
+  (user) or `<project root>/.svboard/extensions/<id>/extension.json` (workspace wins) —
+  with keys `name`, `description`, `selector` (a glob like `*.pdf`), `enabled` and
+  `icon_color`. That is how you re-target the PDF viewer to other extensions, change
+  which files it claims, or recolor its tab icon, with no code change.
+- A manifest for an id with no compiled-in implementation is still listed (the panel
+  shows "no implementation"), mirroring how VS Code recognizes a plugin it can't run.
+
+> Note: because svboard is a single native Rust binary, the *viewer code* for a brand
+> new file format is compiled in (a new entry in `BUILTINS`), while manifests cover
+> selection, enablement and configuration — the split VS Code draws between code and
+> contribution. See `src/extensions/` and `AGENTS.md` for the contract.
 
 ### Look & feel
 The UI follows VS Code: an activity bar (Explorer, Testbench console, Warnings, theme toggle,

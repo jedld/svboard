@@ -31,9 +31,20 @@ pub fn template_for(name: &str, py: &str) -> String {
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("top");
     let ident: String = stem
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
-    match p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
+    match p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
         Some("sv") | Some("v") => format!(
             "module {ident} (\n    input  logic       clk,\n    input  logic       rst,\n    output logic [7:0] q\n);\n\n    always_ff @(posedge clk) begin\n        if (rst) q <= '0;\n        else     q <= q + 1;\n    end\n\nendmodule\n"
         ),
