@@ -35,6 +35,12 @@ pub struct Gutter {
 }
 
 /// Resolve the git repo root for `file` and its path relative to that root.
+///
+/// The file path svboard holds may be relative (a tab path is whatever the
+/// open used) or contain `.`/symlink components, so we canonicalise it and the
+/// repo root before stripping the prefix — otherwise `strip_prefix` silently
+/// fails on a relative path against an absolute root and the whole gutter
+/// disappears (the symptom of "no markers in a git project").
 fn repo_of(file: &Path) -> Option<(PathBuf, String)> {
     let dir = file.parent().unwrap_or(file);
     let out = Command::new("git")
@@ -46,8 +52,12 @@ fn repo_of(file: &Path) -> Option<(PathBuf, String)> {
     if !out.status.success() {
         return None;
     }
-    let root = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    let rel = file
+    let root_raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    // Canonicalise both sides so a relative tab path and the absolute repo root
+    // become comparable absolute paths with symlinks resolved.
+    let root = std::fs::canonicalize(&root_raw).unwrap_or_else(|_| PathBuf::from(&root_raw));
+    let abs = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let rel = abs
         .strip_prefix(&root)
         .ok()?
         .to_string_lossy()

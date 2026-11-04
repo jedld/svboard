@@ -9,13 +9,16 @@ mod extensions;
 mod files;
 mod flow;
 mod gates;
+mod fold;
 mod git;
+mod index;
 mod layout;
 mod lexer;
 mod parser;
 mod preproc;
 mod pytb;
 mod session;
+mod svbuild;
 mod sim;
 mod term;
 mod theme;
@@ -118,6 +121,22 @@ impl Pane {
             _ => None,
         }
     }
+    /// id of the first leaf whose tabs contain `path` (any tab, active or not).
+    fn leaf_id_for_tab(&self, path: &str) -> Option<u32> {
+        match self {
+            Pane::Leaf(l) => {
+                if l.tabs.iter().any(|f| f == path) {
+                    Some(l.id)
+                } else {
+                    None
+                }
+            }
+            Pane::Group(g) => g
+                .first
+                .leaf_id_for_tab(path)
+                .or_else(|| g.second.leaf_id_for_tab(path)),
+        }
+    }
     fn find_leaf_mut(&mut self, id: u32) -> Option<&mut Leaf> {
         match self {
             Pane::Leaf(l) if l.id == id => Some(l),
@@ -215,8 +234,100 @@ impl Pane {
     }
 }
 
+/// A design's independent simulation state. The foreground design lives in
+/// `App`'s own fields; every other design is parked in one of these and keeps
+/// stepping on its own clock while it is running.
+struct SimSlot {
+    key: String,
+    stamp: Option<std::time::SystemTime>,
+    sim: Sim,
+    lay: Layout,
+    files: Vec<String>,
+    running: bool,
+    rate_mhz: f64,
+    acc: f64,
+    selected: Option<Loc>,
+    sel_name: String,
+    watches: Vec<Watch>,
+    hist_len: usize,
+    node_val: std::collections::HashMap<(usize, usize), String>,
+    node_blink: std::collections::HashMap<(usize, usize), Instant>,
+    focus: usize,
+    path_chain: Vec<usize>,
+    cam: Vec2,
+    zoom: f32,
+}
+
+impl SimSlot {
+    fn sample(&mut self) {
+        self.hist_len += 1;
+        for w in &mut self.watches {
+            let v = self.sim.read(&w.loc);
+            w.trace.push_back(v.as_u64() != 0);
+            while w.trace.len() > HIST {
+                w.trace.pop_front();
+            }
+        }
+    }
+
+    /// Advance a background simulation by `dt` seconds of wall time.
+    fn tick(&mut self, dt: f64) {
+        if !self.running {
+            return;
+        }
+        self.acc += dt;
+        let half = 0.5 / self.rate_mhz;
+        let mut steps = 0;
+        while self.acc >= half && steps < 50 {
+            self.acc -= half;
+            steps += 1;
+            let rising = self.sim.step_half();
+            self.sample();
+            if rising {
+                self.sim.cycles += 1;
+                self.sim.time_ns += 1000.0 / self.rate_mhz;
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.sim.reset();
+        self.running = false;
+        self.hist_len = 0;
+        self.acc = 0.0;
+        for w in &mut self.watches {
+            w.trace.clear();
+        }
+        self.node_val.clear();
+        self.node_blink.clear();
+    }
+}
+
+enum SimAct {
+    Focus(usize),
+    Toggle(usize),
+    Reset(usize),
+    Close(usize),
+    ToggleFg,
+    ResetFg,
+    PauseAll,
+    RunAll,
+}
+
+fn file_stamp(p: &str) -> Option<std::time::SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
 struct App {
     sim: Sim,
+    /// Path of the design currently in the foreground fields below.
+    cur_key: Option<String>,
+    /// Other designs' simulations, each independently runnable.
+    parked: Vec<SimSlot>,
+    show_sims: bool,
+    // cross-file source index for editor navigation (go-to-definition) and the
+    // per-declaration list used to draw simulation value hints.
+    index: index::ProjectIndex,
     // per-path git gutter cache: path -> (text hash, computed markers). The
     // pristine baseline is re-fetched only when the file is (re)opened or saved;
     // the line diff is recomputed only when the buffer text changes.
@@ -266,6 +377,8 @@ struct App {
     project_root: Option<std::path::PathBuf>,
     open_files: Vec<String>,
     src_cache: std::collections::HashMap<String, String>,
+    // per-path set of folded region header lines (1-based real lines).
+    fold_cache: std::collections::HashMap<String, std::collections::BTreeSet<usize>>,
     // VS Code-style extension framework: registry + custom editors + services
     ext: extensions::Host,
     show_extensions: bool,
@@ -301,6 +414,15 @@ struct App {
     board_reg: board::Registry,
     board: Option<board::Board>,
     flow: Option<flow::FlowRun>,
+    /// Project-local iverilog build/run job (Output panel Build/Run tabs).
+    svrun: Option<svbuild::SvRun>,
+    /// Lines shown in the Output panel, split per job phase.
+    sv_out_build: Vec<(pytb::Kind, String)>,
+    sv_out_run: Vec<(pytb::Kind, String)>,
+    /// Which Output tab is active ("Build" | "Run").
+    sv_active: String,
+    /// Output panel visibility.
+    show_output: bool,
     /// Set by a completed *setup* chain: the board_run mode to resume next.
     pending_board_run: Option<String>,
     /// Suppresses the auto-setup branch for the single resumed job, so a setup
@@ -346,6 +468,10 @@ impl App {
                 modules: vec![],
                 packages: vec![],
             }),
+            cur_key: None,
+            parked: Vec::new(),
+            show_sims: false,
+            index: index::ProjectIndex::default(),
             lay: Layout::default(),
             gutter_cache: Default::default(),
             git_baseline: Default::default(),
@@ -380,6 +506,7 @@ impl App {
             project_root: None,
             open_files: Vec::new(),
             src_cache: Default::default(),
+            fold_cache: Default::default(),
             ext: extensions::Host::load(None),
             show_extensions: false,
             root: Pane::leaf(0),
@@ -414,6 +541,11 @@ impl App {
             board_reg: board::Registry::load(None),
             board: None,
             flow: None,
+            svrun: None,
+            sv_out_build: Vec::new(),
+            sv_out_run: Vec::new(),
+            sv_active: "Build".to_string(),
+            show_output: false,
             show_board: false,
             pending_board_run: None,
             no_auto_setup: false,
@@ -512,7 +644,6 @@ impl App {
     }
 
     fn load_file(&mut self, path: &str) {
-        self.files = vec![path.to_string()];
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) => {
@@ -542,14 +673,29 @@ impl App {
         self.load_files(&files, path);
     }
 
+    /// Parse + elaborate; a panic in the front end becomes an error so a bad
+    /// file never takes the app down or clobbers the current design.
     fn load_files(&mut self, files_in: &[String], path: &str) {
         let files: Vec<String> = files_in.to_vec();
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Self::build_design(&files, path)
+        }));
+        match built {
+            Ok(Ok((sim, top))) => self.install_design(sim, top, &files, path),
+            Ok(Err(e)) => self.status = e,
+            Err(_) => {
+                self.status = format!("cannot elaborate {}: invalid or unsupported source", path)
+            }
+        }
+    }
+
+    fn build_design(files: &[String], path: &str) -> Result<(Sim, String), String> {
         let mut design = ast::Design {
             modules: Vec::new(),
             packages: Vec::new(),
         };
         let mut pp = preproc::Preproc::new();
-        for f in &files {
+        for f in files {
             let dir = std::path::Path::new(f)
                 .parent()
                 .map(|p| p.to_path_buf())
@@ -570,12 +716,136 @@ impl App {
             }
         }
         if design.modules.is_empty() {
-            self.status = format!("no modules found in {}", path);
-            return;
+            return Err(format!("no modules found in {}", path));
         }
         let top = pick_top(&design);
-        self.sim = Sim::new(design);
-        self.sim.build(&top);
+        let mut sim = Sim::new(design);
+        sim.build(&top);
+        if sim.top == usize::MAX || sim.top >= sim.scopes.len() {
+            return Err(format!("cannot elaborate top module in {}", path));
+        }
+        Ok((sim, top))
+    }
+
+    fn blank_sim() -> Sim {
+        Sim::new(ast::Design {
+            modules: vec![],
+            packages: vec![],
+        })
+    }
+
+    /// Move the foreground simulation out into a slot (None if nothing loaded).
+    fn take_slot(&mut self) -> Option<SimSlot> {
+        if !self.loaded {
+            return None;
+        }
+        let key = self.cur_key.take()?;
+        if self.py.is_some() {
+            // a script drives the foreground sim and cannot follow it into the background
+            self.stop_script();
+        }
+        self.loaded = false;
+        Some(SimSlot {
+            stamp: file_stamp(&key),
+            key,
+            sim: std::mem::replace(&mut self.sim, Self::blank_sim()),
+            lay: std::mem::take(&mut self.lay),
+            files: std::mem::take(&mut self.files),
+            running: std::mem::replace(&mut self.running, false),
+            rate_mhz: self.rate_mhz,
+            acc: std::mem::take(&mut self.acc),
+            selected: self.selected.take(),
+            sel_name: std::mem::take(&mut self.sel_name),
+            watches: std::mem::take(&mut self.watches),
+            hist_len: std::mem::take(&mut self.hist_len),
+            node_val: std::mem::take(&mut self.node_val),
+            node_blink: std::mem::take(&mut self.node_blink),
+            focus: std::mem::replace(&mut self.focus, usize::MAX),
+            path_chain: std::mem::take(&mut self.path_chain),
+            cam: self.cam,
+            zoom: self.zoom,
+        })
+    }
+
+    fn put_slot(&mut self, s: SimSlot) {
+        self.cur_key = Some(s.key);
+        self.sim = s.sim;
+        self.lay = s.lay;
+        self.files = s.files;
+        self.running = s.running;
+        self.rate_mhz = s.rate_mhz;
+        self.acc = s.acc;
+        self.selected = s.selected;
+        self.sel_name = s.sel_name;
+        self.watches = s.watches;
+        self.hist_len = s.hist_len;
+        self.node_val = s.node_val;
+        self.node_blink = s.node_blink;
+        self.focus = s.focus;
+        self.path_chain = s.path_chain;
+        self.cam = s.cam;
+        self.zoom = s.zoom;
+        self.loaded = true;
+        self.refresh_board_maps();
+    }
+
+    /// Bring `path`'s simulation to the foreground, keeping the previous one
+    /// alive in the background. Reuses a parked sim unless the file changed.
+    fn switch_design(&mut self, path: &str) {
+        if self.loaded && self.cur_key.as_deref() == Some(path) {
+            return;
+        }
+        if let Some(i) = self.parked.iter().position(|s| s.key == path) {
+            if self.parked[i].stamp == file_stamp(path) {
+                let s = self.parked.remove(i);
+                if let Some(prev) = self.take_slot() {
+                    self.parked.push(prev);
+                }
+                self.put_slot(s);
+                self.status = format!("switched to {}", short_name(path));
+                return;
+            }
+        }
+        self.load_file(path);
+    }
+
+    fn focus_parked(&mut self, i: usize) {
+        if i >= self.parked.len() {
+            return;
+        }
+        let s = self.parked.remove(i);
+        if let Some(prev) = self.take_slot() {
+            self.parked.push(prev);
+        }
+        let key = s.key.clone();
+        self.put_slot(s);
+        self.open_file_tab(&key);
+        self.view_source = false;
+    }
+
+    fn install_design(&mut self, sim: Sim, top: String, files: &[String], path: &str) {
+        let l = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            layout::build_layout(&sim, &self.params)
+        })) {
+            Ok(l) => l,
+            Err(_) => {
+                self.status = format!("cannot lay out {}", path);
+                return;
+            }
+        };
+        self.parked.retain(|s| s.key != path);
+        if self.cur_key.as_deref() != Some(path) {
+            if let Some(prev) = self.take_slot() {
+                self.parked.push(prev);
+            }
+        }
+        self.cur_key = Some(path.to_string());
+        self.files = if path.ends_with(".f") {
+            vec![path.to_string()]
+        } else {
+            files.to_vec()
+        };
+        self.sim = sim;
         if std::env::var("SVBOARD_TREE").is_ok() {
             println!(
                 "[tree] top={} scopes={}",
@@ -589,7 +859,6 @@ impl App {
                 );
             }
         }
-        let l = layout::build_layout(&self.sim, &self.params);
         self.lay = l;
         self.focus = self.sim.top;
         self.path_chain = vec![self.sim.top];
@@ -886,6 +1155,9 @@ impl App {
 
         // Phase 2: draw + interact, with disjoint mutable borrows of App fields.
         let mut to_close: Vec<(u32, String)> = Vec::new();
+        // Ctrl+Click go-to-definition requests: (path, char offset) collected
+        // from each pane this frame, resolved once after drawing.
+        let mut goto_requests: Vec<(String, usize)> = Vec::new();
         {
             let Self {
                 root,
@@ -897,6 +1169,10 @@ impl App {
                 ext,
                 gutter_cache,
                 git_baseline,
+                sim,
+                index,
+                loaded,
+                fold_cache,
                 ..
             } = self;
             for &(id, r) in &leaves {
@@ -926,6 +1202,11 @@ impl App {
                     &mut to_close,
                     gutter_cache,
                     git_baseline,
+                    sim,
+                    index,
+                    *loaded,
+                    &mut goto_requests,
+                    fold_cache,
                 );
                 // click-to-focus, and keyboard focus follows the focused editor
                 if want_focus
@@ -1007,7 +1288,49 @@ impl App {
             self.close_tab_in(pane, &f);
         }
         self.root.prune();
+        // Ctrl+Click go-to-definition: resolve each request, open the target
+        // file and jump its editor to the definition.
+        if !goto_requests.is_empty() {
+            for (path, off) in goto_requests {
+                self.goto_definition(ctx, &path, off);
+            }
+        }
         self.sync_active_tab();
+    }
+
+    /// Resolve the identifier at `off` in `path` to its definition and open/jump
+    /// to it (Ctrl+Click / F12). Reports the result in the status bar.
+    fn goto_definition(&mut self, ctx: &Context, path: &str, off: usize) {
+        let Some(text) = self.src_cache.get(path).cloned() else {
+            return;
+        };
+        let targets = self.index.goto(path, off, &text);
+        let Some(t) = targets.into_iter().next() else {
+            self.status = "no definition found".into();
+            return;
+        };
+        // Open the target file in a pane (reuse an existing tab if open).
+        if !self.file_open_anywhere(&t.path) {
+            self.open_file_tab(&t.path);
+        }
+        // Focus the pane that shows the target and jump its editor caret there.
+        let pane = self
+            .root
+            .leaf_id_for_tab(&t.path)
+            .unwrap_or(self.active_pane);
+        if let Some(leaf) = self.root.find_leaf_mut(pane) {
+            leaf.active_tab = Some(t.path.clone());
+            let (id, start, end) = (leaf.id, t.def.start, t.def.end);
+            editor::jump(ctx, &mut leaf.editor, &t.path, id, start, end);
+        }
+        self.active_pane = pane;
+        self.status = format!(
+            "→ {}:{} ({} {})",
+            short_name(&t.path),
+            t.def.line,
+            def_kind_word(t.def.kind),
+            t.def.name
+        );
     }
 
     /// Close a tab in the *given* pane only (VS Code: each group has its own
@@ -1136,6 +1459,168 @@ impl App {
                 self.save_all();
                 self.load_file(&t);
             }
+        }
+    }
+
+    /// Switching to a Verilog tab makes it the design automatically; failures
+    /// only update the status line and keep the previous design running.
+    fn auto_load_active_tab(&mut self) {
+        let Some(t) = self.active_tab.clone() else {
+            return;
+        };
+        let is_hdl = t.ends_with(".sv") || t.ends_with(".v");
+        if !is_hdl || (self.loaded && self.cur_key.as_deref() == Some(t.as_str())) {
+            return;
+        }
+        if self.dirty.contains(&t) {
+            self.save_file(&t);
+        }
+        self.switch_design(&t);
+    }
+
+    fn sims_window(&mut self, ctx: &Context) {
+        let th = self.th;
+        let mut open = true;
+        let mut act: Option<SimAct> = None;
+        egui::Window::new("Simulations")
+            .open(&mut open)
+            .resizable(true)
+            .default_pos([160.0, 90.0])
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                let total = self.parked.len() + self.loaded as usize;
+                let running = self.parked.iter().filter(|s| s.running).count()
+                    + (self.loaded && self.running) as usize;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{running} running / {total} loaded")).color(th.dim),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Pause all").clicked() {
+                            act = Some(SimAct::PauseAll);
+                        }
+                        if ui.button("Run all").clicked() {
+                            act = Some(SimAct::RunAll);
+                        }
+                    });
+                });
+                ui.separator();
+                if total == 0 {
+                    ui.label("No simulations. Open a .sv/.v file to create one.");
+                }
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    let mut row = |ui: &mut egui::Ui,
+                                   key: &str,
+                                   fg: bool,
+                                   running: bool,
+                                   cycles: u64,
+                                   time_ns: f64,
+                                   rate: &mut f64,
+                                   idx: usize,
+                                   act: &mut Option<SimAct>| {
+                        ui.horizontal(|ui| {
+                            let (ic, tip, col) = if running {
+                                (Icon::Pause, "Pause", th.good)
+                            } else {
+                                (Icon::Play, "Run", th.dim)
+                            };
+                            if icon_button(ui, &th, ic, tip, 22.0, Some(col)).clicked() {
+                                *act = Some(if fg { SimAct::ToggleFg } else { SimAct::Toggle(idx) });
+                            }
+                            if icon_button(ui, &th, Icon::Reset, "Reset", 22.0, None).clicked() {
+                                *act = Some(if fg { SimAct::ResetFg } else { SimAct::Reset(idx) });
+                            }
+                            let name = egui::RichText::new(short_name(key)).strong();
+                            let name = if fg { name.color(th.text) } else { name };
+                            if ui
+                                .add(egui::Label::new(name).sense(Sense::click()))
+                                .on_hover_text(key)
+                                .clicked()
+                                && !fg
+                            {
+                                *act = Some(SimAct::Focus(idx));
+                            }
+                            if fg {
+                                ui.label(egui::RichText::new("(active)").small().color(th.dim));
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if !fg
+                                    && icon_button(ui, &th, Icon::Close, "Close simulation", 22.0, None)
+                                        .clicked()
+                                {
+                                    *act = Some(SimAct::Close(idx));
+                                }
+                                ui.add(
+                                    egui::DragValue::new(rate)
+                                        .range(0.001..=500.0)
+                                        .speed(0.05)
+                                        .suffix(" MHz"),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("cycle {cycles} · {time_ns:.0} ns"))
+                                        .small()
+                                        .color(th.dim),
+                                );
+                            });
+                        });
+                    };
+                    if let (true, Some(k)) = (self.loaded, self.cur_key.clone()) {
+                        row(
+                            ui,
+                            &k,
+                            true,
+                            self.running,
+                            self.sim.cycles,
+                            self.sim.time_ns,
+                            &mut self.rate_mhz,
+                            0,
+                            &mut act,
+                        );
+                    }
+                    for (i, s) in self.parked.iter_mut().enumerate() {
+                        row(
+                            ui,
+                            &s.key,
+                            false,
+                            s.running,
+                            s.sim.cycles,
+                            s.sim.time_ns,
+                            &mut s.rate_mhz,
+                            i,
+                            &mut act,
+                        );
+                    }
+                });
+            });
+        self.show_sims = open;
+        match act {
+            Some(SimAct::Focus(i)) => self.focus_parked(i),
+            Some(SimAct::Toggle(i)) => {
+                if let Some(s) = self.parked.get_mut(i) {
+                    s.running = !s.running;
+                }
+            }
+            Some(SimAct::Reset(i)) => {
+                if let Some(s) = self.parked.get_mut(i) {
+                    s.reset();
+                }
+            }
+            Some(SimAct::Close(i)) => {
+                if i < self.parked.len() {
+                    self.parked.remove(i);
+                }
+            }
+            Some(SimAct::ToggleFg) => self.running = !self.running,
+            Some(SimAct::ResetFg) => self.reset_sim(),
+            Some(SimAct::PauseAll) => {
+                self.running = false;
+                self.parked.iter_mut().for_each(|s| s.running = false);
+            }
+            Some(SimAct::RunAll) => {
+                self.running = self.loaded;
+                self.parked.iter_mut().for_each(|s| s.running = true);
+            }
+            None => {}
         }
     }
 
@@ -1772,6 +2257,74 @@ fn count_items(items: &[ast::GenItem]) -> usize {
         .sum()
 }
 
+/// Human word for a definition kind, for the goto status line.
+fn def_kind_word(k: index::Kind) -> &'static str {
+    match k {
+        index::Kind::Module => "module",
+        index::Kind::Function => "function",
+        index::Kind::Task => "task",
+        index::Kind::Class => "class",
+        index::Kind::Port => "port",
+        index::Kind::Signal => "signal",
+        index::Kind::Param => "parameter",
+        index::Kind::Variable => "variable",
+        index::Kind::Unknown => "symbol",
+    }
+}
+
+/// Inline value hints for a buffer: when a design is loaded, match the file to
+/// its module scope in the simulator and annotate each port/net/parameter
+/// declaration line with its current value (`name = 0x…`), VS Code debug-hover
+/// style. Wide or unresolvable signals are skipped to keep hints short.
+fn build_value_hints(
+    sim: &sim::Sim,
+    index: &index::ProjectIndex,
+    path: &str,
+    loaded: bool,
+) -> Vec<(usize, String)> {
+    if !loaded {
+        return Vec::new();
+    }
+    // File basename without extension == the module it declares.
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let stem = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base);
+    // Prefer the top scope when it matches; otherwise any instantiated scope.
+    let Some(sc) = sim
+        .scopes
+        .iter()
+        .find(|s| s.module == stem)
+        .or_else(|| sim.scopes.iter().find(|s| s.name == stem))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for d in index.decls(path) {
+        if !matches!(d.kind, index::Kind::Port | index::Kind::Signal | index::Kind::Param) {
+            continue;
+        }
+        // Resolve the declaration against this scope's signals.
+        let Some(&sid) = sc.signals.get(&d.name) else {
+            continue;
+        };
+        let w = sim.sigs[sid].w;
+        if w == 0 || w > 64 {
+            continue;
+        }
+        let loc = sim::Loc {
+            sig: sid,
+            path: vec![],
+            lo: 0,
+            w,
+        };
+        let val = sim.read(&loc).fmt_auto();
+        if val.len() > 24 {
+            continue;
+        }
+        out.push((d.line, format!("= {val}")));
+    }
+    out
+}
+
 /// Draw one leaf pane: its tab strip and the editor for its active tab.
 /// Returns `true` when the user clicked/typed inside it (focus this pane).
 #[allow(clippy::too_many_arguments)]
@@ -1789,6 +2342,11 @@ fn draw_leaf(
     to_close: &mut Vec<(u32, String)>,
     gutter_cache: &mut std::collections::HashMap<String, (u64, Option<git::Gutter>)>,
     git_baseline: &mut std::collections::HashMap<String, Option<String>>,
+    sim: &sim::Sim,
+    index: &mut index::ProjectIndex,
+    loaded: bool,
+    goto_requests: &mut Vec<(String, usize)>,
+    fold_cache: &mut std::collections::HashMap<String, std::collections::BTreeSet<usize>>,
 ) -> bool {
     let mut focus = false;
     if !leaf.tabs.is_empty() {
@@ -1875,6 +2433,18 @@ fn draw_leaf(
         gutter_cache.insert(t.clone(), (h, g));
     }
     let gptr = gutter_cache.get(&t).and_then(|(_, g)| g.as_ref());
+
+    // Keep the cross-file index current for this buffer (hash-guarded inside),
+    // then derive inline value hints for declaration lines of the focused scope.
+    let lang = editor::lang_of(&t);
+    index.set(&t, text, lang);
+    let hints = build_value_hints(sim, index, &t, loaded);
+
+    // Fold regions for this buffer and its per-path set of collapsed headers.
+    let regions = fold::fold_regions(text, lang);
+    let folded = fold_cache.entry(t.clone()).or_default();
+
+    let mut goto_off: Option<usize> = None;
     let changed = editor::show(
         ui,
         th,
@@ -1884,7 +2454,14 @@ fn draw_leaf(
         leaf.id,
         pane_active,
         gptr,
+        &hints,
+        &mut goto_off,
+        &regions,
+        folded,
     );
+    if let Some(off) = goto_off {
+        goto_requests.push((t.clone(), off));
+    }
     if changed {
         // restart the afterDelay timer on every edit (like VS Code)
         dirty_since.insert(t.clone(), ctx.input(|i| i.time));
@@ -3200,6 +3777,9 @@ impl eframe::App for App {
         if self.pump_flow() {
             ctx.request_repaint();
         }
+        if self.pump_sv() {
+            ctx.request_repaint();
+        }
         if self.term.pump(600) {
             ctx.request_repaint();
         }
@@ -3236,6 +3816,9 @@ impl eframe::App for App {
                 self.save_all();
             }
         }
+        if self.last_tab != self.active_tab {
+            self.auto_load_active_tab();
+        }
         self.last_tab = self.active_tab.clone();
         self.last_focused = focused;
         // afterDelay: sweep dirty files whose delay elapsed
@@ -3245,6 +3828,17 @@ impl eframe::App for App {
         if self.theme_dirty {
             self.th.apply(&ctx);
             self.theme_dirty = false;
+        }
+        {
+            let dt = ctx.input(|i| i.stable_dt) as f64;
+            let mut bg = false;
+            for s in &mut self.parked {
+                s.tick(dt);
+                bg |= s.running;
+            }
+            if bg {
+                ctx.request_repaint();
+            }
         }
         if self.running && self.loaded {
             let dt = ctx.input(|i| i.stable_dt) as f64;
@@ -3362,6 +3956,40 @@ impl eframe::App for App {
                             self.view_source = true;
                             self.split_active(SplitDir::Rows);
                             ui.close();
+                        }
+                        ui.separator();
+                        {
+                            let lbl = if self.show_sims { "✓ Simulations" } else { "  Simulations" };
+                            if ui.button(lbl).on_hover_text("Manage running simulations").clicked() {
+                                self.show_sims = !self.show_sims;
+                                ui.close();
+                            }
+                        }
+                        // Output panel (project iverilog build/run) visibility.
+                        {
+                            let lbl = if self.show_output { "✓ Output" } else { "  Output" };
+                            if ui.button(lbl).on_hover_text("Show the build/run Output panel").clicked() {
+                                self.show_output = !self.show_output;
+                            }
+                        }
+                        // Word-wrap toggle for the focused editor (mirrors the
+                        // Alt+Z shortcut; ✓ marks the currently-on state).
+                        {
+                            let wrap_on = self
+                                .root
+                                .find_leaf(self.active_pane)
+                                .is_some_and(|l| l.editor.word_wrap);
+                            let lbl = if wrap_on {
+                                "✓ Word Wrap  (Alt+Z)"
+                            } else {
+                                "  Word Wrap  (Alt+Z)"
+                            };
+                            if ui.button(lbl).on_hover_text("Toggle line word wrapping").clicked() {
+                                if let Some(l) = self.root.find_leaf_mut(self.active_pane) {
+                                    l.editor.word_wrap = !wrap_on;
+                                }
+                                ui.close();
+                            }
                         }
                         if ui
                             .button(if th.light {
@@ -3924,6 +4552,114 @@ impl eframe::App for App {
                 });
         }
 
+        // ---- Output panel (project iverilog build/run) --------------------
+        // A tabbed bottom panel that mirrors the terminal panel's structure
+        // (header + tab strip + colored log lines), reusing the same pytb::Kind
+        // coloring as the python console. "Build" shows iverilog output, "Run"
+        // shows vvp output.
+        if self.show_output {
+            egui::Panel::bottom("output")
+                .frame(fr(th.editor, 8, 4).stroke(Stroke::new(1.0, th.border)))
+                .resizable(true)
+                .default_size(180.0)
+                .show_inside(ui, |ui| {
+                    let running = self.svrun.as_ref().is_some_and(|r| r.is_running());
+                    ui.horizontal(|ui| {
+                        header(ui, &th, "OUTPUT");
+                        // actions on the right (VS Code-like: build/run/clear/close)
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(ui, &th, Icon::Close, "Hide Output", 22.0, None).clicked()
+                            {
+                                self.show_output = false;
+                            }
+                            if icon_button(ui, &th, Icon::Trash, "Clear output", 22.0, None).clicked() {
+                                self.sv_out_build.clear();
+                                self.sv_out_run.clear();
+                            }
+                            if running {
+                                if icon_button(ui, &th, Icon::Stop, "Stop job", 22.0, Some(th.bad)).clicked() {
+                                    self.stop_sv();
+                                }
+                            } else {
+                                if icon_button(ui, &th, Icon::Build, "Build & Run (Ctrl+B)", 22.0, Some(th.good))
+                                    .clicked()
+                                {
+                                    self.sv_build_run();
+                                }
+                                if icon_button(ui, &th, Icon::Play, "Run (Ctrl+F5)", 22.0, Some(th.good)).clicked() {
+                                    self.sv_run();
+                                }
+                                if icon_button(ui, &th, Icon::Build, "Build (Ctrl+Shift+B)", 22.0, Some(th.info))
+                                    .clicked()
+                                {
+                                    self.sv_build();
+                                }
+                            }
+                        });
+                        // Build / Run tabs
+                        let build = self.sv_active == "Build";
+                        let (rb, _) = theme::tab(ui, &th, Icon::Build, None, "Build", build, false);
+                        if rb.clicked() {
+                            self.sv_active = "Build".to_string();
+                        }
+                        let run_tab = self.sv_active == "Run";
+                        let (rr, _) = theme::tab(ui, &th, Icon::Play, None, "Run", run_tab, false);
+                        if rr.clicked() {
+                            self.sv_active = "Run".to_string();
+                        }
+                        ui.separator();
+                        // status badge: which job phase, running or last result
+                        match &self.svrun {
+                            Some(r) if r.is_running() => {
+                                ui.label(egui::RichText::new("● running").size(11.0).color(th.info));
+                            }
+                            Some(r) => match r.ok() {
+                                Some(true) => {
+                                    ui.label(egui::RichText::new("✔ ok").size(11.0).color(th.good));
+                                }
+                                Some(false) => {
+                                    ui.label(egui::RichText::new("✘ failed").size(11.0).color(th.bad));
+                                }
+                                None => {}
+                            },
+                            None => {
+                                if ui.button("Build").clicked() {
+                                    self.sv_build();
+                                }
+                            }
+                        }
+                    });
+                    ui.separator();
+                    let lines: &Vec<(pytb::Kind, String)> =
+                        if self.sv_active == "Run" { &self.sv_out_run } else { &self.sv_out_build };
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            if lines.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(if self.sv_active == "Run" {
+                                        "no run output yet — build first (Ctrl+B)"
+                                    } else {
+                                        "no build output yet — press Build (Ctrl+Shift+B)"
+                                    })
+                                    .italics()
+                                    .color(th.dim),
+                                );
+                            }
+                            for (k, t) in lines {
+                                let col = match k {
+                                    pytb::Kind::Out => th.text,
+                                    pytb::Kind::Err | pytb::Kind::Bad => th.bad,
+                                    pytb::Kind::Info => th.info,
+                                    pytb::Kind::Good => th.good,
+                                };
+                                ui.label(egui::RichText::new(t).monospace().color(col));
+                            }
+                        });
+                });
+        }
+
         // ---- waveform panel ----
         if self.show_waves {
             egui::Panel::bottom("waves")
@@ -4268,6 +5004,10 @@ impl eframe::App for App {
             }
         }
 
+        if self.show_sims {
+            self.sims_window(&ctx);
+        }
+
         if self.warnings_open {
             let mut wopen = true;
             egui::Window::new("Elaboration notes & warnings")
@@ -4349,6 +5089,24 @@ impl eframe::App for App {
         if run {
             if let Some(t) = self.active_tab.clone().filter(|t| t.ends_with(".py")) {
                 self.run_script(&t);
+            }
+        }
+        // ---- iverilog build/run shortcuts (project-local simulation flow) ----
+        // Ctrl+B = Build & Run, Ctrl+Shift+B = Build only, Ctrl+F5 = Run only.
+        {
+            let (br, b, r) = ctx.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::B),
+                    i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::B),
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::F5),
+                )
+            });
+            if b {
+                self.sv_build();
+            } else if br {
+                self.sv_build_run();
+            } else if r {
+                self.sv_run();
             }
         }
         // ---- board I/O hotkeys ----

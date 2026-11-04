@@ -6,6 +6,7 @@
 //! The text transformations are pure functions over `char` indices so they can
 //! be unit tested without a GUI.
 use crate::theme::Theme;
+use crate::fold;
 use eframe::egui::{
     self, Color32, FontId, Key, Modifiers, Pos2, Rect, RichText, Shape, Stroke, Vec2,
 };
@@ -1060,6 +1061,9 @@ pub struct EditorState {
     /// 1-based caret position of the active editor, for the status bar.
     pub caret: (usize, usize),
     pub selected_chars: usize,
+    /// Word-wrap toggle (Alt+Z). Off (default) = long lines run to a horizontal
+    /// scrollbar; on = lines wrap to the pane width.
+    pub word_wrap: bool,
     focus_find: bool,
     focus_goto: bool,
     scroll_to: Option<usize>,
@@ -1078,6 +1082,7 @@ impl Default for EditorState {
             match_idx: 0,
             caret: (1, 1),
             selected_chars: 0,
+            word_wrap: false,
             focus_find: false,
             focus_goto: false,
             scroll_to: None,
@@ -1104,9 +1109,30 @@ fn set_selection(ctx: &egui::Context, id: egui::Id, sel: (usize, usize)) {
     egui::TextEdit::store_state(ctx, id, st);
 }
 
+/// Move the caret to a char range in `path`'s editor and scroll it into view
+/// (used by go-to-definition). Selects the target so it is highlighted.
+pub fn jump(
+    ctx: &egui::Context,
+    st: &mut EditorState,
+    path: &str,
+    pane: u32,
+    start: usize,
+    end: usize,
+) {
+    let id = editor_id(path, pane);
+    set_selection(ctx, id, (start, end));
+    st.scroll_to = Some(start);
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
 /// Draw the editor for `text` inside pane `pane`. `active` marks the focused
 /// pane (only it consumes the global find/replace/zoom shortcuts). Returns
 /// `true` when the text was modified.
+///
+/// `hints` are inline decorations: `(1-based line, label)` shown right-aligned
+/// at the end of that line (used for simulation value hints). `goto_req` is set
+/// to the char offset under a Ctrl+Click so the caller can resolve go-to-
+/// definition (the `TextEdit` has already moved the caret there).
 pub fn show(
     ui: &mut egui::Ui,
     th: &Theme,
@@ -1116,6 +1142,10 @@ pub fn show(
     pane: u32,
     active: bool,
     gutter: Option<&crate::git::Gutter>,
+    hints: &[(usize, String)],
+    goto_req: &mut Option<usize>,
+    regions: &[crate::index::Region],
+    folded: &mut std::collections::BTreeSet<usize>,
 ) -> bool {
     let ctx = ui.ctx().clone();
     let lang = lang_of(path);
@@ -1124,11 +1154,28 @@ pub fn show(
 
     // ---- global editor shortcuts (only the active pane reacts)
     let (mut want_find, mut want_replace, mut want_goto, mut zoom) = (false, false, false, 0i32);
+    let mut fold_toggle: Option<usize> = None; // real header line to fold/unfold
     if active {
         ctx.input_mut(|i| {
             want_find = i.consume_key(Modifiers::COMMAND, Key::F);
             want_replace = i.consume_key(Modifiers::COMMAND, Key::H);
             want_goto = i.consume_key(Modifiers::COMMAND, Key::G);
+            // Alt+Z toggles word wrap (VS Code's default binding). On Linux/X11
+            // Alt+letter ALSO emits a Text event, which the focused TextEdit
+            // would otherwise insert as "z" — so strip that text event here.
+            if i.consume_key(Modifiers::ALT, Key::Z) {
+                st.word_wrap = !st.word_wrap;
+                i.events.retain(|e| {
+                    !matches!(e, egui::Event::Text(t) if t == "z" || t == "Z")
+                });
+            }
+            // Ctrl+Shift+[ fold, Ctrl+Shift+] unfold the block at the caret.
+            if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::OpenBracket)
+                || i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::CloseBracket)
+            {
+                // resolve the caret's real line and toggle its fold region
+                fold_toggle = Some(st.caret.0);
+            }
             if i.consume_key(Modifiers::COMMAND, Key::Equals)
                 || i.consume_key(Modifiers::COMMAND, Key::Plus)
             {
@@ -1151,7 +1198,36 @@ pub fn show(
     }
     st.font_size = (st.font_size + zoom as f32).clamp(8.0, 32.0);
 
-    // ---- editing commands (applied before the TextEdit sees the keys)
+    // Apply a fold toggle (Ctrl+Shift+[ / ]) against the caret's real line
+    // *before* building the projection so the view reflects it this frame.
+    if let Some(line) = fold_toggle {
+        // a region may start above the caret: find the nearest enclosing header
+        let mut hdr = line;
+        if !regions.iter().any(|r| r.start == line) {
+            hdr = regions
+                .iter()
+                .filter(|r| r.start <= line && r.end >= line)
+                .map(|r| r.start)
+                .max()
+                .unwrap_or(line);
+        }
+        fold::toggle(folded, regions, hdr);
+    }
+
+    // Build the fold projection. With nothing folded this is an identity view
+    // (shown == text) and the write-back at the end is a no-op, so the
+    // unfolded editing path stays byte-for-byte unchanged.
+    let proj = fold::project(text, regions, folded);
+    let mut buf = proj.shown.clone(); // the buffer the TextEdit actually edits
+    // Hints are keyed by real line; map to shown lines for painting.
+    let hint_map: std::collections::HashMap<usize, &String> = hints
+        .iter()
+        .filter_map(|(l, s)| fold::shown_line_for_real(&proj, *l).map(|sl| (sl, s)))
+        .collect();
+
+    // ---- editing commands (applied before the TextEdit sees the keys). These
+    // run against the *shown* buffer in shown coordinates; the projection
+    // write-back at the end folds the edit into the real text.
     if ctx.memory(|m| m.has_focus(id)) {
         let range = egui::TextEdit::load_state(&ctx, id).and_then(|s| s.cursor.char_range());
         if let Some(r) = range {
@@ -1160,30 +1236,30 @@ pub fn show(
             ctx.input_mut(|i| {
                 if lang != Lang::Plain {
                     if i.consume_key(Modifiers::COMMAND, Key::Slash) {
-                        edit = Some(toggle_comment(text, sel, lang));
+                        edit = Some(toggle_comment(&buf, sel, lang));
                     }
                 }
                 if edit.is_none() && i.consume_key(Modifiers::SHIFT, Key::Tab) {
-                    edit = Some(outdent(text, sel));
+                    edit = Some(outdent(&buf, sel));
                 }
                 if edit.is_none() && i.consume_key(Modifiers::NONE, Key::Tab) {
-                    edit = Some(indent(text, sel));
+                    edit = Some(indent(&buf, sel));
                 }
                 if edit.is_none() && i.consume_key(Modifiers::NONE, Key::Enter) {
-                    edit = Some(newline(text, sel, lang));
+                    edit = Some(newline(&buf, sel, lang));
                 }
                 if edit.is_none() && i.consume_key(Modifiers::COMMAND, Key::D) {
-                    edit = Some(duplicate_lines(text, sel));
+                    edit = Some(duplicate_lines(&buf, sel));
                 }
                 if edit.is_none() && i.consume_key(Modifiers::ALT, Key::ArrowUp) {
-                    edit = move_lines(text, sel, true);
+                    edit = move_lines(&buf, sel, true);
                 }
                 if edit.is_none() && i.consume_key(Modifiers::ALT, Key::ArrowDown) {
-                    edit = move_lines(text, sel, false);
+                    edit = move_lines(&buf, sel, false);
                 }
                 if edit.is_none() && lang != Lang::Plain {
                     // auto-pairing consumes the typed character
-                    let mut cur = (text.clone(), sel);
+                    let mut cur = (buf.clone(), sel);
                     let mut handled = false;
                     i.events.retain(|e| {
                         if let egui::Event::Text(t) = e {
@@ -1207,52 +1283,83 @@ pub fn show(
                 }
             });
             if let Some(e) = edit {
-                *text = e.text;
+                buf = e.text;
                 set_selection(&ctx, id, e.sel);
                 changed = true;
             }
         }
     }
 
-    // ---- find / replace bar
+    // ---- find / replace bar (searches the shown buffer; hidden lines are not
+    // searched while collapsed, matching the visible-region contract).
     let matches = if st.find_open {
-        find_all(text, &st.query, st.case_sensitive)
+        find_all(&buf, &st.query, st.case_sensitive)
     } else {
         Vec::new()
     };
     if st.find_open {
-        changed |= find_bar(ui, th, st, id, text, &matches);
+        changed |= find_bar(ui, th, st, id, &mut buf, &matches, &proj);
     }
     let matches = if st.find_open && changed {
-        find_all(text, &st.query, st.case_sensitive)
+        find_all(&buf, &st.query, st.case_sensitive)
     } else {
         matches
     };
 
     // ---- the text area with line-number gutter
     let size = st.font_size;
-    let lines = text.matches('\n').count() + 1;
+    let lines = buf.matches('\n').count() + 1;
     let digits = lines.to_string().len().max(2);
-    let gutter_w = digits as f32 * size * 0.62 + 22.0;
-    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
-        let job = highlight(th, buf.as_str(), lang, wrap, size);
+    // widen the gutter when folds are present so chevron marks don't overlap
+    // the number column (VS Code reserves a gutter strip for fold controls).
+    let gutter_w = if regions.is_empty() {
+        digits as f32 * size * 0.62 + 22.0
+    } else {
+        digits as f32 * size * 0.62 + 40.0
+    };
+    // Width available to the text area for wrapping: the pane's full content
+    // width minus the gutter. Computed BEFORE the scroll area so it is a
+    // definite finite number (inside the scroll/horizontal layout the available
+    // width can read as unbounded, which is why wrapping previously did nothing).
+    let pane_wrap_w = (ui.available_width() - gutter_w).max(40.0);
+    // Force the wrap width from our own flag rather than trusting egui's hint:
+    // finite = wrap at the pane width, INFINITY = never wrap (horizontal scroll).
+    let wrap_w = if st.word_wrap { pane_wrap_w } else { f32::INFINITY };
+    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+        let job = highlight(th, buf.as_str(), lang, wrap_w, size);
         ui.fonts_mut(|f| f.layout_job(job))
     };
     let mut caret_line = 1;
     let mut scroll_target: Option<Rect> = None;
-    egui::ScrollArea::both()
+    // pointer state for gutter fold-chevron hover/click hit-testing (shared
+    // across the render closure and consumed after it).
+    let ppos = ui.input(|i| i.pointer.hover_pos());
+    let pclicked = ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+    let mut fold_click: Option<usize> = None;
+    // Wrap on → only a vertical scrollbar (lines fit the pane width); wrap off
+    // → allow horizontal scrolling for long lines.
+    let scroll = if st.word_wrap {
+        egui::ScrollArea::vertical().max_width(pane_wrap_w + gutter_w)
+    } else {
+        egui::ScrollArea::both()
+    };
+    scroll
         .id_salt(("editor-scroll", path, pane))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let under = ui.painter().add(Shape::Noop);
             ui.horizontal_top(|ui| {
                 ui.add_space(gutter_w);
-                let out = egui::TextEdit::multiline(text)
+                // The TextEdit edits the *shown* buffer in shown coordinates.
+                let out = egui::TextEdit::multiline(&mut buf)
                     .id(id)
                     .font(FontId::monospace(size))
                     .frame(egui::Frame::NONE)
                     .layouter(&mut layouter)
-                    .desired_width(f32::INFINITY)
+                    // The layouter feeds job.wrap.max_width the width egui asks
+                    // for; a finite desired_width makes egui request a finite
+                    // wrap → lines break. INFINITY = no wrap (horizontal scroll).
+                    .desired_width(wrap_w)
                     .desired_rows(24)
                     .lock_focus(true)
                     .show(ui);
@@ -1263,9 +1370,24 @@ pub fn show(
                 let mut shapes: Vec<Shape> = Vec::new();
 
                 if let Some(r) = out.cursor_range {
-                    st.caret = line_col(text, r.primary.index.0);
+                    // translate shown caret offset → real caret line/col
+                    let real_off = fold::caret_to_real(&proj, r.primary.index.0);
+                    st.caret = line_col(text, real_off);
                     st.selected_chars = r.primary.index.0.abs_diff(r.secondary.index.0);
                     caret_line = st.caret.0;
+                }
+                // Ctrl+Click on the text area → request go-to-definition for the
+                // identifier the caret landed on. The caret offset is in shown
+                // coordinates; translate it to real coordinates before handing off.
+                if out.response.clicked() {
+                    let ctrl = ui.input(|i| {
+                        i.modifiers.ctrl || i.modifiers.command
+                    });
+                    if ctrl {
+                        if let Some(r) = out.cursor_range {
+                            *goto_req = Some(fold::caret_to_real(&proj, r.primary.index.0));
+                        }
+                    }
                 }
                 // current line highlight and find matches go behind the glyphs
                 if out.response.has_focus() || ctx.memory(|m| m.has_focus(id)) {
@@ -1306,24 +1428,74 @@ pub fn show(
                 }
                 ui.painter().set(under, Shape::Vec(shapes));
 
-                // line numbers
-                let mut line = 1usize;
+                // line numbers (real) + fold chevrons + inline value hints
+                // A chevron marks EVERY foldable header line (not just collapsed
+                // ones) so fold points are discoverable, VS Code style: ▾ when
+                // the body is visible, ▸ when it is hidden. Clicking the chevron
+                // (or Ctrl+Shift+[ / ] at the caret) toggles it.
+                let mut shown_line = 1usize;
                 let mut new_line = true;
+                let hint_col = Color32::from_rgba_unmultiplied(0x9a, 0x9a, 0xaa, 210);
+                // real header lines that can fold, and which are collapsed now
+                let foldable: std::collections::BTreeSet<usize> =
+                    regions.iter().map(|r| r.start).collect();
+                let fold_hdr: std::collections::BTreeSet<usize> =
+                    proj.fold_markers.iter().map(|(sl, _, _)| *sl).collect();
                 for row in &galley.rows {
                     let y = origin.y + row.pos.y;
                     if new_line && y + 40.0 > clip.top() && y - 40.0 < clip.bottom() {
-                        let col = if line == caret_line { th.text } else { th.dim };
+                        // gutter number: the real line this shown line maps to.
+                        let real_line = proj
+                            .shown_line_to_real
+                            .get(shown_line - 1)
+                            .copied()
+                            .unwrap_or(shown_line);
+                        let col = if st.caret.0 == real_line { th.text } else { th.dim };
                         ui.painter().text(
                             Pos2::new(origin.x - 10.0, y + row.size.y / 2.0),
                             egui::Align2::RIGHT_CENTER,
-                            line.to_string(),
+                            real_line.to_string(),
                             FontId::monospace(size),
                             col,
                         );
+                        // fold chevron on every foldable header line
+                        if foldable.contains(&real_line) || fold_hdr.contains(&shown_line) {
+                            let collapsed = fold_hdr.contains(&shown_line);
+                            // hoverable/clickable chevron rect in the gutter
+                            let chevron = Rect::from_center_size(
+                                Pos2::new(origin.x - 30.0, y + row.size.y / 2.0),
+                                Vec2::new(16.0, row.size.y),
+                            );
+                            let hover = ppos.is_some_and(|p| chevron.contains(p));
+                            if hover {
+                                ui.painter().rect_filled(chevron, 2.0, th.hover);
+                            }
+                            if hover && pclicked {
+                                fold_click = Some(real_line);
+                            }
+                            let ccol = if hover { th.accent } else { th.dim };
+                            ui.painter().text(
+                                Pos2::new(origin.x - 30.0, y + row.size.y / 2.0),
+                                egui::Align2::CENTER_CENTER,
+                                if collapsed { "▸" } else { "▾" },
+                                FontId::proportional((size * 0.8).max(9.0)),
+                                ccol,
+                            );
+                        }
+                        // Inline hint: right-aligned label at the line's edge.
+                        if let Some(lbl) = hint_map.get(&shown_line) {
+                            ui.painter().text(
+                                Pos2::new(clip.right() - 6.0, y + row.size.y / 2.0),
+                                egui::Align2::RIGHT_CENTER,
+                                lbl,
+                                FontId::monospace((size * 0.92).max(8.0)),
+                                hint_col,
+                            );
+                        }
                     }
                     new_line = row.ends_with_newline;
                     if new_line {
-                        line += 1;
+                        shown_line += 1;
                     }
                 }
 
@@ -1339,12 +1511,20 @@ pub fn show(
                     // 1) collect every line's vertical geometry once
                     let mut line_y: Vec<(usize, f32, f32)> = Vec::new(); // line, y, h
                     {
-                        let mut ln = 1usize;
+                        // git marks are keyed by REAL line; with folds active a
+                        // shown row maps to a (possibly higher) real line, so
+                        // translate via the projection to keep marks aligned.
+                        let mut shown = 1usize;
                         let mut new_line = true;
                         for row in &galley.rows {
                             if new_line {
-                                line_y.push((ln, origin.y + row.pos.y, row.size.y));
-                                ln += 1;
+                                let real = proj
+                                    .shown_line_to_real
+                                    .get(shown - 1)
+                                    .copied()
+                                    .unwrap_or(shown);
+                                line_y.push((real, origin.y + row.pos.y, row.size.y));
+                                shown += 1;
                             }
                             new_line = row.ends_with_newline;
                         }
@@ -1430,7 +1610,10 @@ pub fn show(
                 }
 
                 if let Some(target) = st.scroll_to.take() {
-                    let r = galley.pos_from_cursor(CCursor::new(target));
+                    // `target` is a REAL char offset (goto/find); translate to
+                    // the shown buffer's coordinate space for the galley.
+                    let shown = fold::caret_real_to_shown(&proj, target).unwrap_or(target);
+                    let r = galley.pos_from_cursor(CCursor::new(shown));
                     ui.scroll_to_rect(
                         Rect::from_min_size(origin + r.min.to_vec2(), Vec2::new(40.0, r.height()))
                             .expand(30.0),
@@ -1440,6 +1623,23 @@ pub fn show(
             });
         });
     let _ = scroll_target;
+
+    // A chevron was clicked: toggle the fold for that real header line. The
+    // projection is already built, so reflect it by flagging changed → the next
+    // frame rebuilds `folded` (persisted in fold_cache) and re-renders.
+    if let Some(hdr) = fold_click {
+        // toggling mutates `folded` (persisted by the caller in fold_cache);
+        // the next frame rebuilds the projection and shows the new chevron.
+        fold::toggle(folded, regions, hdr);
+    }
+
+    // Fold the (possibly edited) shown buffer back into the real text. With
+    // nothing collapsed this is the identity, so an unfolded edit writes the
+    // buffer straight through; with folds active, hidden bodies are preserved.
+    if buf != proj.shown {
+        *text = fold::write_back(&proj, &buf);
+        changed = true;
+    }
     changed
 }
 
@@ -1451,6 +1651,7 @@ fn find_bar(
     id: egui::Id,
     text: &mut String,
     matches: &[(usize, usize)],
+    proj: &fold::Projection,
 ) -> bool {
     let mut changed = false;
     let mut close = false;
@@ -1473,7 +1674,8 @@ fn find_bar(
                 if r.changed() {
                     st.match_idx = 0;
                     if let Some(&(s, _)) = find_all(text, &st.query, st.case_sensitive).first() {
-                        st.scroll_to = Some(s);
+                        // scroll_to is a REAL offset; matches are shown coords.
+                        st.scroll_to = Some(fold::caret_to_real(proj, s));
                     }
                 }
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -1526,9 +1728,13 @@ fn find_bar(
                 }
                 if g.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     if let Ok(n) = st.goto.trim().parse::<usize>() {
-                        let idx = line_start_index(text, n.max(1));
-                        set_selection(ui.ctx(), id, (idx, idx));
-                        st.scroll_to = Some(idx);
+                        // `n` is a REAL line; map it to a real char offset and to
+                        // the shown offset the TextEdit caret should sit at.
+                        let real = fold::real_line_start(proj, n.max(1));
+                        if let Some(shown) = fold::caret_real_to_shown(proj, real) {
+                            set_selection(ui.ctx(), id, (shown, shown));
+                        }
+                        st.scroll_to = Some(real);
                         ui.memory_mut(|m| m.request_focus(id));
                     }
                 }
@@ -1565,7 +1771,8 @@ fn find_bar(
         st.match_idx = k;
         let (s, e) = matches[k];
         set_selection(ui.ctx(), id, (s, e));
-        st.scroll_to = Some(s);
+        // matches are shown coords; scroll_to expects a real offset.
+        st.scroll_to = Some(fold::caret_to_real(proj, s));
     }
     if close {
         st.find_open = false;

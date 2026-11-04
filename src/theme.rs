@@ -751,18 +751,30 @@ pub fn list_row(
         th.sidebar,
     );
     let col = if dim { th.dim } else { th.text };
-    let galley = ui.painter().layout(
-        label.to_string(),
-        FontId::proportional(13.0),
-        col,
-        r.width() - 28.0,
-    );
-    ui.painter().galley(
+    // Single line, ellipsized; very long labels are cut up front so layout stays cheap.
+    const MAX_CHARS: usize = 400;
+    let truncated = label.chars().count() > MAX_CHARS;
+    let text: String = label.chars().take(MAX_CHARS).collect();
+    let mut job = egui::text::LayoutJob::simple_singleline(text, FontId::proportional(13.0), col);
+    job.wrap = egui::text::TextWrapping {
+        max_width: (r.width() - 28.0).max(0.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.painter().layout_job(job);
+    let clipped = truncated || galley.rows.iter().any(|row| row.ends_with_newline) || galley.size().x > r.width() - 28.0 - 0.5 || galley.elided;
+    ui.painter().with_clip_rect(r).galley(
         Pos2::new(r.min.x + 25.0, r.center().y - galley.size().y / 2.0),
         galley,
         col,
     );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if clipped {
+        resp.on_hover_text(label)
+    } else {
+        resp
+    }
 }
 
 /// Editor tab. Returns (tab response, close clicked).

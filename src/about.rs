@@ -95,6 +95,11 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+D", "duplicate line"),
     ("Alt+↑ / Alt+↓", "move line up / down"),
     ("Ctrl+= / Ctrl+-", "editor font size (Ctrl+0 resets)"),
+    ("Alt+Z", "toggle word wrap"),
+    ("Ctrl+Shift+[ / ]", "fold / unfold the block at the caret"),
+    ("Ctrl+Click a symbol", "go to its definition"),
+    ("Ctrl+Shift+B / Ctrl+B", "iverilog build / build and run (Output panel)"),
+    ("Ctrl+F5", "run the compiled simulation (vvp)"),
 ];
 
 /// Which Help window is open.
