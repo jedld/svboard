@@ -89,9 +89,9 @@ SVBOARD_TREE=1 cargo run --release -- --check examples/python/alu.sv   # print s
 | **Left panel** | **Project browser** (📂 native folder/file dialogs, drag-and-drop, or paste a path; **New file / New folder** buttons): browse `.sv`/`.v` files, ▶ Load project (all sources). Clicking a file opens it in a source tab. |
 | **Center tabs** | tabbed editor strip (double-click / ✕ to close) with a **⚡ Board / Source** toggle; Source view is a full code editor (see below), ▶ load compiles it. |
 | **2nd bar** | 🔍 fit · ＋/－ zoom · breadcrumb of the zoom scope chain (`top › u_core › g_pe_rows[0] › …`) |
-| **Canvas** | the circuit board: nested chips, routed wires, live per-port value badges |
+| **Canvas** | the circuit board: nested chips, routed wires, live per-port value badges. Hovering a gate symbol, module instance, or generate block shows a tooltip naming its kind (e.g. *D flip-flop — clocked storage*, with its live value); state symbols (FFs such as a counter's) pulse a subtle ring for a moment after they update. Wide-bus values print in full (`26'h04c4b20`, never elided) |
 | **Right panel** | Inspector (selected port/net value, set 0/1, text entry) + clickable signal list of the current scope + "add to waveforms" |
-| **Bottom panel** | digital waveform traces of watched signals |
+| **Bottom panel** | digital waveform traces of watched signals — a fixed-width circular buffer (new samples scroll in at a constant pixel width; old ones drop off the left, so the window never compresses), with a per-signal **×** remove button and a **clear** all |
 | **Board panel** | FPGA-board activity-bar icon (chip): board picker, one-click Build/Deploy, constraint + apio.ini scaffolding, and interactive on-board I/O widgets (see [FPGA board support](#fpga-board-support)) |
 
 ### Controls

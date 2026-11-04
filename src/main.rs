@@ -20,6 +20,7 @@ use eframe::egui;
 use egui::{Color32, Context, Pos2, Rect, Sense, Stroke, Vec2};
 use layout::{Layout, Params, PALETTE};
 use sim::{Loc, Sim, Val};
+use std::time::Instant;
 use theme::{Icon, Theme, activity_button, header, icon_button, list_row};
 
 const HIST: usize = 1600;
@@ -28,7 +29,9 @@ const HIST: usize = 1600;
 struct Watch {
     loc: Loc,
     name: String,
-    trace: Vec<bool>,
+    /// Fixed-capacity ring of logic levels, newest at the back; oldest
+    /// samples are dropped from the front, never stretched.
+    trace: std::collections::VecDeque<bool>,
 }
 
 /// Inline Explorer prompt: what the typed name will be used for.
@@ -211,10 +214,23 @@ struct App {
     sel_name: String,
     watches: Vec<Watch>,
     hist_len: usize,
+    /// Last sampled drawn value of every gate symbol on the canvas, keyed by
+    /// (scope, node) — used to notice when a symbol's value just changed.
+    node_val: std::collections::HashMap<(usize, usize), String>,
+    /// (scope, node) → when its drawn value last changed; drives the subtle
+    /// blinking indicator for state elements (counters, flip-flops, latches).
+    /// (scope, node) → when a state element's stored value last changed;
+    /// drives the subtle blinking ring around state components (D flip-flops
+    /// such as a counter's FF) for a moment after they update.
+    node_blink: std::collections::HashMap<(usize, usize), Instant>,
     focus: usize,
     path_chain: Vec<usize>,
     hover_port: Option<usize>,
     hover_net: Option<usize>,
+    /// Canvas hover targets for the kind-of-component tooltip: a gate symbol
+    /// (scope, node index) or a module/gen box (scope).
+    hover_gate: Option<(usize, usize)>,
+    hover_box: Option<usize>,
     warnings_open: bool,
     settings_open: bool,
     help: about::HelpWindow,
@@ -310,6 +326,10 @@ impl App {
             path_chain: Vec::new(),
             hover_port: None,
             hover_net: None,
+            hover_gate: None,
+            hover_box: None,
+            node_val: Default::default(),
+            node_blink: Default::default(),
             warnings_open: false,
             settings_open: false,
             help: about::HelpWindow::None,
@@ -542,6 +562,8 @@ impl App {
         for w in &mut self.watches {
             w.trace.clear();
         }
+        self.node_val.clear();
+        self.node_blink.clear();
     }
 
     fn sample_all(&mut self) {
@@ -549,9 +571,38 @@ impl App {
         let vals: Vec<Val> = self.watches.iter().map(|w| self.sim.read(&w.loc)).collect();
         for (i, w) in self.watches.iter_mut().enumerate() {
             let v = &vals[i];
-            w.trace.push(v.as_u64() != 0);
-            if w.trace.len() > HIST {
-                w.trace.remove(0);
+            // circular buffer: append newest, drop oldest — the visible
+            // window stays a fixed number of cycles wide, never compresses
+            w.trace.push_back(v.as_u64() != 0);
+            while w.trace.len() > HIST {
+                w.trace.pop_front();
+            }
+        }
+        self.detect_state_changes();
+    }
+
+    /// Notice when a state component (D flip-flop symbol, e.g. the FF driving
+    /// a counter) changes value, so the canvas can pulse a subtle blink
+    /// indicator on it. Cheap: only FF symbols of drawn schematics are probed.
+    fn detect_state_changes(&mut self) {
+        let mut changed: Vec<(usize, usize)> = Vec::new();
+        for (&sid, net) in &self.lay.gates {
+            for (ni, n) in net.nodes.iter().enumerate() {
+                if n.kind != gates::Kind::Dff {
+                    continue;
+                }
+                let Some(lv) = gates::live_value(&self.sim, sid, n) else { continue };
+                let key = (sid, ni);
+                let prev = self.node_val.insert(key, lv.text.clone());
+                if prev.is_some_and(|p| p != lv.text) {
+                    changed.push(key);
+                }
+            }
+        }
+        if !changed.is_empty() {
+            let now = Instant::now();
+            for k in changed {
+                self.node_blink.insert(k, now);
             }
         }
     }
@@ -561,7 +612,17 @@ impl App {
             return;
         }
         let v = self.sim.read(&loc);
-        self.watches.push(Watch { loc, name, trace: vec![v.as_u64() != 0] });
+        let mut trace = std::collections::VecDeque::with_capacity(HIST);
+        trace.push_back(v.as_u64() != 0);
+        self.watches.push(Watch { loc, name, trace });
+    }
+
+    fn remove_watch(&mut self, i: usize) {
+        if i < self.watches.len() {
+            let name = self.watches[i].name.clone();
+            self.watches.remove(i);
+            self.status = format!("removed {name} from waveforms");
+        }
     }
 
     fn to_screen(&self, p: Pos2) -> Pos2 {
@@ -2660,9 +2721,24 @@ impl eframe::App for App {
         // ---- waveform panel ----
         if self.show_waves {
             egui::Panel::bottom("waves").frame(fr(th.editor, 8, 4).stroke(Stroke::new(1.0, th.border))).show_inside(ui, |ui| {
-                header(ui, &th, "WAVEFORMS");
+                ui.horizontal(|ui| {
+                    header(ui, &th, "WAVEFORMS");
+                    if !self.watches.is_empty() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("clear")
+                                .on_hover_text("remove every signal from the waveform panel")
+                                .clicked()
+                            {
+                                self.watches.clear();
+                                self.status = "waveforms cleared".into();
+                            }
+                        });
+                    }
+                });
                 let (resp, painter) = ui.allocate_painter(Vec2::new(ui.available_width(), 120.0), Sense::hover());
                 self.paint_waves(&resp, &painter);
+                self.wave_row_controls(&resp, &ctx);
             });
         }
 
@@ -2953,9 +3029,12 @@ impl App {
             }
         }
 
-        // hover
+        // hover: ports, wires, gate symbols and module boxes — drives the
+        // highlight plus the "what kind of thing is this" tooltip
         self.hover_port = None;
         self.hover_net = None;
+        self.hover_gate = None;
+        self.hover_box = None;
         if let Some(mp) = resp.hover_pos() {
             let wp = self.to_world(mp);
             let hit = 9.0 / zoom;
@@ -2973,8 +3052,63 @@ impl App {
                     }
                 }
             }
+            // gate symbols are the innermost thing under the pointer (deepest
+            // scope wins when nested modules overlap)
+            if zoom > 0.3 {
+                let mut best: Option<(usize, usize, usize)> = None; // (scope, node, depth)
+                for b in &self.lay.boxes {
+                    let (Some(net), Some(o)) = (self.lay.gates.get(&b.scope), self.lay.gate_origin.get(&b.scope)) else { continue };
+                    let ox = wp.x - o[0];
+                    let oy = wp.y - o[1];
+                    if ox < -2.0 || oy < -2.0 || ox > net.w + 2.0 || oy > net.h + 2.0 {
+                        continue;
+                    }
+                    for (ni, n) in net.nodes.iter().enumerate() {
+                        if n.kind == gates::Kind::Dummy {
+                            continue;
+                        }
+                        if ox >= n.x - 3.0
+                            && ox <= n.x + n.w + 3.0
+                            && oy >= n.y - 3.0
+                            && oy <= n.y + n.h + 3.0
+                        {
+                            if best.map(|(_, _, d)| b.depth > d).unwrap_or(true) {
+                                best = Some((b.scope, ni, b.depth));
+                            }
+                            break;
+                        }
+                    }
+                }
+                if let Some((sid, ni, _)) = best {
+                    self.hover_gate = Some((sid, ni));
+                }
+            }
+            // module / generate box: fallback when nothing more specific is
+            // under the pointer; the shallowest (outermost) box wins
+            if self.hover_port.is_none()
+                && self.hover_net.is_none()
+                && self.hover_gate.is_none()
+            {
+                let mut best: Option<(usize, usize)> = None; // (scope, depth)
+                for b in &self.lay.boxes {
+                    if b.rect[0] <= wp.x
+                        && wp.x <= b.rect[2]
+                        && b.rect[1] <= wp.y
+                        && wp.y <= b.rect[3]
+                    {
+                        if best.map(|(_, d)| b.depth < d).unwrap_or(true) {
+                            best = Some((b.scope, b.depth));
+                        }
+                    }
+                }
+                self.hover_box = best.map(|(s, _)| s);
+            }
         }
-        if self.hover_net.is_some() || self.hover_port.is_some() {
+        if self.hover_net.is_some()
+            || self.hover_port.is_some()
+            || self.hover_gate.is_some()
+            || self.hover_box.is_some()
+        {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
@@ -3076,9 +3210,7 @@ impl App {
                     for p in self.lay.ports.iter().filter(|p| p.scope == b.scope) {
                         let mut txt = p.name.clone();
                         if p.loc.w > 1 {
-                            let v = self.sim.read(&p.loc).fmt_auto();
-                            let v: String = v.chars().take(13).collect();
-                            txt = format!("{} {}", txt, v);
+                            txt = format!("{} {}", txt, self.sim.read(&p.loc).fmt_auto());
                         } else if self.sim.read(&p.loc).top() {
                             txt = format!("{} ●", txt);
                         }
@@ -3127,6 +3259,33 @@ impl App {
                 let bg = if self.lay.gate_on_leaf(sid) { th.box_leaf } else { th.box_node };
                 let mut canvas = EguiCanvas { painter, origin: r.min, k: zoom };
                 gates::draw(net, &mut canvas, &th, bg, &|i| gates::live_value(sim, sid, &net.nodes[i]));
+                // subtle blink: a pulsing ring around state symbols (FFs) for
+                // ~1.2 s after their stored value changes, so a counter or
+                // register updating during a run is easy to spot
+                for (ni, n) in net.nodes.iter().enumerate() {
+                    if n.kind != gates::Kind::Dff {
+                        continue;
+                    }
+                    let Some(t0) = self.node_blink.get(&(sid, ni)).copied() else { continue };
+                    let age = t0.elapsed().as_secs_f32();
+                    if age > 1.2 {
+                        continue;
+                    }
+                    let phase = (age * 6.0).fract() < 0.5;
+                    let a = 1.0 - age / 1.2;
+                    let col = if phase {
+                        th.good.gamma_multiply(0.45 + 0.55 * a)
+                    } else {
+                        th.good.gamma_multiply(0.25 * a)
+                    };
+                    let rr = Rect::from_min_max(
+                        self.to_screen(Pos2::new(o[0] + n.x - 4.0, o[1] + n.y - 4.0)),
+                        self.to_screen(Pos2::new(o[0] + n.x + n.w + 4.0, o[1] + n.y + n.h + 4.0)),
+                    );
+                    painter.rect_stroke(rr, 4.0, Stroke::new(2.0, col), egui::StrokeKind::Middle);
+                    // keep pulsing until the blink expires (also clears it)
+                    ctx.request_repaint();
+                }
             }
         }
 
@@ -3161,11 +3320,9 @@ impl App {
             if zoom > 0.45 {
                 let mut txt = p.name.clone();
                 if p.loc.w > 1 {
-                    let mut vs = v.fmt_auto();
-                    if vs.chars().count() > 14 {
-                        vs = format!("{}…", vs.chars().take(13).collect::<String>());
-                    }
-                    txt = format!("{} {}", p.name, vs);
+                    // Full value: wide buses (e.g. a 26-bit counter as
+                    // 26'h04c4b20) must be readable, not elided.
+                    txt = format!("{} {}", p.name, v.fmt_auto());
                 } else if v.top() {
                     txt = format!("{} ●", p.name);
                 }
@@ -3179,6 +3336,104 @@ impl App {
                 painter.galley(r.min, galley, col);
             }
         }
+
+        // hover identification: outline the hovered gate symbol so it is
+        // clear which element the tooltip describes
+        if let Some((sid, ni)) = self.hover_gate {
+            if let (Some(net), Some(o)) = (self.lay.gates.get(&sid), self.lay.gate_origin.get(&sid)) {
+                let n = &net.nodes[ni];
+                let r = Rect::from_min_max(
+                    self.to_screen(Pos2::new(o[0] + n.x - 2.5, o[1] + n.y - 2.5)),
+                    self.to_screen(Pos2::new(o[0] + n.x + n.w + 2.5, o[1] + n.y + n.h + 2.5)),
+                );
+                painter.rect_stroke(r, 3.0, Stroke::new(1.2, th.accent), egui::StrokeKind::Middle);
+            }
+        }
+        if let Some(hp) = resp.hover_pos() {
+            self.canvas_tooltip(ctx, hp);
+        }
+    }
+
+    /// Floating tooltip naming the kind of thing the pointer is over on the
+    /// canvas: a logic-gate symbol (with its current live value), a module
+    /// instance, a generate block, or the top module.
+    fn canvas_tooltip(&self, ctx: &Context, at: Pos2) {
+        let th = self.th;
+        let mut lines: Vec<(String, String)> = Vec::new();
+        if let Some((sid, ni)) = self.hover_gate {
+            let Some(net) = self.lay.gates.get(&sid) else { return };
+            let Some(n) = net.nodes.get(ni) else { return };
+            let (what, why) = n.kind.describe();
+            let mut title = match n.kind {
+                gates::Kind::Input | gates::Kind::Output | gates::Kind::Tap => {
+                    format!("{} — {}", what, if n.label.is_empty() { "?" } else { &n.label })
+                }
+                _ => what.to_string(),
+            };
+            if n.bits > 1 {
+                title = format!("{title} [{}-bit]", n.bits);
+            }
+            let mut detail = why.to_string();
+            if let Some(lv) = gates::live_value(&self.sim, sid, n) {
+                if !lv.text.is_empty() {
+                    detail = format!("{detail} · value {}", lv.text);
+                }
+            }
+            lines.push((title, detail));
+        } else if let Some(sid) = self.hover_box {
+            if sid >= self.sim.scopes.len() {
+                return;
+            }
+            let sc = &self.sim.scopes[sid];
+            if sid == self.sim.top {
+                lines.push((
+                    format!("top module — {}", sc.name),
+                    format!(
+                        "{} port(s) · {} instance(s) · double-click a chip to dive in",
+                        sc.ports.len(),
+                        sc.children.len()
+                    ),
+                ));
+            } else if sc.is_gen {
+                lines.push((
+                    format!("generate block — {}", sc.name),
+                    "instances created by a generate loop".to_string(),
+                ));
+            } else if sc.children.is_empty() {
+                lines.push((
+                    format!("module instance — {}", if sc.module == sc.name { sc.module.clone() } else { format!("{}.{}", sc.name, sc.module) }),
+                    format!("{} port(s) · double-click to dive in", sc.ports.len()),
+                ));
+            } else {
+                lines.push((
+                    format!("module instance — {}.{}", sc.name, sc.module),
+                    format!("contains {} sub-instance(s) · double-click to dive in", sc.children.len()),
+                ));
+            }
+        }
+        if lines.is_empty() {
+            return;
+        }
+        egui::Area::new(egui::Id::new("svboard-canvas-tip"))
+            .fixed_pos(at + Vec2::new(14.0, 12.0))
+            .order(egui::Order::Tooltip)
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(th.sidebar)
+                    .stroke(Stroke::new(1.0, th.border))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                        for (t, d) in lines {
+                            ui.label(egui::RichText::new(t).strong().color(th.text));
+                            if !d.is_empty() {
+                                ui.label(egui::RichText::new(d).small().color(th.dim));
+                            }
+                        }
+                    });
+            });
     }
 
     /// Samples-per-pixel used when drawing the waveform window. Each sample is
@@ -3206,6 +3461,19 @@ impl App {
         // how many samples fit in the window (newest on the right)
         let vis = (wpx / Self::PX_PER_SAMPLE).floor() as usize;
         let row_h = (r.height() - 14.0) / self.watches.len().max(1) as f32;
+        let right = r.max.x - 12.0;
+        // label gutter divider + how far back the fixed-width window reaches
+        painter.line_segment(
+            [Pos2::new(x0 - 6.0, r.min.y + 4.0), Pos2::new(x0 - 6.0, r.max.y - 6.0)],
+            Stroke::new(1.0, th.border),
+        );
+        painter.text(
+            Pos2::new(x0 - 10.0, r.min.y + 2.0),
+            egui::Align2::RIGHT_TOP,
+            format!("last {vis} samples"),
+            egui::FontId::proportional(9.0),
+            th.dim,
+        );
 
         // vertical time gridlines every ~56px, anchored to the right edge so a
         // gridline sits exactly on "now"
@@ -3225,10 +3493,21 @@ impl App {
             let y_hi = y + 3.0;
             let y_lo = y + row_h - 5.0;
             let col = th.wire(pal_rgb(i));
+            // signal name, clipped to the label gutter so it can't run into
+            // the remove button (the tooltip/hover on the button shows more)
+            let short: String = {
+                let nm = w.name.rsplit('.').next().unwrap_or(&w.name);
+                nm.chars().take(15).collect::<String>()
+            };
+            let short = if short.chars().count() < w.name.rsplit('.').next().unwrap_or("").chars().count() {
+                format!("{short}…")
+            } else {
+                short
+            };
             painter.text(
                 Pos2::new(r.min.x + 6.0, y + row_h * 0.5),
                 egui::Align2::LEFT_CENTER,
-                w.name.rsplit('.').next().unwrap_or(&w.name),
+                short,
                 egui::FontId::proportional(10.5),
                 th.text,
             );
@@ -3236,19 +3515,20 @@ impl App {
                 continue;
             }
             let n = w.trace.len();
-            // show the most recent `vis` samples (or fewer if not enough yet)
+            // Fixed sample width: the panel is a sliding window of the newest
+            // `vis` samples. Older samples scroll off the left edge instead of
+            // being squashed into the same pixels (which made the trace
+            // "compress and get smaller over time").
             let start = n.saturating_sub(vis);
             let cnt = n - start;
-            let sw = (wpx / cnt.max(1) as f32).max(1.0); // px per sample
-            // step outline of the whole trace (right-aligned: newest at right edge)
-            let right = r.max.x - 12.0;
+            let sw = Self::PX_PER_SAMPLE;
             let x_of = |k: usize| right - (n - start - k) as f32 * sw;
+            let tr = &w.trace;
             let mut pts: Vec<Pos2> = Vec::with_capacity(cnt * 2 + 2);
-            let mut prev_hi = w.trace[start];
+            let mut prev_hi = tr[start];
             pts.push(Pos2::new(x_of(0), if prev_hi { y_hi } else { y_lo }));
             for k in 0..cnt {
-                let idx = start + k;
-                let hi = w.trace[idx];
+                let hi = tr[start + k];
                 let xx = x_of(k);
                 if k > 0 && hi != prev_hi {
                     pts.push(Pos2::new(xx, if prev_hi { y_hi } else { y_lo }));
@@ -3260,7 +3540,7 @@ impl App {
             let fill = col.gamma_multiply(0.35);
             let mut run_start: Option<usize> = None;
             for k in 0..=cnt {
-                let hi = if k < cnt { w.trace[start + k] } else { false };
+                let hi = if k < cnt { tr[start + k] } else { false };
                 if hi && run_start.is_none() {
                     run_start = Some(k);
                 } else if !hi && run_start.is_some() {
@@ -3293,6 +3573,42 @@ impl App {
             egui::FontId::proportional(10.5),
             th.accent,
         );
+    }
+
+    /// Remove (×) buttons over the waveform panel's label gutter, one per
+    /// watched signal. Drawn as real egui widgets on a hover-order layer so
+    /// they are clickable even though the panel itself is a painter.
+    fn wave_row_controls(&mut self, resp: &egui::Response, ctx: &Context) {
+        if self.watches.is_empty() {
+            return;
+        }
+        let th = self.th;
+        let r = resp.rect;
+        let row_h = (r.height() - 14.0) / self.watches.len().max(1) as f32;
+        // button sits at the right end of the label gutter (x < plot start)
+        let bx = r.min.x + 140.0 - 18.0;
+        let mut remove: Option<usize> = None;
+        egui::Area::new(egui::Id::new("svboard-wave-rows"))
+            .fixed_pos(r.min)
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                for i in 0..self.watches.len() {
+                    let cy = r.min.y + 6.0 + row_h * (i as f32 + 0.5);
+                    let rect = Rect::from_center_size(Pos2::new(bx, cy), Vec2::splat(13.0));
+                    let resp = ui
+                        .put(rect, egui::Button::new(egui::RichText::new("×").small()).frame(false))
+                        .on_hover_text(format!("remove {} from the waveform panel", self.watches[i].name));
+                    if resp.hovered() {
+                        ui.painter().circle_filled(rect.center(), 7.5, th.pill);
+                    }
+                    if resp.clicked() {
+                        remove = Some(i);
+                    }
+                }
+            });
+        if let Some(i) = remove {
+            self.remove_watch(i);
+        }
     }
 }
 

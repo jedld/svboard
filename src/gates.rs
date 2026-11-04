@@ -64,6 +64,27 @@ impl Kind {
     fn xor_family(self) -> bool {
         matches!(self, Kind::Xor | Kind::Xnor)
     }
+    /// Human-readable name + one-line explanation for the canvas hover tooltip.
+    pub fn describe(self) -> (&'static str, &'static str) {
+        match self {
+            Kind::Input => ("input", "reads a port or signal of this module"),
+            Kind::Output => ("output", "port or signal driven by this module"),
+            Kind::Const => ("constant", "fixed value baked into the design"),
+            Kind::And => ("AND gate", "output high only when every input is high"),
+            Kind::Or => ("OR gate", "output high when any input is high"),
+            Kind::Xor => ("XOR gate", "output high when an odd number of inputs are high"),
+            Kind::Nand => ("NAND gate", "AND followed by an inverter"),
+            Kind::Nor => ("NOR gate", "OR followed by an inverter"),
+            Kind::Xnor => ("XNOR gate", "XOR followed by an inverter"),
+            Kind::Not => ("NOT / inverter", "output is the inverse of the input"),
+            Kind::Buf => ("buffer", "passes the input through unchanged"),
+            Kind::Mux => ("multiplexer", "passes the selected input, chosen by the select line"),
+            Kind::Block => ("logic block", "an expression evaluated as one unit"),
+            Kind::Tap => ("signal tap", "branches one signal onto several wires"),
+            Kind::Dff => ("D flip-flop", "clocked storage: captures D on a rising clock edge"),
+            Kind::Dummy => ("wire junction", "routing waypoint, no logic"),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1261,13 +1282,16 @@ pub fn draw(
         let show_value = !matches!(n.kind, Kind::Const | Kind::Output | Kind::Dummy) && n.bits > 1;
         if let (true, Some(v)) = (show_value, live(i)) {
             let o = n.out_pin();
-            c.text(
-                (o.0 + 3.0, o.1 - 6.0),
-                &short(&v.text, 10),
-                8.0,
-                th.in_text,
-                Anchor::Left,
-            );
+            // Full value, never elided: wide buses like a 26-bit counter print
+            // as `26'h04c4b20` and must stay readable. If the label would run
+            // past the right edge of the schematic, right-align it inside it.
+            let est = v.text.chars().count() as f32 * 4.6 + 4.0;
+            let (ax, anchor) = if o.0 + 3.0 + est > net.w - 2.0 {
+                (net.w - 2.0, Anchor::Right)
+            } else {
+                (o.0 + 3.0, Anchor::Left)
+            };
+            c.text((ax, o.1 - 6.0), &v.text, 8.0, th.in_text, anchor);
         }
         if let (Some(name), true) = (
             &n.sig,
@@ -1277,13 +1301,13 @@ pub fn draw(
             ),
         ) {
             let o = n.out_pin();
-            c.text(
-                (o.0 + 3.0, o.1 + 7.0),
-                &short(name, 12),
-                8.0,
-                th.dim,
-                Anchor::Left,
-            );
+            let est = name.chars().count() as f32 * 4.6 + 4.0;
+            let (ax, anchor) = if o.0 + 3.0 + est > net.w - 2.0 {
+                (net.w - 2.0, Anchor::Right)
+            } else {
+                (o.0 + 3.0, Anchor::Left)
+            };
+            c.text((ax, o.1 + 7.0), name, 8.0, th.dim, anchor);
         }
     }
 }
@@ -1599,6 +1623,44 @@ mod tests {
         assert_eq!(rec.circles, 1, "NAND bubble");
         assert!(rec.texts.iter().any(|t| t == "a") && rec.texts.iter().any(|t| t == "y"));
         assert!(rec.lines >= n.wires.len());
+    }
+
+    /// A wide bus (like a 26-bit counter) must print its value in full next to
+    /// the driving symbol — the old `short(.., 10)` cap cut the right edge off
+    /// and made the value unreadable.
+    /// A wide bus (like a 26-bit counter) must print its value in full next to
+    /// the driving symbol — the old `short(.., 10)` cap cut the right edge off
+    /// and made the value unreadable.
+    #[test]
+    fn wide_bus_value_is_not_elided() {
+        // a 26-bit inverter (as drawn for a counter FF): the value label sits
+        // beside the symbol and must never be truncated
+        let mut n = Net::default();
+        let mut inp = Node::new(Kind::Input, "counter", vec![]);
+        inp.bits = 26;
+        inp.sig = Some("counter".into());
+        inp.x = 0.0;
+        inp.y = 20.0;
+        inp.w = 60.0;
+        inp.h = 26.0;
+        n.nodes.push(inp);
+        let mut inv = Node::new(Kind::Not, "", vec![0]);
+        inv.bits = 26;
+        inv.sig = Some("counter".into());
+        inv.level = 1;
+        inv.x = 120.0;
+        inv.y = 20.0;
+        inv.w = 34.0;
+        inv.h = 26.0;
+        n.nodes.push(inv);
+        n.w = 170.0;
+        n.h = 60.0;
+
+        let long = "26'h04c4b20";
+        let mut rec = Rec::default();
+        draw(&n, &mut rec, &Theme::dark(), Color32::BLACK, &|_| Some(Live { high: None, text: long.to_string() }));
+        assert!(rec.texts.iter().any(|t| t == long), "full 26-bit value drawn (got {:?})", rec.texts);
+        assert!(!rec.texts.iter().any(|t| t.ends_with('…')), "no elided text (got {:?})", rec.texts);
     }
 
     #[test]
