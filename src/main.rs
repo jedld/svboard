@@ -4699,9 +4699,18 @@ impl App {
                 let mut title = format!("{} : {}", b.label, b.module);
                 let max_w = (r.width() - clear_l - clear_r - 16.0).max(24.0);
                 let mut gal = painter.layout_no_wrap(title.clone(), font.clone(), th.box_label);
-                while gal.rect.width() > max_w && title.chars().count() > 2 {
-                    let n = title.chars().count() - 1;
-                    title = format!("{}…", title.chars().take(n).collect::<String>());
+                // Elide the title to fit the chip's clear space. Drop one source
+                // character per pass so each iteration strictly shrinks the
+                // string (and its laid-out width) — the loop always terminates.
+                // (The previous `take(n-1)+"…"` form kept the character count
+                // constant, reaching a fixed point that never got narrower than
+                // max_w, which spun forever and froze the whole UI.)
+                let chars: Vec<char> = title.chars().collect();
+                let mut budget = chars.len();
+                while gal.rect.width() > max_w && budget > 1 {
+                    budget -= 1;
+                    let head: String = chars[..budget].iter().collect();
+                    title = format!("{head}…");
                     gal = painter.layout_no_wrap(title.clone(), font.clone(), th.box_label);
                 }
                 let tr = egui::Align2::CENTER_TOP
