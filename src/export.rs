@@ -1,6 +1,6 @@
 //! Export the rendered circuit board (current theme and live values) as SVG or PNG.
 use crate::gates::{self, Anchor, Canvas};
-use crate::{App, pal_rgb};
+use crate::{App, dialogs, pal_rgb};
 use eframe::egui::Color32;
 use std::fmt::Write;
 
@@ -278,19 +278,17 @@ impl App {
         } else {
             "circuit".into()
         };
-        let Some(p) = rfd::FileDialog::new()
-            .set_title("Export circuit image")
-            .set_file_name(format!("{base}.svg"))
-            .add_filter("SVG vector image", &["svg"])
-            .add_filter("PNG image", &["png"])
-            .save_file()
-        else {
-            return;
-        };
-        self.status = match self.export_to(&p) {
-            Ok(()) => format!("exported {}", p.display()),
-            Err(e) => format!("export failed: {e}"),
-        };
+        // The picker runs on the dialog thread; `App::apply_dialog` writes the
+        // file once the answer comes back, so a long-open save dialog cannot
+        // make the window look dead (see `dialogs.rs`).
+        self.start_dialog(dialogs::Kind::Export, move || {
+            let dlg = rfd::FileDialog::new()
+                .set_title("Export circuit image")
+                .set_file_name(format!("{base}.svg"))
+                .add_filter("SVG vector image", &["svg"])
+                .add_filter("PNG image", &["png"]);
+            dialogs::picked(dlg.save_file())
+        });
     }
 }
 

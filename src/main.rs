@@ -3,6 +3,7 @@ mod about;
 mod ast;
 mod board;
 mod config;
+mod dialogs;
 mod editor;
 mod export;
 mod extensions;
@@ -540,7 +541,10 @@ struct App {
     show_console: bool,
     reset_before_run: bool,
     dirty: std::collections::HashSet<String>,
-    confirm_close: Option<String>,
+    /// Paths whose unsaved edits have been acknowledged for closing. Set when a
+    /// close (single tab or batch) is gated; the same close repeating clears it
+    /// and discards the edits.
+    confirm_close: Option<std::collections::HashSet<String>>,
     last_run_ok: Option<bool>,
     console_follow: bool,
     // VS Code–style JSON settings (user + workspace scopes)
@@ -596,6 +600,13 @@ struct App {
     dirty_since: std::collections::HashMap<String, f64>,
     last_tab: Option<String>,
     last_focused: bool,
+    /// Native file / folder dialogs, kept off the UI thread (see `dialogs.rs`):
+    /// blocking in `rfd` freezes the event loop and the desktop environment
+    /// then reports the window as "not responding".
+    dlg: dialogs::Runner,
+    /// Status bar text to put back if a dialog is cancelled — the "waiting
+    /// for…" note is only meaningful while the dialog is actually open.
+    dlg_prev_status: Option<String>,
 }
 
 impl App {
@@ -707,6 +718,8 @@ impl App {
             dirty_since: Default::default(),
             last_tab: None,
             last_focused: true,
+            dlg: dialogs::Runner::default(),
+            dlg_prev_status: None,
         }
     }
 }
@@ -1286,6 +1299,8 @@ impl App {
 
         // Phase 2: draw + interact, with disjoint mutable borrows of App fields.
         let mut to_close: Vec<(u32, String)> = Vec::new();
+        // Tab context-menu actions (Close All / Others / Right / Saved / Copy).
+        let mut to_ops: Vec<(u32, TabOp)> = Vec::new();
         // Ctrl+Click go-to-definition requests: (path, char offset) collected
         // from each pane this frame, resolved once after drawing.
         let mut goto_requests: Vec<(String, usize)> = Vec::new();
@@ -1331,6 +1346,7 @@ impl App {
                     ctx,
                     pane_active,
                     &mut to_close,
+                    &mut to_ops,
                     gutter_cache,
                     git_baseline,
                     sim,
@@ -1414,9 +1430,13 @@ impl App {
             }
         }
 
-        // Phase 3: apply deferred tab closes (full App methods).
+        // Phase 3: apply deferred tab closes + context-menu ops (full App
+        // methods).
         for (pane, f) in to_close {
             self.close_tab_in(pane, &f);
+        }
+        for (pane, op) in to_ops {
+            self.tab_op(ctx, pane, op);
         }
         self.root.prune();
         // Ctrl+Click go-to-definition: resolve each request, open the target
@@ -1467,8 +1487,13 @@ impl App {
     /// Close a tab in the *given* pane only (VS Code: each group has its own
     /// open editors). Global state is dropped once no pane still shows `path`.
     fn close_tab_in(&mut self, pane: u32, path: &str) {
-        if self.dirty.contains(path) && self.confirm_close.as_deref() != Some(path) {
-            self.confirm_close = Some(path.to_string());
+        if self.dirty.contains(path)
+            && !self
+                .confirm_close
+                .as_ref()
+                .is_some_and(|s| s.contains(path))
+        {
+            self.confirm_close = Some(std::collections::HashSet::from([path.to_string()]));
             self.status = format!(
                 "{} has unsaved changes — Ctrl+S to save, or close again to discard",
                 short_name(path)
@@ -1476,6 +1501,13 @@ impl App {
             return;
         }
         self.confirm_close = None;
+        self.discard_tab_in(pane, path);
+    }
+
+    /// Remove one tab from `pane` with no unsaved-changes gate: `close_tab_in`
+    /// calls this after confirming a single dirty file, and `tab_op` calls it
+    /// for every file in a batch once the whole batch is acknowledged.
+    fn discard_tab_in(&mut self, pane: u32, path: &str) {
         // remove the tab only from the clicked pane
         if let Some(leaf) = self.root.find_leaf_mut(pane) {
             let was_active = leaf.active_tab.as_deref() == Some(path);
@@ -1502,6 +1534,76 @@ impl App {
         self.sync_active_tab();
     }
 
+    /// Apply a tab context-menu action to one pane: Close, Close All, Close
+    /// Saved, Close Others, Close to the Right, or Copy Path. Close variants
+    /// gate on unsaved edits — the first attempt names how many files would be
+    /// discarded, and repeating the action (nothing changed in between) closes
+    /// the whole batch, like VS Code.
+    fn tab_op(&mut self, ctx: &Context, pane: u32, op: TabOp) {
+        let tabs = match self.root.find_leaf(pane) {
+            Some(l) => l.tabs.clone(),
+            None => return,
+        };
+        if let TabOp::CopyPath(p) = &op {
+            ctx.copy_text(p.clone());
+            self.status = "copied absolute path".into();
+            return;
+        }
+        // Index of the tab the menu was opened on (menu is stale if it's gone).
+        let anchor = match &op {
+            TabOp::Close(p) | TabOp::CloseOthers(p) | TabOp::CloseToRight(p) => {
+                tabs.iter().position(|f| f == p)
+            }
+            _ => None,
+        };
+        let targets: Vec<String> = match (&op, anchor) {
+            (TabOp::Close(_), Some(i)) => vec![tabs[i].clone()],
+            (TabOp::CloseAll, _) => tabs.clone(),
+            (TabOp::CloseSaved, _) => tabs
+                .iter()
+                .filter(|f| !self.dirty.contains(f.as_str()))
+                .cloned()
+                .collect(),
+            (TabOp::CloseOthers(_), Some(i)) => tabs
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, f)| f.clone())
+                .collect(),
+            (TabOp::CloseToRight(_), Some(i)) if i + 1 < tabs.len() => tabs[i + 1..].to_vec(),
+            _ => return,
+        };
+        if targets.is_empty() {
+            return;
+        }
+        // One confirmation covers the entire batch of dirty files.
+        let dirty: std::collections::HashSet<String> = targets
+            .iter()
+            .filter(|f| self.dirty.contains(f.as_str()))
+            .cloned()
+            .collect();
+        if !dirty.is_empty() && self.confirm_close.as_ref() != Some(&dirty) {
+            let n = dirty.len();
+            self.confirm_close = Some(dirty);
+            self.status = if targets.len() == 1 {
+                format!(
+                    "{} has unsaved changes — Ctrl+S to save, or close again to discard",
+                    short_name(&targets[0])
+                )
+            } else {
+                format!(
+                    "{} open files have unsaved changes — Ctrl+S to save, or close again to discard",
+                    n
+                )
+            };
+            return;
+        }
+        self.confirm_close = None;
+        for f in targets {
+            self.discard_tab_in(pane, &f);
+        }
+    }
+
     /// True if any leaf still lists `path` among its open tabs.
     fn file_open_anywhere(&self, path: &str) -> bool {
         fn go(p: &Pane, path: &str) -> bool {
@@ -1514,8 +1616,13 @@ impl App {
     }
 
     fn close_tab(&mut self, path: &str) {
-        if self.dirty.contains(path) && self.confirm_close.as_deref() != Some(path) {
-            self.confirm_close = Some(path.to_string());
+        if self.dirty.contains(path)
+            && !self
+                .confirm_close
+                .as_ref()
+                .is_some_and(|s| s.contains(path))
+        {
+            self.confirm_close = Some(std::collections::HashSet::from([path.to_string()]));
             self.status = format!(
                 "{} has unsaved changes — Ctrl+S to save, or close again to discard",
                 short_name(path)
@@ -2000,17 +2107,71 @@ impl App {
         }
     }
 
+    /// Queue a native dialog on the dialog thread and say so in the status bar.
+    /// The answer is applied by `apply_dialog` from the per-frame pump, so the
+    /// UI thread is never parked inside `rfd` (see `dialogs.rs`).
+    fn start_dialog(
+        &mut self,
+        kind: dialogs::Kind,
+        open: impl FnOnce() -> dialogs::Outcome + Send + 'static,
+    ) {
+        if !self.dlg.start(kind, open) {
+            self.status = "a file dialog is already open".into();
+            return;
+        }
+        self.dlg_prev_status = Some(std::mem::take(&mut self.status));
+        self.status = match kind {
+            dialogs::Kind::Design => "waiting for design file…",
+            dialogs::Kind::Folder => "waiting for project folder…",
+            dialogs::Kind::Export => "waiting for export target…",
+        }
+        .to_string();
+    }
+
+    /// Apply whatever the last finished dialog returned, on the UI thread.
+    fn apply_dialog(&mut self, kind: dialogs::Kind, out: dialogs::Outcome) {
+        if out == dialogs::Outcome::Cancelled
+            && let Some(prev) = self.dlg_prev_status.take()
+        {
+            self.status = prev;
+        }
+        let path = match out {
+            dialogs::Outcome::Picked(p) => Some(p),
+            dialogs::Outcome::Cancelled => None,
+            dialogs::Outcome::Failed(e) => {
+                self.status = format!("file dialog failed: {e}");
+                None
+            }
+        };
+        match (kind, path) {
+            (dialogs::Kind::Design, Some(p)) => self.open_design_path(&p),
+            (dialogs::Kind::Folder, Some(p)) => {
+                self.set_root(p);
+                self.show_browser = true;
+            }
+            (dialogs::Kind::Export, Some(p)) => {
+                self.status = match self.export_to(&p) {
+                    Ok(()) => format!("exported {}", p.display()),
+                    Err(e) => format!("export failed: {e}"),
+                };
+            }
+            // cancelled (or failed): leave the workspace as it was
+            _ => {}
+        }
+    }
+
     fn open_design_dialog(&mut self) {
-        let mut dlg = rfd::FileDialog::new()
-            .set_title("Open design")
-            .add_filter("SystemVerilog / filelist", &["f", "sv", "v", "svh", "vh"])
-            .add_filter("All files", &["*"]);
-        if let Some(r) = &self.project_root {
-            dlg = dlg.set_directory(r);
-        }
-        if let Some(p) = dlg.pick_file() {
-            self.open_design_path(&p);
-        }
+        let root = self.project_root.clone();
+        self.start_dialog(dialogs::Kind::Design, move || {
+            let mut dlg = rfd::FileDialog::new()
+                .set_title("Open design")
+                .add_filter("SystemVerilog / filelist", &["f", "sv", "v", "svh", "vh"])
+                .add_filter("All files", &["*"]);
+            if let Some(r) = &root {
+                dlg = dlg.set_directory(r);
+            }
+            dialogs::picked(dlg.pick_file())
+        });
     }
 
     fn open_design_path(&mut self, p: &std::path::Path) {
@@ -2037,14 +2198,14 @@ impl App {
     }
 
     fn open_folder_dialog(&mut self) {
-        let mut dlg = rfd::FileDialog::new().set_title("Open project folder");
-        if let Some(r) = &self.project_root {
-            dlg = dlg.set_directory(r);
-        }
-        if let Some(p) = dlg.pick_folder() {
-            self.set_root(p);
-            self.show_browser = true;
-        }
+        let root = self.project_root.clone();
+        self.start_dialog(dialogs::Kind::Folder, move || {
+            let mut dlg = rfd::FileDialog::new().set_title("Open project folder");
+            if let Some(r) = &root {
+                dlg = dlg.set_directory(r);
+            }
+            dialogs::picked(dlg.pick_folder())
+        });
     }
 
     /// Open a project folder as the workspace root and restore its saved
@@ -2891,6 +3052,17 @@ fn build_value_hints(
     out
 }
 
+/// A tab context-menu action, deferred to the end of the frame (like
+/// `to_close`) so it runs with full `App` access.
+enum TabOp {
+    Close(String),
+    CloseAll,
+    CloseSaved,
+    CloseOthers(String),
+    CloseToRight(String),
+    CopyPath(String),
+}
+
 /// Draw one leaf pane: its tab strip and the editor for its active tab.
 /// Returns `true` when the user clicked/typed inside it (focus this pane).
 #[allow(clippy::too_many_arguments)]
@@ -2901,11 +3073,12 @@ fn draw_leaf(
     src_cache: &mut std::collections::HashMap<String, String>,
     dirty: &mut std::collections::HashSet<String>,
     dirty_since: &mut std::collections::HashMap<String, f64>,
-    confirm_close: &mut Option<String>,
+    confirm_close: &mut Option<std::collections::HashSet<String>>,
     ext: &mut extensions::Host,
     ctx: &Context,
     pane_active: bool,
     to_close: &mut Vec<(u32, String)>,
+    to_ops: &mut Vec<(u32, TabOp)>,
     gutter_cache: &mut std::collections::HashMap<String, (u64, Option<git::Gutter>)>,
     git_baseline: &mut std::collections::HashMap<String, Option<String>>,
     sim: &sim::Sim,
@@ -2927,19 +3100,56 @@ fn draw_leaf(
                     .max_width(f32::INFINITY)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            for f in tabs {
-                                let name = f.rsplit('/').next().unwrap_or(&f).to_string();
+                            let (lid, n) = (leaf.id, tabs.len());
+                            for (i, f) in tabs.iter().enumerate() {
+                                let name = f.rsplit('/').next().unwrap_or(f).to_string();
                                 let active = leaf.active_tab.as_deref() == Some(f.as_str());
-                                let (ic, icol) =
-                                    ext.reg.icon_for(&f).unwrap_or_else(|| file_icon(&f));
-                                let (resp, close) =
-                                    theme::tab(ui, th, ic, icol, &name, active, dirty.contains(&f));
+                                let (ic, icol) = ext.reg
+                                    .icon_for(f.as_str())
+                                    .unwrap_or_else(|| file_icon(f));
+                                let (resp, close) = theme::tab(
+                                    ui,
+                                    th,
+                                    ic,
+                                    icol,
+                                    &name,
+                                    active,
+                                    dirty.contains(f.as_str()),
+                                );
                                 if close {
-                                    to_close.push((leaf.id, f));
+                                    to_close.push((lid, f.clone()));
                                 } else if resp.clicked() {
-                                    leaf.active_tab = Some(f);
+                                    leaf.active_tab = Some(f.clone());
                                     focus = true;
                                 }
+                                // VS Code-style tab context menu (deferred).
+                                resp.context_menu(|ui| {
+                                    if ui.button("Close").clicked() {
+                                        to_ops.push((lid, TabOp::Close(f.clone())));
+                                        ui.close();
+                                    }
+                                    if ui.button("Close Saved").clicked() {
+                                        to_ops.push((lid, TabOp::CloseSaved));
+                                        ui.close();
+                                    }
+                                    if ui.button("Close All").clicked() {
+                                        to_ops.push((lid, TabOp::CloseAll));
+                                        ui.close();
+                                    }
+                                    if ui.button("Close Others").clicked() {
+                                        to_ops.push((lid, TabOp::CloseOthers(f.clone())));
+                                        ui.close();
+                                    }
+                                    if i + 1 < n && ui.button("Close to the Right").clicked() {
+                                        to_ops.push((lid, TabOp::CloseToRight(f.clone())));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Copy Path").clicked() {
+                                        to_ops.push((lid, TabOp::CopyPath(f.clone())));
+                                        ui.close();
+                                    }
+                                });
                             }
                         });
                     });
@@ -4372,6 +4582,14 @@ impl eframe::App for App {
         if self.term.pump(600) {
             ctx.request_repaint();
         }
+        // native file / folder dialogs answer on their own thread; apply the
+        // result here, and keep ticking (cheaply) while one is open
+        if let Some((kind, out)) = self.dlg.pump() {
+            self.apply_dialog(kind, out);
+            ctx.request_repaint();
+        } else if self.dlg.pending() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
 
         // ---- autosave: focus / window / delay triggers ----
         let now = ctx.input(|i| i.time);
@@ -4459,12 +4677,21 @@ impl eframe::App for App {
             .frame(fr(th.tab_bar, 6, 2))
             .show_inside(ui, |ui| {
                 egui::containers::menu::MenuBar::new().ui(ui, |ui| {
+                    let dlg_busy = self.dlg.pending();
                     ui.menu_button("File", |ui| {
-                        if ui.button("Open Design…").clicked() {
+                        if ui
+                            .add_enabled_ui(!dlg_busy, |ui| ui.button("Open Design…"))
+                            .inner
+                            .clicked()
+                        {
                             self.open_design_dialog();
                             ui.close();
                         }
-                        if ui.button("Open Folder…").clicked() {
+                        if ui
+                            .add_enabled_ui(!dlg_busy, |ui| ui.button("Open Folder…"))
+                            .inner
+                            .clicked()
+                        {
                             self.open_folder_dialog();
                             ui.close();
                         }
@@ -4500,7 +4727,13 @@ impl eframe::App for App {
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button("Export circuit as SVG / PNG…").clicked() {
+                        if ui
+                            .add_enabled_ui(!dlg_busy, |ui| {
+                                ui.button("Export circuit as SVG / PNG…")
+                            })
+                            .inner
+                            .clicked()
+                        {
                             self.export_dialog();
                             ui.close();
                         }

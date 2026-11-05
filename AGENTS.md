@@ -65,6 +65,7 @@ preproc.rs → lexer.rs → parser.rs → ast.rs → sim.rs → layout.rs → pa
 | `theme.rs`   | Dark+/Light+ `Theme`, vector `Icon`s, tabs/rows/activity buttons |
 | `files.rs`   | Explorer file ops (new/rename/delete) + starter templates |
 | `config.rs`  | VS Code-style JSON settings (see below) |
+| `dialogs.rs` | native file/folder dialogs queued off the UI thread (`dialogs::Runner`; `App::start_dialog` / `App::apply_dialog`) |
 | `pytb.rs`    | Python testbench bridge (line protocol, subprocess, SDK export) |
 | `export.rs`  | SVG / PNG export of the board |
 | `about.rs`   | build info (`BUILD`), About + shortcuts windows |
@@ -176,6 +177,13 @@ automatically.
   than adding a new test harness.
 - The editor is a hand-written widget (`editor.rs`), not egui's
   `CodeWidget`; extend its command set there.
+- Never run a blocking `rfd` call (`pick_file` / `pick_folder` / `save_file`) on
+  the UI thread: on Linux `rfd` parks that thread in `block_on` while it waits
+  for xdg-desktop-portal, so the window stops pumping events and the desktop
+  environment raises an "Application Not Responding" alert a few seconds later.
+  Queue the dialog through `App::start_dialog(kind, closure)` (result delivered
+  by `App::apply_dialog`, pumped once per frame from `App::ui`) — same pattern
+  as the other pumps (pytb / flow / svbuild / term).
 
 ## Editor panes (split view)
 
