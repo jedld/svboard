@@ -5,8 +5,8 @@
 //!
 //! The text transformations are pure functions over `char` indices so they can
 //! be unit tested without a GUI.
-use crate::theme::Theme;
 use crate::fold;
+use crate::theme::Theme;
 use eframe::egui::{
     self, Color32, FontId, Key, Modifiers, Pos2, Rect, RichText, Shape, Stroke, Vec2,
 };
@@ -1165,9 +1165,8 @@ pub fn show(
             // would otherwise insert as "z" — so strip that text event here.
             if i.consume_key(Modifiers::ALT, Key::Z) {
                 st.word_wrap = !st.word_wrap;
-                i.events.retain(|e| {
-                    !matches!(e, egui::Event::Text(t) if t == "z" || t == "Z")
-                });
+                i.events
+                    .retain(|e| !matches!(e, egui::Event::Text(t) if t == "z" || t == "Z"));
             }
             // Ctrl+Shift+[ fold, Ctrl+Shift+] unfold the block at the caret.
             if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::OpenBracket)
@@ -1324,7 +1323,11 @@ pub fn show(
     let pane_wrap_w = (ui.available_width() - gutter_w).max(40.0);
     // Force the wrap width from our own flag rather than trusting egui's hint:
     // finite = wrap at the pane width, INFINITY = never wrap (horizontal scroll).
-    let wrap_w = if st.word_wrap { pane_wrap_w } else { f32::INFINITY };
+    let wrap_w = if st.word_wrap {
+        pane_wrap_w
+    } else {
+        f32::INFINITY
+    };
     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
         let job = highlight(th, buf.as_str(), lang, wrap_w, size);
         ui.fonts_mut(|f| f.layout_job(job))
@@ -1380,9 +1383,7 @@ pub fn show(
                 // identifier the caret landed on. The caret offset is in shown
                 // coordinates; translate it to real coordinates before handing off.
                 if out.response.clicked() {
-                    let ctrl = ui.input(|i| {
-                        i.modifiers.ctrl || i.modifiers.command
-                    });
+                    let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
                     if ctrl {
                         if let Some(r) = out.cursor_range {
                             *goto_req = Some(fold::caret_to_real(&proj, r.primary.index.0));
@@ -1450,7 +1451,11 @@ pub fn show(
                             .get(shown_line - 1)
                             .copied()
                             .unwrap_or(shown_line);
-                        let col = if st.caret.0 == real_line { th.text } else { th.dim };
+                        let col = if st.caret.0 == real_line {
+                            th.text
+                        } else {
+                            th.dim
+                        };
                         ui.painter().text(
                             Pos2::new(origin.x - 10.0, y + row.size.y / 2.0),
                             egui::Align2::RIGHT_CENTER,

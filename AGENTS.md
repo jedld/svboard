@@ -55,7 +55,7 @@ preproc.rs → lexer.rs → parser.rs → ast.rs → sim.rs → layout.rs → pa
 | `sim.rs`     | elaborator + cycle simulator (scopes, signals, `Loc`, `Val`, eval, step) |
 | `layout.rs`  | board placement, port anchors, wire routing; `Params` spacing knobs |
 | `board.rs`   | FPGA board support: board JSON defs (bundled/user/workspace), discovery, resource↔port matching, xdc + apio.ini generation |
-| `extensions/` | VS Code-style extension framework: `mod.rs` (registry, manifest discovery, editor/service contribution points, Extensions panel), `pdf.rs` (built-in PDF custom editor), `filewatch.rs` (built-in file-watcher service) |
+| `extensions/` | VS Code-style extension framework: `mod.rs` (registry, manifest discovery, editor/service contribution points, Extensions panel), `pdf.rs` (built-in PDF custom editor), `image.rs` (built-in image viewer: decode via `image`/resvg, zoom/pan, checkerboard alpha grid, pixel readout), `filewatch.rs` (built-in file-watcher service) |
 | `flow.rs`    | one-click build/deploy: runs a board toolchain's command chain as child processes, streams output to the console (pump pattern like `pytb.rs`) |
 | `gates.rs`   | expression → gate-level schematic, symbol layout + drawing |
 | `editor.rs`  | code editor: syntax highlight, auto-indent, find/replace, line ops; `EditorState`, `lang_of`; git gutter stripe + overview rail rendering |
@@ -124,9 +124,12 @@ Contribution points:
   files change on disk; dirty buffers are never touched.
 
 Built-ins: `svboard.pdf` (renders PDFs in a tab with `pdf-render`, lazy page
-rasterization + zoom buckets) and `svboard.filewatch`. The Puzzle activity-bar
-icon opens the Extensions panel (enable/disable + selectors); `svboard
---extensions` lists the merged registry headlessly. Key wiring to remember:
+rasterization + zoom buckets), `svboard.image` (views raster images via the
+`image` crate + resvg for SVG; zoom/pan, nearest-neighbour "Pixels" mode,
+checkerboard alpha indicator, live pixel readout with hex copy) and
+`svboard.filewatch`. The Puzzle activity-bar icon opens the Extensions panel
+(enable/disable + selectors); `svboard --extensions` lists the merged registry
+headlessly. Selectors support `{a,b}` brace alternatives. Key wiring to remember:
 `App::set_root` → `ext.rescan(root)` re-merges workspace manifests and
 rebuilds services; renaming/deleting open files must call `ext.rename`/
 `ext.close`; extension instances are owned per-path by the `Host`.

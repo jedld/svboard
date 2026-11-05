@@ -28,6 +28,7 @@
 //! pumps `poll_services` from its frame loop.
 
 pub mod filewatch;
+pub mod image;
 pub mod pdf;
 
 use crate::theme::Theme;
@@ -59,6 +60,17 @@ pub static BUILTINS: &[Builtin] = &[
         selector: Some("*.pdf"),
         icon: Some((crate::theme::Icon::File, Some([0xE2, 0x4A, 0x3A]))),
         editor: Some(pdf::factory),
+        service: None,
+    },
+    Builtin {
+        id: "svboard.image",
+        name: "Image Viewer",
+        desc: "View raster images (png, jpg, gif, webp, bmp, tiff…) with zoom, pan and pixel info.",
+        selector: Some(
+            "*.{png,jpg,jpeg,gif,webp,bmp,tif,tiff,ico,dds,tga,pnm,ppm,pgm,pbm,hdr,qoi,ff,svg}",
+        ),
+        icon: Some((crate::theme::Icon::Image, Some([0x8A, 0x4F, 0xBE]))),
+        editor: Some(image::factory),
         service: None,
     },
     Builtin {
@@ -355,15 +367,65 @@ impl Registry {
 /// miniature: a pattern with no `/` matches the file name; otherwise it
 /// matches the whole path. `*` matches any run of characters (including `/`
 /// for simplicity, so `**/*.pdf` ≡ `*.pdf` when matched on the name).
+/// `{a,b,c}` matches any one of the comma-separated alternatives, so
+/// `*.{png,jpg}` covers both extensions.
 pub fn selector_matches(sel: &str, path: &str) -> bool {
     let hay = path.to_ascii_lowercase();
-    let pat = sel.to_ascii_lowercase();
-    let target = if pat.contains('/') {
+    let pat = expand_braces(&sel.to_ascii_lowercase());
+    let target = if pat.iter().any(|p| p.contains('/')) {
         &hay[..]
     } else {
         hay.rsplit('/').next().unwrap_or(&hay)
     };
-    glob(&pat, target)
+    pat.iter().any(|p| glob(p, target))
+}
+
+/// Expand `{a,b}` groups into one pattern per alternative (Cartesian product
+/// over successive groups; unclosed `{` or empty groups are kept literal).
+fn expand_braces(pat: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut it = pat.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '{' {
+            for p in out.iter_mut() {
+                p.push(c);
+            }
+            continue;
+        }
+        // collect until the matching '}', tracking nested braces
+        let mut body = String::new();
+        let mut depth = 1usize;
+        let mut broken = true;
+        for c in it.by_ref() {
+            match c {
+                '{' => depth += 1,
+                '}' if depth > 1 => depth -= 1,
+                '}' => {
+                    broken = false;
+                    break;
+                }
+                _ => {}
+            }
+            body.push(c);
+        }
+        let alts: Vec<&str> = body.split(',').collect();
+        if broken || alts.len() < 2 || alts.iter().any(|a| a.is_empty()) {
+            for p in out.iter_mut() {
+                p.push('{');
+                p.push_str(&body);
+                p.push('}');
+            }
+            continue;
+        }
+        let mut next = Vec::with_capacity(out.len() * alts.len());
+        for p in &out {
+            for a in &alts {
+                next.push(format!("{p}{a}"));
+            }
+        }
+        out = next;
+    }
+    out
 }
 
 fn glob(pat: &str, s: &str) -> bool {
@@ -596,6 +658,23 @@ mod tests {
         assert!(!selector_matches("**/boards/*.json", "/p/b.json"));
         assert!(selector_matches("tb?.py", "tb1.py"));
         assert!(!selector_matches("tb?.py", "tb11.py"));
+        assert!(selector_matches("*.{png,jpg}", "photo.JPG"));
+        assert!(selector_matches("*.{png,jpg}", "photo.png"));
+        assert!(!selector_matches("*.{png,jpg}", "photo.sv"));
+        assert!(selector_matches("*.png", "a.png"));
+    }
+
+    #[test]
+    fn builtin_registry_resolves_images() {
+        let d = sandbox();
+        let r = Registry::scan(&d.join("user"), None, &d.join("state.json"));
+        assert!(r.handles("/tmp/plot/output.png"));
+        assert!(r.handles("/tmp/Plot.jpeg"));
+        assert!(r.handles("/tmp/icon.svg"));
+        assert!(!r.handles("/tmp/sim/run.py"));
+        assert_eq!(r.editor_for("/x/y.png").unwrap().id, "svboard.image");
+        assert!(r.icon_for("/x/y.png").is_some());
+        std::fs::remove_dir_all(&d).ok();
     }
 
     /// A fully isolated scope tree under a temp dir: user manifests,
@@ -652,11 +731,11 @@ mod tests {
             r#"{"id":"svboard.pdf","enabled":false}"#,
         )
         .unwrap();
-        let ghost = d.join("user/acme.image");
+        let ghost = d.join("user/acme.mystery");
         std::fs::create_dir_all(&ghost).unwrap();
         std::fs::write(
             ghost.join("extension.json"),
-            r#"{"id":"acme.image","selector":"*.png"}"#,
+            r#"{"id":"acme.mystery","selector":"*.xyz"}"#,
         )
         .unwrap();
         let r = Registry::scan(&d.join("user"), None, &d.join("state.json"));
@@ -664,10 +743,11 @@ mod tests {
         let g = r
             .exts
             .iter()
-            .find(|x| x.id == "acme.image")
+            .find(|x| x.id == "acme.mystery")
             .expect("manifest listed");
         assert!(g.unimplemented && g.enabled);
-        assert!(!r.handles("a.png")); // listed but has no implementation
+        assert!(!r.handles("a.xyz")); // listed but has no implementation
+        assert!(r.handles("a.png")); // the built-in image viewer takes over
         std::fs::remove_dir_all(&d).ok();
     }
 

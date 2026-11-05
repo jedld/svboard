@@ -274,12 +274,10 @@ pub fn write_back(p: &Projection, new_shown: &str) -> String {
 
 /// Toggle folding of the region starting on `real_header_line`. Returns the new
 /// folded state. `regions` decide whether the line is foldable at all.
-pub fn toggle(
-    folded: &mut BTreeSet<usize>,
-    regions: &[Region],
-    real_header_line: usize,
-) -> bool {
-    let foldable = regions.iter().any(|r| r.start == real_header_line && r.end > real_header_line);
+pub fn toggle(folded: &mut BTreeSet<usize>, regions: &[Region], real_header_line: usize) -> bool {
+    let foldable = regions
+        .iter()
+        .any(|r| r.start == real_header_line && r.end > real_header_line);
     if !foldable {
         return folded.contains(&real_header_line);
     }

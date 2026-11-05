@@ -61,7 +61,10 @@ pub fn discover(dir: &Path) -> Option<Sources> {
     }
     // A file list is the authoritative, human-maintained source set, so it wins
     // over loose per-file collection (matches the project Makefiles' `-f acc.f`).
-    if let Some(f) = filelists.into_iter().min_by_key(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())) {
+    if let Some(f) = filelists
+        .into_iter()
+        .min_by_key(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+    {
         return Some(Sources::Filelist(f));
     }
     if !srcs.is_empty() {
@@ -73,7 +76,12 @@ pub fn discover(dir: &Path) -> Option<Sources> {
 
 /// Build the `iverilog` command that compiles `sources` into `out`.
 pub fn build_cmd(sources: &Sources, out: &Path) -> Vec<String> {
-    let mut cmd = vec!["iverilog".to_string(), "-g2012".to_string(), "-o".to_string(), out.to_string_lossy().into_owned()];
+    let mut cmd = vec![
+        "iverilog".to_string(),
+        "-g2012".to_string(),
+        "-o".to_string(),
+        out.to_string_lossy().into_owned(),
+    ];
     match sources {
         Sources::Filelist(f) => {
             cmd.push("-f".to_string());
@@ -99,8 +107,14 @@ fn spawn(cmd: &[String], dir: &Path, tx: &Sender<Item>) -> Result<Child, String>
         .stderr(Stdio::piped());
     match c.spawn() {
         Ok(mut child) => {
-            let out: Option<Box<dyn Read + Send>> = child.stdout.take().map(|x| Box::new(x) as Box<dyn Read + Send>);
-            let err: Option<Box<dyn Read + Send>> = child.stderr.take().map(|x| Box::new(x) as Box<dyn Read + Send>);
+            let out: Option<Box<dyn Read + Send>> = child
+                .stdout
+                .take()
+                .map(|x| Box::new(x) as Box<dyn Read + Send>);
+            let err: Option<Box<dyn Read + Send>> = child
+                .stderr
+                .take()
+                .map(|x| Box::new(x) as Box<dyn Read + Send>);
             reader(out, tx.clone(), false);
             reader(err, tx.clone(), true);
             let _ = tx.send(Item::Step { cmd: cmd.to_vec() });
@@ -120,7 +134,10 @@ fn reader(r: Option<Box<dyn Read + Send>>, tx: Sender<Item>, stderr: bool) {
                 match buf.read_line(&mut line) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
-                        let _ = tx.send(Item::Line { stderr, text: line.trim_end_matches(['\r', '\n']).to_string() });
+                        let _ = tx.send(Item::Line {
+                            stderr,
+                            text: line.trim_end_matches(['\r', '\n']).to_string(),
+                        });
                     }
                 }
             }
@@ -156,7 +173,12 @@ impl SvRun {
         Self::new("run", dir, vec![cmd], Phase::Run)
     }
 
-    fn new(_label: &str, dir: PathBuf, steps: Vec<Vec<String>>, phase: Phase) -> Result<SvRun, String> {
+    fn new(
+        _label: &str,
+        dir: PathBuf,
+        steps: Vec<Vec<String>>,
+        phase: Phase,
+    ) -> Result<SvRun, String> {
         if steps.is_empty() || steps.iter().any(|c| c.is_empty()) {
             return Err("nothing to run".into());
         }
@@ -207,15 +229,21 @@ impl SvRun {
         loop {
             let item = match self.rx.try_recv() {
                 Ok(m) => m,
-                Err(std::sync::mpsc::TryRecvError::Empty) => match self.rx.recv_timeout(Duration::from_millis(2)) {
-                    Ok(m) => m,
-                    Err(_) => break,
-                },
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    match self.rx.recv_timeout(Duration::from_millis(2)) {
+                        Ok(m) => m,
+                        Err(_) => break,
+                    }
+                }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
             };
             match item {
-                Item::Line { stderr, text } => out.push((self.phase, if stderr { Kind::Err } else { Kind::Out }, text)),
-                Item::Step { cmd } => out.push((self.phase, Kind::Info, format!("▶ {}", cmd.join(" ")))),
+                Item::Line { stderr, text } => {
+                    out.push((self.phase, if stderr { Kind::Err } else { Kind::Out }, text))
+                }
+                Item::Step { cmd } => {
+                    out.push((self.phase, Kind::Info, format!("▶ {}", cmd.join(" "))))
+                }
             }
             if t0.elapsed() > budget {
                 break;
@@ -246,13 +274,21 @@ impl SvRun {
                             self.finish(&mut out, true);
                         }
                     } else {
-                        out.push((self.phase, Kind::Bad, format!("'{}' exited with an error", self.steps[self.step].join(" "))));
+                        out.push((
+                            self.phase,
+                            Kind::Bad,
+                            format!("'{}' exited with an error", self.steps[self.step].join(" ")),
+                        ));
                         self.finish(&mut out, false);
                     }
                 }
                 Some(Ok(None)) => {}
                 Some(Err(e)) => {
-                    out.push((self.phase, Kind::Bad, format!("cannot wait for process: {e}")));
+                    out.push((
+                        self.phase,
+                        Kind::Bad,
+                        format!("cannot wait for process: {e}"),
+                    ));
                     self.finish(&mut out, false);
                 }
                 None => self.finish(&mut out, false),
@@ -298,7 +334,10 @@ impl App {
     /// opened project root. Returns `None` if nothing suitable is open.
     pub fn sv_project_dir(&self) -> Option<PathBuf> {
         if let Some(t) = &self.active_tab {
-            let ext = Path::new(t).extension().and_then(|x| x.to_str()).unwrap_or("");
+            let ext = Path::new(t)
+                .extension()
+                .and_then(|x| x.to_str())
+                .unwrap_or("");
             if matches!(ext, "sv" | "v" | "svh" | "vh" | "py") {
                 if let Some(d) = Path::new(t).parent() {
                     if d.is_dir() {
@@ -460,9 +499,18 @@ mod tests {
     fn build_cmd_uses_g2012_and_filelist_or_files() {
         let out = Path::new("/tmp/x.vvp");
         let fl = build_cmd(&Sources::Filelist(PathBuf::from("acc.f")), out);
-        assert_eq!(fl, vec!["iverilog", "-g2012", "-o", "/tmp/x.vvp", "-f", "acc.f"]);
-        let fs = build_cmd(&Sources::Files(vec![PathBuf::from("a.sv"), PathBuf::from("b.sv")]), out);
-        assert_eq!(fs, vec!["iverilog", "-g2012", "-o", "/tmp/x.vvp", "a.sv", "b.sv"]);
+        assert_eq!(
+            fl,
+            vec!["iverilog", "-g2012", "-o", "/tmp/x.vvp", "-f", "acc.f"]
+        );
+        let fs = build_cmd(
+            &Sources::Files(vec![PathBuf::from("a.sv"), PathBuf::from("b.sv")]),
+            out,
+        );
+        assert_eq!(
+            fs,
+            vec!["iverilog", "-g2012", "-o", "/tmp/x.vvp", "a.sv", "b.sv"]
+        );
     }
 
     #[test]

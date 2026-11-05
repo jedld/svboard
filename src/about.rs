@@ -98,7 +98,10 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Alt+Z", "toggle word wrap"),
     ("Ctrl+Shift+[ / ]", "fold / unfold the block at the caret"),
     ("Ctrl+Click a symbol", "go to its definition"),
-    ("Ctrl+Shift+B / Ctrl+B", "iverilog build / build and run (Output panel)"),
+    (
+        "Ctrl+Shift+B / Ctrl+B",
+        "iverilog build / build and run (Output panel)",
+    ),
     ("Ctrl+F5", "run the compiled simulation (vvp)"),
 ];
 

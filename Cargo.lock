@@ -4122,6 +4122,7 @@ name = "svboard"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "image",
  "pdf-render",
  "portable-pty",
  "resvg",

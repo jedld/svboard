@@ -9,6 +9,23 @@ readme = "README.md"
 
 [dependencies]
 eframe = "0.37.0"
+# raster image decoding for the built-in image viewer (all decoders already
+# in the dependency graph via eframe/pdf-render; AVIF/EXR left out)
+image = { version = "0.25.10", default-features = false, features = [
+    "bmp",
+    "dds",
+    "ff",
+    "gif",
+    "hdr",
+    "ico",
+    "jpeg",
+    "png",
+    "pnm",
+    "qoi",
+    "tga",
+    "tiff",
+    "webp",
+] }
 pdf-render = "1.3.0"
 portable-pty = "0.9.0"
 resvg = "0.49.0"

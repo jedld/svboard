@@ -8,8 +8,8 @@ mod export;
 mod extensions;
 mod files;
 mod flow;
-mod gates;
 mod fold;
+mod gates;
 mod git;
 mod index;
 mod layout;
@@ -18,8 +18,8 @@ mod parser;
 mod preproc;
 mod pytb;
 mod session;
-mod svbuild;
 mod sim;
+mod svbuild;
 mod term;
 mod theme;
 
@@ -29,7 +29,7 @@ use layout::{Layout, PALETTE, Params};
 use sim::{Loc, Sim, Val};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use theme::{Icon, Theme, activity_button, header, icon_button, list_row};
+use theme::{Icon, Theme, activity_button, header, icon_button, list_row, list_row_scroll};
 
 const HIST: usize = 1600;
 
@@ -303,6 +303,104 @@ impl SimSlot {
     }
 }
 
+/// Staged edits for the "Edit values" modal: signal id -> (value when first
+/// shown, edited text). A row is "changed" while the two differ.
+#[derive(Default)]
+struct EditModal {
+    scope: usize,
+    filter: String,
+    rows: std::collections::HashMap<usize, (String, String)>,
+    errs: std::collections::HashMap<usize, String>,
+    only_changed: bool,
+}
+
+/// Parse a value of any width: `0x..`, `0b..`, `0o..`, `W'h..` / `'b..` / `'d..`,
+/// or (possibly negative) decimal. `_` separators are ignored. The result is
+/// truncated / zero-extended to `w` bits.
+fn parse_wide(s: &str, w: usize) -> Result<Vec<bool>, String> {
+    let s: String = s
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '_')
+        .collect();
+    if s.is_empty() {
+        return Err("empty value".into());
+    }
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(r) => (true, r.to_string()),
+        None => (false, s.clone()),
+    };
+    let lower = body.to_lowercase();
+    let (radix, digits): (u32, String) = if let Some(i) = lower.find('\'') {
+        let rest = &lower[i + 1..];
+        let rest = rest.strip_prefix('s').unwrap_or(rest);
+        match rest.chars().next() {
+            Some('h') => (16, rest[1..].to_string()),
+            Some('b') => (2, rest[1..].to_string()),
+            Some('o') => (8, rest[1..].to_string()),
+            Some('d') => (10, rest[1..].to_string()),
+            _ => return Err("bad base (use h, b, o or d)".into()),
+        }
+    } else if let Some(h) = lower.strip_prefix("0x") {
+        (16, h.to_string())
+    } else if let Some(b) = lower.strip_prefix("0b") {
+        (2, b.to_string())
+    } else if let Some(o) = lower.strip_prefix("0o") {
+        (8, o.to_string())
+    } else {
+        (10, lower)
+    };
+    if digits.is_empty() {
+        return Err("no digits".into());
+    }
+    let mut bits: Vec<bool> = Vec::new();
+    if radix == 10 {
+        let mut limbs: Vec<u32> = vec![0];
+        for c in digits.chars() {
+            let d = c
+                .to_digit(10)
+                .ok_or_else(|| format!("invalid digit '{c}'"))?;
+            let mut carry = d as u64;
+            for l in limbs.iter_mut() {
+                let v = *l as u64 * 10 + carry;
+                *l = v as u32;
+                carry = v >> 32;
+            }
+            if carry > 0 {
+                limbs.push(carry as u32);
+            }
+        }
+        for l in &limbs {
+            for k in 0..32 {
+                bits.push((l >> k) & 1 == 1);
+            }
+        }
+    } else {
+        let per = match radix {
+            16 => 4,
+            8 => 3,
+            _ => 1,
+        };
+        for c in digits.chars().rev() {
+            let d = c
+                .to_digit(radix)
+                .ok_or_else(|| format!("invalid digit '{c}'"))?;
+            for k in 0..per {
+                bits.push((d >> k) & 1 == 1);
+            }
+        }
+    }
+    bits.resize(w.max(1), false);
+    if neg {
+        let mut carry = true;
+        for b in bits.iter_mut() {
+            let inv = !*b;
+            *b = inv ^ carry;
+            carry = inv && carry;
+        }
+    }
+    Ok(bits)
+}
+
 enum SimAct {
     Focus(usize),
     Toggle(usize),
@@ -388,6 +486,10 @@ struct App {
     next_pane_id: u32,
     active_tab: Option<String>,
     browser_path: String,
+    /// Folders expanded in the Explorer tree, and the filter / reveal state.
+    expanded: std::collections::HashSet<std::path::PathBuf>,
+    tree_filter: String,
+    revealed: Option<String>,
     path_entry: String,
     entry: Option<Entry>,
     entry_name: String,
@@ -445,6 +547,7 @@ struct App {
     settings_json_msg: Option<String>,
     settings_json_stale: bool,
     show_inspector: bool,
+    edit_modal: Option<EditModal>,
     show_waves: bool,
     pref_light: bool,
     theme_dirty: bool,
@@ -514,6 +617,9 @@ impl App {
             next_pane_id: 1,
             active_tab: None,
             browser_path: String::new(),
+            expanded: Default::default(),
+            tree_filter: String::new(),
+            revealed: None,
             path_entry: String::new(),
             entry: None,
             entry_name: String::new(),
@@ -560,6 +666,7 @@ impl App {
             settings_json_msg: None,
             settings_json_stale: true,
             show_inspector: true,
+            edit_modal: None,
             show_waves: true,
             pref_light: false,
             theme_dirty: false,
@@ -1478,6 +1585,223 @@ impl App {
         self.switch_design(&t);
     }
 
+    fn open_edit_modal(&mut self) {
+        if !self.loaded || self.focus == usize::MAX {
+            return;
+        }
+        self.edit_modal = Some(EditModal {
+            scope: self.focus,
+            ..Default::default()
+        });
+    }
+
+    /// Validate every staged edit, then write them all and settle the design
+    /// once so combinational logic and the waveforms reflect the new state.
+    fn apply_edit_modal(&mut self, m: &mut EditModal) -> usize {
+        m.errs.clear();
+        let mut writes: Vec<(usize, Vec<bool>)> = Vec::new();
+        for (&sid, (orig, text)) in &m.rows {
+            if orig == text {
+                continue;
+            }
+            match parse_wide(text, self.sim.sigs[sid].w) {
+                Ok(bits) => writes.push((sid, bits)),
+                Err(e) => {
+                    m.errs.insert(sid, e);
+                }
+            }
+        }
+        if !m.errs.is_empty() {
+            self.status = format!("{} invalid value(s); nothing applied", m.errs.len());
+            return 0;
+        }
+        let n = writes.len();
+        for (sid, bits) in writes {
+            let w = self.sim.sigs[sid].w;
+            let signed = self.sim.sigs[sid].signed;
+            self.sim.write_loc(
+                &Loc {
+                    sig: sid,
+                    path: vec![],
+                    lo: 0,
+                    w,
+                },
+                Val { bits, signed },
+            );
+        }
+        self.sim.settle();
+        self.sample_all();
+        for (&sid, row) in m.rows.iter_mut() {
+            if row.0 != row.1 {
+                let w = self.sim.sigs[sid].w;
+                let txt = self
+                    .sim
+                    .read(&Loc {
+                        sig: sid,
+                        path: vec![],
+                        lo: 0,
+                        w,
+                    })
+                    .fmt_hex();
+                *row = (txt.clone(), txt);
+            }
+        }
+        self.status = format!("applied {n} value change(s)");
+        n
+    }
+
+    fn edit_modal_window(&mut self, ctx: &Context) {
+        let Some(mut m) = self.edit_modal.take() else {
+            return;
+        };
+        if m.scope >= self.sim.scopes.len() {
+            return;
+        }
+        let th = self.th;
+        let mut open = true;
+        let mut do_apply = false;
+        let mut close_after = false;
+        let mut revert_all = false;
+        let scope_name = self.sim.scopes[m.scope].name.clone();
+        let q = m.filter.trim().to_lowercase();
+        let mut sids: Vec<(String, usize)> = self.sim.scopes[m.scope]
+            .sig_order
+            .iter()
+            .map(|&sid| (self.sim.sigs[sid].name.clone(), self.sim.sigs[sid].w, sid))
+            .filter(|(n, w, sid)| {
+                *w > 0
+                    && (q.is_empty() || n.to_lowercase().contains(&q))
+                    && (!m.only_changed || m.rows.get(sid).is_some_and(|(o, t)| o != t))
+            })
+            .map(|(n, _, sid)| (n, sid))
+            .collect();
+        sids.sort();
+        let changed = m.rows.values().filter(|(o, t)| o != t).count();
+        egui::Window::new(format!("Edit values — {scope_name}"))
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(false)
+            .default_size([720.0, 480.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Filter:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut m.filter)
+                            .hint_text("signal name…")
+                            .desired_width(220.0),
+                    );
+                    ui.checkbox(&mut m.only_changed, "only changed");
+                    ui.label(
+                        egui::RichText::new(format!("{changed} pending · {} shown", sids.len()))
+                            .color(th.dim),
+                    );
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "Edit any number of values, then Apply. Formats: 0x.., 0b.., W'h.., decimal.",
+                    )
+                    .small()
+                    .color(th.dim),
+                );
+                ui.separator();
+                let list_h = (ui.available_height() - 40.0).max(80.0);
+                egui::ScrollArea::both()
+                    .id_salt("edit-modal-rows")
+                    .max_height(list_h)
+                    .auto_shrink([false, false])
+                    .show_rows(ui, 26.0, sids.len(), |ui, range| {
+                        for (name, sid) in &sids[range] {
+                            let sid = *sid;
+                            let w = self.sim.sigs[sid].w;
+                            let entry = m.rows.entry(sid).or_insert_with(|| {
+                                let t = self
+                                    .sim
+                                    .read(&Loc { sig: sid, path: vec![], lo: 0, w })
+                                    .fmt_hex();
+                                (t.clone(), t)
+                            });
+                            let dirty = entry.0 != entry.1;
+                            let err = m.errs.get(&sid).cloned();
+                            let mut revert = false;
+                            ui.horizontal(|ui| {
+                                let mut nm = egui::RichText::new(name.as_str()).strong();
+                                if dirty {
+                                    nm = nm.color(th.info);
+                                }
+                                ui.add_sized([170.0, 22.0], egui::Label::new(nm).truncate())
+                                    .on_hover_text(name.as_str());
+                                ui.add_sized(
+                                    [52.0, 22.0],
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("{w} b")).small().color(th.dim),
+                                    ),
+                                );
+                                let chars = entry.1.chars().count();
+                                let mut te = egui::TextEdit::singleline(&mut entry.1)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width((chars as f32 * 8.0 + 24.0).max(320.0));
+                                if err.is_some() {
+                                    te = te.text_color(th.bad);
+                                }
+                                let r = ui.add(te);
+                                if let Some(e) = &err {
+                                    r.on_hover_text(e);
+                                }
+                                if dirty
+                                    && icon_button(ui, &th, Icon::Reset, "Revert", 20.0, None)
+                                        .clicked()
+                                {
+                                    revert = true;
+                                }
+                            });
+                            if revert {
+                                entry.1 = entry.0.clone();
+                                m.errs.remove(&sid);
+                            }
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(changed > 0, egui::Button::new("Apply")).clicked() {
+                        do_apply = true;
+                    }
+                    if ui
+                        .add_enabled(changed > 0, egui::Button::new("Apply & close"))
+                        .clicked()
+                    {
+                        do_apply = true;
+                        close_after = true;
+                    }
+                    if ui.add_enabled(changed > 0, egui::Button::new("Revert all")).clicked() {
+                        revert_all = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close_after = true;
+                    }
+                    if !m.errs.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("{} invalid", m.errs.len())).color(th.bad),
+                        );
+                    }
+                });
+            });
+        if revert_all {
+            for (o, t) in m.rows.values_mut() {
+                *t = o.clone();
+            }
+            m.errs.clear();
+        }
+        if do_apply {
+            self.apply_edit_modal(&mut m);
+            if !m.errs.is_empty() {
+                close_after = false;
+            }
+        }
+        if open && !close_after {
+            self.edit_modal = Some(m);
+        }
+    }
+
     fn sims_window(&mut self, ctx: &Context) {
         let th = self.th;
         let mut open = true;
@@ -1493,7 +1817,8 @@ impl App {
                     + (self.loaded && self.running) as usize;
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(format!("{running} running / {total} loaded")).color(th.dim),
+                        egui::RichText::new(format!("{running} running / {total} loaded"))
+                            .color(th.dim),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Pause all").clicked() {
@@ -1508,89 +1833,116 @@ impl App {
                 if total == 0 {
                     ui.label("No simulations. Open a .sv/.v file to create one.");
                 }
-                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                    let mut row = |ui: &mut egui::Ui,
-                                   key: &str,
-                                   fg: bool,
-                                   running: bool,
-                                   cycles: u64,
-                                   time_ns: f64,
-                                   rate: &mut f64,
-                                   idx: usize,
-                                   act: &mut Option<SimAct>| {
-                        ui.horizontal(|ui| {
-                            let (ic, tip, col) = if running {
-                                (Icon::Pause, "Pause", th.good)
-                            } else {
-                                (Icon::Play, "Run", th.dim)
-                            };
-                            if icon_button(ui, &th, ic, tip, 22.0, Some(col)).clicked() {
-                                *act = Some(if fg { SimAct::ToggleFg } else { SimAct::Toggle(idx) });
-                            }
-                            if icon_button(ui, &th, Icon::Reset, "Reset", 22.0, None).clicked() {
-                                *act = Some(if fg { SimAct::ResetFg } else { SimAct::Reset(idx) });
-                            }
-                            let name = egui::RichText::new(short_name(key)).strong();
-                            let name = if fg { name.color(th.text) } else { name };
-                            if ui
-                                .add(egui::Label::new(name).sense(Sense::click()))
-                                .on_hover_text(key)
-                                .clicked()
-                                && !fg
-                            {
-                                *act = Some(SimAct::Focus(idx));
-                            }
-                            if fg {
-                                ui.label(egui::RichText::new("(active)").small().color(th.dim));
-                            }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if !fg
-                                    && icon_button(ui, &th, Icon::Close, "Close simulation", 22.0, None)
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        let mut row =
+                            |ui: &mut egui::Ui,
+                             key: &str,
+                             fg: bool,
+                             running: bool,
+                             cycles: u64,
+                             time_ns: f64,
+                             rate: &mut f64,
+                             idx: usize,
+                             act: &mut Option<SimAct>| {
+                                ui.horizontal(|ui| {
+                                    let (ic, tip, col) = if running {
+                                        (Icon::Pause, "Pause", th.good)
+                                    } else {
+                                        (Icon::Play, "Run", th.dim)
+                                    };
+                                    if icon_button(ui, &th, ic, tip, 22.0, Some(col)).clicked() {
+                                        *act = Some(if fg {
+                                            SimAct::ToggleFg
+                                        } else {
+                                            SimAct::Toggle(idx)
+                                        });
+                                    }
+                                    if icon_button(ui, &th, Icon::Reset, "Reset", 22.0, None)
                                         .clicked()
-                                {
-                                    *act = Some(SimAct::Close(idx));
-                                }
-                                ui.add(
-                                    egui::DragValue::new(rate)
-                                        .range(0.001..=500.0)
-                                        .speed(0.05)
-                                        .suffix(" MHz"),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!("cycle {cycles} · {time_ns:.0} ns"))
-                                        .small()
-                                        .color(th.dim),
-                                );
-                            });
-                        });
-                    };
-                    if let (true, Some(k)) = (self.loaded, self.cur_key.clone()) {
-                        row(
-                            ui,
-                            &k,
-                            true,
-                            self.running,
-                            self.sim.cycles,
-                            self.sim.time_ns,
-                            &mut self.rate_mhz,
-                            0,
-                            &mut act,
-                        );
-                    }
-                    for (i, s) in self.parked.iter_mut().enumerate() {
-                        row(
-                            ui,
-                            &s.key,
-                            false,
-                            s.running,
-                            s.sim.cycles,
-                            s.sim.time_ns,
-                            &mut s.rate_mhz,
-                            i,
-                            &mut act,
-                        );
-                    }
-                });
+                                    {
+                                        *act = Some(if fg {
+                                            SimAct::ResetFg
+                                        } else {
+                                            SimAct::Reset(idx)
+                                        });
+                                    }
+                                    let name = egui::RichText::new(short_name(key)).strong();
+                                    let name = if fg { name.color(th.text) } else { name };
+                                    if ui
+                                        .add(egui::Label::new(name).sense(Sense::click()))
+                                        .on_hover_text(key)
+                                        .clicked()
+                                        && !fg
+                                    {
+                                        *act = Some(SimAct::Focus(idx));
+                                    }
+                                    if fg {
+                                        ui.label(
+                                            egui::RichText::new("(active)").small().color(th.dim),
+                                        );
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if !fg
+                                                && icon_button(
+                                                    ui,
+                                                    &th,
+                                                    Icon::Close,
+                                                    "Close simulation",
+                                                    22.0,
+                                                    None,
+                                                )
+                                                .clicked()
+                                            {
+                                                *act = Some(SimAct::Close(idx));
+                                            }
+                                            ui.add(
+                                                egui::DragValue::new(rate)
+                                                    .range(0.001..=500.0)
+                                                    .speed(0.05)
+                                                    .suffix(" MHz"),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "cycle {cycles} · {time_ns:.0} ns"
+                                                ))
+                                                .small()
+                                                .color(th.dim),
+                                            );
+                                        },
+                                    );
+                                });
+                            };
+                        if let (true, Some(k)) = (self.loaded, self.cur_key.clone()) {
+                            row(
+                                ui,
+                                &k,
+                                true,
+                                self.running,
+                                self.sim.cycles,
+                                self.sim.time_ns,
+                                &mut self.rate_mhz,
+                                0,
+                                &mut act,
+                            );
+                        }
+                        for (i, s) in self.parked.iter_mut().enumerate() {
+                            row(
+                                ui,
+                                &s.key,
+                                false,
+                                s.running,
+                                s.sim.cycles,
+                                s.sim.time_ns,
+                                &mut s.rate_mhz,
+                                i,
+                                &mut act,
+                            );
+                        }
+                    });
             });
         self.show_sims = open;
         match act {
@@ -1644,7 +1996,9 @@ impl App {
             self.set_root(dir.to_path_buf());
         }
         self.open_file_tab(&ps);
-        if ps.ends_with(".py") {
+        // .py testbenches and custom-editor files (images, PDFs…) are only
+        // opened as tabs; they never become the loaded design.
+        if ps.ends_with(".py") || self.ext.handles(&ps) {
             self.view_source = true;
             if let Some(r) = self.project_root.clone() {
                 session::push_recent(&r, &self.files.clone());
@@ -1997,6 +2351,28 @@ impl App {
 
     fn row_menu(&mut self, r: &egui::Response, path: &std::path::Path, name: &str) {
         r.context_menu(|ui| {
+            if ui.button("Reveal in File Manager").clicked() {
+                if let Err(e) = reveal_in_file_manager(path) {
+                    self.status = format!("cannot open file manager: {e}");
+                }
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Copy Path").clicked() {
+                ui.ctx().copy_text(path.to_string_lossy().to_string());
+                self.status = "copied absolute path".into();
+                ui.close();
+            }
+            if ui.button("Copy Relative Path").clicked() {
+                let rel = match &self.project_root {
+                    Some(root) => short_path(path, root),
+                    None => path.to_string_lossy().to_string(),
+                };
+                ui.ctx().copy_text(rel);
+                self.status = "copied relative path".into();
+                ui.close();
+            }
+            ui.separator();
             if ui.button("Rename…").clicked() {
                 self.start_entry(Entry::Rename(path.to_path_buf()), name);
                 ui.close();
@@ -2124,44 +2500,141 @@ impl App {
                     }
                 });
             }
-            if let Ok(rd) = std::fs::read_dir(&cur) {
-                let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
-                entries.sort_by_key(|e| {
-                    let is_dir = e.path().is_dir();
-                    (!is_dir, e.file_name().to_string_lossy().to_lowercase())
-                });
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for e in entries {
-                        let path = e.path();
-                        let name = e.file_name().to_string_lossy().to_string();
-                        if path.is_dir() {
-                            let r = list_row(ui, &th, Icon::Folder, Some(th.warn), &name, false, false);
-                            if r.clicked() {
-                                self.browser_path = path.to_string_lossy().to_string();
-                            }
-                            self.row_menu(&r, &path, &name);
-                        } else {
-                            let selected = self.active_tab.as_deref() == Some(path.to_string_lossy().as_ref());
-                            let (ic, icol) = self.ext.reg.icon_for(&name).unwrap_or_else(|| file_icon(&name));
-                            let r = list_row(ui, &th, ic, icol, &name, selected, false)
-                                .on_hover_text("click: open in editor · double-click: load as design (.sv/.f) · right-click: rename/delete");
-                            let design = [".sv", ".v", ".vh", ".svh", ".f"].iter().any(|e| name.ends_with(e));
-                            if r.double_clicked() && design {
-                                self.open_design_path(&path);
-                            } else if r.clicked() {
-                                self.open_file_tab(&path.to_string_lossy());
-                                self.view_source = true;
-                            }
-                            self.row_menu(&r, &path, &name);
+            // filter + collapse/expand controls
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 60.0).max(60.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.tree_filter)
+                        .hint_text("filter files…")
+                        .desired_width(w),
+                );
+                if ui
+                    .small_button("⊟")
+                    .on_hover_text("Collapse all folders")
+                    .clicked()
+                {
+                    self.expanded.clear();
+                }
+                if ui
+                    .small_button("⊞")
+                    .on_hover_text("Expand all folders")
+                    .clicked()
+                {
+                    let mut all = Vec::new();
+                    collect_dirs(&root, &mut all, 0);
+                    self.expanded.extend(all);
+                }
+            });
+            // reveal the active file by expanding its ancestors (once per change)
+            if self.revealed != self.active_tab {
+                if let Some(t) = &self.active_tab {
+                    let mut p = std::path::Path::new(t).parent();
+                    while let Some(d) = p {
+                        if d == root || !d.starts_with(&root) {
+                            break;
                         }
+                        self.expanded.insert(d.to_path_buf());
+                        p = d.parent();
+                    }
+                }
+                self.revealed = self.active_tab.clone();
+            }
+            let q = self.tree_filter.trim().to_lowercase();
+            egui::ScrollArea::both()
+                .id_salt("explorer-tree")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if !self.tree_dir(ui, &root, &q, 0) {
+                        ui.label(egui::RichText::new("nothing to show").small().weak());
                     }
                 });
-            } else {
-                ui.label("cannot read directory");
-            }
         } else {
             ui.label("No folder open.\nUse “Open folder…” or “Open file…”, or drop a file/folder onto the window.");
         }
+    }
+
+    /// Render one folder's children as an expandable tree. Returns whether
+    /// anything was shown (used to hide folders with no filter matches).
+    fn tree_dir(
+        &mut self,
+        ui: &mut egui::Ui,
+        dir: &std::path::Path,
+        q: &str,
+        depth: usize,
+    ) -> bool {
+        let th = self.th;
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            ui.label(
+                egui::RichText::new("cannot read directory")
+                    .small()
+                    .color(th.bad),
+            );
+            return true;
+        };
+        let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+        entries.sort_by_key(|e| {
+            (
+                !e.path().is_dir(),
+                e.file_name().to_string_lossy().to_lowercase(),
+            )
+        });
+        let mut shown = false;
+        for e in entries {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                let open = !q.is_empty() || self.expanded.contains(&path);
+                if !q.is_empty() && (depth > 12 || !dir_has_match(&path, q, 0)) {
+                    continue;
+                }
+                shown = true;
+                let ic = if open { Icon::FolderOpen } else { Icon::Folder };
+                let sel = self.browser_path == path.to_string_lossy();
+                let r = list_row(ui, &th, ic, Some(th.warn), &name, sel, false)
+                    .on_hover_text("click: expand/collapse · right-click: rename/delete");
+                if r.clicked() {
+                    self.browser_path = path.to_string_lossy().to_string();
+                    if self.expanded.contains(&path) {
+                        self.expanded.remove(&path);
+                    } else {
+                        self.expanded.insert(path.clone());
+                    }
+                }
+                self.row_menu(&r, &path, &name);
+                if open && depth < 32 {
+                    ui.indent(("tree", &path), |ui| {
+                        self.tree_dir(ui, &path, q, depth + 1);
+                    });
+                }
+            } else {
+                if !q.is_empty() && !name.to_lowercase().contains(q) {
+                    continue;
+                }
+                shown = true;
+                let selected = self.active_tab.as_deref() == Some(path.to_string_lossy().as_ref());
+                let (ic, icol) = self
+                    .ext
+                    .reg
+                    .icon_for(&name)
+                    .unwrap_or_else(|| file_icon(&name));
+                let r = list_row(ui, &th, ic, icol, &name, selected, false)
+                    .on_hover_text("click: open in editor · double-click: load as design (.sv/.f) · right-click: rename/delete");
+                let design = [".sv", ".v", ".vh", ".svh", ".f"]
+                    .iter()
+                    .any(|e| name.ends_with(e));
+                if r.double_clicked() && design {
+                    self.open_design_path(&path);
+                } else if r.clicked() {
+                    if let Some(p) = path.parent() {
+                        self.browser_path = p.to_string_lossy().to_string();
+                    }
+                    self.open_file_tab(&path.to_string_lossy());
+                    self.view_source = true;
+                }
+                self.row_menu(&r, &path, &name);
+            }
+        }
+        shown || depth > 0
     }
 
     fn browse_for_root(&mut self, _ctx: &Context) {
@@ -2187,6 +2660,72 @@ fn short_path(p: &std::path::Path, root: &std::path::Path) -> String {
         Ok(r) => r.to_string_lossy().to_string(),
         Err(_) => p.to_string_lossy().to_string(),
     }
+}
+
+/// Show `path` in the OS file manager (selected where the platform supports
+/// it, otherwise its containing folder is opened).
+fn reveal_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    let mut cmd;
+    #[cfg(target_os = "macos")]
+    {
+        cmd = Command::new("open");
+        cmd.arg("-R").arg(path);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        cmd = Command::new("explorer");
+        cmd.arg(format!("/select,{}", path.display()));
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let dir = path.parent().unwrap_or(path);
+        cmd = Command::new("xdg-open");
+        cmd.arg(dir);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+}
+
+fn skip_dir(n: &str) -> bool {
+    n == "target" || n == "node_modules" || n.starts_with('.')
+}
+
+fn collect_dirs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.filter_map(|e| e.ok()) {
+            let p = e.path();
+            if p.is_dir() && !skip_dir(&e.file_name().to_string_lossy().to_lowercase()) {
+                out.push(p.clone());
+                collect_dirs(&p, out, depth + 1);
+            }
+        }
+    }
+}
+
+/// Does any file under `dir` have a name containing `q` (lowercase)?
+fn dir_has_match(dir: &std::path::Path, q: &str, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    rd.filter_map(|e| e.ok()).any(|e| {
+        let n = e.file_name().to_string_lossy().to_lowercase();
+        let p = e.path();
+        if p.is_dir() {
+            !skip_dir(&n) && dir_has_match(&p, q, depth + 1)
+        } else {
+            n.contains(q)
+        }
+    })
 }
 
 fn collect_verilog(dir: &std::path::Path, out: &mut Vec<String>, depth: usize) {
@@ -2299,7 +2838,10 @@ fn build_value_hints(
     };
     let mut out = Vec::new();
     for d in index.decls(path) {
-        if !matches!(d.kind, index::Kind::Port | index::Kind::Signal | index::Kind::Param) {
+        if !matches!(
+            d.kind,
+            index::Kind::Port | index::Kind::Signal | index::Kind::Param
+        ) {
             continue;
         }
         // Resolve the declaration against this scope's signals.
@@ -3006,10 +3548,15 @@ impl App {
             let v = self.sim.read(&loc);
             ui.label(egui::RichText::new(&self.sel_name).strong());
             ui.label(egui::RichText::new(format!("{} bits", loc.w)).color(th.dim));
-            ui.horizontal(|ui| {
-                ui.label("value:");
-                ui.monospace(v.fmt_auto());
-            });
+            ui.label("value:");
+            egui::ScrollArea::horizontal()
+                .id_salt("insp-value")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(v.fmt_auto()).monospace()).extend(),
+                    );
+                });
             ui.horizontal(|ui| {
                 ui.label("set:");
                 if ui.button("0").clicked() {
@@ -3024,20 +3571,36 @@ impl App {
                 }
             });
             let txt = &mut self.edit_buf;
-            if ui.text_edit_singleline(txt).lost_focus() {
-                if let Some(vv) = parse_val(txt) {
-                    self.sim.set_val(&loc, vv);
-                    self.running = false;
-                    self.sample_all();
-                    self.edit_buf.clear();
+            if ui.text_edit_singleline(txt).lost_focus() && !txt.trim().is_empty() {
+                match parse_wide(txt, loc.w) {
+                    Ok(bits) => {
+                        self.sim.set_val(
+                            &loc,
+                            Val {
+                                bits,
+                                signed: false,
+                            },
+                        );
+                        self.running = false;
+                        self.sample_all();
+                        self.edit_buf.clear();
+                    }
+                    Err(e) => self.status = format!("invalid value: {e}"),
                 }
             }
             ui.label(
-                egui::RichText::new("hex (0x..), binary (0b..) or decimal")
+                egui::RichText::new("hex (0x..), binary (0b..), W'h.. or decimal")
                     .small()
                     .color(th.dim),
             );
             ui.add_space(4.0);
+            if ui
+                .button("Edit values…")
+                .on_hover_text("Edit many signals at once")
+                .clicked()
+            {
+                self.open_edit_modal();
+            }
             if ui.button("+ Add to waveforms").clicked() {
                 self.add_watch(loc.clone(), self.sel_name.clone());
             }
@@ -3105,8 +3668,10 @@ impl App {
                 return;
             }
 
-            // virtualized rows (row height = 22.0, matches theme::list_row)
-            egui::ScrollArea::vertical()
+            // virtualized rows (row height = 22.0, matches theme::list_row);
+            // scrolls both ways so wide values can be read in full
+            let view_w = ui.available_width();
+            egui::ScrollArea::both()
                 .id_salt(("signals-list", sc))
                 .auto_shrink([false, false])
                 .show_rows(ui, 22.0, shown, |ui, range| {
@@ -3123,14 +3688,14 @@ impl App {
                             .selected
                             .as_ref()
                             .is_some_and(|l| l.sig == sid && l.path.is_empty());
-                        let r = list_row(
+                        let r = list_row_scroll(
                             ui,
                             &th,
                             Icon::Hdl,
                             Some(th.in_body),
                             &format!("{n} = {}", v.fmt_auto()),
+                            view_w,
                             cur,
-                            false,
                         );
                         if r.clicked() {
                             self.selected = Some(Loc {
@@ -3959,16 +4524,32 @@ impl eframe::App for App {
                         }
                         ui.separator();
                         {
-                            let lbl = if self.show_sims { "✓ Simulations" } else { "  Simulations" };
-                            if ui.button(lbl).on_hover_text("Manage running simulations").clicked() {
+                            let lbl = if self.show_sims {
+                                "✓ Simulations"
+                            } else {
+                                "  Simulations"
+                            };
+                            if ui
+                                .button(lbl)
+                                .on_hover_text("Manage running simulations")
+                                .clicked()
+                            {
                                 self.show_sims = !self.show_sims;
                                 ui.close();
                             }
                         }
                         // Output panel (project iverilog build/run) visibility.
                         {
-                            let lbl = if self.show_output { "✓ Output" } else { "  Output" };
-                            if ui.button(lbl).on_hover_text("Show the build/run Output panel").clicked() {
+                            let lbl = if self.show_output {
+                                "✓ Output"
+                            } else {
+                                "  Output"
+                            };
+                            if ui
+                                .button(lbl)
+                                .on_hover_text("Show the build/run Output panel")
+                                .clicked()
+                            {
                                 self.show_output = !self.show_output;
                             }
                         }
@@ -3984,7 +4565,11 @@ impl eframe::App for App {
                             } else {
                                 "  Word Wrap  (Alt+Z)"
                             };
-                            if ui.button(lbl).on_hover_text("Toggle line word wrapping").clicked() {
+                            if ui
+                                .button(lbl)
+                                .on_hover_text("Toggle line word wrapping")
+                                .clicked()
+                            {
                                 if let Some(l) = self.root.find_leaf_mut(self.active_pane) {
                                     l.editor.word_wrap = !wrap_on;
                                 }
@@ -4568,29 +5153,57 @@ impl eframe::App for App {
                         header(ui, &th, "OUTPUT");
                         // actions on the right (VS Code-like: build/run/clear/close)
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_button(ui, &th, Icon::Close, "Hide Output", 22.0, None).clicked()
+                            if icon_button(ui, &th, Icon::Close, "Hide Output", 22.0, None)
+                                .clicked()
                             {
                                 self.show_output = false;
                             }
-                            if icon_button(ui, &th, Icon::Trash, "Clear output", 22.0, None).clicked() {
+                            if icon_button(ui, &th, Icon::Trash, "Clear output", 22.0, None)
+                                .clicked()
+                            {
                                 self.sv_out_build.clear();
                                 self.sv_out_run.clear();
                             }
                             if running {
-                                if icon_button(ui, &th, Icon::Stop, "Stop job", 22.0, Some(th.bad)).clicked() {
+                                if icon_button(ui, &th, Icon::Stop, "Stop job", 22.0, Some(th.bad))
+                                    .clicked()
+                                {
                                     self.stop_sv();
                                 }
                             } else {
-                                if icon_button(ui, &th, Icon::Build, "Build & Run (Ctrl+B)", 22.0, Some(th.good))
-                                    .clicked()
+                                if icon_button(
+                                    ui,
+                                    &th,
+                                    Icon::Build,
+                                    "Build & Run (Ctrl+B)",
+                                    22.0,
+                                    Some(th.good),
+                                )
+                                .clicked()
                                 {
                                     self.sv_build_run();
                                 }
-                                if icon_button(ui, &th, Icon::Play, "Run (Ctrl+F5)", 22.0, Some(th.good)).clicked() {
+                                if icon_button(
+                                    ui,
+                                    &th,
+                                    Icon::Play,
+                                    "Run (Ctrl+F5)",
+                                    22.0,
+                                    Some(th.good),
+                                )
+                                .clicked()
+                                {
                                     self.sv_run();
                                 }
-                                if icon_button(ui, &th, Icon::Build, "Build (Ctrl+Shift+B)", 22.0, Some(th.info))
-                                    .clicked()
+                                if icon_button(
+                                    ui,
+                                    &th,
+                                    Icon::Build,
+                                    "Build (Ctrl+Shift+B)",
+                                    22.0,
+                                    Some(th.info),
+                                )
+                                .clicked()
                                 {
                                     self.sv_build();
                                 }
@@ -4611,14 +5224,18 @@ impl eframe::App for App {
                         // status badge: which job phase, running or last result
                         match &self.svrun {
                             Some(r) if r.is_running() => {
-                                ui.label(egui::RichText::new("● running").size(11.0).color(th.info));
+                                ui.label(
+                                    egui::RichText::new("● running").size(11.0).color(th.info),
+                                );
                             }
                             Some(r) => match r.ok() {
                                 Some(true) => {
                                     ui.label(egui::RichText::new("✔ ok").size(11.0).color(th.good));
                                 }
                                 Some(false) => {
-                                    ui.label(egui::RichText::new("✘ failed").size(11.0).color(th.bad));
+                                    ui.label(
+                                        egui::RichText::new("✘ failed").size(11.0).color(th.bad),
+                                    );
                                 }
                                 None => {}
                             },
@@ -4630,8 +5247,11 @@ impl eframe::App for App {
                         }
                     });
                     ui.separator();
-                    let lines: &Vec<(pytb::Kind, String)> =
-                        if self.sv_active == "Run" { &self.sv_out_run } else { &self.sv_out_build };
+                    let lines: &Vec<(pytb::Kind, String)> = if self.sv_active == "Run" {
+                        &self.sv_out_run
+                    } else {
+                        &self.sv_out_build
+                    };
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .stick_to_bottom(true)
@@ -4772,8 +5392,8 @@ impl eframe::App for App {
         if self.show_inspector {
             egui::Panel::right("insp")
                 .frame(fr(th.sidebar, 8, 6).stroke(Stroke::new(1.0, th.border)))
-                .default_size(260.0)
-                .size_range(200.0..=380.0)
+                .default_size(300.0)
+                .size_range(200.0..=1800.0)
                 .show_inside(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add_space(4.0);
@@ -5007,6 +5627,9 @@ impl eframe::App for App {
         if self.show_sims {
             self.sims_window(&ctx);
         }
+        if self.edit_modal.is_some() {
+            self.edit_modal_window(&ctx);
+        }
 
         if self.warnings_open {
             let mut wopen = true;
@@ -5097,7 +5720,10 @@ impl eframe::App for App {
             let (br, b, r) = ctx.input_mut(|i| {
                 (
                     i.consume_key(egui::Modifiers::COMMAND, egui::Key::B),
-                    i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::B),
+                    i.consume_key(
+                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                        egui::Key::B,
+                    ),
                     i.consume_key(egui::Modifiers::COMMAND, egui::Key::F5),
                 )
             });

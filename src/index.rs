@@ -95,9 +95,24 @@ impl FileIndex {
         let skip_kw = |w: &str| -> bool {
             matches!(
                 w,
-                "module" | "function" | "task" | "class" | "begin" | "end" | "if" | "else" | "for"
-                    | "while" | "always" | "always_ff" | "always_comb" | "posedge" | "negedge"
-                    | "def" | "return" | "assign"
+                "module"
+                    | "function"
+                    | "task"
+                    | "class"
+                    | "begin"
+                    | "end"
+                    | "if"
+                    | "else"
+                    | "for"
+                    | "while"
+                    | "always"
+                    | "always_ff"
+                    | "always_comb"
+                    | "posedge"
+                    | "negedge"
+                    | "def"
+                    | "return"
+                    | "assign"
             )
         };
 
@@ -214,8 +229,7 @@ impl FileIndex {
                     if py
                         && let Some(last) = idents.last()
                         && (b.get(i + 1) != Some(&'='))
-                        && (b.get(i.wrapping_sub(1)) != Some(&'=')
-                            || true)
+                        && (b.get(i.wrapping_sub(1)) != Some(&'=') || true)
                     {
                         // If this '=' is a plain assignment (not ==), the last
                         // identifier was the target → promote to Variable def.
@@ -623,7 +637,10 @@ impl ProjectIndex {
 }
 
 fn fi_line(text: &str, idx: usize) -> usize {
-    1 + text[..idx.min(text.len())].chars().filter(|&c| c == '\n').count()
+    1 + text[..idx.min(text.len())]
+        .chars()
+        .filter(|&c| c == '\n')
+        .count()
 }
 
 // -------------------------------------------------------------------- tests
@@ -637,10 +654,18 @@ mod tests {
     fn verilog_module_def_and_ident() {
         let src = "module counter(input clk, output [3:0] q);\n  reg [3:0] state;\nendmodule";
         let ix = FileIndex::build(src, Lang::Verilog);
-        assert!(ix.defs_named("counter").iter().any(|d| d.kind == Kind::Module));
+        assert!(
+            ix.defs_named("counter")
+                .iter()
+                .any(|d| d.kind == Kind::Module)
+        );
         assert!(ix.defs_named("clk").iter().any(|d| d.kind == Kind::Port));
         assert!(ix.defs_named("q").iter().any(|d| d.kind == Kind::Port));
-        assert!(ix.defs_named("state").iter().any(|d| d.kind == Kind::Signal));
+        assert!(
+            ix.defs_named("state")
+                .iter()
+                .any(|d| d.kind == Kind::Signal)
+        );
         // ident_at: "state" spans a known range on line 2.
         let off = src.find("state").unwrap();
         let (s, e, name) = ix.ident_at(off + 1, src).unwrap();
@@ -661,7 +686,11 @@ mod tests {
     fn python_defs() {
         let src = "def add(a, b):\n    return a + b\nclass Foo:\n    pass";
         let ix = FileIndex::build(src, Lang::Python);
-        assert!(ix.defs_named("add").iter().any(|d| d.kind == Kind::Function));
+        assert!(
+            ix.defs_named("add")
+                .iter()
+                .any(|d| d.kind == Kind::Function)
+        );
         assert!(ix.defs_named("Foo").iter().any(|d| d.kind == Kind::Class));
     }
 

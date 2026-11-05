@@ -60,6 +60,20 @@ pub fn tokenize(src: &str) -> Vec<Tok> {
             continue;
         }
         if c.is_ascii_digit() {
+            // A digit-led word like `000_start` is not a number: tolerate it as
+            // an identifier (strict tools reject it, but the design is clear).
+            let mut j = i;
+            while j < b.len() && (b[j].is_ascii_digit() || b[j] == '_') {
+                j += 1;
+            }
+            if j < b.len() && is_word_cont(b[j]) {
+                let s = i;
+                while i < b.len() && is_word_cont(b[i]) {
+                    i += 1;
+                }
+                out.push(Tok::Word(b[s..i].iter().collect()));
+                continue;
+            }
             let s = i;
             while i < b.len() && (b[i].is_ascii_hexdigit() || b[i] == '_') {
                 i += 1;

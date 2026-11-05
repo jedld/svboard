@@ -251,6 +251,7 @@ pub enum Icon {
     Upload,
     Puzzle,
     Wave,
+    Image,
 }
 
 /// Draw `icon` centered in `r`.
@@ -619,6 +620,26 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, col: Color32, bg: Colo
                 false,
             );
         }
+        Icon::Image => {
+            // picture frame with a "mountain + sun" motif
+            p.rect_stroke(
+                Rect::from_min_max(pt(-0.85, -0.7), pt(0.85, 0.7)),
+                1.5,
+                st,
+                egui::StrokeKind::Middle,
+            );
+            p.circle_filled(pt(-0.45, -0.35), s * 0.18, col);
+            poly(
+                vec![
+                    pt(-0.75, 0.55),
+                    pt(-0.2, -0.1),
+                    pt(0.15, 0.25),
+                    pt(0.45, -0.15),
+                    pt(0.75, 0.55),
+                ],
+                false,
+            );
+        }
     }
 }
 
@@ -763,7 +784,10 @@ pub fn list_row(
         overflow_character: Some('…'),
     };
     let galley = ui.painter().layout_job(job);
-    let clipped = truncated || galley.rows.iter().any(|row| row.ends_with_newline) || galley.size().x > r.width() - 28.0 - 0.5 || galley.elided;
+    let clipped = truncated
+        || galley.rows.iter().any(|row| row.ends_with_newline)
+        || galley.size().x > r.width() - 28.0 - 0.5
+        || galley.elided;
     ui.painter().with_clip_rect(r).galley(
         Pos2::new(r.min.x + 25.0, r.center().y - galley.size().y / 2.0),
         galley,
@@ -775,6 +799,46 @@ pub fn list_row(
     } else {
         resp
     }
+}
+
+/// Like `list_row`, but never truncates: the row grows to fit its text so the
+/// enclosing horizontal `ScrollArea` can scroll it into view. `min_w` is the
+/// visible viewport width (rows are at least that wide so hover/select span it).
+pub fn list_row_scroll(
+    ui: &mut Ui,
+    th: &Theme,
+    icon: Icon,
+    icon_col: Option<Color32>,
+    label: &str,
+    min_w: f32,
+    selected: bool,
+) -> Response {
+    const MAX_CHARS: usize = 20_000;
+    let text: String = label.chars().take(MAX_CHARS).collect();
+    let col = th.text;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text, FontId::proportional(13.0), col);
+    let w = (galley.size().x + 32.0).max(min_w);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
+    if selected {
+        ui.painter().rect_filled(r, 2.0, th.select);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(r, 2.0, th.hover);
+    }
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(Pos2::new(r.min.x + 12.0, r.center().y), Vec2::splat(14.0)),
+        icon,
+        icon_col.unwrap_or(th.dim),
+        th.sidebar,
+    );
+    ui.painter().galley(
+        Pos2::new(r.min.x + 25.0, r.center().y - galley.size().y / 2.0),
+        galley,
+        col,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Editor tab. Returns (tab response, close clicked).
