@@ -303,6 +303,41 @@ impl SimSlot {
     }
 }
 
+/// Probe every D flip-flop symbol on the drawn schematics and stamp the instant
+/// its stored value last changed (counters, registers, blinky FFs). The canvas
+/// flashes a ring around those symbols from that instant, so the blink always
+/// coincides with the value changing instead of pulsing on a free-running clock.
+fn detect_ff_changes(
+    sim: &Sim,
+    lay: &Layout,
+    node_val: &mut std::collections::HashMap<(usize, usize), String>,
+    node_blink: &mut std::collections::HashMap<(usize, usize), Instant>,
+) {
+    let mut changed: Vec<(usize, usize)> = Vec::new();
+    for (&sid, net) in &lay.gates {
+        for (ni, n) in net.nodes.iter().enumerate() {
+            if n.kind != gates::Kind::Dff {
+                continue;
+            }
+            let Some(lv) = gates::live_value(sim, sid, n) else {
+                continue;
+            };
+            let key = (sid, ni);
+            let prev = node_val.insert(key, lv.text.clone());
+            if prev.is_some_and(|p| p != lv.text) {
+                changed.push(key);
+            }
+        }
+    }
+    if changed.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    for k in changed {
+        node_blink.insert(k, now);
+    }
+}
+
 /// Staged edits for the "Edit values" modal: signal id -> (value when first
 /// shown, edited text). A row is "changed" while the two differ.
 #[derive(Default)]
@@ -447,11 +482,10 @@ struct App {
     /// Last sampled drawn value of every gate symbol on the canvas, keyed by
     /// (scope, node) — used to notice when a symbol's value just changed.
     node_val: std::collections::HashMap<(usize, usize), String>,
-    /// (scope, node) → when its drawn value last changed; drives the subtle
-    /// blinking indicator for state elements (counters, flip-flops, latches).
     /// (scope, node) → when a state element's stored value last changed;
-    /// drives the subtle blinking ring around state components (D flip-flops
-    /// such as a counter's FF) for a moment after they update.
+    /// drives the ring that flashes around state components (D flip-flops such
+    /// as a counter's FF) right after they update. The timestamp is the moment
+    /// of the change itself, so the flash always coincides with the value.
     node_blink: std::collections::HashMap<(usize, usize), Instant>,
     focus: usize,
     path_chain: Vec<usize>,
@@ -886,8 +920,11 @@ impl App {
         self.sel_name = s.sel_name;
         self.watches = s.watches;
         self.hist_len = s.hist_len;
-        self.node_val = s.node_val;
-        self.node_blink = s.node_blink;
+        // a design that stepped while parked kept changing behind the canvas, so
+        // its remembered flip-flop values are stale: re-priming the trackers
+        // makes the ring flash on the *next* real change, not on a long-past one
+        self.node_val.clear();
+        self.node_blink.clear();
         self.focus = s.focus;
         self.path_chain = s.path_chain;
         self.cam = s.cam;
@@ -1000,6 +1037,10 @@ impl App {
             return;
         }
         self.lay = layout::build_layout(&self.sim, &self.params);
+        // (scope, node) keys track the old layout's symbols; forget them so a
+        // change ring can't be stamped onto the wrong symbol after a rebuild
+        self.node_val.clear();
+        self.node_blink.clear();
         if self.focus != usize::MAX
             && self.focus != self.sim.top
             && self.focus < self.sim.scopes.len()
@@ -1038,31 +1079,14 @@ impl App {
     }
 
     /// Notice when a state component (D flip-flop symbol, e.g. the FF driving
-    /// a counter) changes value, so the canvas can pulse a subtle blink
-    /// indicator on it. Cheap: only FF symbols of drawn schematics are probed.
+    /// a counter) changes value, so the canvas can flash an indicator on it.
     fn detect_state_changes(&mut self) {
-        let mut changed: Vec<(usize, usize)> = Vec::new();
-        for (&sid, net) in &self.lay.gates {
-            for (ni, n) in net.nodes.iter().enumerate() {
-                if n.kind != gates::Kind::Dff {
-                    continue;
-                }
-                let Some(lv) = gates::live_value(&self.sim, sid, n) else {
-                    continue;
-                };
-                let key = (sid, ni);
-                let prev = self.node_val.insert(key, lv.text.clone());
-                if prev.is_some_and(|p| p != lv.text) {
-                    changed.push(key);
-                }
-            }
-        }
-        if !changed.is_empty() {
-            let now = Instant::now();
-            for k in changed {
-                self.node_blink.insert(k, now);
-            }
-        }
+        detect_ff_changes(
+            &self.sim,
+            &self.lay,
+            &mut self.node_val,
+            &mut self.node_blink,
+        );
     }
 
     fn add_watch(&mut self, loc: Loc, name: String) {
@@ -6138,9 +6162,13 @@ impl App {
                 gates::draw(net, &mut canvas, &th, bg, &|i| {
                     gates::live_value(sim, sid, &net.nodes[i])
                 });
-                // subtle blink: a pulsing ring around state symbols (FFs) for
-                // ~1.2 s after their stored value changes, so a counter or
-                // register updating during a run is easy to spot
+                // change flash: a ring around state symbols (FFs) that lights
+                // at full brightness the instant their stored value changes and
+                // fades out over the next sim cycle. No free-running
+                // oscillation to slip phase: the ring's lifetime is anchored to
+                // the change itself, so the flash and the new value always
+                // appear together on the same frame.
+                let dur = (1.0f32 / self.rate_mhz.max(0.001) as f32).clamp(0.15, 1.0);
                 for (ni, n) in net.nodes.iter().enumerate() {
                     if n.kind != gates::Kind::Dff {
                         continue;
@@ -6149,22 +6177,19 @@ impl App {
                         continue;
                     };
                     let age = t0.elapsed().as_secs_f32();
-                    if age > 1.2 {
+                    if age > dur {
                         continue;
                     }
-                    let phase = (age * 6.0).fract() < 0.5;
-                    let a = 1.0 - age / 1.2;
-                    let col = if phase {
-                        th.good.gamma_multiply(0.45 + 0.55 * a)
-                    } else {
-                        th.good.gamma_multiply(0.25 * a)
-                    };
+                    // fast attack (instant), slow decay — brightness peaks at age 0
+                    let a = (1.0 - age / dur).powf(1.6);
+                    let col = th.good.gamma_multiply(0.25 + 0.75 * a);
                     let rr = Rect::from_min_max(
                         self.to_screen(Pos2::new(o[0] + n.x - 4.0, o[1] + n.y - 4.0)),
                         self.to_screen(Pos2::new(o[0] + n.x + n.w + 4.0, o[1] + n.y + n.h + 4.0)),
                     );
-                    painter.rect_stroke(rr, 4.0, Stroke::new(2.0, col), egui::StrokeKind::Middle);
-                    // keep pulsing until the blink expires (also clears it)
+                    let wdt = 1.5 + 1.5 * a;
+                    painter.rect_stroke(rr, 4.0, Stroke::new(wdt, col), egui::StrokeKind::Middle);
+                    // keep animating the fade until the flash expires
                     ctx.request_repaint();
                 }
             }
