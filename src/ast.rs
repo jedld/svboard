@@ -77,6 +77,8 @@ pub struct Port {
 pub enum Stmt {
     Seq(Vec<Stmt>),
     Assign(Expr, Expr, bool), // lhs, rhs, blocking
+    DelayedAssign(Expr, Expr, bool, Expr), // lhs, rhs, blocking, intra-assignment delay
+    Delay(Expr, Box<Stmt>), // statement delay
     If(Expr, Box<Stmt>, Option<Box<Stmt>>),
     Case {
         expr: Expr,
@@ -91,6 +93,11 @@ pub enum Stmt {
         body: Box<Stmt>,
     },
     Block(String, Vec<Stmt>),
+    /// Block-level variable declaration (`begin int g; logic [3:0] v = 1; ...`
+    /// end). Executed as a local-variable definition in the enclosing scope.
+    Decl {
+        vars: Vec<(String, Option<Expr>)>,
+    },
     Call(String, Vec<Expr>),
     Empty,
 }
@@ -141,10 +148,17 @@ pub enum GenItem {
 #[derive(Clone, Debug)]
 pub struct ModuleDef {
     pub name: String,
+    pub timescale: Option<TimeScale>,
     pub params: Vec<Param>,
     pub ports: Vec<Port>,
     pub items: Vec<GenItem>,
     pub typedefs: Vec<(String, PType)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeScale {
+    pub unit_fs: u64,
+    pub precision_fs: u64,
 }
 
 #[derive(Clone, Debug)]

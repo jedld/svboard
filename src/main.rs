@@ -15,6 +15,7 @@ mod git;
 mod index;
 mod layout;
 mod lexer;
+mod logic4;
 mod parser;
 mod preproc;
 mod pytb;
@@ -30,6 +31,7 @@ mod theme;
 use eframe::egui;
 use egui::{Color32, Context, Pos2, Rect, Sense, Stroke, Vec2};
 use layout::{Layout, PALETTE, Params};
+use logic4::Bit;
 use sim::{Loc, Sim, Val};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -279,18 +281,19 @@ impl SimSlot {
         if !self.running {
             return;
         }
+        if let Err(message) = self.sim.set_clock_rate_mhz(self.rate_mhz) {
+            self.sim.warnings.push(message);
+            self.running = false;
+            return;
+        }
         self.acc += dt;
         let half = 0.5 / self.rate_mhz;
         let mut steps = 0;
         while self.acc >= half && steps < 50 {
             self.acc -= half;
             steps += 1;
-            let rising = self.sim.step_half();
+            self.sim.step_half();
             self.sample();
-            if rising {
-                self.sim.cycles += 1;
-                self.sim.time_ns += 1000.0 / self.rate_mhz;
-            }
         }
     }
 
@@ -1118,11 +1121,41 @@ impl App {
         self.sim.reset();
         self.running = false;
         self.hist_len = 0;
+        self.acc = 0.0;
         for w in &mut self.watches {
             w.trace.clear();
         }
         self.node_val.clear();
         self.node_blink.clear();
+    }
+
+    fn step_cycle(&mut self) {
+        if let Err(message) = self.sim.set_clock_rate_mhz(self.rate_mhz) {
+            self.status = message;
+            return;
+        }
+        self.sim.full_cycle();
+        self.sample_all();
+    }
+
+    fn tick_simulation(&mut self, dt: f64) {
+        if !self.running || !self.loaded {
+            return;
+        }
+        if let Err(message) = self.sim.set_clock_rate_mhz(self.rate_mhz) {
+            self.status = message;
+            self.running = false;
+            return;
+        }
+        self.acc += dt;
+        let half = 0.5 / self.rate_mhz;
+        let mut steps = 0;
+        while self.acc >= half && self.running && steps < 50 {
+            self.acc -= half;
+            steps += 1;
+            self.sim.step_half();
+            self.sample_all();
+        }
     }
 
     fn sample_all(&mut self) {
@@ -1799,6 +1832,12 @@ impl App {
         for (sid, bits) in writes {
             let w = self.sim.sigs[sid].w;
             let signed = self.sim.sigs[sid].signed;
+            // GUI value entry only accepts fully known values, so all bits
+            // are Zero/One; map them into the four-state value model.
+            let bits: Vec<Bit> = bits
+                .into_iter()
+                .map(|b| if b { Bit::One } else { Bit::Zero })
+                .collect();
             self.sim.write_loc(
                 &Loc {
                     sig: sid,
@@ -3855,6 +3894,10 @@ impl App {
             if ui.text_edit_singleline(txt).lost_focus() && !txt.trim().is_empty() {
                 match parse_wide(txt, loc.w) {
                     Ok(bits) => {
+                        let bits: Vec<Bit> = bits
+                            .into_iter()
+                            .map(|b| if b { Bit::One } else { Bit::Zero })
+                            .collect();
                         self.sim.set_val(
                             &loc,
                             Val {
@@ -4696,19 +4739,7 @@ impl eframe::App for App {
         }
         if self.running && self.loaded {
             let dt = ctx.input(|i| i.stable_dt) as f64;
-            self.acc += dt;
-            let half = 0.5 / self.rate_mhz;
-            let mut steps = 0;
-            while self.acc >= half && self.running && steps < 50 {
-                self.acc -= half;
-                steps += 1;
-                let rising = self.sim.step_half();
-                self.sample_all();
-                if rising {
-                    self.sim.cycles += 1;
-                    self.sim.time_ns += 1000.0 / self.rate_mhz;
-                }
-            }
+            self.tick_simulation(dt);
             ctx.request_repaint();
         }
 
@@ -4952,8 +4983,7 @@ impl eframe::App for App {
                     )
                     .clicked()
                     {
-                        self.sim.full_cycle();
-                        self.sample_all();
+                        self.step_cycle();
                     }
                     if icon_button(
                         ui,
@@ -5584,10 +5614,13 @@ impl eframe::App for App {
                 });
         }
 
-        // ---- waveform panel ----
+        // ---- waveform panel (drag its top edge to resize) ----
         if self.show_waves {
             egui::Panel::bottom("waves")
                 .frame(fr(th.editor, 8, 4).stroke(Stroke::new(1.0, th.border)))
+                .resizable(true)
+                .default_size(120.0)
+                .size_range(60.0..=800.0)
                 .show_inside(ui, |ui| {
                     ui.horizontal(|ui| {
                         header(ui, &th, "WAVEFORMS");
@@ -5613,8 +5646,11 @@ impl eframe::App for App {
                             }
                         });
                     });
-                    let (resp, painter) =
-                        ui.allocate_painter(Vec2::new(ui.available_width(), 120.0), Sense::hover());
+                    // fill the whole panel so the rows scale with its height
+                    let (resp, painter) = ui.allocate_painter(
+                        Vec2::new(ui.available_width(), ui.available_height().max(40.0)),
+                        Sense::hover(),
+                    );
                     self.paint_waves(&resp, &painter);
                     self.wave_row_controls(&resp, &ctx);
                 });
@@ -6145,8 +6181,7 @@ impl eframe::App for App {
                     self.running = !self.running;
                 }
                 if i.key_pressed(egui::Key::ArrowRight) {
-                    self.sim.full_cycle();
-                    self.sample_all();
+                    self.step_cycle();
                 }
             });
         }
@@ -7544,6 +7579,45 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod gate_detail_tests {
     use super::*;
+
+    #[test]
+    fn clock_time_manual_and_background_steps_follow_rate() {
+        let source = "module top(input clk, output reg q); always @(posedge clk) q <= ~q; endmodule";
+        let design = parser::Parser::new(lexer::tokenize(source), "clock.sv").parse_design();
+        let mut app = App::blank();
+        app.sim = Sim::new(design);
+        app.sim.build("top");
+        app.loaded = true;
+        app.cur_key = Some("clock".into());
+        app.rate_mhz = 100.0;
+        app.step_cycle();
+        assert_eq!((app.sim.cycles, app.sim.time_ns, app.hist_len), (1, 10.0, 1));
+        app.running = true;
+        app.tick_simulation(0.005);
+        assert_eq!((app.sim.cycles, app.sim.time_ns, app.hist_len), (2, 15.0, 2));
+        app.running = false;
+        app.tick_simulation(1.0);
+        assert_eq!(app.sim.time_ns, 15.0);
+        app.running = true;
+        let mut slot = app.take_slot().unwrap();
+        slot.tick(0.005);
+        assert_eq!((slot.sim.cycles, slot.sim.time_ns, slot.hist_len), (2, 20.0, 3));
+        slot.tick(0.005);
+        assert_eq!((slot.sim.cycles, slot.sim.time_ns, slot.hist_len), (3, 25.0, 4));
+        slot.running = false;
+        slot.tick(1.0);
+        assert_eq!(slot.sim.time_ns, 25.0);
+        slot.reset();
+        assert_eq!((slot.sim.cycles, slot.sim.time_ns, slot.hist_len, slot.acc), (0, 0.0, 0, 0.0));
+        app.put_slot(slot);
+        app.acc = 0.2;
+        app.reset_sim();
+        assert_eq!(app.acc, 0.0);
+        app.rate_mhz = 0.0;
+        app.step_cycle();
+        assert!(app.status.contains("invalid clock rate"));
+        assert_eq!(app.sim.time_ns, 0.0);
+    }
 
     #[test]
     fn detail_hover_highlights_wires_and_terminals_when_zoomed_and_scrolled() {

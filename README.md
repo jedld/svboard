@@ -92,17 +92,74 @@ Independent resolved-bus fixtures also currently fail: a floating bus is
 reported as 0 instead of Z, and conflicting drivers produce a Boolean value
 instead of X. These tests are intentionally retained in the explicit suite.
 Passing cases compare specified initialized observations, not every possible
-input, tri-state bus, delay, or asynchronous behavior. The regular `cargo test`
+input, tri-state bus, delay, or asynchronous behavior. Clocked comparisons
+sample both simulators with the clock high, after the rising edge; a fixture
+also checks the preceding falling edge. The simulator still has no timed event
+scheduler, so this is not an absolute-time comparison. The board blink test
+expects a parser diagnostic for its ignored `initial` block and relies on
+svboard's zero-initialized state. The regular `cargo test`
 does not require Icarus and reports these checks as ignored.
+An additional clock-only differential fixture compares femtosecond timestamps,
+signal widths and values before clock edges and after updates settle. This
+does not validate delayed processes or arbitrary timed stimulus.
 
 The simulator processes named rising/falling edge signals, including derived
 clocks and asynchronous resets, until they settle. It supports module-local
 tasks without arguments by expanding them into their callers; recursive tasks
 and task arguments are unsupported. This remains a two-state, cycle-oriented
-simulator: delays and four-state net resolution are not modeled.
+simulator without general procedural timing or four-state net resolution.
+Combinational logic iterates until the end-of-pass signal values stabilize,
+with warnings for a detected two-pass oscillation or after 1,024 passes. This
+is not an event scheduler and does not model intermediate glitches.
 Elaboration warnings flag procedural delays, X/Z literals and inout ports
 encountered by the parser, but do not cover every unsupported timing or
 four-state construct.
+Manual, automatic, background, and Python clock steps use the selected clock
+rate for the same simulation time: each half-step advances by half a period.
+The cycle counter increments on rising edges, including when paused at the high
+clock phase. Reset clears time and cycle count.
+For edge-triggered processes with an explicit module `` `timescale ``, supported
+nonblocking intra-assignment delays schedule sampled values for later updates;
+zero-delay updates use the current nonblocking batch. Due updates are processed
+when stepping the clock, including between edges, and reset cancels them.
+At a timestamp, newly detected edge-triggered active processes are run before
+applying the pending nonblocking batch, including edges caused by blocking
+writes. This remains a subset of SystemVerilog event-region semantics.
+Supported delay expressions are limited to known integer literals and identifiers,
+unary `+`, `-`, `~`, `!`, and binary `+` and `-`; unsupported or unresolved
+expressions that reach this evaluator produce a warning instead of scheduling a
+zero delay. A standalone decimal or scientific-notation literal, optionally
+followed by `s`, `ms`, `us`, `ns`, `ps`, or `fs`, is also supported as a delay
+and rounded to the module's declared precision; real-valued expressions remain
+unsupported. The delayed RHS uses a checked subset (integer literals and
+identifiers, common unary and binary operators, concatenations, and
+conditionals); unsupported expressions, unknown literals, unresolved names,
+and division by zero warn and do not schedule a write. It remains two-state:
+unknown values already lost from signals or parameters cannot be recovered.
+The internal Rust `advance_to` operation also processes due updates up to an
+absolute time without toggling the clock. It does not expose time advancement in
+the GUI or Python API, and the next clock step advances half a period from the
+new time rather than preserving an independently scheduled clock edge.
+For edge-triggered processes with an explicit timescale, statement delays and
+blocking intra-assignment delays to a simple signal suspend the process; the
+blocking assignment samples its RHS before the delay, and edges while suspended
+do not restart the process. A zero delay resumes after active processes and
+before pending nonblocking updates. Reset cancels suspended processes. Delays
+inside procedural loops and blocking delayed assignments to indexed or other
+complex targets warn and stop the process. Delays in combinational processes,
+and in edge-triggered processes without a timescale, still execute immediately
+with a warning. Real-valued expressions and full event-region semantics remain
+unsupported. Time uses floating-point
+nanoseconds, not an exact SystemVerilog time representation; timing warnings
+remain in effect. Intermediate updates are not separately sampled in waveforms.
+Basic `` `timescale `` directives are retained as per-module metadata, including
+active includes and file-list source order; `` `resetall `` clears the inherited
+scale. Automatically discovered sibling files are parsed as separate source
+units. Missing scales remain unspecified. Module `timeunit`/`timeprecision`
+declarations and complete preprocessor/timescale syntax are not supported.
+An independent four-state primitive library is being developed and tested
+against Icarus, but is not yet used by the simulator; it does not change
+simulation results.
 
 ## Run
 
@@ -180,7 +237,10 @@ Synthesizable-ish subset (typical RTL designs **and** the bundled public example
 - `assign`, `always_ff @(posedge clk …)`, `always_comb`, `always_latch`.
 - Statements: blocking `=` / non-blocking `<=` (correctly distinguished);
   compound assignments; `if`/`else`, `case`/`casez`/`casex`, `begin`/`end`,
-  `for`/`while`; `always @*` and `always @(...)`, `#delay` is parsed & ignored.
+  `for`/`while`; `always @*` and `always @(...)`. Supported procedural
+  statement and intra-assignment `#delay` controls are retained in the AST;
+  most are ignored during simulation with a warning, except for the limited
+  delayed nonblocking assignments described above.
 - Expressions: arithmetic, bitwise, logical, comparisons, shifts, reduction,
   ternary, concat `{}`, replication `{N{}}`, part-select `x[a:b]`, indexed
   partial `x[i +: w]`, struct field access, `$signed`/`$unsigned`/`$clog2`.
@@ -195,7 +255,7 @@ plain storage so their contents can be inspected and set in the Inspector.
 - Two-phase per half-cycle: combinational settle, then registered
   (`always_ff`) edge on the clock's rising/falling edge. Clock signal is the
   top port named `clk`/`*clk*`.
-- 4-state-ish values are stored as resolved bit vectors; `x`/`z` literals
+- Values are two-state, not resolved four-state nets; `x`/`z` literals
   read as `0`.
 
 ### Opening projects — sessions & "Open Recent"

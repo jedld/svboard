@@ -9,6 +9,7 @@ pub struct Parser<'a> {
     pos: usize,
     pub errors: Vec<String>,
     simulation_warnings: Vec<String>,
+    timescale: Option<Result<TimeScale, String>>,
     _f: &'a str,
 }
 
@@ -85,6 +86,59 @@ const KEYWORDS: &[&str] = &[
     "posedge",
 ];
 
+fn parse_timescale(directive: &str) -> Result<TimeScale, String> {
+    fn component(text: &str) -> Option<u64> {
+        let text = text.trim();
+        let end = text.find(|c: char| !c.is_ascii_digit())?;
+        let multiplier = match &text[..end] {
+            "1" => 1,
+            "10" => 10,
+            "100" => 100,
+            _ => return None,
+        };
+        let unit = match text[end..].trim() {
+            "s" => 1_000_000_000_000_000,
+            "ms" => 1_000_000_000_000,
+            "us" => 1_000_000_000,
+            "ns" => 1_000_000,
+            "ps" => 1_000,
+            "fs" => 1,
+            _ => return None,
+        };
+        Some(multiplier * unit)
+    }
+
+    let mut remaining = directive.strip_prefix("`timescale").unwrap_or("");
+    let mut body = String::new();
+    loop {
+        let line = remaining.find("//");
+        let block = remaining.find("/*");
+        match (line, block) {
+            (Some(line), block) if block.map_or(true, |block| line < block) => {
+                body.push_str(&remaining[..line]);
+                break;
+            }
+            (_, Some(block)) => {
+                body.push_str(&remaining[..block]);
+                body.push(' ');
+                let comment = &remaining[block + 2..];
+                let Some(end) = comment.find("*/") else {
+                    return Err(format!("invalid `timescale directive: {directive}"));
+                };
+                remaining = &comment[end + 2..];
+            }
+            _ => {
+                body.push_str(remaining);
+                break;
+            }
+        }
+    }
+    let scale = body.split_once('/').and_then(|(unit, precision)| {
+        Some(TimeScale { unit_fs: component(unit)?, precision_fs: component(precision)? })
+    }).filter(|scale| scale.precision_fs <= scale.unit_fs);
+    scale.ok_or_else(|| format!("invalid `timescale directive: {directive}"))
+}
+
 impl<'a> Parser<'a> {
     fn note_delay(&mut self) {
         let warning = "procedural delays are ignored in cycle-based simulation";
@@ -99,6 +153,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             errors: Vec::new(),
             simulation_warnings: Vec::new(),
+            timescale: None,
             _f: f,
         }
     }
@@ -214,7 +269,18 @@ impl<'a> Parser<'a> {
             packages: Vec::new(),
         };
         while self.peek().is_some() {
-            if self.is_kw("module") {
+            if let Some(Tok::Directive(directive)) = self.peek().cloned() {
+                self.pos += 1;
+                if directive.starts_with("`resetall") {
+                    self.timescale = None;
+                } else {
+                    let scale = parse_timescale(&directive);
+                    if let Err(message) = &scale {
+                        self.errors.push(message.clone());
+                    }
+                    self.timescale = Some(scale);
+                }
+            } else if self.is_kw("module") {
                 let m = self.parse_module();
                 d.modules.push(m);
             } else if self.is_kw("package") {
@@ -285,6 +351,14 @@ impl<'a> Parser<'a> {
 
     fn parse_module(&mut self) -> ModuleDef {
         self.simulation_warnings.clear();
+        let timescale = match &self.timescale {
+            Some(Ok(scale)) => Some(*scale),
+            Some(Err(message)) => {
+                self.simulation_warnings.push(message.clone());
+                None
+            }
+            None => None,
+        };
         self.eat_kw("module");
         let name = self.word_string().unwrap_or_default();
         let mut params = Vec::new();
@@ -423,14 +497,10 @@ impl<'a> Parser<'a> {
             .into_iter()
             .filter(|it| !matches!(it, GenItem::Decl { kind, .. } if kind.starts_with("port:")))
             .collect();
-        if ports.iter().any(|port| port.dir == "inout") {
-            self.simulation_warnings.push(
-                "inout ports do not have four-state bidirectional net resolution".into()
-            );
-        }
         items.extend(self.simulation_warnings.drain(..).map(GenItem::SimulationWarning));
         ModuleDef {
             name,
+            timescale,
             params,
             ports,
             items,
@@ -441,6 +511,13 @@ impl<'a> Parser<'a> {
     fn parse_items(&mut self, ends: &[&str]) -> Vec<GenItem> {
         let mut items: Vec<GenItem> = Vec::new();
         loop {
+            if let Some(Tok::Directive(directive)) = self.peek().cloned() {
+                self.pos += 1;
+                let message = format!("directive inside a definition is unsupported: {directive}");
+                self.errors.push(message.clone());
+                self.simulation_warnings.push(message);
+                continue;
+            }
             match self.peek() {
                 None => break,
                 Some(Tok::Word(w)) if ends.contains(&w.as_str()) => break,
@@ -1142,6 +1219,21 @@ impl<'a> Parser<'a> {
     }
 
     // ---------------- statements ----------------
+    fn parse_delay_control(&mut self) -> Expr {
+        self.expect_p("#");
+        self.note_delay();
+        if self.eat("(") {
+            let delay = self.parse_expr();
+            self.expect_p(")");
+            delay
+        } else if matches!(self.peek(), Some(Tok::Num(_)) | Some(Tok::Word(_))) {
+            self.parse_primary()
+        } else {
+            self.errors.push("expected delay value after '#'".into());
+            Expr::Unconnected
+        }
+    }
+
     fn parse_stmt(&mut self) -> Stmt {
         if self.is_p(";") {
             self.pos += 1;
@@ -1247,26 +1339,81 @@ impl<'a> Parser<'a> {
             return Stmt::Empty;
         }
         if self.is_p("#") {
-            self.note_delay();
-            self.pos += 1;
-            if matches!(self.peek(), Some(Tok::Num(_))) {
-                self.pos += 1; // delay amount
+            let delay = self.parse_delay_control();
+            return Stmt::Delay(delay, Box::new(self.parse_stmt()));
+        }
+        // Block-level variable declaration: `int g;`, `logic [3:0] v = 1, w;`.
+        // A type keyword followed by an identifier (or packed dims then an
+        // identifier) is a declaration, not an expression statement; without
+        // this the type keyword degrades to `unsupported task call 'int'`.
+        if let Some(Tok::Word(w)) = self.peek().cloned() {
+            if matches!(
+                w.as_str(),
+                "int" | "integer" | "byte" | "shortint" | "longint"
+                    | "logic" | "reg" | "wire" | "bit"
+            ) {
+                let save = self.pos;
+                self.pos += 1;
+                // Skip packed dimensions ([msb:lsb] or [count]); declared
+                // locals are width-agnostic 32-bit ints, matching how for
+                // loop counters are stored.
+                while self.is_p("[") {
+                    self.pos += 1;
+                    let mut depth = 1;
+                    while self.peek().is_some() && depth > 0 {
+                        if self.is_p("[") {
+                            depth += 1;
+                        } else if self.is_p("]") {
+                            depth -= 1;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                let mut vars: Vec<(String, Option<Expr>)> = Vec::new();
+                loop {
+                    match self.peek() {
+                        Some(Tok::Word(nm)) if !KEYWORDS.contains(&nm.as_str()) => {
+                            let name = nm.clone();
+                            self.pos += 1;
+                            let init = if self.eat("=") { Some(self.parse_expr()) } else { None };
+                            vars.push((name, init));
+                        }
+                        _ => break,
+                    }
+                    if !self.eat(",") {
+                        break;
+                    }
+                }
+                if !vars.is_empty() && self.is_p(";") {
+                    self.pos += 1;
+                    return Stmt::Decl { vars };
+                }
+                self.pos = save;
             }
-            return self.parse_stmt();
         }
         // expr statement: assign (blocking `=` / non-blocking `<=`) or call.
         // Parse the LHS as a postfix expression only, so a top-level `<=`
         // becomes a non-blocking assignment rather than a `<=` comparison.
         let e = self.parse_postfix();
-        if self.eat("=") {
+        let blocking = if self.eat("=") {
+            Some(true)
+        } else if self.eat("<=") {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(blocking) = blocking {
+            let delay = if self.is_p("#") {
+                Some(self.parse_delay_control())
+            } else {
+                None
+            };
             let rhs = self.parse_expr();
             self.eat(";");
-            return Stmt::Assign(e, rhs, true);
-        }
-        if self.eat("<=") {
-            let rhs = self.parse_expr();
-            self.eat(";");
-            return Stmt::Assign(e, rhs, false);
+            return match delay {
+                Some(delay) => Stmt::DelayedAssign(e, rhs, blocking, delay),
+                None => Stmt::Assign(e, rhs, blocking),
+            };
         }
         self.eat(";");
         if let Expr::Call(name, args) = e {
@@ -1316,6 +1463,8 @@ impl<'a> Parser<'a> {
                 if let Some(stmt) = default { self.expand_task_stmt(stmt, tasks, stack); }
             }
             Stmt::For { body, .. } => self.expand_task_stmt(body, tasks, stack),
+            Stmt::Delay(_, body) => self.expand_task_stmt(body, tasks, stack),
+            Stmt::Decl { .. } => {}
             _ => {}
         }
     }
@@ -1442,14 +1591,10 @@ impl<'a> Parser<'a> {
     fn parse_primary(&mut self) -> Expr {
         match self.peek().cloned() {
             Some(Tok::Num(n)) => {
-                if let Some((_, rest)) = n.split_once('\'') {
-                    let digits = rest.trim_start_matches(['s', 'S']);
-                    let digits = if digits.len() > 1 { &digits[1..] } else { digits };
-                    if digits.chars().any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?')) {
-                        let warning = "X/Z literals are not represented in two-state simulation";
-                        if !self.simulation_warnings.iter().any(|w| w == warning) {
-                            self.simulation_warnings.push(warning.into());
-                        }
+                if !n.contains('\'') && n.chars().any(|c| c == '.' || c.is_ascii_alphabetic()) {
+                    let warning = "real and explicit-unit literals have limited simulation support";
+                    if !self.simulation_warnings.iter().any(|w| w == warning) {
+                        self.simulation_warnings.push(warning.into());
                     }
                 }
                 self.pos += 1;
@@ -1590,6 +1735,101 @@ mod tests {
     }
 
     #[test]
+    fn timescale_tracks_modules_includes_conditionals_and_sources() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let mut pp = crate::preproc::Preproc::new();
+        let src = "`define ACTIVE_SCALE\n\
+            module unspecified; endmodule\n\
+            `timescale 1ns/1ps\n\
+            module first; endmodule\n\
+            `include \"timescale_include.svh\"\n\
+            module after_include; endmodule\n";
+        let processed = pp.run(src, &dir);
+        let mut parser = Parser::new(tokenize(&processed), "first.sv");
+        let design = parser.parse_design();
+        assert!(parser.errors.is_empty(), "{:?}", parser.errors);
+        let scales: Vec<_> = design.modules.iter().map(|m| (m.name.as_str(), m.timescale)).collect();
+        assert_eq!(scales, vec![
+            ("unspecified", None),
+            ("first", Some(TimeScale { unit_fs: 1_000_000, precision_fs: 1_000 })),
+            ("included", Some(TimeScale { unit_fs: 10_000_000, precision_fs: 1_000_000 })),
+            ("after_include", Some(TimeScale { unit_fs: 100_000, precision_fs: 10_000 })),
+        ]);
+        let second = pp.run("module inherited; endmodule\n`resetall\nmodule reset; endmodule\n", &dir);
+        let mut parser = Parser::new(tokenize(&second), "second.sv");
+        let modules = parser.parse_design().modules;
+        assert_eq!(modules[0].timescale, design.modules[3].timescale);
+        assert_eq!(modules[1].timescale, None);
+        let third = pp.run("module fresh; endmodule\n", &dir);
+        assert_eq!(Parser::new(tokenize(&third), "third.sv").parse_design().modules[0].timescale, None);
+        assert_eq!(crate::preproc::Preproc::new().run("module independent; endmodule\n", &dir),
+            "module independent; endmodule\n");
+    }
+
+    #[test]
+    fn timescale_rejects_invalid_directives_and_reports_them() {
+        for directive in [
+            "`timescale 2ns/1ps",
+            "`timescale 1ns/10ns",
+            "`timescale 1ns/1xyz",
+            "`timescale 1ns",
+            "`timescale 1ns/1ps extra",
+            "`timescale /1ps",
+        ] {
+            let src = format!("{directive}\nmodule m; endmodule\n");
+            let mut parser = Parser::new(tokenize(&src), "invalid.sv");
+            let module = parser.parse_design().modules.remove(0);
+            assert_eq!(module.timescale, None, "{directive}");
+            assert_eq!(parser.errors.len(), 1, "{directive}");
+            assert!(module.items.iter().any(|item| matches!(item,
+                GenItem::SimulationWarning(message) if message.contains("invalid `timescale"))), "{directive}");
+        }
+        let mut parser = Parser::new(tokenize("module m;\n`timescale 1ns/1ps\nendmodule"), "invalid.sv");
+        let module = parser.parse_design().modules.remove(0);
+        assert_eq!(module.timescale, None);
+        assert_eq!(parser.errors.len(), 1);
+        assert!(module.items.iter().any(|item| matches!(item,
+            GenItem::SimulationWarning(message) if message.contains("directive inside a definition"))));
+    }
+
+    #[test]
+    fn timescale_valid_units_and_comments() {
+        for (text, unit_fs, precision_fs) in [
+            ("`timescale 100s / 10ms // comment", 100_000_000_000_000_000, 10_000_000_000_000),
+            ("`timescale 1us / 100ps /* comment */", 1_000_000_000, 100_000),
+            ("`timescale 1ns /* // */ / /* divider */ 1ps", 1_000_000, 1_000),
+            ("`timescale 10fs/1fs", 10, 1),
+        ] {
+            assert_eq!(parse_timescale(text), Ok(TimeScale { unit_fs, precision_fs }));
+        }
+    }
+
+    #[test]
+    fn timescale_preprocessor_macros_and_inactive_reset() {
+        let src = "`define SCALE 1ns\n\
+            `timescale `SCALE/1ps\n\
+            `ifdef MISSING\n\
+            `resetall\n\
+            `endif\n\
+            module first; endmodule\n\
+            `define TEST_FLAG\n\
+            `undef TEST_FLAG\n\
+            `ifdef TEST_FLAG\n\
+            `timescale 1s/1s\n\
+            `endif\n\
+            module second; endmodule\n";
+        let mut pp = crate::preproc::Preproc::new();
+        let processed = pp.run(src, std::path::Path::new("."));
+        let mut parser = Parser::new(tokenize(&processed), "macro.sv");
+        let modules = parser.parse_design().modules;
+        assert!(parser.errors.is_empty(), "{:?}", parser.errors);
+        assert_eq!(modules.len(), 2);
+        for module in modules {
+            assert_eq!(module.timescale, Some(TimeScale { unit_fs: 1_000_000, precision_fs: 1_000 }));
+        }
+    }
+
+    #[test]
     fn ansi_ports_without_explicit_net_type() {
         // `input clk` / `input btn`: the bare word is the port name, not a type
         let m = parse("module m (input clk, output wire [1:0] leds, input btn); endmodule");
@@ -1611,5 +1851,100 @@ mod tests {
         let m = parse("module m (input a, b, output wire [3:0] x, y); endmodule");
         let names: Vec<&str> = m.ports.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["a", "b", "x", "y"]);
+    }
+
+    #[test]
+    fn procedural_delays_preserve_control_and_rhs() {
+        let src = "module m(input clk, a, b, output reg q);
+            parameter D = 2;
+            always @(posedge clk) begin
+                #D q = a;
+                #(D + 1) q = #2 (a ^ b);
+                q <= #(D + 3) a;
+            end
+        endmodule";
+        let mut p = Parser::new(tokenize(src), "delay.sv");
+        let design = p.parse_design();
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        let m = &design.modules[0];
+        let body = m.items.iter().find_map(|item| match item {
+            GenItem::Always(a) => Some(&a.body),
+            _ => None,
+        }).unwrap();
+        let Stmt::Block(_, stmts) = body else { panic!("expected block") };
+        assert_eq!(stmts.len(), 3);
+        assert!(matches!(&stmts[0],
+            Stmt::Delay(Expr::Id(n), body)
+                if n == "D" && matches!(body.as_ref(), Stmt::Assign(_, Expr::Id(a), true) if a == "a")));
+        assert!(matches!(&stmts[1],
+            Stmt::Delay(Expr::Bin("+", _, _), body)
+                if matches!(body.as_ref(), Stmt::DelayedAssign(_, Expr::Bin("^", _, _), true, Expr::Num(n)) if n == "2")));
+        assert!(matches!(&stmts[2],
+            Stmt::DelayedAssign(_, Expr::Id(a), false, Expr::Bin("+", _, _)) if a == "a"));
+        assert!(m.items.iter().any(|item| matches!(item,
+            GenItem::SimulationWarning(w) if w.contains("procedural delays are ignored"))));
+    }
+
+    #[test]
+    fn delayed_task_calls_are_expanded() {
+        let src = "module m(input clk, output reg q);
+            task set_q; begin q = 1; end endtask
+            always @(posedge clk) #1 set_q();
+        endmodule";
+        let mut p = Parser::new(tokenize(src), "delay-task.sv");
+        let design = p.parse_design();
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        let body = design.modules[0].items.iter().find_map(|item| match item {
+            GenItem::Always(a) => Some(&a.body),
+            _ => None,
+        }).unwrap();
+        assert!(matches!(body, Stmt::Delay(Expr::Num(n), body)
+            if n == "1" && matches!(body.as_ref(), Stmt::Seq(_))));
+    }
+
+    #[test]
+    fn missing_delay_value_reports_error() {
+        let mut p = Parser::new(tokenize("module m; always #; endmodule"), "bad-delay.sv");
+        p.parse_design();
+        assert!(p.errors.iter().any(|e| e.contains("expected delay value")), "{:?}", p.errors);
+    }
+
+    #[test]
+    fn real_and_unit_delays_remain_whole_and_preserve_following_statements() {
+        for delay in ["1.5", "(1.5)", "1ns", "(1.5ns)", "1e-3", "(1e+3)"] {
+            let src = format!("module m(input clk, output reg q, r); \
+                always @(posedge clk) begin q <= #{delay} 1; r <= 1; end endmodule");
+            let mut parser = Parser::new(tokenize(&src), "real-delay.sv");
+            let design = parser.parse_design();
+            assert!(parser.errors.is_empty(), "{delay}: {:?}", parser.errors);
+            let body = design.modules[0].items.iter().find_map(|item| match item {
+                GenItem::Always(a) => Some(&a.body),
+                _ => None,
+            }).unwrap();
+            let Stmt::Block(_, stmts) = body else { panic!("expected block") };
+            assert_eq!(stmts.len(), 2, "{delay}");
+            let expected = delay.trim_start_matches('(').trim_end_matches(')');
+            assert!(matches!(&stmts[0], Stmt::DelayedAssign(_, Expr::Num(value), false, Expr::Num(actual)) if value == "1" && actual == expected), "{delay}");
+            assert!(matches!(&stmts[1], Stmt::Assign(Expr::Id(name), _, false) if name == "r"), "{delay}");
+        }
+    }
+
+    #[test]
+    fn numeric_token_spans_preserve_real_literals_and_digit_led_identifiers() {
+        let src = "1.5ns 1e-3 42ns 000_start 1ns_extra 8'hff";
+        let tokens = crate::lexer::tokenize_spans(src);
+        assert_eq!(tokens.iter().map(|token| &token.tok).collect::<Vec<_>>(), vec![
+            &Tok::Num("1.5ns".into()), &Tok::Num("1e-3".into()),
+            &Tok::Num("42ns".into()), &Tok::Word("000_start".into()),
+            &Tok::Word("1ns_extra".into()), &Tok::Num("8'hff".into()),
+        ]);
+        let chars: Vec<char> = src.chars().collect();
+        for token in &tokens {
+            let actual: String = chars[token.start..token.end].iter().collect();
+            match &token.tok {
+                Tok::Num(expected) | Tok::Word(expected) => assert_eq!(&actual, expected),
+                _ => panic!("unexpected token"),
+            }
+        }
     }
 }

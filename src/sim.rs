@@ -1,30 +1,35 @@
-// Elaboration + cycle-based 2-state simulation.
-// Signal model: arena of Sig nodes. Packed signals own `bits` plus `dims` (element counts,
-// outermost first; element width elem_w). Unpacked arrays own `children`. Reads/writes resolve
-// to (sig, element-path, bit-range).
+// Elaboration + cycle-based simulation. Values are four-state (`logic4::Bit`);
+// unimplemented corner cases (delays, event scheduling) keep their documented
+// limitations. Signal model: arena of Sig nodes. Packed signals own `bits`
+// plus `dims` (element counts, outermost first; element width elem_w).
+// Unpacked arrays own `children`. Reads/writes resolve to (sig,
+// element-path, bit-range).
 #![allow(dead_code)]
 
 use crate::ast::*;
+use crate::logic4::Bit;
 use std::collections::HashMap;
 
 // ---------------- values ----------------
 #[derive(Clone, Debug)]
 pub struct Val {
-    pub bits: Vec<bool>, // index 0 = LSB
+    pub bits: Vec<Bit>, // index 0 = LSB
     pub signed: bool,
 }
 
 impl Val {
     pub fn zero(n: usize) -> Val {
         Val {
-            bits: vec![false; n.max(1)],
+            bits: vec![Bit::Zero; n.max(1)],
             signed: false,
         }
     }
     pub fn from_i128(v: i128, n: usize) -> Val {
         let n = n.max(1);
         Val {
-            bits: (0..n).map(|i| (v >> i) & 1 == 1).collect(),
+            bits: (0..n)
+                .map(|i| if (v >> i) & 1 == 1 { Bit::One } else { Bit::Zero })
+                .collect(),
             signed: true,
         }
     }
@@ -32,12 +37,16 @@ impl Val {
         self.bits.len()
     }
     pub fn top(&self) -> bool {
-        *self.bits.last().unwrap_or(&false)
+        matches!(self.bits.last().copied().unwrap_or(Bit::Zero), Bit::One)
+    }
+    /// True when any bit is unknown or undriven.
+    pub fn has_unknown(&self) -> bool {
+        self.bits.iter().any(|b| matches!(b, Bit::X | Bit::Z))
     }
     pub fn as_u64(&self) -> u64 {
         let mut r: u64 = 0;
         for (i, b) in self.bits.iter().enumerate().take(64) {
-            if *b {
+            if *b == Bit::One {
                 r |= 1u64 << i;
             }
         }
@@ -46,7 +55,7 @@ impl Val {
     pub fn as_i128(&self) -> i128 {
         let mut r: i128 = 0;
         for (i, b) in self.bits.iter().enumerate() {
-            if *b {
+            if *b == Bit::One {
                 r |= 1i128 << i;
             }
         }
@@ -66,10 +75,10 @@ impl Val {
         let n = n.max(1);
         let mut b = self.bits.clone();
         if b.len() < n {
-            let fill = if signed_fill && self.top() {
-                true
+            let fill = if signed_fill {
+                self.bits.last().copied().unwrap_or(Bit::Zero)
             } else {
-                false
+                Bit::Zero
             };
             b.resize(n, fill);
         } else if b.len() > n {
@@ -81,12 +90,15 @@ impl Val {
         }
     }
     pub fn fmt_hex(&self) -> String {
+        if self.has_unknown() {
+            return format!("{}'h{}", self.bits.len(), self.binary());
+        }
         let mut nibs: Vec<u8> = Vec::new();
         let mut i = 0;
         while i < self.bits.len() {
             let mut nib = 0u8;
             for j in 0..4 {
-                if i + j < self.bits.len() && self.bits[i + j] {
+                if i + j < self.bits.len() && self.bits[i + j] == Bit::One {
                     nib |= 1 << j;
                 }
             }
@@ -99,23 +111,21 @@ impl Val {
         let s: String = nibs.iter().rev().map(|n| format!("{:X}", n)).collect();
         format!("{}'h{}", self.bits.len(), s)
     }
+    /// MSB-first four-state text ("0", "1", "x", "z" per bit).
+    pub fn binary(&self) -> String {
+        self.bits.iter().rev().map(|b| b.as_char()).collect()
+    }
     pub fn fmt_bin(&self) -> String {
-        let s: String = self
-            .bits
-            .iter()
-            .rev()
-            .map(|b| if *b { '1' } else { '0' })
-            .collect();
-        format!("{}'b{}", self.bits.len(), s)
+        format!("{}'b{}", self.bits.len(), self.binary())
     }
     /// Board-friendly value: all-zero wide values collapse to `W'h0`, and long
     /// hex is elided in the middle (`W'hDEAD…BEEF`). Full text stays in inspectors.
     pub fn fmt_compact(&self) -> String {
         let full = self.fmt_auto();
-        if self.bits.len() <= 32 {
+        if self.bits.len() <= 32 || self.has_unknown() {
             return full;
         }
-        if self.bits.iter().all(|b| !*b) {
+        if self.bits.iter().all(|b| *b == Bit::Zero) {
             return format!("{}'h0", self.bits.len());
         }
         let (w, h) = full.split_once("'h").unwrap_or(("", &full));
@@ -127,6 +137,9 @@ impl Val {
         format!("{w}'h{}…{}", &h[..4], &h[h.len() - 4..])
     }
     pub fn fmt_auto(&self) -> String {
+        if self.has_unknown() {
+            return self.binary();
+        }
         if self.bits.len() <= 1 {
             if self.top() { "1".into() } else { "0".into() }
         } else if self.bits.len() <= 16 {
@@ -149,9 +162,13 @@ pub struct Sig {
     pub elem_w: usize,
     pub dims: Vec<usize>, // packed element multiplicities, outermost first
     pub signed: bool,
-    pub bits: Vec<bool>,                     // leaf storage
+    pub bits: Vec<Bit>,                      // leaf storage (four-state)
     pub children: Vec<usize>,                // unpacked arrays only; index 0 first
     pub fields: Vec<(String, usize, usize)>, // struct fields: name, lsb, width
+    /// This signal is a net that at least one continuous `assign` or inout
+    /// connection drives; the settle loop resolves its parallel drivers with
+    /// equal-strength wire resolution instead of last-write-wins.
+    pub resolved: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -178,6 +195,7 @@ pub struct Scope {
     pub module: String,
     pub parent: usize,
     pub is_gen: bool,
+    pub timescale: Option<TimeScale>,
     pub params: HashMap<String, i128>,
     pub typedefs: HashMap<String, PType>,
     pub consts: HashMap<String, i128>,
@@ -197,6 +215,20 @@ pub struct Env {
     pub locals: HashMap<String, i128>,
 }
 
+#[derive(Clone)]
+enum ProcessAction {
+    Statement(Stmt),
+    Write(Expr, Val),
+}
+
+struct SuspendedProcess {
+    due: f64,
+    scope: usize,
+    process: usize,
+    env: Env,
+    actions: Vec<ProcessAction>,
+}
+
 pub struct Sim {
     pub design: Design,
     pub pkg_types: HashMap<String, PType>,
@@ -211,9 +243,135 @@ pub struct Sim {
     pub clk_period: f64,
     pub time_ns: f64,
     event_levels: Vec<Vec<Vec<bool>>>,
+    delayed_updates: Vec<(f64, Loc, Val)>,
+    suspended_processes: Vec<SuspendedProcess>,
+    /// Union-find over signal ids: continuous-assign and bidirectional
+    /// (inout) connections that describe the same net share one storage
+    /// group; group members are resolved with equal-strength wire semantics.
+    net_parent: Vec<usize>,
+}
+
+impl Sim {
+    fn net_find(&mut self, mut s: usize) -> usize {
+        while s < self.net_parent.len() && self.net_parent[s] != s {
+            let p = self.net_parent[s];
+            self.net_parent[s] = self.net_parent[p];
+            s = p;
+        }
+        s
+    }
+
+    fn net_union(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (self.net_find(a), self.net_find(b));
+        if ra != rb {
+            self.net_parent[rb] = ra;
+        }
+    }
+
+    /// Storage group for a signal. Identity for signals that are not part of
+    /// a multi-driver / bidirectional net, so routing reads and writes here
+    /// is a no-op for ordinary variables and registers.
+    fn net_root(&self, mut s: usize) -> usize {
+        while s < self.net_parent.len() && self.net_parent[s] != s {
+            s = self.net_parent[s];
+        }
+        s
+    }
+
+    /// Write driver updates to resolved nets with wire resolution: a bit
+    /// keeps the single non-Z driver's value, agrees when drivers match, and
+    /// goes X on contention; bits every assign drives but none drives with a
+    /// known value float to Z. Nets with one driver keep direct writes.
+    fn apply_net_updates(&mut self, updates: Vec<(Loc, Val)>) {
+        // Resolve each update's target to a storage group up front, keeping
+        // the original Loc so direct writes keep their exact element path.
+        let targets: Vec<(usize, usize, Loc, Val)> = updates
+            .into_iter()
+            .filter_map(|(l, v)| {
+                let leaf = self.leaf_of(&l)?;
+                let root = self.net_find(leaf);
+                let off = self.bit_off(leaf, &l.path) + l.lo;
+                Some((root, off, l, v))
+            })
+            .collect();
+        // Resolved roots: reset every bit an assign drives this pass to Z so
+        // contention and undriven bits recompute from the full driver set.
+        let mut resolved_roots: Vec<usize> = Vec::new();
+        for (root, _, _, _) in targets.iter() {
+            if self.sigs[*root].resolved && !resolved_roots.contains(root) {
+                resolved_roots.push(*root);
+            }
+        }
+        for &root in resolved_roots.iter() {
+            let w = self.sigs[root].w;
+            for (r, off, l, _) in targets.iter() {
+                if *r == root {
+                    for k in 0..(l.w).min(w.saturating_sub(*off)) {
+                        self.sigs[root].bits[off + k] = Bit::Z;
+                    }
+                }
+            }
+        }
+        for (root, off, l, v) in targets {
+            if !self.sigs[root].resolved {
+                // Single-driver or undriven net: last write wins (direct).
+                self.write_loc(&l, v);
+                continue;
+            }
+            // Resolved net: fold this driver into the shared group.
+            let signed = self.sigs[root].signed;
+            let rv = v.resize(l.w.max(1), v.signed && signed);
+            for k in 0..rv.width() {
+                if off + k < self.sigs[root].bits.len() {
+                    let cur = self.sigs[root].bits[off + k];
+                    self.sigs[root].bits[off + k] = cur.resolve(rv.bits[k]);
+                }
+            }
+        }
+    }
 }
 
 const NO_PARENT: usize = usize::MAX;
+
+// ---------------- four-state helpers ----------------
+/// A single-bit result value (logical/reduction operations return width 1).
+fn bit_to_val(b: Bit) -> Val {
+    Val {
+        bits: vec![b],
+        signed: false,
+    }
+}
+
+/// Fold bits with a known-biased accumulator; unknowns make the result unknown
+/// (AND: a 0 forces 0; OR: a 1 forces 1).
+fn bit_reduce(bits: Vec<Bit>, ident: Bit, combine: impl Fn(Bit, Bit) -> Bit) -> Bit {
+    let mut acc = ident;
+    for b in bits {
+        acc = combine(acc, b);
+    }
+    acc
+}
+
+fn bit_xor_reduce(bits: &[Bit]) -> Bit {
+    let mut acc = Bit::Zero;
+    for &b in bits {
+        acc = match (acc, b) {
+            (Bit::Zero, Bit::Zero) | (Bit::One, Bit::One) => Bit::Zero,
+            (Bit::Zero, Bit::One) | (Bit::One, Bit::Zero) => Bit::One,
+            _ => Bit::X,
+        };
+    }
+    acc
+}
+
+/// LRM: a relational/equality result containing unknown operands is 1'bx.
+fn cmp_val(taken: bool, unknown: bool) -> Val {
+    if unknown {
+        bit_to_val(Bit::X)
+    } else {
+        bit_to_val(if taken { Bit::One } else { Bit::Zero })
+    }
+}
 
 impl Sim {
     pub fn new(design: Design) -> Sim {
@@ -241,6 +399,9 @@ impl Sim {
             clk_period: 10.0,
             time_ns: 0.0,
             event_levels: Vec::new(),
+            delayed_updates: Vec::new(),
+            suspended_processes: Vec::new(),
+            net_parent: Vec::new(),
         }
     }
 
@@ -258,9 +419,10 @@ impl Sim {
             elem_w: 1,
             dims: Vec::new(),
             signed: false,
-            bits: vec![false],
+            bits: vec![Bit::Zero],
             children: Vec::new(),
             fields: Vec::new(),
+            resolved: false,
         });
         self.sigs.len() - 1
     }
@@ -279,6 +441,7 @@ impl Sim {
             module: module.to_string(),
             parent,
             is_gen,
+            timescale: if parent == NO_PARENT { None } else { self.scopes[parent].timescale },
             params: HashMap::new(),
             typedefs: self.pkg_types.clone(),
             consts: self.pkg_consts.clone(),
@@ -405,7 +568,7 @@ impl Sim {
         self.sigs[id].elem_w = elem_w;
         self.sigs[id].dims = dims.clone();
         self.sigs[id].signed = signed;
-        self.sigs[id].bits = vec![false; w];
+        self.sigs[id].bits = vec![Bit::Zero; w];
         self.sigs[id].fields = fields.clone();
         if !extra_dims.is_empty() {
             let mut count: usize = 1;
@@ -424,7 +587,7 @@ impl Sim {
                     self.sigs[cid].elem_w = elem_w;
                     self.sigs[cid].dims = dims.clone();
                     self.sigs[cid].signed = signed;
-                    self.sigs[cid].bits = vec![false; w];
+                    self.sigs[cid].bits = vec![Bit::Zero; w];
                     self.sigs[cid].fields = fields.clone();
                     cid
                 } else {
@@ -440,6 +603,9 @@ impl Sim {
     // ---------------- elaboration ----------------
     pub fn build(&mut self, top_name: &str) {
         self.event_levels.clear();
+        self.delayed_updates.clear();
+        self.suspended_processes.clear();
+        self.clk_sig = usize::MAX;
         self.scopes.clear();
         self.sigs.clear();
         self.pkg_consts.clear();
@@ -523,7 +689,58 @@ impl Sim {
                 }
             }
         }
+        self.build_net_groups();
         self.settle();
+    }
+
+    /// Group signals that describe one physical net and flag the groups that
+    /// need wire resolution. A group needs resolution when it carries two or
+    /// more continuous-assign drivers, or when an inout (bidirectional) port
+    /// joins a child port with a parent net. Everything else keeps direct
+    /// single-owner storage and last-write-wins semantics, so ordinary
+    /// variables, registers, and single-driver nets are unaffected.
+    fn build_net_groups(&mut self) {
+        self.net_parent = (0..self.sigs.len()).collect();
+        // Bidirectional port connections join the child port with the parent
+        // net: both names describe the same wire, so they share storage.
+        let nsc = self.scopes.len();
+        for s in 0..nsc {
+            for c in self.scopes[s].conns.clone() {
+                if c.dir != "inout" || c.loc.sig == usize::MAX {
+                    continue;
+                }
+                if self.sigs[c.child_sig].w != self.sigs[c.loc.sig].w {
+                    continue;
+                }
+                if let Some(leaf) = self.leaf_of(&c.loc) {
+                    self.net_union(c.child_sig, leaf);
+                }
+            }
+        }
+        // Count continuous-assign drivers per net group.
+        let mut drivers: Vec<usize> = vec![0; self.sigs.len()];
+        let mut members: Vec<usize> = vec![0; self.sigs.len()];
+        for s in 0..self.sigs.len() {
+            members[self.net_find(s)] += 1;
+        }
+        for s in 0..nsc {
+            let env = self.mk_env(s);
+            for (l, _) in self.scopes[s].assigns.clone() {
+                if let Some(lo) = self.try_resolve(&l, &env) {
+                    if let Some(leaf) = self.leaf_of(&lo) {
+                        drivers[self.net_find(leaf)] += 1;
+                    }
+                }
+            }
+        }
+        for r in 0..self.sigs.len() {
+            if self.net_find(r) != r {
+                continue;
+            }
+            if drivers[r] >= 2 || members[r] >= 2 {
+                self.sigs[r].resolved = true;
+            }
+        }
     }
 
     fn elaborate(
@@ -536,6 +753,7 @@ impl Sim {
         path: &str,
     ) -> usize {
         let sid = self.add_scope(name, path, &def.name, parent, false);
+        self.scopes[sid].timescale = def.timescale;
         if parent != NO_PARENT {
             self.scopes[parent].children.push(sid);
         }
@@ -629,6 +847,13 @@ impl Sim {
                 GenItem::Assign(l, r) => self.scopes[sid].assigns.push((l.clone(), r.clone())),
                 GenItem::Task(_, _) => {}
                 GenItem::SimulationWarning(message) => {
+                    let message = if message == "procedural delays are ignored in cycle-based simulation"
+                        && self.scopes[sid].timescale.is_some()
+                    {
+                        "procedural timing is only partially supported in cycle-based simulation"
+                    } else {
+                        message
+                    };
                     self.warn(format!("{}: {}", self.scopes[sid].path, message));
                 }
                 GenItem::Always(a) => {
@@ -1069,13 +1294,13 @@ impl Sim {
     // ---------------- read / write ----------------
     pub fn read_loc(&self, l: &Loc) -> Val {
         let leaf = match self.leaf_of(l) {
-            Some(s) => s,
+            Some(s) => self.net_root(s),
             None => return Val::zero(l.w),
         };
         let sig = &self.sigs[leaf];
         if !sig.children.is_empty() && l.path.is_empty() && l.lo == 0 && l.w == sig.w {
             // full unpacked array: element 0 is the first written; LSB side = index 0
-            let mut bits: Vec<bool> = Vec::new();
+            let mut bits: Vec<Bit> = Vec::new();
             for c in sig.children.iter() {
                 let cv = self.read_loc(&Loc {
                     sig: *c,
@@ -1086,13 +1311,13 @@ impl Sim {
                 bits.extend(cv.bits);
             }
             return Val {
-                bits: if bits.is_empty() { vec![false] } else { bits },
+                bits: if bits.is_empty() { vec![Bit::Zero] } else { bits },
                 signed: false,
             };
         }
         let off = self.bit_off(leaf, &l.path);
         let base = off + l.lo;
-        let mut bits = vec![false; l.w.max(1)];
+        let mut bits = vec![Bit::Zero; l.w.max(1)];
         for k in 0..l.w {
             if base + k < sig.bits.len() {
                 bits[k] = sig.bits[base + k];
@@ -1107,7 +1332,7 @@ impl Sim {
 
     pub fn write_loc(&mut self, l: &Loc, v: Val) -> bool {
         let leaf = match self.leaf_of(l) {
-            Some(s) => s,
+            Some(s) => self.net_root(s),
             None => return false,
         };
         if l.sig != leaf {
@@ -1126,7 +1351,7 @@ impl Sim {
             let children = self.sigs[leaf].children.clone();
             for c in children {
                 let cw2 = self.sigs[c].w;
-                let mut slice = vec![false; cw2];
+                let mut slice = vec![Bit::Zero; cw2];
                 for k in 0..cw2 {
                     if pos + k < v.bits.len() {
                         slice[k] = v.bits[pos + k];
@@ -1213,12 +1438,12 @@ impl Sim {
                     vals.push(self.eval_expr(it, env)?);
                 }
                 let signed = items.len() == 1 && vals.first().map(|v| v.signed).unwrap_or(false);
-                let mut bits: Vec<bool> = Vec::new();
+                let mut bits: Vec<Bit> = Vec::new();
                 for v in vals {
                     bits.extend(v.bits);
                 }
                 Ok(Val {
-                    bits: if bits.is_empty() { vec![false] } else { bits },
+                    bits: if bits.is_empty() { vec![Bit::Zero] } else { bits },
                     signed,
                 })
             }
@@ -1230,7 +1455,7 @@ impl Sim {
                     bits.extend(v.bits.iter().copied());
                 }
                 Ok(Val {
-                    bits: if bits.is_empty() { vec![false] } else { bits },
+                    bits: if bits.is_empty() { vec![Bit::Zero] } else { bits },
                     signed: false,
                 })
             }
@@ -1238,45 +1463,43 @@ impl Sim {
                 let v = self.eval_expr(a, env)?;
                 let op: &str = op.as_ref();
                 Ok(match op {
-                    "!" => Val::from_i128(if v.as_u64() == 0 { 1 } else { 0 }, 1),
+                    "!" => bit_to_val(bit_reduce(v.bits.clone(), Bit::Zero, |a, b| a.or(b)).not()),
                     "~" => Val {
-                        bits: v.bits.iter().map(|b| !b).collect(),
+                        bits: v.bits.iter().map(|b| b.not()).collect(),
                         signed: false,
                     },
-                    "&" => Val::from_i128(if v.bits.iter().all(|b| *b) { 1 } else { 0 }, 1),
-                    "|" => Val::from_i128(if v.bits.iter().any(|b| *b) { 1 } else { 0 }, 1),
-                    "^" => Val::from_i128(
-                        if v.bits.iter().fold(false, |a, b| a ^ b) {
-                            1
-                        } else {
-                            0
-                        },
-                        1,
-                    ),
-                    "~&" => Val::from_i128(if v.bits.iter().all(|b| *b) { 0 } else { 1 }, 1),
-                    "~|" => Val::from_i128(if v.bits.iter().any(|b| *b) { 0 } else { 1 }, 1),
-                    "~^" | "^~" => Val::from_i128(
-                        if v.bits.iter().fold(false, |a, b| a ^ b) {
-                            0
-                        } else {
-                            1
-                        },
-                        1,
-                    ),
+                    "&" => bit_to_val(bit_reduce(v.bits.clone(), Bit::One, |a, b| a.and(b))),
+                    "|" => bit_to_val(bit_reduce(v.bits.clone(), Bit::Zero, |a, b| a.or(b))),
+                    "^" => bit_to_val(bit_xor_reduce(&v.bits)),
+                    "~&" => bit_to_val(bit_reduce(v.bits.clone(), Bit::One, |a, b| a.and(b)).not()),
+                    "~|" => bit_to_val(bit_reduce(v.bits.clone(), Bit::Zero, |a, b| a.or(b)).not()),
+                    "~^" | "^~" => bit_to_val(bit_xor_reduce(&v.bits).not()),
                     "+" => v,
                     "-" => {
                         let w = v.width();
-                        let inv: Vec<bool> = v.bits.iter().map(|b| !b).collect();
+                        let inv: Vec<Bit> = v.bits.iter().map(|b| b.not()).collect();
                         let mut iv = Val {
                             bits: inv,
                             signed: false,
                         };
-                        // +1
+                        // +1 (two's complement). Unknown inverted bits absorb
+                        // the carry, which then stops propagating.
                         let mut carry = true;
                         for b in &mut iv.bits {
-                            let s = *b ^ carry;
-                            carry = *b && carry;
-                            *b = s;
+                            if matches!(*b, Bit::X | Bit::Z) {
+                                carry = false;
+                                continue;
+                            }
+                            if carry {
+                                if *b == Bit::One {
+                                    // inverted 1 (original 0) + 1 = 0, carry on
+                                    *b = Bit::Zero;
+                                } else {
+                                    // inverted 0 (original 1) + 1 = 1, carry ends
+                                    *b = Bit::One;
+                                    carry = false;
+                                }
+                            }
                         }
                         iv.signed = true;
                         let _ = w;
@@ -1292,10 +1515,22 @@ impl Sim {
                 let fv = self.eval_expr(f, env)?;
                 let w = tv.width().max(fv.width());
                 let ps = tv.signed && fv.signed;
-                Ok(if cv.as_u64() != 0 {
-                    tv.resize(w, ps)
-                } else {
-                    fv.resize(w, ps)
+                let (ts, fs) = (tv.resize(w, ps), fv.resize(w, ps));
+                // Bitwise merge with a four-state condition (LRM 11.4.11):
+                // Z acts as X; equal branches still select the shared value.
+                let cb = match cv.bits.first().copied().unwrap_or(Bit::Zero) {
+                    Bit::Zero => Bit::Zero,
+                    Bit::One => Bit::One,
+                    _ => Bit::X,
+                };
+                if cb == Bit::Zero || cb == Bit::One {
+                    return Ok(if cb == Bit::One { ts } else { fs });
+                }
+                Ok(Val {
+                    bits: ts.bits.iter().zip(fs.bits.iter())
+                        .map(|(a, b)| a.conditional(*b, *b))
+                        .collect(),
+                    signed: ps,
                 })
             }
             Expr::Cast(we, inner) => {
@@ -1323,7 +1558,7 @@ impl Sim {
                             .into_iter()
                             .next()
                             .map(|v| v.bits)
-                            .unwrap_or_else(|| vec![false]),
+                            .unwrap_or_else(|| vec![Bit::Zero]),
                         signed: true,
                     }),
                     "$unsigned" => Ok(Val {
@@ -1331,7 +1566,7 @@ impl Sim {
                             .into_iter()
                             .next()
                             .map(|v| v.bits)
-                            .unwrap_or_else(|| vec![false]),
+                            .unwrap_or_else(|| vec![Bit::Zero]),
                         signed: false,
                     }),
                     "$clog2" => {
@@ -1385,41 +1620,52 @@ impl Sim {
         let uy = ys.as_u64();
         let sx = if xs.signed { xs.as_i128() } else { ux as i128 };
         let sy = if ys.signed { ys.as_i128() } else { uy as i128 };
+        // Unknown operand handling: comparisons yield 1'bx; arithmetic and
+        // bitwise ops keep LRM bit-level rules where possible.
+        let ux_unknown = xs.has_unknown();
+        let uy_unknown = ys.has_unknown();
+        let bit_op = |f: fn(Bit, Bit) -> Bit| Val {
+            bits: xs
+                .bits
+                .iter()
+                .zip(ys.bits.iter())
+                .map(|(a, b)| f(*a, *b))
+                .collect(),
+            signed,
+        };
         Ok(match op {
-            "==" | "===" => Val::from_i128(if xs.bits == ys.bits { 1 } else { 0 }, 1),
-            "!=" | "!==" => Val::from_i128(if xs.bits != ys.bits { 1 } else { 0 }, 1),
-            "<" => Val::from_i128(
-                if signed {
-                    (sx < sy) as i128
-                } else {
-                    (ux < uy) as i128
-                },
-                1,
+            "==" | "===" => cmp_val(
+                xs.bits == ys.bits,
+                (op == "==") && (ux_unknown || uy_unknown),
             ),
-            "<=" => Val::from_i128(
-                if signed {
-                    (sx <= sy) as i128
-                } else {
-                    (ux <= uy) as i128
-                },
-                1,
+            "!=" | "!==" => cmp_val(
+                xs.bits != ys.bits,
+                (op == "!=") && (ux_unknown || uy_unknown),
             ),
-            ">" => Val::from_i128(
-                if signed {
-                    (sx > sy) as i128
-                } else {
-                    (ux > uy) as i128
-                },
-                1,
+            "<" => cmp_val(
+                if signed { sx < sy } else { ux < uy },
+                ux_unknown || uy_unknown,
             ),
-            ">=" => Val::from_i128(
-                if signed {
-                    (sx >= sy) as i128
-                } else {
-                    (ux >= uy) as i128
-                },
-                1,
+            "<=" => cmp_val(
+                if signed { sx <= sy } else { ux <= uy },
+                ux_unknown || uy_unknown,
             ),
+            ">" => cmp_val(
+                if signed { sx > sy } else { ux > uy },
+                ux_unknown || uy_unknown,
+            ),
+            ">=" => cmp_val(
+                if signed { sx >= sy } else { ux >= uy },
+                ux_unknown || uy_unknown,
+            ),
+            // Arithmetic with unknowns: propagate as all-unknown, matching how
+            // the two-state engine treats division by zero (documented limits).
+            "+" if ux_unknown || uy_unknown => Val { bits: vec![Bit::X; w], signed },
+            "-" if ux_unknown || uy_unknown => Val { bits: vec![Bit::X; w], signed },
+            "*" if ux_unknown || uy_unknown => {
+                let mw = (x.width() + y.width()).max(w).min(127);
+                Val { bits: vec![Bit::X; mw], signed }
+            }
             "+" => Val::from_i128(sx.wrapping_add(sy), w),
             "-" => Val::from_i128(sx.wrapping_sub(sy), w),
             // LRM 11.4.1: self-determined product width is the *sum* of the
@@ -1429,8 +1675,8 @@ impl Sim {
                 Val::from_i128(sx.wrapping_mul(sy), mw)
             }
             "/" => {
-                if uy == 0 {
-                    Val::zero(w)
+                if uy == 0 || ux_unknown || uy_unknown {
+                    Val { bits: vec![Bit::X; w], signed }
                 } else if signed {
                     Val::from_i128(sx.wrapping_div(sy), w)
                 } else {
@@ -1438,44 +1684,20 @@ impl Sim {
                 }
             }
             "%" => {
-                if uy == 0 {
-                    Val::zero(w)
+                if uy == 0 || ux_unknown || uy_unknown {
+                    Val { bits: vec![Bit::X; w], signed }
                 } else if signed {
                     Val::from_i128(sx.wrapping_rem(sy), w)
                 } else {
                     Val::from_i128((ux % uy) as i128, w)
                 }
             }
-            "&" => Val {
-                bits: xs
-                    .bits
-                    .iter()
-                    .zip(ys.bits.iter())
-                    .map(|(a, b)| *a && *b)
-                    .collect(),
-                signed,
-            },
-            "|" => Val {
-                bits: xs
-                    .bits
-                    .iter()
-                    .zip(ys.bits.iter())
-                    .map(|(a, b)| *a || *b)
-                    .collect(),
-                signed,
-            },
-            "^" => Val {
-                bits: xs
-                    .bits
-                    .iter()
-                    .zip(ys.bits.iter())
-                    .map(|(a, b)| *a ^ *b)
-                    .collect(),
-                signed,
-            },
+            "&" => bit_op(|a, b| a.and(b)),
+            "|" => bit_op(|a, b| a.or(b)),
+            "^" => bit_op(|a, b| a.xor(b)),
             "<<" => {
                 let sh = uy as usize;
-                let mut bits = vec![false; w];
+                let mut bits = vec![Bit::Zero; w];
                 for i in 0..w {
                     if i >= sh && i - sh < xs.width() {
                         bits[i] = xs.bits[i - sh];
@@ -1486,9 +1708,9 @@ impl Sim {
             ">>" | ">>>" => {
                 let sh = uy as usize;
                 let fill = if op == ">>>" || signed {
-                    xs.top()
+                    xs.bits.last().copied().unwrap_or(Bit::Zero)
                 } else {
-                    false
+                    Bit::Zero
                 };
                 let mut bits = vec![fill; w];
                 for i in 0..w {
@@ -1514,6 +1736,16 @@ impl Sim {
                 Some('1') => return Val::from_i128(1, 1),
                 _ => (10, &rest[1..]),
             };
+            // Unsized single-bit x/z literals keep their unknown state.
+            match digits.chars().next() {
+                Some('x') | Some('X') => {
+                    return Val { bits: vec![Bit::X], signed: false }
+                }
+                Some('z') | Some('Z') => {
+                    return Val { bits: vec![Bit::Z], signed: false }
+                }
+                _ => {}
+            }
             let mut v: u128 = 0;
             for c in digits.chars() {
                 if c == 'x' || c == 'z' {
@@ -1538,6 +1770,22 @@ impl Sim {
                 Some('o') => (8, &rest[1..]),
                 _ => (10, rest),
             };
+            // Four-state binary literals (`W'b01xz`) keep their X and Z digits.
+            if radix == 2 && digits.chars().any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z')) {
+                // `?` stays outside this path: it is a casez don't-care marker,
+                // not a stored four-state digit.
+                let bits: Vec<Bit> = digits
+                    .chars()
+                    .rev()
+                    .map(|c| match c {
+                        '0' => Bit::Zero,
+                        '1' => Bit::One,
+                        'x' | 'X' => Bit::X,
+                        _ => Bit::Z,
+                    })
+                    .collect();
+                return Val { bits, signed: sgn }.resize(w, sgn);
+            }
             let mut v: u128 = 0;
             for c in digits.chars() {
                 if c == 'x' || c == 'z' {
@@ -1558,6 +1806,21 @@ impl Sim {
         match st {
             Stmt::Empty => {}
             Stmt::Call(name, _) => self.warn(format!("unsupported task call '{}'", name)),
+            Stmt::Decl { vars } => {
+                // Block-level variable: a scope-local cell (width-agnostic,
+                // 32-bit int storage, like a for-loop counter). It shadows a
+                // same-named signal for both reads and writes.
+                for (name, init) in vars {
+                    if !env.locals.contains_key(name) {
+                        env.locals.insert(name.clone(), 0);
+                    }
+                    if let Some(i) = init {
+                        let v = self.eval_expr(i, env).unwrap_or(Val::zero(32));
+                        env.locals.insert(name.clone(), v.to_int());
+                    }
+                }
+            }
+            Stmt::Delay(_, body) => self.exec(env, body, pend),
             Stmt::Seq(v) | Stmt::Block(_, v) => {
                 for s in v {
                     self.exec(env, s, pend.as_deref_mut());
@@ -1642,7 +1905,40 @@ impl Sim {
                     guard += 1;
                 }
             }
-            Stmt::Assign(l, r, blocking) => {
+            Stmt::DelayedAssign(l, r, false, delay)
+                if pend.is_some() && self.scopes[env.scope].timescale.is_some() =>
+            {
+                let Some(scale) = self.scopes[env.scope].timescale else { unreachable!() };
+                let value = match self.eval_delayed_value(r, env) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.warn(format!("cannot evaluate delayed assignment value in {}: {error}", self.scopes[env.scope].path));
+                        return;
+                    }
+                };
+                let Some(loc) = self.try_resolve(l, env) else {
+                    self.warn(format!("cannot resolve delayed assignment target in {}", self.scopes[env.scope].path));
+                    return;
+                };
+                let delay_fs = match self.delay_femtoseconds(delay, env, scale) {
+                    Ok(delay) => delay,
+                    Err(error) => {
+                        self.warn(format!("cannot evaluate assignment delay in {}: {error}", self.scopes[env.scope].path));
+                        return;
+                    }
+                };
+                if delay_fs == 0 {
+                    pend.as_deref_mut().unwrap().push((loc, value));
+                } else {
+                    let due = self.time_ns + delay_fs as f64 / 1_000_000.0;
+                    if !due.is_finite() || due <= self.time_ns {
+                        self.warn(format!("assignment delay exceeds clock time precision in {}", self.scopes[env.scope].path));
+                        return;
+                    }
+                    self.delayed_updates.push((due, loc, value));
+                }
+            }
+            Stmt::Assign(l, r, blocking) | Stmt::DelayedAssign(l, r, blocking, _) => {
                 // local variable write (for loop counters etc.)
                 if let Expr::Id(n) = l {
                     let is_local = env.locals.contains_key(n) && self.find_sig(env, n).is_none();
@@ -1677,21 +1973,345 @@ impl Sim {
         }
     }
 
+    fn has_suspending_delay(stmt: &Stmt) -> bool {
+        match stmt {
+            Stmt::Delay(..) | Stmt::DelayedAssign(_, _, true, _) => true,
+            Stmt::Seq(stmts) | Stmt::Block(_, stmts) => stmts.iter().any(Self::has_suspending_delay),
+            Stmt::If(_, yes, no) => Self::has_suspending_delay(yes)
+                || no.as_deref().map_or(false, Self::has_suspending_delay),
+            Stmt::Case { items, default, .. } => items.iter().any(|(_, stmt)| Self::has_suspending_delay(stmt))
+                || default.as_deref().map_or(false, Self::has_suspending_delay),
+            Stmt::For { body, .. } => Self::has_suspending_delay(body),
+            _ => false,
+        }
+    }
+
+    fn run_suspending_process(&mut self, mut process: SuspendedProcess, pending: &mut Vec<(Loc, Val)>) {
+        for _ in 0..100_000 {
+            let Some(action) = process.actions.pop() else { return };
+            let stmt = match action {
+                ProcessAction::Write(target, value) => {
+                    if let Some(loc) = self.try_resolve(&target, &process.env) {
+                        self.write_loc(&loc, value);
+                    } else {
+                        self.warn(format!("cannot resolve delayed blocking assignment target in {}", self.scopes[process.scope].path));
+                    }
+                    continue;
+                }
+                ProcessAction::Statement(stmt) => stmt,
+            };
+            match stmt {
+                Stmt::Seq(stmts) | Stmt::Block(_, stmts) => {
+                    process.actions.extend(stmts.into_iter().rev().map(ProcessAction::Statement));
+                }
+                Stmt::If(cond, yes, no) => {
+                    let value = self.eval_expr(&cond, &process.env).unwrap_or(Val::zero(1));
+                    if value.as_u64() != 0 {
+                        process.actions.push(ProcessAction::Statement(*yes));
+                    } else if let Some(no) = no {
+                        process.actions.push(ProcessAction::Statement(*no));
+                    }
+                }
+                Stmt::Case { expr, items, default } => {
+                    let value = self.eval_expr(&expr, &process.env).unwrap_or(Val::zero(32));
+                    let mut selected = None;
+                    for (choices, body) in items {
+                        if choices.iter().any(|choice| {
+                            let choice = self.eval_expr(choice, &process.env).unwrap_or(Val::zero(32));
+                            let width = value.width().max(choice.width());
+                            value.resize(width, value.signed).bits == choice.resize(width, choice.signed).bits
+                        }) {
+                            selected = Some(body);
+                            break;
+                        }
+                    }
+                    if let Some(body) = selected.or(default.map(|body| *body)) {
+                        process.actions.push(ProcessAction::Statement(body));
+                    }
+                }
+                Stmt::For { ref body, .. } if Self::has_suspending_delay(body) => {
+                    self.warn(format!("delays inside procedural loops are unsupported in {}", self.scopes[process.scope].path));
+                    return;
+                }
+                Stmt::Delay(delay, body) => {
+                    process.actions.push(ProcessAction::Statement(*body));
+                    if !self.suspend_process(process, &delay) { return; }
+                    return;
+                }
+                Stmt::DelayedAssign(target, value, true, delay) => {
+                    if !matches!(target, Expr::Id(_)) {
+                        self.warn(format!("delayed blocking assignment requires a simple target in {}", self.scopes[process.scope].path));
+                        return;
+                    }
+                    let value = match self.eval_delayed_value(&value, &process.env) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            self.warn(format!("cannot evaluate delayed assignment value in {}: {error}", self.scopes[process.scope].path));
+                            return;
+                        }
+                    };
+                    process.actions.push(ProcessAction::Write(target, value));
+                    if !self.suspend_process(process, &delay) { return; }
+                    return;
+                }
+                stmt => self.exec(&mut process.env, &stmt, Some(pending)),
+            }
+        }
+        self.warn(format!("suspended process exceeded 100000 statements in {}", self.scopes[process.scope].path));
+    }
+
+    fn suspend_process(&mut self, mut process: SuspendedProcess, delay: &Expr) -> bool {
+        let Some(scale) = self.scopes[process.scope].timescale else {
+            self.warn(format!("cannot suspend process without a module timescale in {}", self.scopes[process.scope].path));
+            return false;
+        };
+        let delay_fs = match self.delay_femtoseconds(delay, &process.env, scale) {
+            Ok(delay) => delay,
+            Err(error) => {
+                self.warn(format!("cannot evaluate process delay in {}: {error}", self.scopes[process.scope].path));
+                return false;
+            }
+        };
+        let due = self.time_ns + delay_fs as f64 / 1_000_000.0;
+        if !due.is_finite() || (delay_fs != 0 && due <= self.time_ns) {
+            self.warn(format!("process delay exceeds clock time precision in {}", self.scopes[process.scope].path));
+            return false;
+        }
+        process.due = due;
+        self.suspended_processes.push(process);
+        true
+    }
+
+    fn delay_femtoseconds(&self, expr: &Expr, env: &Env, scale: TimeScale) -> Result<u64, String> {
+        let literal = match expr {
+            Expr::Num(text) if !text.contains('\'')
+                && text.chars().any(|c| c == '.' || c.is_ascii_alphabetic()) => Some(text.as_str()),
+            _ => None,
+        };
+        let fs = if let Some(text) = literal {
+            let text = text.replace('_', "");
+            let (number, unit) = [
+                ("ms", 1_000_000_000_000u128), ("us", 1_000_000_000),
+                ("ns", 1_000_000), ("ps", 1_000), ("fs", 1),
+                ("s", 1_000_000_000_000_000),
+            ].iter().find_map(|(suffix, fs)| text.strip_suffix(suffix).map(|number| (number, *fs)))
+                .unwrap_or((&text, u128::from(scale.unit_fs)));
+            let (mantissa, exponent) = match number.find(['e', 'E']) {
+                Some(i) => (&number[..i], number[i + 1..].parse::<i32>()
+                    .map_err(|_| format!("invalid delay literal: {text}"))?),
+                None => (number, 0),
+            };
+            let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+            if whole.is_empty() || !whole.bytes().all(|c| c.is_ascii_digit())
+                || !fraction.bytes().all(|c| c.is_ascii_digit())
+                || (mantissa.contains('.') && fraction.is_empty())
+            {
+                return Err(format!("invalid delay literal: {text}"));
+            }
+            let digits = format!("{whole}{fraction}");
+            let value = digits.parse::<u128>().map_err(|_| format!("delay literal too large: {text}"))?;
+            let power = exponent.checked_sub(i32::try_from(fraction.len()).map_err(|_| format!("delay literal too precise: {text}"))?)
+                .ok_or_else(|| format!("delay exponent out of range: {text}"))?;
+            let mut numerator = value.checked_mul(unit).ok_or_else(|| format!("delay literal too large: {text}"))?;
+            let mut denominator = u128::from(scale.precision_fs);
+            if power >= 0 {
+                let multiplier = 10u128.checked_pow(power as u32).ok_or_else(|| format!("delay exponent out of range: {text}"))?;
+                numerator = numerator.checked_mul(multiplier).ok_or_else(|| format!("delay literal too large: {text}"))?;
+            } else {
+                let divisor = 10u128.checked_pow(power.unsigned_abs()).ok_or_else(|| format!("delay exponent out of range: {text}"))?;
+                denominator = denominator.checked_mul(divisor).ok_or_else(|| format!("delay literal too precise: {text}"))?;
+            }
+            let ticks = numerator / denominator;
+            let remainder = numerator % denominator;
+            let rounded = ticks.checked_add(u128::from(remainder >= denominator - remainder))
+                .ok_or_else(|| format!("delay literal too large: {text}"))?;
+            rounded.checked_mul(u128::from(scale.precision_fs)).ok_or_else(|| format!("delay literal too large: {text}"))?
+        } else {
+            let ticks = self.eval_delay_expr(expr, env)?.to_int();
+            u128::try_from(ticks).ok().and_then(|ticks| ticks.checked_mul(u128::from(scale.unit_fs)))
+                .ok_or_else(|| "assignment delay is negative or too large".to_string())?
+        };
+        u64::try_from(fs).ok().filter(|fs| *fs <= (1u64 << 53))
+            .ok_or_else(|| "assignment delay is negative or too large".to_string())
+    }
+
+    fn eval_delay_expr(&self, expr: &Expr, env: &Env) -> Result<Val, String> {
+        fn validate(sim: &Sim, expr: &Expr, env: &Env) -> Result<(), String> {
+            match expr {
+                Expr::Num(text) | Expr::SizedNum(_, text) => {
+                    if matches!(expr, Expr::SizedNum(width, _) if *width > 64) {
+                        return Err("unsupported literal width greater than 64 bits".into());
+                    }
+                    let text = text.replace('_', "");
+                    if let Some((width, literal)) = text.split_once('\'') {
+                        if !width.is_empty() && !matches!(width.parse::<usize>(), Ok(1..=64)) {
+                            return Err(format!("unsupported delay literal width: {text}"));
+                        }
+                        if width.is_empty() && literal.starts_with('s') {
+                            return Err(format!("unsupported delay literal: {text}"));
+                        }
+                        let literal = literal.strip_prefix('s').unwrap_or(literal);
+                        if width.is_empty() && matches!(literal, "0" | "1") {
+                            return Ok(());
+                        }
+                        let Some(radix) = literal.chars().next() else {
+                            return Err(format!("invalid delay literal: {text}"));
+                        };
+                        let base = match radix {
+                            'b' => 2, 'o' => 8, 'd' => 10, 'h' => 16,
+                            _ => return Err(format!("unsupported delay literal: {text}")),
+                        };
+                        let digits = &literal[1..];
+                        if digits.is_empty() || u128::from_str_radix(digits, base).is_err() {
+                            return Err(format!("invalid or unknown delay literal: {text}"));
+                        }
+                    } else if !matches!(text.parse::<u32>(), Ok(value) if value <= i32::MAX as u32) {
+                        return Err(format!("unsupported or overflowing delay literal: {text}"));
+                    }
+                    Ok(())
+                }
+                Expr::Id(name) => {
+                    if sim.lookup_param(env, name).is_none()
+                        && sim.enum_const(env, name).is_none()
+                        && sim.find_sig(env, name).is_none()
+                    {
+                        return Err(format!("unresolved delay identifier: {name}"));
+                    }
+                    if sim.eval_expr(expr, env)?.width() > 64 {
+                        return Err(format!("delay identifier wider than 64 bits: {name}"));
+                    }
+                    Ok(())
+                }
+                Expr::Unary("+" | "-" | "~" | "!", operand) => validate(sim, operand, env),
+                Expr::Bin("+" | "-", left, right) => {
+                    validate(sim, left, env)?;
+                    validate(sim, right, env)
+                }
+                _ => Err("unsupported delay expression".into()),
+            }
+        }
+        validate(self, expr, env)?;
+        fn evaluate(sim: &Sim, expr: &Expr, env: &Env) -> Result<Val, String> {
+            match expr {
+                Expr::Unary(op, operand) => {
+                    let value = evaluate(sim, operand, env)?;
+                    match *op {
+                        "+" => Ok(value),
+                        "-" => {
+                            let mut result = Val::from_i128(value.to_int().wrapping_neg(), value.width());
+                            result.signed = value.signed;
+                            Ok(result)
+                        }
+                        "~" => Ok(Val {
+                            bits: value.bits.iter().map(|bit| bit.not()).collect(),
+                            signed: value.signed,
+                        }),
+                        "!" => {
+                            let mut result = Val::from_i128((value.as_u64() == 0) as i128, 1);
+                            result.signed = false;
+                            Ok(result)
+                        }
+                        _ => unreachable!("validated unary delay operator"),
+                    }
+                }
+                Expr::Bin(op, left, right) => {
+                    let left = evaluate(sim, left, env)?;
+                    let right = evaluate(sim, right, env)?;
+                    let width = left.width().max(right.width());
+                    let signed = left.signed && right.signed;
+                    let left = left.resize(width, signed);
+                    let right = right.resize(width, signed);
+                    let left = if signed { left.as_i128() } else { left.as_u64() as i128 };
+                    let right = if signed { right.as_i128() } else { right.as_u64() as i128 };
+                    let value = match *op {
+                        "+" => left.wrapping_add(right),
+                        "-" => left.wrapping_sub(right),
+                        _ => unreachable!("validated binary delay operator"),
+                    };
+                    let mut result = Val::from_i128(value, width);
+                    result.signed = signed;
+                    Ok(result)
+                }
+                _ => sim.eval_expr(expr, env),
+            }
+        }
+        evaluate(self, expr, env)
+    }
+
+    fn eval_delayed_value(&self, expr: &Expr, env: &Env) -> Result<Val, String> {
+        fn validate(sim: &Sim, expr: &Expr, env: &Env) -> Result<(), String> {
+            match expr {
+                Expr::Num(_) | Expr::SizedNum(_, _) | Expr::Id(_) => {
+                    sim.eval_delay_expr(expr, env)?;
+                }
+                Expr::Unary("+" | "-" | "~" | "!" | "&" | "|" | "^" | "~&" | "~|" | "~^", operand) => {
+                    validate(sim, operand, env)?;
+                    if matches!(expr, Expr::Unary("!", _)) && sim.eval_expr(operand, env)?.width() > 64 {
+                        return Err("delayed assignment logical operand wider than 64 bits is unsupported".into());
+                    }
+                }
+                Expr::Bin(op, left, right) => {
+                    if !matches!(*op, "+" | "-" | "&" | "|" | "^" | "==" | "!=" | "===" | "!==" | "<" | "<=" | ">" | ">=" | "&&" | "||" | "/" | "%") {
+                        return Err(format!("unsupported delayed assignment operator: {op}"));
+                    }
+                    validate(sim, left, env)?;
+                    validate(sim, right, env)?;
+                    let left_value = sim.eval_expr(left, env)?;
+                    let right_value = sim.eval_expr(right, env)?;
+                    if left_value.width() > 64 || right_value.width() > 64 {
+                        return Err("delayed assignment binary operands wider than 64 bits are unsupported".into());
+                    }
+                    if matches!(*op, "/" | "%") && right_value.as_u64() == 0 {
+                        return Err("division by zero in delayed assignment".into());
+                    }
+                }
+                Expr::Ternary(condition, yes, no) => {
+                    validate(sim, condition, env)?;
+                    validate(sim, yes, env)?;
+                    validate(sim, no, env)?;
+                    if sim.eval_expr(condition, env)?.width() > 64 {
+                        return Err("delayed assignment condition wider than 64 bits is unsupported".into());
+                    }
+                }
+                Expr::Concat(items) => {
+                    for item in items {
+                        validate(sim, item, env)?;
+                    }
+                }
+                _ => return Err("unsupported delayed assignment expression".into()),
+            }
+            Ok(())
+        }
+        validate(self, expr, env)?;
+        self.eval_expr(expr, env)
+    }
+
     // ---------------- simulation ----------------
     fn settle_combinational(&mut self) {
-        for _ in 0..8 {
+        const MAX_SETTLE_PASSES: usize = 1024;
+        let snapshot = |sigs: &[Sig]| -> Vec<Vec<Bit>> {
+            sigs.iter().map(|sig| sig.bits.clone()).collect()
+        };
+        let mut previous = snapshot(&self.sigs);
+        let mut previous_previous = None;
+        for _ in 0..MAX_SETTLE_PASSES {
             let nsc = self.scopes.len();
+            // All continuous assignments are concurrent: evaluate every
+            // scope's drivers first, then apply them together so resolved
+            // nets see their complete driver set in one pass.
+            let mut all_updates: Vec<(Loc, Val)> = Vec::new();
             for s in 0..nsc {
                 let assigns = std::mem::take(&mut self.scopes[s].assigns);
                 let env = self.mk_env(s);
                 for (l, r) in &assigns {
                     let v = self.eval_expr(r, &env).unwrap_or(Val::zero(1));
                     if let Some(lo) = self.try_resolve(l, &env) {
-                        self.write_loc(&lo, v);
+                        all_updates.push((lo, v));
                     }
                 }
                 self.scopes[s].assigns = assigns;
             }
+            self.apply_net_updates(all_updates);
             let nsc = self.scopes.len();
             for s in 0..nsc {
                 let conns = std::mem::take(&mut self.scopes[s].conns);
@@ -1700,7 +2320,26 @@ impl Sim {
                         continue;
                     }
                     match c.dir.as_str() {
-                        "input" | "inout" => {
+                        "input" => {
+                            let v = self.read_loc(&c.loc);
+                            let lw = self.sigs[c.child_sig].w;
+                            self.write_loc(
+                                &Loc {
+                                    sig: c.child_sig,
+                                    path: vec![],
+                                    lo: 0,
+                                    w: lw,
+                                },
+                                v,
+                            );
+                        }
+                        // An inout port shares one storage group with the
+                        // parent net (see build_net_groups); the value flows
+                        // through the group, not by copying.
+                        "inout" => {
+                            if self.net_root(c.child_sig) == self.net_root(c.loc.sig) {
+                                continue;
+                            }
                             let v = self.read_loc(&c.loc);
                             let lw = self.sigs[c.child_sig].w;
                             self.write_loc(
@@ -1736,7 +2375,17 @@ impl Sim {
                 }
                 self.scopes[s].combs = combs;
             }
+            let current = snapshot(&self.sigs);
+            if current == previous {
+                return;
+            }
+            if previous_previous.as_ref() == Some(&current) {
+                self.warn("combinational simulation oscillates and did not settle");
+                return;
+            }
+            previous_previous = Some(std::mem::replace(&mut previous, current));
         }
+        self.warn(format!("combinational simulation did not settle after {MAX_SETTLE_PASSES} passes"));
     }
 
     fn event_snapshot(&self) -> Vec<Vec<Vec<bool>>> {
@@ -1746,13 +2395,19 @@ impl Sim {
                 a.events.iter().map(|event| {
                     let name = event.split_whitespace().nth(1).unwrap_or("");
                     self.eval_expr(&Expr::Id(name.to_string()), &env)
-                        .map_or(false, |v| v.bits.first().copied().unwrap_or(false))
+                        .map_or(false, |v| {
+                            v.bits.first().copied() == Some(Bit::One)
+                        })
                 }).collect()
             }).collect()
         }).collect()
     }
 
     pub fn settle(&mut self) {
+        self.settle_with_updates(Vec::new());
+    }
+
+    fn settle_with_updates(&mut self, mut scheduled: Vec<(Loc, Val)>) {
         self.settle_combinational();
         if self.event_levels.len() != self.scopes.len() {
             self.event_levels = self.event_snapshot();
@@ -1770,36 +2425,100 @@ impl Sim {
                             || (event.starts_with("negedge ") && before && !after)
                             || (event.starts_with("edge ") && before != after)
                     });
-                    if fired {
-                        active.push((s, a.body.clone()));
+                    if fired && !self.suspended_processes.iter().any(|p| p.scope == s && p.process == i) {
+                        active.push((s, i, a.body.clone()));
                     }
                 }
             }
             self.event_levels = levels;
             if active.is_empty() {
-                return;
-            }
-            let mut pend = Vec::new();
-            for (s, body) in active {
-                let mut env = self.mk_env(s);
-                self.exec(&mut env, &body, Some(&mut pend));
-            }
-            for (loc, value) in pend {
-                self.write_loc(&loc, value);
+                if let Some(index) = self.suspended_processes.iter().position(|p| p.due <= self.time_ns) {
+                    let process = self.suspended_processes.remove(index);
+                    self.run_suspending_process(process, &mut scheduled);
+                } else if scheduled.is_empty() {
+                    return;
+                } else {
+                    for (loc, value) in std::mem::take(&mut scheduled) {
+                        self.write_loc(&loc, value);
+                    }
+                }
+            } else {
+                for (s, i, body) in active {
+                    if self.scopes[s].timescale.is_some() && Self::has_suspending_delay(&body) {
+                        let process = SuspendedProcess {
+                            due: self.time_ns, scope: s, process: i, env: self.mk_env(s),
+                            actions: vec![ProcessAction::Statement(body)],
+                        };
+                        self.run_suspending_process(process, &mut scheduled);
+                    } else {
+                        let mut env = self.mk_env(s);
+                        self.exec(&mut env, &body, Some(&mut scheduled));
+                    }
+                }
             }
             self.settle_combinational();
         }
         self.warn("edge-triggered simulation did not settle after 1024 iterations");
     }
 
-    // advance half a clock cycle; returns true if a full cycle completed (rising->falling)
+    pub fn set_clock_rate_mhz(&mut self, rate: f64) -> Result<(), String> {
+        let period = 1000.0 / rate;
+        if !rate.is_finite() || rate <= 0.0 || !period.is_finite() || period <= 0.0 {
+            return Err(format!("invalid clock rate: {rate} MHz"));
+        }
+        self.clk_period = period;
+        Ok(())
+    }
+
+    /// Advance simulation time without changing the clock level.
+    pub fn advance_to(&mut self, target_ns: f64) -> Result<(), String> {
+        self.advance_delayed_updates(target_ns, true)?;
+        self.time_ns = target_ns;
+        Ok(())
+    }
+
+    fn advance_delayed_updates(&mut self, target_ns: f64, inclusive: bool) -> Result<(), String> {
+        if !target_ns.is_finite() || target_ns < self.time_ns {
+            return Err(format!("invalid simulation time: {target_ns} ns"));
+        }
+        let mut event_times = 0usize;
+        loop {
+            let next = self.delayed_updates.iter().map(|(time, _, _)| *time)
+                .chain(self.suspended_processes.iter().map(|process| process.due))
+                .filter(|time| *time < target_ns || (inclusive && *time == target_ns))
+                .min_by(f64::total_cmp);
+            let Some(time) = next else { break };
+            if event_times == 100_000 {
+                return Err("delayed simulation exceeded 100000 event times".into());
+            }
+            event_times += 1;
+            self.time_ns = time;
+            let updates = self.take_delayed_updates(time);
+            self.settle_with_updates(updates);
+        }
+        Ok(())
+    }
+
+    // Advance to the next clock edge; return true for a rising edge.
     pub fn step_half(&mut self) -> bool {
         if self.clk_sig == usize::MAX {
             self.warn("no clock signal found on top module");
             return false;
         }
+        let target = self.time_ns + self.clk_period / 2.0;
+        if !target.is_finite() || target <= self.time_ns {
+            self.warn("clock step exceeds simulation time precision");
+            return false;
+        }
+        if let Err(message) = self.advance_delayed_updates(target, false) {
+            self.warn(message);
+            return false;
+        }
+        self.time_ns = target;
+        let updates = self.take_delayed_updates(target);
         if !self.clk_high {
             self.clk_high = true;
+            self.cycles += 1;
             self.write_loc(
                 &Loc {
                     sig: self.clk_sig,
@@ -1809,7 +2528,7 @@ impl Sim {
                 },
                 Val::from_i128(1, 1),
             );
-            self.settle();
+            self.settle_with_updates(updates);
             true
         } else {
             self.clk_high = false;
@@ -1822,7 +2541,7 @@ impl Sim {
                 },
                 Val::from_i128(0, 1),
             );
-            self.settle();
+            self.settle_with_updates(updates);
             false
         }
     }
@@ -1830,20 +2549,33 @@ impl Sim {
     pub fn full_cycle(&mut self) {
         self.step_half();
         self.step_half();
-        self.cycles += 1;
-        self.time_ns += self.clk_period;
+    }
+
+    fn take_delayed_updates(&mut self, time: f64) -> Vec<(Loc, Val)> {
+        let mut ready = Vec::new();
+        self.delayed_updates.retain(|(due, loc, value)| {
+            if *due <= time {
+                ready.push((loc.clone(), value.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        ready
     }
 
     pub fn reset(&mut self) {
         for sig in &mut self.sigs {
             for b in &mut sig.bits {
-                *b = false;
+                *b = Bit::Zero;
             }
         }
         self.clk_high = false;
         self.cycles = 0;
         self.time_ns = 0.0;
         self.event_levels.clear();
+        self.delayed_updates.clear();
+        self.suspended_processes.clear();
         self.settle();
     }
 
@@ -1878,6 +2610,340 @@ mod tests {
 
     fn sig_id(s: &Sim, name: &str) -> usize {
         s.scopes[s.top].signals[name]
+    }
+
+    #[test]
+    fn timed_nba_samples_rhs_and_reset_cancels_pending_update() {
+        let src = include_str!("../tests/fixtures/timed_nba.sv");
+        let design = parser::Parser::new(lexer::tokenize(src), "timed.sv").parse_design();
+        let mut sim = Sim::new(design);
+        sim.build("timed_nba");
+        sim.reset();
+        sim.set_clock_rate_mhz(50.0).unwrap();
+        let d = sig_id(&sim, "d");
+        let q = sig_id(&sim, "q");
+        let zero = sig_id(&sim, "zero");
+        set(&mut sim, d, 1, 1);
+        sim.step_half();
+        assert_eq!((sim.time_ns, rd(&sim, q), rd(&sim, zero)), (10.0, 0, 1));
+        set(&mut sim, d, 0, 1);
+        sim.set_clock_rate_mhz(250.0).unwrap();
+        sim.step_half();
+        assert_eq!((sim.time_ns, rd(&sim, q)), (12.0, 1));
+        sim.step_half();
+        assert_eq!(sim.time_ns, 14.0);
+        sim.reset();
+        assert!(sim.delayed_updates.is_empty());
+        sim.step_half();
+        sim.step_half();
+        assert_eq!(rd(&sim, q), 0);
+    }
+
+    #[test]
+    fn timed_nba_uses_instantiated_module_and_generated_scope_timescale() {
+        let src = "`timescale 1ns/1ps\n\
+            module parent(input clk, input d, output q);\n\
+            child c(clk,d,q); endmodule\n\
+            `timescale 10ns/1ns\n\
+            module child(input clk,input d,output reg q);\n\
+            generate if (1) begin: g\n\
+            always @(posedge clk) q <= #1 d;\n\
+            end endgenerate endmodule";
+        let design = parser::Parser::new(lexer::tokenize(src), "timed.sv").parse_design();
+        let mut sim = Sim::new(design);
+        sim.build("parent");
+        sim.reset();
+        let d = sig_id(&sim, "d");
+        let q = sig_id(&sim, "q");
+        set(&mut sim, d, 1, 1);
+        sim.set_clock_rate_mhz(50.0).unwrap();
+        sim.step_half();
+        assert_eq!(rd(&sim, q), 0);
+        sim.step_half();
+        assert_eq!(rd(&sim, q), 1);
+    }
+
+    #[test]
+    fn timed_nba_processes_intermediate_events_and_derived_edges() {
+        let src = "`timescale 1ns/1ps\n\
+            module main(input clk, input d, output reg q, output reg hit);\n\
+            always @(posedge clk) q <= #1 d;\n\
+            always @(posedge q) hit <= 1;\n\
+            endmodule";
+        let mut sim = sim_for(src);
+        sim.reset();
+        let d = sig_id(&sim, "d");
+        let q = sig_id(&sim, "q");
+        let hit = sig_id(&sim, "hit");
+        set(&mut sim, d, 1, 1);
+        sim.set_clock_rate_mhz(50.0).unwrap();
+        sim.step_half();
+        assert_eq!((sim.time_ns, rd(&sim, q), rd(&sim, hit)), (10.0, 0, 0));
+        sim.step_half();
+        assert_eq!((sim.time_ns, rd(&sim, q), rd(&sim, hit)), (20.0, 1, 1));
+    }
+
+    #[test]
+    fn timed_nba_rejects_negative_delay_without_writing() {
+        let mut sim = sim_for("`timescale 1ns/1ps\n\
+            module main(input clk, output reg q); always @(posedge clk) q <= #(-1) 1; endmodule");
+        sim.reset();
+        sim.step_half();
+        assert_eq!(rd(&sim, sig_id(&sim, "q")), 0);
+        assert!(sim.delayed_updates.is_empty());
+        assert!(sim.warnings.iter().any(|message| message.contains("negative or too large")));
+    }
+
+    #[test]
+    fn timed_nba_rejects_unresolved_and_unknown_delay_values() {
+        for delay in ["MISSING", "1'bx", "2'bz0", "(1 + UNKNOWN)", "(4 / 0)", "4294967296",
+            "64'h100000000000000000000000000000000"] {
+            let src = format!("`timescale 1ns/1ps\n\
+                module main(input clk, output reg q); always @(posedge clk) q <= #{delay} 1; endmodule");
+            let mut sim = sim_for(&src);
+            sim.reset();
+            sim.step_half();
+            assert_eq!(rd(&sim, sig_id(&sim, "q")), 0, "{delay}");
+            assert!(sim.delayed_updates.is_empty(), "{delay}");
+            assert!(sim.warnings.iter().any(|message| message.contains("cannot evaluate assignment delay")), "{delay}: {:?}", sim.warnings);
+        }
+    }
+
+    #[test]
+    fn timed_nba_rejects_oversized_real_and_explicit_unit_delays() {
+        for delay in ["1e100", "1e-100", "999999999999999999999999999999999999999999ns"] {
+            let src = format!("`timescale 1ns/1ps\n\
+                module main(input clk, output reg q); always @(posedge clk) q <= #{delay} 1; endmodule");
+            let mut sim = sim_for(&src);
+            sim.reset();
+            sim.step_half();
+            assert_eq!(rd(&sim, sig_id(&sim, "q")), 0, "{delay}");
+            assert!(sim.delayed_updates.is_empty(), "{delay}");
+            assert!(sim.warnings.iter().any(|message| message.contains("cannot evaluate assignment delay")), "{delay}: {:?}", sim.warnings);
+        }
+    }
+
+    #[test]
+    fn timed_nba_rounds_literal_delays_to_module_precision() {
+        let scale = TimeScale { unit_fs: 1_000_000, precision_fs: 100_000 };
+        let sim = sim_for("module main; endmodule");
+        let env = sim.mk_env(sim.top);
+        for (text, expected) in [
+            ("0.14", 100_000), ("0.15", 200_000), ("250ps", 300_000),
+            ("1.26ns", 1_300_000), ("1e-1", 100_000), ("1e+0", 1_000_000),
+            ("0.049ns", 0), ("1ns", 1_000_000),
+        ] {
+            assert_eq!(sim.delay_femtoseconds(&Expr::Num(text.into()), &env, scale).unwrap(), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn timed_nba_delay_arithmetic_preserves_unsigned_and_mixed_signedness() {
+        let sim = sim_for("module main; endmodule");
+        let env = sim.mk_env(sim.top);
+        let scale = TimeScale { unit_fs: 1_000_000, precision_fs: 1_000 };
+        for (text, expected) in [
+            ("1'b1 + 1'b0", 1_000_000),
+            ("!0", 1_000_000),
+            ("~8'hfe", 1_000_000),
+            ("8'h80 + 8'h01", 129_000_000),
+            ("8'shff + 16'h0001", 256_000_000),
+            ("8'h00 - 8'h01", 255_000_000),
+        ] {
+            let mut parser = parser::Parser::new(lexer::tokenize(text), "expr.sv");
+            let expr = parser.parse_expr();
+            assert!(parser.errors.is_empty(), "{text}: {:?}", parser.errors);
+            assert_eq!(sim.delay_femtoseconds(&expr, &env, scale).unwrap(), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn timed_nba_rejects_invalid_sampled_values() {
+        for value in ["MISSING", "1'bx", "1'bz", "(1 / 0)", "(1 % 0)", "$unknown(1)", "(1 + MISSING)"] {
+            for delay in ["0", "1"] {
+                let src = format!("`timescale 1ns/1ps\n\
+                    module main(input clk, output reg q); always @(posedge clk) q <= #{delay} {value}; endmodule");
+                let mut sim = sim_for(&src);
+                sim.reset();
+                let q = sig_id(&sim, "q");
+                set(&mut sim, q, 1, 1);
+                sim.step_half();
+                sim.advance_to(sim.time_ns + 2.0).unwrap();
+                assert_eq!(rd(&sim, q), 1, "#{delay} {value}");
+                assert!(sim.delayed_updates.is_empty(), "#{delay} {value}");
+                assert!(sim.warnings.iter().any(|message| message.contains("cannot evaluate delayed assignment value")), "#{delay} {value}: {:?}", sim.warnings);
+            }
+        }
+    }
+
+    #[test]
+    fn timed_nba_samples_supported_computed_values() {
+        let src = "`timescale 1ns/1ps\n\
+            module main(input clk, input d, output reg [1:0] q);\n\
+            always @(posedge clk) q <= #1 {d, (6 / 3 == 2)}; endmodule";
+        let mut sim = sim_for(src);
+        sim.reset();
+        let d = sig_id(&sim, "d");
+        let q = sig_id(&sim, "q");
+        set(&mut sim, d, 1, 1);
+        sim.step_half();
+        set(&mut sim, d, 0, 1);
+        sim.advance_to(sim.time_ns + 1.0).unwrap();
+        assert_eq!(rd(&sim, q), 3);
+        assert!(!sim.warnings.iter().any(|message| message.contains("cannot evaluate delayed assignment value")));
+    }
+
+    #[test]
+    fn timed_nba_due_on_edge_is_applied_after_edge_process_samples() {
+        let mut sim = sim_for("`timescale 1ns/1ps\n\
+            module main(input clk, input d, output reg q, output reg sampled);\n\
+            always @(posedge clk) begin q <= #4 d; sampled <= q; end endmodule");
+        sim.reset();
+        let d = sig_id(&sim, "d");
+        let q = sig_id(&sim, "q");
+        let sampled = sig_id(&sim, "sampled");
+        set(&mut sim, d, 1, 1);
+        sim.set_clock_rate_mhz(50.0).unwrap();
+        sim.step_half();
+        sim.set_clock_rate_mhz(250.0).unwrap();
+        sim.step_half();
+        sim.step_half();
+        assert_eq!((sim.time_ns, rd(&sim, q), rd(&sim, sampled)), (14.0, 1, 0));
+    }
+
+    #[test]
+    fn active_derived_edge_samples_before_due_nba() {
+        let src = include_str!("../tests/fixtures/timed_active_order.sv");
+        let design = parser::Parser::new(lexer::tokenize(src), "active-order.sv").parse_design();
+        let mut sim = Sim::new(design);
+        sim.build("timed_active_order");
+        sim.reset();
+        sim.set_clock_rate_mhz(50.0).unwrap();
+        let d = sig_id(&sim, "d");
+        let q = sig_id(&sim, "q");
+        let captured = sig_id(&sim, "captured");
+        set(&mut sim, d, 1, 1);
+        sim.step_half();
+        sim.step_half();
+        assert_eq!(rd(&sim, q), 1);
+        assert_eq!(rd(&sim, captured), 0);
+    }
+
+    #[test]
+    fn suspended_blocking_process_samples_rhs_and_ignores_reentry() {
+        let src = include_str!("../tests/fixtures/timed_suspended.sv");
+        let design = parser::Parser::new(lexer::tokenize(src), "suspended.sv").parse_design();
+        let mut sim = Sim::new(design);
+        sim.build("timed_suspended");
+        sim.reset();
+        let clk = sig_id(&sim, "clk");
+        let d = sig_id(&sim, "d");
+        let sampled = sig_id(&sim, "sampled");
+        let captured = sig_id(&sim, "captured");
+        sim.advance_to(10.0).unwrap();
+        set(&mut sim, d, 1, 1);
+        set(&mut sim, clk, 1, 1);
+        assert_eq!(rd(&sim, captured), 0);
+        sim.advance_to(20.0).unwrap();
+        set(&mut sim, clk, 0, 1);
+        sim.advance_to(30.0).unwrap();
+        set(&mut sim, clk, 1, 1);
+        set(&mut sim, d, 0, 1);
+        assert_eq!(rd(&sim, sampled), 0);
+        sim.advance_to(35.0).unwrap();
+        assert_eq!(rd(&sim, sampled), 1);
+        assert!(sim.suspended_processes.is_empty());
+        sim.reset();
+        sim.advance_to(100.0).unwrap();
+        assert_eq!(rd(&sim, sampled), 0);
+    }
+
+    #[test]
+    fn reset_cancels_suspended_processes() {
+        let mut sim = sim_for("`timescale 1ns/1ps\n\
+            module main(input clk, output reg q); always @(posedge clk) begin #5 q = 1; end endmodule");
+        sim.reset();
+        sim.step_half();
+        assert_eq!(sim.suspended_processes.len(), 1);
+        sim.reset();
+        assert!(sim.suspended_processes.is_empty());
+        sim.advance_to(100.0).unwrap();
+        assert_eq!(rd(&sim, sig_id(&sim, "q")), 0);
+    }
+
+    #[test]
+    fn unsupported_suspensions_warn_without_executing_following_statements() {
+        for (src, warning) in [
+            ("`timescale 1ns/1ps\nmodule main(input clk, output reg q); always @(posedge clk) begin q[0] = #1 1; q = 1; end endmodule", "requires a simple target"),
+            ("`timescale 1ns/1ps\nmodule main(input clk, output reg q); always @(posedge clk) begin for (int i=0; i<1; i++) #1 q=1; q=1; end endmodule", "delays inside procedural loops"),
+        ] {
+            let mut sim = sim_for(src);
+            sim.reset();
+            sim.step_half();
+            sim.advance_to(sim.time_ns + 5.0).unwrap();
+            assert_eq!(rd(&sim, sig_id(&sim, "q")), 0, "{src}");
+            assert!(sim.warnings.iter().any(|message| message.contains(warning)), "{:?}", sim.warnings);
+        }
+    }
+
+    #[test]
+    fn advance_to_observes_delays_without_toggling_clock() {
+        let src = include_str!("../tests/fixtures/timed_nba.sv");
+        let design = parser::Parser::new(lexer::tokenize(src), "timed.sv").parse_design();
+        let mut sim = Sim::new(design);
+        sim.build("timed_nba");
+        sim.reset();
+        sim.set_clock_rate_mhz(50.0).unwrap();
+        let d = sig_id(&sim, "d");
+        let q = sig_id(&sim, "q");
+        set(&mut sim, d, 1, 1);
+        sim.step_half();
+        set(&mut sim, d, 0, 1);
+        for (time, value) in [(11.0, 0), (12.0, 1), (12.5, 1)] {
+            sim.advance_to(time).unwrap();
+            assert_eq!((sim.time_ns, sim.clk_high, sim.cycles, rd(&sim, q)), (time, true, 1, value));
+        }
+        for time in [f64::NAN, f64::INFINITY, -1.0, 12.0] {
+            assert!(sim.advance_to(time).is_err());
+            assert_eq!(sim.time_ns, 12.5);
+        }
+        sim.advance_to(12.5).unwrap();
+        sim.step_half();
+        assert_eq!((sim.time_ns, sim.clk_high, sim.cycles), (22.5, false, 1));
+    }
+
+    #[test]
+    fn clock_time_tracks_each_edge_rate_changes_and_reset() {
+        let mut sim = sim_for("module main(input clk); endmodule");
+        sim.reset();
+        sim.set_clock_rate_mhz(100.0).unwrap();
+        assert!(sim.step_half());
+        assert_eq!((sim.cycles, sim.time_ns, sim.clk_high), (1, 5.0, true));
+        assert!(!sim.step_half());
+        assert_eq!((sim.cycles, sim.time_ns, sim.clk_high), (1, 10.0, false));
+        sim.set_clock_rate_mhz(50.0).unwrap();
+        sim.full_cycle();
+        assert_eq!((sim.cycles, sim.time_ns, sim.clk_high), (2, 30.0, false));
+        sim.step_half();
+        sim.full_cycle();
+        assert_eq!((sim.cycles, sim.time_ns, sim.clk_high), (4, 60.0, true));
+        sim.reset();
+        assert_eq!((sim.cycles, sim.time_ns, sim.clk_high), (0, 0.0, false));
+        sim.step_half();
+        assert_eq!((sim.cycles, sim.time_ns), (1, 10.0));
+    }
+
+    #[test]
+    fn invalid_rate_and_missing_clock_do_not_advance_time() {
+        let mut sim = sim_for("module main(input data); endmodule");
+        let original_period = sim.clk_period;
+        for rate in [0.0, -1.0, f64::INFINITY, f64::NAN, f64::MIN_POSITIVE] {
+            assert!(sim.set_clock_rate_mhz(rate).is_err());
+            assert_eq!(sim.clk_period, original_period);
+        }
+        sim.full_cycle();
+        assert_eq!((sim.cycles, sim.time_ns), (0, 0.0));
+        assert!(sim.warnings.iter().any(|w| w.contains("no clock signal")));
     }
 
     #[test]
@@ -2028,6 +3094,40 @@ mod tests {
     }
 
     #[test]
+    fn block_level_declarations_define_scope_local_variables() {
+        // A declaration inside a procedural block used to degrade into an
+        // identifier statement and report "unsupported task call 'int'".
+        // It must instead define scope-local cells that read and write.
+        let source = "module main(input clk, output reg [7:0] q, output reg [3:0] s);
+            always @(posedge clk) begin
+                int g;
+                int j = 2;
+                logic [3:0] v = 5, w;
+                g = 1;
+                for (int r = 0; r < 2; r++) begin
+                    g = g + j;
+                end
+                w = v + 1;
+                q = q + g;
+                s = w;
+            end
+            endmodule";
+        let mut p = parser::Parser::new(lexer::tokenize(source), "decls.v");
+        let design = p.parse_design();
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        let mut s = Sim::new(design);
+        s.build("main");
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        s.step_half(); // posedge
+        assert_eq!(rd(&s, sig_id(&s, "q")), 5); // g = 1 + 2 + 2
+        assert_eq!(rd(&s, sig_id(&s, "s")), 6); // w = v + 1
+        s.step_half();
+        s.step_half(); // next posedge
+        assert_eq!(rd(&s, sig_id(&s, "q")), 10); // locals reset, not signals
+        assert_eq!(rd(&s, sig_id(&s, "s")), 6);
+    }
+
+    #[test]
     fn explicitly_unconnected_named_ports_are_not_auto_linked() {
         let source = "module child(input unused, input a, output y);
             assign y = a;
@@ -2049,7 +3149,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_timing_and_four_state_warn_when_elaborated() {
+    fn procedural_delays_warn_but_four_state_no_longer_does() {
         let s = sim_for(
             "module main(input clk, inout wire bus);
              assign bus = 1'bz;
@@ -2057,14 +3157,148 @@ mod tests {
              always @(posedge clk) a <= #1 1'bx;
              endmodule"
         );
-        for expected in [
-            "inout ports do not have four-state",
-            "X/Z literals are not represented",
-            "procedural delays are ignored",
-        ] {
-            assert!(s.warnings.iter().any(|w| w.contains(expected)),
-                "missing {expected}: {:?}", s.warnings);
+        // The cycle-based engine still ignores procedural delays. Four-state
+        // literals and bidirectional nets, however, are represented now, so
+        // they must not warn.
+        assert!(
+            s.warnings.iter().any(|w| w.contains("procedural delays are ignored")),
+            "{:?}",
+            s.warnings
+        );
+        assert!(
+            !s.warnings.iter().any(|w| w.contains("X/Z literals")),
+            "{:?}",
+            s.warnings
+        );
+    }
+
+    /// Four-state wire resolution: with both drivers deasserted the net
+    /// floats to Z, a single active driver drives its value, and two drivers
+    /// with different values resolve to X.
+    #[test]
+    fn resolved_bus_floats_single_drives_and_contends() {
+        let mut s = sim_for(
+            "module main(input en_a, input val_a, input en_b, input val_b,
+             output wire bus_value);
+             assign bus_value = en_a ? val_a : 1'bz;
+             assign bus_value = en_b ? val_b : 1'bz;
+             endmodule",
+        );
+        let bus = sig_id(&s, "bus_value");
+        let read_bus = |s: &Sim, bus: usize| {
+            s.read_loc(&Loc {
+                sig: bus,
+                path: vec![],
+                lo: 0,
+                w: 1,
+            })
+            .binary()
+        };
+        assert_eq!(read_bus(&s, bus), "z");
+        let (en_a, val_a, en_b, val_b) = (
+            sig_id(&s, "en_a"),
+            sig_id(&s, "val_a"),
+            sig_id(&s, "en_b"),
+            sig_id(&s, "val_b"),
+        );
+        set(&mut s, en_a, 1, 1);
+        set(&mut s, val_a, 1, 1);
+        assert_eq!(read_bus(&s, bus), "1");
+        set(&mut s, en_b, 1, 1);
+        set(&mut s, val_b, 0, 1);
+        assert_eq!(read_bus(&s, bus), "x");
+    }
+
+    /// X and Z survive expression evaluation: a comparison with an unknown
+    /// operand is X, and an unknown reduction is X rather than 0/1.
+    #[test]
+    fn four_state_expressions_propagate_unknowns() {
+        let s = sim_for(
+            "module main(output wire a, output wire b, output wire c);
+             wire [1:0] known = 2'b01;
+             wire [1:0] mixed = 2'b0x;
+             assign a = (known == mixed);
+             assign b = |mixed;
+             assign c = &mixed;
+             endmodule",
+        );
+        assert_eq!(
+            s.read_loc(&Loc {
+                sig: sig_id(&s, "a"),
+                path: vec![],
+                lo: 0,
+                w: 1
+            })
+            .binary(),
+            "x"
+        );
+        assert_eq!(
+            s.read_loc(&Loc {
+                sig: sig_id(&s, "b"),
+                path: vec![],
+                lo: 0,
+                w: 1
+            })
+            .binary(),
+            "x"
+        );
+        // LRM: AND reduction of `0 & x` is 0 — the known 0 dominates, so the
+        // engine must not blanket-force reductions to X.
+        assert_eq!(
+            s.read_loc(&Loc {
+                sig: sig_id(&s, "c"),
+                path: vec![],
+                lo: 0,
+                w: 1
+            })
+            .binary(),
+            "0"
+        );
+    }
+
+    #[test]
+    fn preserved_delay_nodes_keep_legacy_execution_with_warning() {
+        let mut s = sim_for(
+            "module main(input clk, input d, output reg q, output reg r);
+             always @(posedge clk) #1 begin q = #2 d; r <= #(3) q; end
+             endmodule"
+        );
+        assert!(s.warnings.iter().any(|w| w.contains("procedural delays are ignored")));
+        let d = sig_id(&s, "d");
+        set(&mut s, d, 1, 1);
+        s.step_half();
+        assert_eq!(rd(&s, sig_id(&s, "q")), 1);
+        assert_eq!(rd(&s, sig_id(&s, "r")), 1);
+    }
+
+    #[test]
+    fn combinational_oscillation_reports_a_warning() {
+        let s = sim_for("module main(output wire y); assign y = ~y; endmodule");
+        assert!(s.warnings.iter().any(|w| w.contains("combinational simulation oscillates")),
+            "{:?}", s.warnings);
+    }
+
+    #[test]
+    fn longer_combinational_oscillation_hits_the_pass_limit() {
+        let mut s = sim_for("module main(output wire [2:0] q); assign q = {q[1:0], q[2]}; endmodule");
+        let q = sig_id(&s, "q");
+        set(&mut s, q, 1, 3);
+        assert!(s.warnings.iter().any(|w| w.contains("did not settle after 1024 passes")),
+            "{:?}", s.warnings);
+    }
+
+    #[test]
+    fn deep_combinational_chain_settles_after_input_changes() {
+        let src = include_str!("../tests/fixtures/parity_deep_chain.sv")
+            .replace("module parity_deep_chain", "module main");
+        let mut s = sim_for(&src);
+        let a = sig_id(&s, "a");
+        let y = sig_id(&s, "y");
+        for value in [1, 0, 1] {
+            set(&mut s, a, value, 1);
+            assert_eq!(rd(&s, y), value);
         }
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
     }
 
     #[test]

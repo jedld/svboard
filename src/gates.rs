@@ -254,6 +254,10 @@ fn bind_stmt(s: &Stmt, p: &HashMap<String, i128>) -> Stmt {
         Stmt::Seq(v) => Stmt::Seq(v.iter().map(|x| bind_stmt(x, p)).collect()),
         Stmt::Block(n, v) => Stmt::Block(n.clone(), v.iter().map(|x| bind_stmt(x, p)).collect()),
         Stmt::Assign(l, r, k) => Stmt::Assign(bind_index(l, p), bind_index(r, p), *k),
+        Stmt::DelayedAssign(l, r, k, delay) => Stmt::DelayedAssign(
+            bind_index(l, p), bind_index(r, p), *k, bind_index(delay, p),
+        ),
+        Stmt::Delay(delay, body) => Stmt::Delay(bind_index(delay, p), bx(body)),
         Stmt::If(c, t, e) => Stmt::If(bind_index(c, p), bx(t), e.as_ref().map(|x| bx(x))),
         Stmt::Case { expr, items, default } => Stmt::Case {
             expr: bind_index(expr, p),
@@ -757,12 +761,13 @@ impl Builder<'_> {
     fn stmt(&mut self, s: &Stmt, env: &mut Env0) {
         match s {
             Stmt::Seq(v) | Stmt::Block(_, v) => v.iter().for_each(|x| self.stmt(x, env)),
-            Stmt::Assign(lhs, rhs, _) => {
+            Stmt::Assign(lhs, rhs, _) | Stmt::DelayedAssign(lhs, rhs, _, _) => {
                 if let Some(n) = base_name(lhs) {
                     let v = self.expr(rhs, env);
                     env.set(&n, v);
                 }
             }
+            Stmt::Delay(_, body) => self.stmt(body, env),
             Stmt::If(c, t, e) => {
                 let sel = self.expr(c, env);
                 let mut te = env.clone();
@@ -807,6 +812,17 @@ impl Builder<'_> {
                 body,
             } => self.unroll(var, init, cond, step, body, env),
             Stmt::Empty | Stmt::Call(_, _) => {}
+            Stmt::Decl { vars } => {
+                // Block-level local variable; its initializer drives the name
+                // like an assignment would. Subsequent uses resolve through
+                // the env name table.
+                for (name, init) in vars {
+                    if let Some(r) = init {
+                        let v = self.expr(r, env);
+                        env.set(name, v);
+                    }
+                }
+            }
         }
     }
 
@@ -851,9 +867,10 @@ impl Builder<'_> {
             .unwrap_or_else(|| "clk".into());
         let clk = self.term(&clk_name);
         let mut body = &a.body;
-        while let Stmt::Seq(v) | Stmt::Block(_, v) = body {
-            match v.as_slice() {
-                [one] => body = one,
+        loop {
+            match body {
+                Stmt::Seq(v) | Stmt::Block(_, v) if v.len() == 1 => body = &v[0],
+                Stmt::Delay(_, inner) => body = inner,
                 _ => break,
             }
         }
@@ -1800,6 +1817,17 @@ mod tests {
     fn async_reset_adds_reset_pins() {
         let n = net("module m(input clk, input nrst, input d, output logic q);
                always_ff @(posedge clk or negedge nrst) if (!nrst) q <= 1'b0; else q <= d;
+             endmodule");
+        let ff = n.nodes.iter().find(|x| x.kind == Kind::Dff).unwrap();
+        assert_eq!(ff.ins.len(), 4);
+        assert_eq!(ff.pin_labels[2], "R");
+    }
+
+    #[test]
+    fn delayed_async_reset_keeps_register_and_reset_pins() {
+        let n = net("module m(input clk, input nrst, input d, output logic q);
+               always @(posedge clk or negedge nrst) #1
+                 if (!nrst) q <= #2 1'b0; else q <= #2 d;
              endmodule");
         let ff = n.nodes.iter().find(|x| x.kind == Kind::Dff).unwrap();
         assert_eq!(ff.ins.len(), 4);

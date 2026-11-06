@@ -1,0 +1,24 @@
+module parity_deep_chain(input wire a, output wire y);
+    wire [19:0] n;
+    assign y = n[19];
+    assign n[19] = n[18];
+    assign n[18] = n[17];
+    assign n[17] = n[16];
+    assign n[16] = n[15];
+    assign n[15] = n[14];
+    assign n[14] = n[13];
+    assign n[13] = n[12];
+    assign n[12] = n[11];
+    assign n[11] = n[10];
+    assign n[10] = n[9];
+    assign n[9] = n[8];
+    assign n[8] = n[7];
+    assign n[7] = n[6];
+    assign n[6] = n[5];
+    assign n[5] = n[4];
+    assign n[4] = n[3];
+    assign n[3] = n[2];
+    assign n[2] = n[1];
+    assign n[1] = n[0];
+    assign n[0] = a;
+endmodule

@@ -5,6 +5,7 @@
 //   script -> svboard   "<id>\t<op>\t<arg>..."     id 0 = notification (no reply)
 //   svboard -> script   "<id>\tok\t<field>..."  or  "<id>\terr\t<message>"
 use crate::App;
+use crate::logic4::Bit;
 use crate::sim::{Loc, Val};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -66,12 +67,14 @@ fn unesc(s: &str) -> String {
     out
 }
 
-fn bits_to_hex(bits: &[bool]) -> String {
+/// Hex for the Python bridge. X/Z read as 0, matching the bridge's documented
+/// two-state value interface (the SDK has no four-state encoding yet).
+fn bits_to_hex(bits: &[Bit]) -> String {
     let mut digits = Vec::new();
     for chunk in bits.chunks(4) {
         let mut d = 0u8;
         for (i, b) in chunk.iter().enumerate() {
-            if *b {
+            if *b == Bit::One {
                 d |= 1 << i;
             }
         }
@@ -84,13 +87,13 @@ fn bits_to_hex(bits: &[bool]) -> String {
 }
 
 fn hex_to_val(h: &str, w: usize) -> Option<Val> {
-    let mut bits = vec![false; w.max(1)];
+    let mut bits = vec![Bit::Zero; w.max(1)];
     for (i, c) in h.trim().chars().rev().enumerate() {
         let d = c.to_digit(16)?;
         for k in 0..4 {
             let pos = i * 4 + k;
             if (d >> k) & 1 == 1 && pos < bits.len() {
-                bits[pos] = true;
+                bits[pos] = Bit::One;
             }
         }
     }
@@ -287,12 +290,8 @@ impl App {
     }
 
     fn half_step(&mut self) {
-        let rising = self.sim.step_half();
+        self.sim.step_half();
         self.sample_all();
-        if rising {
-            self.sim.cycles += 1;
-            self.sim.time_ns += 1000.0 / self.rate_mhz;
-        }
     }
 
     // Serve script requests for a bounded time slice. Returns true while a script is active.
@@ -442,8 +441,14 @@ impl App {
                 }
                 "step" | "half" => {
                     let n: u64 = arg(0)?.parse().map_err(|_| "bad count".to_string())?;
-                    let halves = if op == "step" { n * 2 } else { n };
+                    let halves = if op == "step" {
+                        n.checked_mul(2).ok_or("step count is too large")?
+                    } else { n };
                     if halves > 0 {
+                        self.sim.set_clock_rate_mhz(self.rate_mhz)?;
+                        if self.sim.clk_sig == usize::MAX {
+                            return Err("no clock signal found on top module".into());
+                        }
                         run.pending = Some((id, halves));
                         return Err("\u{0}deferred".into());
                     }
@@ -576,5 +581,40 @@ fn reply(run: &mut PyRun, id: u64, r: Result<Vec<String>, String>) {
         {
             run.stdin = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{lexer, parser, sim::Sim};
+
+    #[test]
+    fn clock_time_python_requests_use_same_edge_accounting() {
+        let design = parser::Parser::new(
+            lexer::tokenize("module top(input clk); endmodule"), "clock.sv"
+        ).parse_design();
+        let mut app = App::blank();
+        app.sim = Sim::new(design);
+        app.sim.build("top");
+        app.rate_mhz = 100.0;
+        let (_tx, rx) = channel();
+        let mut run = PyRun {
+            child: Command::new("true").spawn().unwrap(),
+            stdin: None, rx, out_eof: false, err_eof: false, pending: None,
+            passed: 0, failed: 0, started: Instant::now(), script: String::new(),
+        };
+        assert!(app.serve(&mut run, 1, "half", &["1"]).is_none());
+        assert_eq!(run.pending, Some((1, 1)));
+        app.half_step();
+        assert_eq!(app.serve(&mut run, 2, "time", &[]).unwrap().unwrap(), vec!["1", "5.000"]);
+        app.half_step();
+        assert_eq!(app.serve(&mut run, 3, "time", &[]).unwrap().unwrap(), vec!["1", "10.000"]);
+        assert!(app.serve(&mut run, 4, "step", &[&u64::MAX.to_string()]).unwrap().is_err());
+        app.rate_mhz = 0.0;
+        assert!(app.serve(&mut run, 5, "step", &["1"]).unwrap().is_err());
+        app.serve(&mut run, 6, "reset", &[]).unwrap().unwrap();
+        assert_eq!(app.serve(&mut run, 7, "time", &[]).unwrap().unwrap(), vec!["0", "0.000"]);
+        run.child.wait().unwrap();
     }
 }

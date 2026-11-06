@@ -8,6 +8,7 @@ pub struct Preproc {
     macros: HashMap<String, Macro>,
     include_dirs: Vec<PathBuf>,
     depth: usize,
+    timescale: Option<String>,
 }
 
 #[derive(Clone)]
@@ -22,6 +23,7 @@ impl Preproc {
             macros: HashMap::new(),
             include_dirs: Vec::new(),
             depth: 0,
+            timescale: None,
         }
     }
 
@@ -31,6 +33,12 @@ impl Preproc {
 
     pub fn run(&mut self, src: &str, base_dir: &Path) -> String {
         let mut out = String::new();
+        if self.depth == 0 {
+            if let Some(timescale) = &self.timescale {
+                out.push_str(timescale);
+                out.push('\n');
+            }
+        }
         // conditional stack: (taking_this_branch, any_branch_taken_so_far)
         let mut stack: Vec<(bool, bool)> = Vec::new();
         let active = |stack: &Vec<(bool, bool)>| stack.iter().all(|(a, _)| *a);
@@ -63,7 +71,7 @@ impl Preproc {
                     }
                     "undef" => {
                         if active(&stack) {
-                            let name = directive_word(&t);
+                            let name = directive_arg(t);
                             self.macros.remove(&name);
                         }
                     }
@@ -92,8 +100,17 @@ impl Preproc {
                     "endif" => {
                         stack.pop();
                     }
+                    "timescale" if active(&stack) => {
+                        let directive = format!("`timescale{}", self.expand(&t["`timescale".len()..]));
+                        self.timescale = Some(directive.clone());
+                        out.push_str(&directive);
+                    }
+                    "resetall" if active(&stack) => {
+                        self.timescale = None;
+                        out.push_str(raw);
+                    }
                     // ignored-but-valid directives
-                    "timescale" | "default_nettype" | "resetall" | "celldefine"
+                    "default_nettype" | "celldefine"
                     | "endcelldefine" | "ifdef_unused" => {}
                     _ => {
                         if active(&stack) && self.macros.contains_key(&word) {
@@ -192,7 +209,7 @@ impl Preproc {
 fn directive_word(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
-        if c.is_alphabetic() {
+        if c.is_alphanumeric() || c == '_' {
             out.push(c);
         } else {
             break;
@@ -203,8 +220,9 @@ fn directive_word(s: &str) -> String {
 
 // The argument/identifier of a directive line, after the directive word.
 fn directive_arg(s: &str) -> String {
-    let w = directive_word(s.trim_start_matches('`'));
-    let rest = s.trim_start().strip_prefix(w.as_str()).unwrap_or(s).trim();
+    let s = s.trim_start().trim_start_matches('`');
+    let w = directive_word(s);
+    let rest = s.strip_prefix(w.as_str()).unwrap_or(s).trim();
     rest.split_whitespace()
         .next()
         .unwrap_or("")
