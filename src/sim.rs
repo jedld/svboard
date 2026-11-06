@@ -108,6 +108,24 @@ impl Val {
             .collect();
         format!("{}'b{}", self.bits.len(), s)
     }
+    /// Board-friendly value: all-zero wide values collapse to `W'h0`, and long
+    /// hex is elided in the middle (`W'hDEAD…BEEF`). Full text stays in inspectors.
+    pub fn fmt_compact(&self) -> String {
+        let full = self.fmt_auto();
+        if self.bits.len() <= 32 {
+            return full;
+        }
+        if self.bits.iter().all(|b| !*b) {
+            return format!("{}'h0", self.bits.len());
+        }
+        let (w, h) = full.split_once("'h").unwrap_or(("", &full));
+        let h = h.trim_start_matches('0');
+        let h = if h.is_empty() { "0" } else { h };
+        if h.len() <= 8 {
+            return format!("{w}'h{h}");
+        }
+        format!("{w}'h{}…{}", &h[..4], &h[h.len() - 4..])
+    }
     pub fn fmt_auto(&self) -> String {
         if self.bits.len() <= 1 {
             if self.top() { "1".into() } else { "0".into() }
@@ -192,6 +210,7 @@ pub struct Sim {
     pub cycles: u64,
     pub clk_period: f64,
     pub time_ns: f64,
+    event_levels: Vec<Vec<Vec<bool>>>,
 }
 
 const NO_PARENT: usize = usize::MAX;
@@ -221,6 +240,7 @@ impl Sim {
             cycles: 0,
             clk_period: 10.0,
             time_ns: 0.0,
+            event_levels: Vec::new(),
         }
     }
 
@@ -419,6 +439,7 @@ impl Sim {
 
     // ---------------- elaboration ----------------
     pub fn build(&mut self, top_name: &str) {
+        self.event_levels.clear();
         self.scopes.clear();
         self.sigs.clear();
         self.pkg_consts.clear();
@@ -491,6 +512,17 @@ impl Sim {
                 self.clk_sig = sid;
             }
         }
+        for s in 0..self.scopes.len() {
+            let env = self.mk_env(s);
+            let events: Vec<String> = self.scopes[s].ffs.iter()
+                .flat_map(|a| a.events.iter().cloned()).collect();
+            for event in events {
+                let name = event.split_whitespace().nth(1).unwrap_or("");
+                if self.find_sig(&env, name).is_none() {
+                    self.warn(format!("unresolved edge signal '{}' in {}", name, self.scopes[s].path));
+                }
+            }
+        }
         self.settle();
     }
 
@@ -513,29 +545,25 @@ impl Sim {
             }
             self.scopes[sid].typedefs.insert(n.clone(), t.clone());
         }
+        // Parameters in source order: an instance override wins (evaluated in
+        // the parent env); a default — including `parameter X = Y` where Y is
+        // another parameter of this same module, and all localparams — is
+        // evaluated in this module's own param scope so earlier entries are
+        // visible (previously defaults evaluated in the parent env, silently
+        // turning `OUT_PORTS = ROWS` into 0).
         for p in def.params.clone() {
-            let v = if let Some(i) = &p.init {
-                self.eval_expr_in(i, penv)
-            } else {
-                0
-            };
-            self.scopes[sid].params.insert(p.name.clone(), v.max(0));
-        }
-        for (pn, e) in overrides {
-            let v = self.eval_expr_in(e, penv);
-            self.scopes[sid].params.insert(pn.clone(), v.max(0));
-        }
-        for p in def.params.clone() {
-            if p.is_local {
+            let v = if let Some((_, e)) = overrides.iter().find(|(n, _)| n == &p.name) {
+                self.eval_expr_in(e, penv)
+            } else if let Some(i) = &p.init {
                 let env = Env {
                     scope: sid,
                     locals: HashMap::new(),
                 };
-                if let Some(i) = &p.init {
-                    let v = self.eval_expr_in(i, &env);
-                    self.scopes[sid].params.insert(p.name.clone(), v.max(0));
-                }
-            }
+                self.eval_expr_in(i, &env)
+            } else {
+                0
+            };
+            self.scopes[sid].params.insert(p.name.clone(), v.max(0));
         }
         for port in def.ports.clone() {
             let mut t = port.ty.clone();
@@ -599,6 +627,10 @@ impl Sim {
                     }
                 }
                 GenItem::Assign(l, r) => self.scopes[sid].assigns.push((l.clone(), r.clone())),
+                GenItem::Task(_, _) => {}
+                GenItem::SimulationWarning(message) => {
+                    self.warn(format!("{}: {}", self.scopes[sid].path, message));
+                }
                 GenItem::Always(a) => {
                     if a.kind == "ff" {
                         self.scopes[sid].ffs.push(a.clone());
@@ -612,6 +644,43 @@ impl Sim {
                     name,
                     conns,
                 } => {
+                    if matches!(module.as_str(), "and" | "or" | "xor" | "nand" | "nor" | "xnor" | "buf" | "not") {
+                        if !params.is_empty() || conns.iter().any(|(port, _)| !port.is_empty())
+                            || conns.len() < if matches!(module.as_str(), "buf" | "not") { 2 } else { 3 }
+                        {
+                            self.warn(format!("invalid or unsupported {} primitive at {}.{}", module, self.scopes[sid].path, name));
+                            continue;
+                        }
+                        let input = |expr: &Expr| Expr::Cast(
+                            Box::new(Expr::Num("1".into())),
+                            Box::new(Expr::Call("$unsigned".into(), vec![expr.clone()])),
+                        );
+                        if matches!(module.as_str(), "buf" | "not") {
+                            let mut value = input(&conns.last().unwrap().1);
+                            if module == "not" {
+                                value = Expr::Unary("~", Box::new(value));
+                            }
+                            for (_, output) in &conns[..conns.len() - 1] {
+                                self.scopes[sid].assigns.push((output.clone(), value.clone()));
+                            }
+                        } else {
+                            let op = match module.as_str() {
+                                "and" | "nand" => "&",
+                                "or" | "nor" => "|",
+                                _ => "^",
+                            };
+                            let mut inputs = conns[1..].iter();
+                            let mut value = input(&inputs.next().unwrap().1);
+                            for (_, expr) in inputs {
+                                value = Expr::Bin(op, Box::new(value), Box::new(input(expr)));
+                            }
+                            if matches!(module.as_str(), "nand" | "nor" | "xnor") {
+                                value = Expr::Unary("~", Box::new(value));
+                            }
+                            self.scopes[sid].assigns.push((conns[0].1.clone(), value));
+                        }
+                        continue;
+                    }
                     let child_def = match self.design.modules.iter().find(|m| m.name == *module) {
                         Some(d) => d.clone(),
                         None => {
@@ -672,6 +741,10 @@ impl Sim {
                             .get(&pn)
                             .cloned()
                             .unwrap_or_else(|| "input".into());
+                        if matches!(expr, Expr::Unconnected) {
+                            connected.push(pn);
+                            continue;
+                        }
                         let loc = match self.try_resolve(&expr, env) {
                             Some(l) => l,
                             None => {
@@ -782,15 +855,15 @@ impl Sim {
                         self.add_items(items, sub, &mut e3);
                         // remove signal map copies that belong to the scope itself
                         // (they alias parent sigs on purpose)
-                        i = self.eval_expr_in(step, &e2) + 1;
-                        if guard == 0 {
-                            // sanity: ensure var actually changes or step is constant
-                        }
+                        // `i++`/`i--` already evaluate to the updated value; a bare
+                        // expression (parser stops at `=`) is treated as a +1 step.
+                        let next = self.eval_expr_in(step, &e2);
+                        i = if matches!(step, Expr::PostOp(..)) {
+                            next
+                        } else {
+                            next + 1
+                        };
                         guard += 1;
-                        // guard against broken step (e.g. `i` referenced but step==i)
-                        if self.eval_expr_in(step, &e2) == i {
-                            break;
-                        }
                     }
                 }
                 GenItem::IfGen { cond, t, e } => {
@@ -978,12 +1051,16 @@ impl Sim {
         let mut off = 0usize;
         for (k, &p) in path.iter().enumerate() {
             if k < s.dims.len() && p < s.dims[k] {
-                // bits below this element at this level
+                // Bits below this element at this level = product of the
+                // remaining packed dimensions. `dims` counts are already in
+                // bits (a packed dim is a bit vector), so multiplying by
+                // elem_w here double-counted the innermost dimension and
+                // pushed every multiport lane past the end of the signal.
                 let mut blk = 1usize;
                 for d in s.dims[k..].iter().skip(1) {
                     blk *= d;
                 }
-                off += p * blk * s.elem_w;
+                off += p * blk;
             }
         }
         off
@@ -1089,6 +1166,7 @@ impl Sim {
     // ---------------- expressions ----------------
     pub fn eval_expr(&self, e: &Expr, env: &Env) -> Result<Val, String> {
         match e {
+            Expr::Unconnected => Err("cannot evaluate an unconnected port".into()),
             Expr::Num(s) => Ok(self.parse_num(s)),
             Expr::SizedNum(w, s) => {
                 let mut v = self.parse_num(s);
@@ -1344,7 +1422,12 @@ impl Sim {
             ),
             "+" => Val::from_i128(sx.wrapping_add(sy), w),
             "-" => Val::from_i128(sx.wrapping_sub(sy), w),
-            "*" => Val::from_i128(sx.wrapping_mul(sy), w.min(127)),
+            // LRM 11.4.1: self-determined product width is the *sum* of the
+            // operand widths (sign-preserving for signed operands).
+            "*" => {
+                let mw = (x.width() + y.width()).max(w).min(127);
+                Val::from_i128(sx.wrapping_mul(sy), mw)
+            }
             "/" => {
                 if uy == 0 {
                     Val::zero(w)
@@ -1443,6 +1526,11 @@ impl Sim {
         if let Some(q) = s.find('\'') {
             let w: usize = s[..q].parse().unwrap_or(32);
             let rest = &s[q + 1..];
+            // `16'shFF` is an explicitly signed literal; `16'hFF` is unsigned.
+            let (sgn, rest) = match rest.chars().next() {
+                Some('s') => (true, &rest[1..]),
+                _ => (false, rest),
+            };
             let (radix, digits) = match rest.chars().next() {
                 Some('h') => (16u32, &rest[1..]),
                 Some('b') => (2, &rest[1..]),
@@ -1457,7 +1545,9 @@ impl Sim {
                 }
                 v = v * radix as u128 + c.to_digit(radix).unwrap_or(0) as u128;
             }
-            return Val::from_i128(v as i128, w);
+            let mut val = Val::from_i128(v as i128, w);
+            val.signed = sgn;
+            return val;
         }
         let v: i128 = s.parse().unwrap_or(0);
         Val::from_i128(v, 32)
@@ -1467,6 +1557,7 @@ impl Sim {
     fn exec(&mut self, env: &mut Env, st: &Stmt, mut pend: Option<&mut Vec<(Loc, Val)>>) {
         match st {
             Stmt::Empty => {}
+            Stmt::Call(name, _) => self.warn(format!("unsupported task call '{}'", name)),
             Stmt::Seq(v) | Stmt::Block(_, v) => {
                 for s in v {
                     self.exec(env, s, pend.as_deref_mut());
@@ -1490,7 +1581,14 @@ impl Sim {
                 for (vals, s) in items {
                     for v in vals {
                         let vv = self.eval_expr(v, env).unwrap_or(Val::zero(32));
-                        if vv.bits == d.bits {
+                        // Enum members evaluate as 32-bit constants while the
+                        // case expression (e.g. a 3-bit enum reg) is narrower;
+                        // compare at the common width like `==` does, otherwise
+                        // no case label ever matches.
+                        let cw = d.width().max(vv.width());
+                        let dd = d.resize(cw, d.signed);
+                        let ii = vv.resize(cw, vv.signed);
+                        if ii.bits == dd.bits {
                             self.exec(env, s, pend.as_deref_mut());
                             taken = true;
                             break;
@@ -1580,24 +1678,24 @@ impl Sim {
     }
 
     // ---------------- simulation ----------------
-    pub fn settle(&mut self) {
+    fn settle_combinational(&mut self) {
         for _ in 0..8 {
             let nsc = self.scopes.len();
             for s in 0..nsc {
-                let assigns = self.scopes[s].assigns.clone();
+                let assigns = std::mem::take(&mut self.scopes[s].assigns);
                 let env = self.mk_env(s);
-                let mut env = env;
-                for (l, r) in assigns {
-                    let v = self.eval_expr(&r, &env).unwrap_or(Val::zero(1));
-                    if let Some(lo) = self.try_resolve(&l, &env) {
+                for (l, r) in &assigns {
+                    let v = self.eval_expr(r, &env).unwrap_or(Val::zero(1));
+                    if let Some(lo) = self.try_resolve(l, &env) {
                         self.write_loc(&lo, v);
                     }
                 }
+                self.scopes[s].assigns = assigns;
             }
             let nsc = self.scopes.len();
             for s in 0..nsc {
-                let conns = self.scopes[s].conns.clone();
-                for c in conns {
+                let conns = std::mem::take(&mut self.scopes[s].conns);
+                for c in &conns {
                     if c.dir == "const" {
                         continue;
                     }
@@ -1627,16 +1725,71 @@ impl Sim {
                         _ => {}
                     }
                 }
+                self.scopes[s].conns = conns;
             }
             let nsc = self.scopes.len();
             for s in 0..nsc {
-                let combs = self.scopes[s].combs.clone();
-                for a in combs {
+                let combs = std::mem::take(&mut self.scopes[s].combs);
+                for a in &combs {
                     let mut env = self.mk_env(s);
                     self.exec(&mut env, &a.body, None);
                 }
+                self.scopes[s].combs = combs;
             }
         }
+    }
+
+    fn event_snapshot(&self) -> Vec<Vec<Vec<bool>>> {
+        self.scopes.iter().enumerate().map(|(s, scope)| {
+            let env = self.mk_env(s);
+            scope.ffs.iter().map(|a| {
+                a.events.iter().map(|event| {
+                    let name = event.split_whitespace().nth(1).unwrap_or("");
+                    self.eval_expr(&Expr::Id(name.to_string()), &env)
+                        .map_or(false, |v| v.bits.first().copied().unwrap_or(false))
+                }).collect()
+            }).collect()
+        }).collect()
+    }
+
+    pub fn settle(&mut self) {
+        self.settle_combinational();
+        if self.event_levels.len() != self.scopes.len() {
+            self.event_levels = self.event_snapshot();
+            return;
+        }
+        for _ in 0..1024 {
+            let levels = self.event_snapshot();
+            let mut active = Vec::new();
+            for (s, scope) in self.scopes.iter().enumerate() {
+                for (i, a) in scope.ffs.iter().enumerate() {
+                    let fired = a.events.iter().enumerate().any(|(j, event)| {
+                        let before = self.event_levels[s][i][j];
+                        let after = levels[s][i][j];
+                        (event.starts_with("posedge ") && !before && after)
+                            || (event.starts_with("negedge ") && before && !after)
+                            || (event.starts_with("edge ") && before != after)
+                    });
+                    if fired {
+                        active.push((s, a.body.clone()));
+                    }
+                }
+            }
+            self.event_levels = levels;
+            if active.is_empty() {
+                return;
+            }
+            let mut pend = Vec::new();
+            for (s, body) in active {
+                let mut env = self.mk_env(s);
+                self.exec(&mut env, &body, Some(&mut pend));
+            }
+            for (loc, value) in pend {
+                self.write_loc(&loc, value);
+            }
+            self.settle_combinational();
+        }
+        self.warn("edge-triggered simulation did not settle after 1024 iterations");
     }
 
     // advance half a clock cycle; returns true if a full cycle completed (rising->falling)
@@ -1646,20 +1799,6 @@ impl Sim {
             return false;
         }
         if !self.clk_high {
-            // rising edge coming: capture FF updates from current stable state
-            self.settle();
-            let mut pend: Vec<(Loc, Val)> = Vec::new();
-            let nsc = self.scopes.len();
-            for s in 0..nsc {
-                let ffs = self.scopes[s].ffs.clone();
-                for a in ffs {
-                    let mut env = self.mk_env(s);
-                    self.exec(&mut env, &a.body, Some(&mut pend));
-                }
-            }
-            for (l, v) in pend {
-                self.write_loc(&l, v);
-            }
             self.clk_high = true;
             self.write_loc(
                 &Loc {
@@ -1704,6 +1843,7 @@ impl Sim {
         self.clk_high = false;
         self.cycles = 0;
         self.time_ns = 0.0;
+        self.event_levels.clear();
         self.settle();
     }
 
@@ -1740,6 +1880,68 @@ mod tests {
         s.scopes[s.top].signals[name]
     }
 
+    #[test]
+    fn full_adder_primitives_render_and_simulate() {
+        let src = include_str!("../examples/full_adder.v");
+        let mut parser = parser::Parser::new(lexer::tokenize(src), "full_adder.v");
+        let mut sim = Sim::new(parser.parse_design());
+        sim.build("full_adder");
+        assert!(parser.errors.is_empty(), "{:?}", parser.errors);
+        assert!(sim.warnings.is_empty(), "{:?}", sim.warnings);
+        let layout = crate::layout::build_layout(&sim, &crate::layout::Params::default());
+        let net = layout.gates.get(&sim.top).expect("rendered schematic");
+        for (kind, expected) in [(crate::gates::Kind::Xor, 2), (crate::gates::Kind::And, 2), (crate::gates::Kind::Or, 1)] {
+            assert_eq!(net.nodes.iter().filter(|n| n.kind == kind).count(), expected, "{kind:?}");
+        }
+        assert!(!net.wires.is_empty());
+        for a in 0..=1 {
+            for b in 0..=1 {
+                for cin in 0..=1 {
+                    for (name, value) in [("a", a), ("b", b), ("c_in", cin)] {
+                        let sig = sig_id(&sim, name);
+                        set(&mut sim, sig, value, 1);
+                    }
+                    assert_eq!(rd(&sim, sig_id(&sim, "sum")), (a + b + cin) & 1);
+                    assert_eq!(rd(&sim, sig_id(&sim, "c_out")), (a + b + cin) >> 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn named_logic_primitives_use_scalar_inputs_and_drive_outputs() {
+        let mut sim = sim_for(
+            "module main(input signed [3:0] a, input b, input c,
+                output [3:0] y, output na, output no, output nx, output nb, output b1, output b2);
+             and g1(y, a, b, c);
+             nand g2(na, a, b, c);
+             nor g3(no, a, b, c);
+             xnor g4(nx, a, b, c);
+             not g5(nb, a);
+             buf g6(b1, b2, a);
+             endmodule"
+        );
+        assert!(sim.warnings.is_empty(), "{:?}", sim.warnings);
+        for a in 0..16 {
+            for b in 0..=1 {
+                for c in 0..=1 {
+                    for (name, value, width) in [("a", a, 4), ("b", b, 1), ("c", c, 1)] {
+                        let sig = sig_id(&sim, name);
+                        set(&mut sim, sig, value, width);
+                    }
+                    let bit = a & 1;
+                    for (name, expected) in [
+                        ("y", bit & b & c), ("na", 1 ^ (bit & b & c)),
+                        ("no", 1 ^ (bit | b | c)), ("nx", 1 ^ (bit ^ b ^ c)),
+                        ("nb", 1 ^ bit), ("b1", bit), ("b2", bit),
+                    ] {
+                        assert_eq!(rd(&sim, sig_id(&sim, name)), expected, "{name} a={a} b={b} c={c}");
+                    }
+                }
+            }
+        }
+    }
+
     /// Regression: `always @(posedge clk)` (Verilog-2001 style) must be treated
     /// as sequential: exactly one update per full clock cycle, starting at 0.
     #[test]
@@ -1771,6 +1973,118 @@ mod tests {
                 i
             );
         }
+    }
+
+    #[test]
+    fn independent_edges_async_reset_and_nonblocking_updates() {
+        let mut s = sim_for(
+            "module main(input clk, input other, input rst_n,
+             output reg a, output reg b, output reg neg);
+             always @(posedge clk or negedge rst_n)
+                 if (!rst_n) begin a <= 0; b <= 0; end
+                 else begin a <= 1; b <= a; end
+             always @(negedge other) neg <= ~neg;
+             endmodule"
+        );
+        s.reset();
+        let rst = sig_id(&s, "rst_n");
+        let other = sig_id(&s, "other");
+        set(&mut s, rst, 1, 1);
+        set(&mut s, other, 1, 1);
+        s.full_cycle();
+        assert_eq!(rd(&s, sig_id(&s, "a")), 1);
+        assert_eq!(rd(&s, sig_id(&s, "b")), 0);
+        assert_eq!(rd(&s, sig_id(&s, "neg")), 0);
+        s.full_cycle();
+        assert_eq!(rd(&s, sig_id(&s, "b")), 1);
+        set(&mut s, other, 0, 1);
+        assert_eq!(rd(&s, sig_id(&s, "neg")), 1);
+        set(&mut s, rst, 0, 1);
+        assert_eq!(rd(&s, sig_id(&s, "a")), 0);
+        assert_eq!(rd(&s, sig_id(&s, "b")), 0);
+        assert_eq!(rd(&s, sig_id(&s, "neg")), 1);
+    }
+
+    #[test]
+    fn local_task_calls_execute_in_order_and_reject_recursion() {
+        let source = "module main(input clk, output reg [7:0] q);
+             always @(posedge clk) begin inc(); twice; end
+             task inc; q <= q + 1; endtask
+             task twice(); inc(); endtask
+             endmodule";
+        let mut p = parser::Parser::new(lexer::tokenize(source), "task.v");
+        let design = p.parse_design();
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        let mut s = Sim::new(design);
+        s.build("main");
+        s.reset();
+        s.full_cycle();
+        assert_eq!(rd(&s, sig_id(&s, "q")), 1);
+        let mut p = parser::Parser::new(lexer::tokenize(
+            "module main(input clk); always @(posedge clk) loop(); task loop; loop(); endtask endmodule"
+        ), "recursive.v");
+        p.parse_design();
+        assert!(p.errors.iter().any(|e| e.contains("unsupported task call 'loop'")));
+    }
+
+    #[test]
+    fn explicitly_unconnected_named_ports_are_not_auto_linked() {
+        let source = "module child(input unused, input a, output y);
+            assign y = a;
+            endmodule
+            module main(input unused, input a, output y);
+            child u(.unused(), .a(a), .y(y));
+            endmodule";
+        let mut p = parser::Parser::new(lexer::tokenize(source), "ports.v");
+        let design = p.parse_design();
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        let mut s = Sim::new(design);
+        s.build("main");
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        let child = s.scopes[s.top].children[0];
+        assert!(!s.scopes[child].conns.iter().any(|c| c.port == "unused"));
+        let a = sig_id(&s, "a");
+        set(&mut s, a, 1, 1);
+        assert_eq!(rd(&s, sig_id(&s, "y")), 1);
+    }
+
+    #[test]
+    fn unsupported_timing_and_four_state_warn_when_elaborated() {
+        let s = sim_for(
+            "module main(input clk, inout wire bus);
+             assign bus = 1'bz;
+             reg a;
+             always @(posedge clk) a <= #1 1'bx;
+             endmodule"
+        );
+        for expected in [
+            "inout ports do not have four-state",
+            "X/Z literals are not represented",
+            "procedural delays are ignored",
+        ] {
+            assert!(s.warnings.iter().any(|w| w.contains(expected)),
+                "missing {expected}: {:?}", s.warnings);
+        }
+    }
+
+    #[test]
+    fn combinational_star_and_macro_case_labels() {
+        let source = "`define FIRST 2'b01\n`define SECOND 2'b10\n\
+            module main(input [1:0] sel, output reg y);\n\
+            always @* begin\ncase (sel)\n\
+            `FIRST: y = 1;\n`SECOND: y = 0;\n\
+            default: y = 0;\nendcase\nend\nendmodule\n";
+        let expanded = crate::preproc::Preproc::new().run(source, std::path::Path::new("."));
+        let mut p = parser::Parser::new(lexer::tokenize(&expanded), "comb.v");
+        let design = p.parse_design();
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        let mut s = Sim::new(design);
+        s.build("main");
+        let sel = sig_id(&s, "sel");
+        set(&mut s, sel, 1, 2);
+        assert_eq!(rd(&s, sig_id(&s, "y")), 1);
+        set(&mut s, sel, 2, 2);
+        assert_eq!(rd(&s, sig_id(&s, "y")), 0);
     }
 
     /// Regression: bit-selects of packed vectors (`counter[3]`) must read and
@@ -1844,5 +2158,248 @@ mod tests {
             .as_u64(),
             1
         );
+    }
+
+    fn rd(s: &Sim, sig: usize) -> i128 {
+        let v = s.read_loc(&Loc {
+            sig,
+            path: vec![],
+            lo: 0,
+            w: s.sigs[sig].w,
+        });
+        v.to_int()
+    }
+
+    /// Regression: `pkg::type` on ANSI ports and in item declarations, and
+    /// `pkg::constant` in dimension expressions, must elaborate (the lexer
+    /// emits `::` as one token, but `is_p2col` used to match two `:` tokens
+    /// and silently dropped scoped names).
+    #[test]
+    fn scoped_types_and_constants_elaborate() {
+        let mut s = sim_for(
+            "package chips;\n\
+             localparam int FW = 16;\n\
+             typedef struct packed { logic [15:0] a; logic [15:0] b; } pair_t;\n\
+             endpackage\n\
+             module child (input chips::pair_t p, output logic [chips::FW-1:0] diff);\n\
+             chips::pair_t q;\n\
+             assign diff = p.a - p.b;\n\
+             endmodule\n\
+             module main (input clk, input [31:0] pin, output [31:0] dout);\n\
+             child u(.p(pin), .diff(dout));\n\
+             endmodule",
+        );
+        assert!(s.warnings.is_empty(), "unexpected warnings: {:?}", s.warnings);
+        let pin = sig_id(&s, "pin");
+        let dout = sig_id(&s, "dout");
+        // pair_t field `a` is declared first: MSB half, like Icarus.
+        s.set_val(
+            &Loc {
+                sig: pin,
+                path: vec![],
+                lo: 0,
+                w: 32,
+            },
+            Val::from_i128((0x1234 << 16) | 0x0100, 32),
+        );
+        assert_eq!(rd(&s, dout), 0x1234 - 0x0100);
+    }
+
+    /// Regression: sign extension must not swallow the rest of a
+    /// concatenation (`{ {N{bit}}, sig }` misparsed as a repeat of the whole
+    /// outer concat), and a signed product must be as wide as the sum of the
+    /// operand widths so the accumulator sees negative values.
+    #[test]
+    fn signed_product_sign_extends_and_accumulates() {
+        let mut s = sim_for(
+            "module main (input clk, input logic start);\n\
+             logic signed [7:0] f, g;\n\
+             logic signed [15:0] prod;\n\
+             wire signed [31:0] ext = { {(32-16){prod[15]}}, prod };\n\
+             logic signed [31:0] acc;\n\
+             always_ff @(posedge clk) if (start) begin f <= -8'sd3; g <= 8'sd7; end\n\
+             always_ff @(posedge clk) prod <= $signed(f) * $signed(g);\n\
+             always_ff @(posedge clk) acc <= acc + ext;\n\
+             endmodule",
+        );
+        s.reset();
+        let (f, g, prod, ext, acc) = (
+            sig_id(&s, "f"),
+            sig_id(&s, "g"),
+            sig_id(&s, "prod"),
+            sig_id(&s, "ext"),
+            sig_id(&s, "acc"),
+        );
+        s.set_val(
+            &Loc {
+                sig: sig_id(&s, "start"),
+                path: vec![],
+                lo: 0,
+                w: 1,
+            },
+            Val::from_i128(1, 1),
+        );
+        s.full_cycle();
+        assert_eq!(rd(&s, f), -3);
+        assert_eq!(rd(&s, g), 7);
+        s.full_cycle();
+        assert_eq!(rd(&s, prod), -21);
+        // product width = 8 + 8 = 16, sign-extended into ext (not 0xffff):
+        assert_eq!(rd(&s, ext), -21);
+        s.full_cycle();
+        assert_eq!(rd(&s, acc), -21);
+        s.full_cycle();
+        assert_eq!(rd(&s, acc), -42);
+    }
+
+    /// Regression: signed and unsigned sized literals.
+    #[test]
+    fn signed_and_unsigned_literals() {
+        let s = sim_for(
+            "module main (input clk);\n\
+             logic signed [15:0] a = 16'shffb8;\n\
+             logic [15:0] b = 16'hffb8;\n\
+             endmodule",
+        );
+        assert_eq!(rd(&s, sig_id(&s, "a")), -72);
+        assert_eq!(rd(&s, sig_id(&s, "b")), 0xffb8);
+    }
+
+    /// Regression: a 4-lane packed read port on a synchronous memory must
+    /// drive every lane (bit_off used to multiply by elem_w on top of the
+    /// already-bit-scaled dimension product, pushing lane r past the end).
+    /// Element index 0 is the LSB-side chunk (svboard convention, mirrored
+    /// by drivers via pytb).
+    #[test]
+    fn packed_multiport_memory_lanes() {
+        let mut s = sim_for(
+            "module main (input clk);\n\
+             logic [7:0] mem[16];\n\
+             logic [3:0][3:0] r_addr;\n\
+             logic [3:0][7:0] r_data;\n\
+             logic wen, wen2;\n\
+             logic [3:0] w_addr;\n\
+             logic [7:0] w_data, w_data2;\n\
+             always_ff @(posedge clk) begin\n\
+               for (int r = 0; r < 4; r++) begin\n\
+                 r_data[r] <= mem[r_addr[r]];\n\
+               end\n\
+             end\n\
+             always_ff @(posedge clk) if (wen) mem[w_addr] <= w_data;\n\
+             always_ff @(posedge clk) if (wen2) mem[w_addr] <= w_data2;\n\
+             endmodule",
+        );
+        s.reset();
+        let (r_addr, r_data, wen, w_addr, w_data, wen2, w_data2) = (
+            sig_id(&s, "r_addr"),
+            sig_id(&s, "r_data"),
+            sig_id(&s, "wen"),
+            sig_id(&s, "w_addr"),
+            sig_id(&s, "w_data"),
+            sig_id(&s, "wen2"),
+            sig_id(&s, "w_data2"),
+        );
+        let set = |s: &mut Sim, sig: usize, v: i128, w: usize| {
+            s.set_val(
+                &Loc {
+                    sig,
+                    path: vec![],
+                    lo: 0,
+                    w,
+                },
+                Val::from_i128(v, w),
+            )
+        };
+        set(&mut s, wen, 1, 1);
+        set(&mut s, w_addr, 3, 4);
+        set(&mut s, w_data, 0x2a, 8);
+        s.full_cycle();
+        set(&mut s, w_data, 0xd1, 8);
+        set(&mut s, w_addr, 7, 4);
+        s.full_cycle();
+        set(&mut s, wen, 0, 1);
+        // lane 0 (LSB chunk) -> mem[3], lane 1 -> mem[7], lane 2 -> mem[3], lane 3 -> mem[7]
+        set(&mut s, r_addr, (7 << 12) | (3 << 8) | (7 << 4) | 3, 16);
+        s.full_cycle();
+        assert_eq!(rd(&s, r_data), 0xd12a_d12a_u32 as i128);
+        // Simultaneous read/write on the same address: nonblocking reads must
+        // observe the OLD data even though the write commits the same edge.
+        set(&mut s, wen, 1, 1);
+        set(&mut s, w_addr, 3, 4);
+        set(&mut s, w_data, 0x55, 8);
+        set(&mut s, r_addr, 3, 16);
+        s.full_cycle();
+        assert_eq!(rd(&s, r_data), 0x2a);
+        s.full_cycle();
+        assert_eq!(rd(&s, r_data), 0x55);
+        // Two write blocks to the same address on the same edge (wen and
+        // wen2 both high, same w_addr): the later-scheduled nonblocking
+        // write wins (Icarus semantics). The read register still lags the
+        // write by one cycle, so it first shows the pre-write value 0x55.
+        set(&mut s, w_data2, 0x99, 8);
+        set(&mut s, wen2, 1, 1);
+        s.full_cycle();
+        assert_eq!(rd(&s, r_data), 0x55);
+        s.full_cycle();
+        assert_eq!(rd(&s, r_data), 0x99);
+    }
+
+    /// Regression: `case` labels that are enum members evaluate as 32-bit
+    /// constants, so a narrow case expression previously never matched (the
+    /// accelerator controller FSM stayed in S_IDLE forever).
+    #[test]
+    fn case_matches_narrow_expr_against_wide_labels() {
+        let mut s = sim_for(
+            "module main (input clk, input logic start);\n\
+             typedef enum logic [2:0] { S_IDLE, S_RUN } state_e;\n\
+             state_e state;\n\
+             always_ff @(posedge clk) begin\n\
+               case (state)\n\
+                 S_IDLE: if (start) state <= S_RUN;\n\
+                 S_RUN: state <= S_IDLE;\n\
+                 default: state <= S_IDLE;\n\
+               endcase\n\
+             end\n\
+             endmodule",
+        );
+        s.reset();
+        let (state, start) = (sig_id(&s, "state"), sig_id(&s, "start"));
+        set(&mut s, start, 1, 1);
+        s.full_cycle();
+        assert_eq!(rd(&s, state), 1, "start must move IDLE -> RUN");
+        set(&mut s, start, 0, 1);
+        s.full_cycle();
+        assert_eq!(rd(&s, state), 0, "RUN must wrap back to IDLE");
+    }
+
+    fn set(s: &mut Sim, sig: usize, v: i128, w: usize) {
+        s.set_val(
+            &Loc {
+                sig,
+                path: vec![],
+                lo: 0,
+                w,
+            },
+            Val::from_i128(v, w),
+        );
+    }
+
+    /// Regression: default parameters that reference other parameters of the
+    /// same module (e.g. `OUT_PORTS = ROWS`, `GROUPS = ceil(ROWS/OUT_PORTS)`)
+    /// previously evaluated in the parent scope and silently became 0.
+    #[test]
+    fn parameter_defaults_reference_module_params() {
+        let s = sim_for(
+            "module child #(parameter int ROWS = 4, parameter int OUT_PORTS = ROWS,\n\
+             parameter int GROUPS = (ROWS + OUT_PORTS - 1) / OUT_PORTS) (input clk);\n\
+             localparam int GW = GROUPS + 1;\n\
+             endmodule\n\
+             module main (input clk); child #(.ROWS(2)) u(.clk(clk)); endmodule",
+        );
+        let child = s.scopes[s.top].children[0];
+        let p = |n: &str| *s.scopes[child].params.get(n).unwrap_or(&-1);
+        assert_eq!(p("ROWS"), 2, "override must win");
+        assert_eq!(p("OUT_PORTS"), 2, "default = other param of same module");
+        assert_eq!(p("GROUPS"), 1, "localparam chain must see overrides");
     }
 }

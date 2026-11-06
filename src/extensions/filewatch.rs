@@ -89,6 +89,7 @@ mod tests {
     use super::*;
     use eframe::egui;
     use std::collections::HashSet;
+    use std::time::Duration;
 
     #[test]
     fn note_saved_restamps_file() {
@@ -97,6 +98,12 @@ mod tests {
         std::fs::write(&d, "x").unwrap();
         w.note_saved(d.to_str().unwrap());
         std::fs::remove_file(&d).ok();
+    }
+
+    /// Force a distinct mtime so coarse filesystem timestamps can't hide an edit.
+    fn bump_mtime(p: &str, secs: u64) {
+        let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(secs)).unwrap();
     }
 
     #[test]
@@ -124,6 +131,7 @@ mod tests {
             status: &mut status,
         }); // first sighting records the stamp
         std::fs::write(&p, "two").unwrap();
+        bump_mtime(&p, 5);
 
         // clean buffer: disk wins
         w.last = Some(0.0); // bypass the throttle window
@@ -139,6 +147,7 @@ mod tests {
 
         // dirty buffer is NOT reverted (the user's edit wins)
         std::fs::write(&p, "three").unwrap();
+        bump_mtime(&p, 10);
         dirty.insert(p.clone());
         w.last = Some(0.0);
         w.poll(&mut FrameCtx {

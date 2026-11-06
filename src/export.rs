@@ -211,7 +211,7 @@ impl App {
             );
             let mut txt = p.name.clone();
             if p.loc.w > 1 {
-                let mut vs = v.fmt_auto();
+                let mut vs = v.fmt_compact();
                 if vs.chars().count() > 14 {
                     vs = format!("{}…", vs.chars().take(13).collect::<String>());
                 }

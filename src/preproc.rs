@@ -96,7 +96,9 @@ impl Preproc {
                     "timescale" | "default_nettype" | "resetall" | "celldefine"
                     | "endcelldefine" | "ifdef_unused" => {}
                     _ => {
-                        // unknown directive: drop the line
+                        if active(&stack) && self.macros.contains_key(&word) {
+                            out.push_str(&self.expand(raw));
+                        }
                     }
                 }
                 out.push('\n'); // preserve line count

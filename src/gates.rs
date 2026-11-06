@@ -12,8 +12,8 @@ use crate::theme::Theme;
 use eframe::egui::Color32;
 use std::collections::{HashMap, HashSet};
 
-/// Schematics with more nodes than this are considered unreadable and skipped.
-pub const MAX_NODES: usize = 120;
+/// Above this size, replace individual gates with per-output logic summaries.
+pub const MAX_NODES: usize = 160;
 const VGAP: f32 = 10.0;
 const LANE: f32 = 6.0;
 const BUBBLE: f32 = 7.0;
@@ -113,6 +113,8 @@ pub struct Node {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    /// Index of the original output represented by a summary block.
+    pub summary_target: Option<usize>,
 }
 
 impl Node {
@@ -130,6 +132,7 @@ impl Node {
             y: 0.0,
             w: 0.0,
             h: 0.0,
+            summary_target: None,
         }
     }
 
@@ -172,6 +175,8 @@ pub struct Net {
     pub dots: Vec<(f32, f32)>,
     pub w: f32,
     pub h: f32,
+    /// Unlaid-out original nodes, retained only for summarized schematics.
+    detail_nodes: Option<Vec<Node>>,
 }
 
 /// Everything the builder needs to know about one module instance.
@@ -182,6 +187,8 @@ pub struct Source {
     /// Parameters and constants: drawn as constants instead of input pins.
     pub consts: HashSet<String>,
     pub widths: HashMap<String, usize>,
+    /// Parameter values, used to unroll `for` loops.
+    pub params: HashMap<String, i128>,
 }
 
 impl Source {
@@ -190,8 +197,14 @@ impl Source {
         let mut always = sc.ffs.clone();
         always.extend(sc.combs.iter().cloned());
         Source {
-            assigns: sc.assigns.clone(),
+            assigns: sc
+                .assigns
+                .iter()
+                .map(|(l, r)| (bind_index(l, &sc.params), r.clone()))
+                .map(|(l, r)| (l, bind_index(&r, &sc.params)))
+                .collect(),
             always,
+            params: sc.params.clone(),
             consts: sc.params.keys().chain(sc.consts.keys()).cloned().collect(),
             widths: sc
                 .signals
@@ -202,7 +215,83 @@ impl Source {
     }
 }
 
-/// Build the schematic of `scope`, or `None` when it has no logic or is too big.
+fn const_int(e: &Expr, p: &HashMap<String, i128>) -> Option<i128> {
+    match e {
+        Expr::Num(s) => s.parse().ok(),
+        Expr::Id(n) => p.get(n).copied(),
+        Expr::Bin(op, a, b) => {
+            let (x, y) = (const_int(a, p)?, const_int(b, p)?);
+            match *op {
+                "+" => Some(x + y),
+                "-" => Some(x - y),
+                "*" => Some(x * y),
+                "<<" => Some(x << y.clamp(0, 100)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn cond_holds(e: &Expr, p: &HashMap<String, i128>) -> Option<bool> {
+    if let Expr::Bin(op, a, b) = e {
+        let (x, y) = (const_int(a, p)?, const_int(b, p)?);
+        return match *op {
+            "<" => Some(x < y),
+            "<=" => Some(x <= y),
+            ">" => Some(x > y),
+            ">=" => Some(x >= y),
+            "!=" => Some(x != y),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn bind_stmt(s: &Stmt, p: &HashMap<String, i128>) -> Stmt {
+    let bx = |x: &Stmt| Box::new(bind_stmt(x, p));
+    match s {
+        Stmt::Seq(v) => Stmt::Seq(v.iter().map(|x| bind_stmt(x, p)).collect()),
+        Stmt::Block(n, v) => Stmt::Block(n.clone(), v.iter().map(|x| bind_stmt(x, p)).collect()),
+        Stmt::Assign(l, r, k) => Stmt::Assign(bind_index(l, p), bind_index(r, p), *k),
+        Stmt::If(c, t, e) => Stmt::If(bind_index(c, p), bx(t), e.as_ref().map(|x| bx(x))),
+        Stmt::Case { expr, items, default } => Stmt::Case {
+            expr: bind_index(expr, p),
+            items: items.iter().map(|(l, b)| (l.clone(), bind_stmt(b, p))).collect(),
+            default: default.as_ref().map(|x| bx(x)),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Replace parameter/genvar identifiers used as array indices with their value,
+/// so a generate-loop label reads `filt[0][2]` rather than `filt[0][c]`.
+fn bind_index(e: &Expr, params: &HashMap<String, i128>) -> Expr {
+    let b = |x: &Expr| Box::new(bind_index(x, params));
+    let idx = |x: &Expr| match x {
+        Expr::Id(n) => params
+            .get(n)
+            .map_or_else(|| x.clone(), |v| Expr::Num(v.to_string())),
+        _ => bind_index(x, params),
+    };
+    match e {
+        Expr::Index(a, i) => Expr::Index(b(a), Box::new(idx(i))),
+        Expr::Field(a, f) => Expr::Field(b(a), f.clone()),
+        Expr::Range(a, m, l) => Expr::Range(b(a), b(m), b(l)),
+        Expr::Part(a, x, w) => Expr::Part(b(a), b(x), b(w)),
+        Expr::Concat(v) => Expr::Concat(v.iter().map(|x| bind_index(x, params)).collect()),
+        Expr::Repeat(n, x) => Expr::Repeat(b(n), b(x)),
+        Expr::Unary(o, x) => Expr::Unary(o, b(x)),
+        Expr::Bin(o, x, y) => Expr::Bin(o, b(x), b(y)),
+        Expr::Ternary(c, t, f) => Expr::Ternary(b(c), b(t), b(f)),
+        Expr::Cast(w, v) => Expr::Cast(b(w), b(v)),
+        Expr::Call(n, a) => Expr::Call(n.clone(), a.iter().map(|x| bind_index(x, params)).collect()),
+        Expr::PostOp(o, x) => Expr::PostOp(o, b(x)),
+        _ => e.clone(),
+    }
+}
+
+/// Build the schematic of `scope`, or `None` when it has no logic.
 pub fn from_scope(sim: &Sim, sid: usize) -> Option<Net> {
     build(&Source::from_scope(sim, sid))
 }
@@ -231,10 +320,143 @@ pub fn build(src: &Source) -> Option<Net> {
         }
     }
     let nodes = b.finish();
-    if nodes.is_empty() || nodes.len() > MAX_NODES {
+    if nodes.is_empty() {
         return None;
     }
-    Some(layout(nodes))
+    if nodes.len() > MAX_NODES {
+        let mut net = layout(summarize(&nodes, &src.widths));
+        net.detail_nodes = Some(nodes);
+        Some(net)
+    } else {
+        Some(layout(nodes))
+    }
+}
+
+/// Summarize each driven signal as one block connected to its source signals.
+/// This retains all outputs and their dependencies without laying out a large
+/// number of intermediate gates and routing waypoints.
+fn summarize(nodes: &[Node], widths: &HashMap<String, usize>) -> Vec<Node> {
+    let mut result = Vec::new();
+    let mut terminals: HashMap<String, usize> = HashMap::new();
+    let mut visited = vec![false; nodes.len()];
+    for (output_id, output) in nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.kind == Kind::Output)
+    {
+        visited.fill(false);
+        let mut stack = output.ins.clone();
+        let mut inputs = Vec::new();
+        let is_register = stack.iter().any(|&i| nodes[i].kind == Kind::Dff);
+        while let Some(i) = stack.pop() {
+            if std::mem::replace(&mut visited[i], true) {
+                continue;
+            }
+            let n = &nodes[i];
+            if matches!(n.kind, Kind::Input | Kind::Const)
+                || (n.sig.is_some() && n.sig != output.sig)
+            {
+                inputs.push(i);
+            } else {
+                stack.extend(n.ins.iter().copied());
+            }
+        }
+        inputs.sort_unstable();
+        let mut ins = Vec::new();
+        for i in inputs {
+            let n = &nodes[i];
+            let key = if n.kind == Kind::Const {
+                format!("const:{:?}", n.expr)
+            } else {
+                format!("signal:{}", n.sig.as_deref().unwrap_or(&n.label))
+            };
+            let id = *terminals.entry(key).or_insert_with(|| {
+                let id = result.len();
+                if matches!(n.kind, Kind::Input | Kind::Const) {
+                    result.push(n.clone());
+                } else {
+                    let mut terminal = Node::new(Kind::Input, n.sig.as_deref().unwrap_or(&n.label), vec![]);
+                    terminal.sig = n.sig.clone();
+                    terminal.bits = n.sig.as_ref().and_then(|name| widths.get(name)).copied().unwrap_or(n.bits);
+                    result.push(terminal);
+                }
+                id
+            });
+            if !ins.contains(&id) {
+                ins.push(id);
+            }
+        }
+        let mut block = Node::new(
+            Kind::Block,
+            if is_register { "register summary" } else { "logic summary" },
+            ins,
+        );
+        block.sig = output.sig.clone();
+        block.bits = output.bits;
+        block.summary_target = Some(output_id);
+        let block_id = result.len();
+        result.push(block);
+        let mut out = output.clone();
+        out.ins = vec![block_id];
+        result.push(out);
+    }
+    result
+}
+
+/// Lay out the selected output's original logic, stopping at named signals
+/// just as the corresponding summary does.
+pub fn summary_detail(net: &Net, node_index: usize) -> Option<Net> {
+    let nodes = net.detail_nodes.as_ref()?;
+    let target = net.nodes.get(node_index)?.summary_target?;
+    let output = nodes.get(target)?;
+    let mut keep = vec![false; nodes.len()];
+    let mut boundary = vec![false; nodes.len()];
+    let mut stack = vec![target];
+    while let Some(i) = stack.pop() {
+        if std::mem::replace(&mut keep[i], true) {
+            continue;
+        }
+        let n = &nodes[i];
+        if i != target
+            && n.sig.is_some()
+            && n.sig != output.sig
+            && !matches!(n.kind, Kind::Input | Kind::Const)
+        {
+            boundary[i] = true;
+        } else {
+            stack.extend(n.ins.iter().copied());
+        }
+    }
+    let mut remap = vec![usize::MAX; nodes.len()];
+    let mut detail = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        if !keep[i] {
+            continue;
+        }
+        remap[i] = detail.len();
+        if boundary[i] {
+            let mut input = Node::new(
+                Kind::Input,
+                n.sig.as_deref().unwrap_or(&n.label),
+                vec![],
+            );
+            input.sig = n.sig.clone();
+            input.bits = net
+                .nodes
+                .iter()
+                .find(|term| term.kind == Kind::Input && term.sig == n.sig)
+                .map_or(n.bits, |term| term.bits);
+            detail.push(input);
+        } else {
+            detail.push(n.clone());
+        }
+    }
+    for n in &mut detail {
+        for i in &mut n.ins {
+            *i = remap[*i];
+        }
+    }
+    Some(layout(detail))
 }
 
 // ------------------------------------------------------------------ builder
@@ -275,6 +497,7 @@ fn base_name(e: &Expr) -> Option<String> {
 /// Compact source-like text of an expression, used for pin and block labels.
 pub fn expr_str(e: &Expr) -> String {
     match e {
+        Expr::Unconnected => String::new(),
         Expr::Num(s) => s.clone(),
         Expr::SizedNum(w, d) => format!("{w}'{d}"),
         Expr::Id(n) => n.clone(),
@@ -370,6 +593,7 @@ impl Builder<'_> {
 
     fn expr(&mut self, e: &Expr, env: &Env0) -> usize {
         match e {
+            Expr::Unconnected => self.term("<unconnected>"),
             Expr::Num(s) => self.constant(s, e),
             Expr::SizedNum(..) | Expr::Scoped(_) => self.constant(&expr_str(e), e),
             Expr::Id(n) => {
@@ -425,6 +649,9 @@ impl Builder<'_> {
                 )
             }
             Expr::Cast(_, v) => self.expr(v, env),
+            Expr::Call(n, args) if matches!(n.as_str(), "$signed" | "$unsigned") && args.len() == 1 => {
+                self.expr(&args[0], env)
+            }
             Expr::Call(n, args) => {
                 let ins: Vec<usize> = args.iter().take(6).map(|x| self.expr(x, env)).collect();
                 self.add(
@@ -572,7 +799,37 @@ impl Builder<'_> {
                 branches.push(("def".into(), de));
                 self.merge(env, branches, sel);
             }
-            Stmt::For { .. } | Stmt::Empty => {}
+            Stmt::For {
+                var,
+                init,
+                cond,
+                step,
+                body,
+            } => self.unroll(var, init, cond, step, body, env),
+            Stmt::Empty | Stmt::Call(_, _) => {}
+        }
+    }
+
+    /// Unroll a constant-bounded `for` loop (capped) by binding the loop variable.
+    fn unroll(&mut self, var: &str, init: &Option<Expr>, cond: &Expr, step: &Expr, body: &Stmt, env: &mut Env0) {
+        let mut p = self.src.params.clone();
+        let mut i = match init.as_ref().and_then(|e| const_int(e, &p)) {
+            Some(v) => v,
+            None => 0,
+        };
+        for _ in 0..16 {
+            p.insert(var.to_string(), i);
+            match cond_holds(cond, &p) {
+                Some(true) => {}
+                _ => break,
+            }
+            let one = HashMap::from([(var.to_string(), i)]);
+            let b = bind_stmt(body, &one);
+            self.stmt(&b, env);
+            match step {
+                Expr::PostOp(op, _) => i += if *op == "++" { 1 } else { -1 },
+                _ => break,
+            }
         }
     }
 
@@ -996,6 +1253,7 @@ fn layout(mut nodes: Vec<Node>) -> Net {
         dots,
         w,
         h,
+        detail_nodes: None,
     }
 }
 
@@ -1053,7 +1311,7 @@ pub fn live_value(sim: &Sim, sid: usize, n: &Node) -> Option<Live> {
     let high = (val.width() == 1).then(|| val.top());
     Some(Live {
         high,
-        text: val.fmt_auto(),
+        text: val.fmt_compact(),
     })
 }
 
@@ -1354,6 +1612,101 @@ mod tests {
     }
 
     #[test]
+    fn large_schematic_keeps_every_output_and_its_sources() {
+        let mut src = Source::default();
+        for i in 0..80 {
+            src.assigns.push((
+                Expr::Id(format!("y{i}")),
+                Expr::Bin("+", Box::new(Expr::Id("a".into())), Box::new(Expr::Id("b".into()))),
+            ));
+        }
+        let n = build(&src).expect("large schematic is summarized, not omitted");
+        assert_eq!(count(&n, Kind::Output), 80);
+        assert_eq!(count(&n, Kind::Block), 80);
+        for output in n.nodes.iter().filter(|node| node.kind == Kind::Output) {
+            let block = &n.nodes[output.ins[0]];
+            assert_eq!(block.label, "logic summary");
+            let mut names: Vec<_> = block.ins.iter()
+                .map(|&i| n.nodes[i].sig.as_deref().unwrap())
+                .collect();
+            names.sort_unstable();
+            assert_eq!(names, ["a", "b"]);
+        }
+    }
+
+    #[test]
+    fn summary_handles_cycles_and_marks_registers() {
+        let mut input = Node::new(Kind::Input, "clk", vec![]);
+        input.sig = Some("clk".into());
+        let ff = Node::new(Kind::Dff, "", vec![1, 0]);
+        let output = Node::new(Kind::Output, "q", vec![1]);
+        let nodes = summarize(&[input, ff, output], &HashMap::new());
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[1].label, "register summary");
+        assert_eq!(nodes[1].ins, [0]);
+        assert_eq!(nodes[2].ins, [1]);
+    }
+
+    #[test]
+    fn summary_uses_named_intermediate_signal_as_a_boundary() {
+        let input = Node::new(Kind::Input, "a", vec![]);
+        let mut intermediate = Node::new(Kind::Block, "+", vec![0]);
+        intermediate.sig = Some("sum".into());
+        let next = Node::new(Kind::Not, "", vec![1]);
+        let mut output = Node::new(Kind::Output, "y", vec![2]);
+        output.sig = Some("y".into());
+        let nodes = summarize(
+            &[input, intermediate, next, output],
+            &HashMap::from([("sum".into(), 16)]),
+        );
+        assert_eq!(nodes[0].sig.as_deref(), Some("sum"));
+        assert_eq!(nodes[0].bits, 16);
+        assert_eq!(nodes[1].ins, [0]);
+    }
+
+    #[test]
+    fn summary_drilldown_preserves_selected_output_logic_and_boundaries() {
+        let mut src = Source::default();
+        for i in 0..80 {
+            src.assigns.push((
+                Expr::Id(format!("y{i}")),
+                Expr::Bin("+", Box::new(Expr::Id("a".into())), Box::new(Expr::Id("b".into()))),
+            ));
+        }
+        let net = build(&src).unwrap();
+        let block = net.nodes.iter().position(|n| n.summary_target.is_some() && n.sig.as_deref() == Some("y42")).unwrap();
+        let detail = summary_detail(&net, block).unwrap();
+        assert_eq!(count(&detail, Kind::Output), 1);
+        assert!(detail.nodes.iter().any(|n| n.kind == Kind::Output && n.sig.as_deref() == Some("y42")));
+        assert!(detail.nodes.iter().any(|n| n.kind == Kind::Block && n.label == "+"));
+        assert!(detail.nodes.iter().any(|n| n.kind == Kind::Input && n.sig.as_deref() == Some("a")));
+        assert!(detail.nodes.iter().any(|n| n.kind == Kind::Input && n.sig.as_deref() == Some("b")));
+        assert!(detail.nodes.iter().all(|n| n.ins.iter().all(|&i| i < detail.nodes.len())));
+        assert!(summary_detail(&net, net.nodes.len()).is_none());
+        assert!(summary_detail(&detail, 0).is_none());
+    }
+
+    #[test]
+    fn drilldown_keeps_register_and_stops_at_named_signal() {
+        let input = Node::new(Kind::Input, "a", vec![]);
+        let mut boundary = Node::new(Kind::Block, "+", vec![0]);
+        boundary.sig = Some("source".into());
+        let mut ff = Node::new(Kind::Dff, "", vec![1]);
+        ff.sig = Some("q".into());
+        let mut out = Node::new(Kind::Output, "q", vec![2]);
+        out.sig = Some("q".into());
+        let nodes = vec![input, boundary, ff, out];
+        let mut net = layout(summarize(&nodes, &HashMap::from([("source".into(), 16)])));
+        net.detail_nodes = Some(nodes);
+        let block = net.nodes.iter().position(|n| n.summary_target.is_some()).unwrap();
+        let detail = summary_detail(&net, block).unwrap();
+        assert_eq!(count(&detail, Kind::Dff), 1);
+        assert_eq!(count(&detail, Kind::Block), 0);
+        let term = detail.nodes.iter().find(|n| n.sig.as_deref() == Some("source")).unwrap();
+        assert_eq!((term.kind, term.bits), (Kind::Input, 16));
+    }
+
+    #[test]
     fn and_gate_from_assign() {
         let n = net("module m(input a, input b, output y); assign y = a & b; endmodule");
         assert_eq!(
@@ -1491,13 +1844,15 @@ mod tests {
     }
 
     #[test]
-    fn oversized_logic_is_rejected() {
+    fn oversized_logic_is_summarized() {
         let mut sv = String::from("module m(input a, output y);\n");
-        for i in 0..80 {
+        for i in 0..700 {
             sv.push_str(&format!("assign y{i} = a & a;\n"));
         }
         sv.push_str("endmodule");
-        assert!(build(&source(&sv)).is_none());
+        let n = build(&source(&sv)).expect("summary");
+        assert_eq!(count(&n, Kind::Output), 700);
+        assert_eq!(count(&n, Kind::Block), 700);
     }
 
     #[test]
@@ -1683,6 +2038,18 @@ mod tests {
             "no elided text (got {:?})",
             rec.texts
         );
+    }
+
+    #[test]
+    fn for_loop_in_always_ff_is_unrolled() {
+        let mut s = source(
+            "module m(input clk, input [7:0] d, output logic [7:0] q[2]);
+               always_ff @(posedge clk) for (int i = 0; i < N; i++) q[i] <= d;
+             endmodule",
+        );
+        s.params.insert("N".into(), 2);
+        let n = build(&s).expect("schematic for for-loop logic");
+        assert!(!n.nodes.is_empty());
     }
 
     #[test]

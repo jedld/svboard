@@ -1337,7 +1337,7 @@ pub fn show(
     // pointer state for gutter fold-chevron hover/click hit-testing (shared
     // across the render closure and consumed after it).
     let ppos = ui.input(|i| i.pointer.hover_pos());
-    let pclicked = ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+    let pclicked = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
     let mut fold_click: Option<usize> = None;
     // Wrap on → only a vertical scrollbar (lines fit the pane width); wrap off
     // → allow horizontal scrolling for long lines.
@@ -1636,6 +1636,7 @@ pub fn show(
         // toggling mutates `folded` (persisted by the caller in fold_cache);
         // the next frame rebuilds the projection and shows the new chevron.
         fold::toggle(folded, regions, hdr);
+        ctx.request_repaint();
     }
 
     // Fold the (possibly edited) shown buffer back into the real text. With

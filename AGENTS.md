@@ -184,6 +184,12 @@ automatically.
   Queue the dialog through `App::start_dialog(kind, closure)` (result delivered
   by `App::apply_dialog`, pumped once per frame from `App::ui`) — same pattern
   as the other pumps (pytb / flow / svbuild / term).
+- The board canvas has a navigation **minimap** overlay (bottom-right):
+  `minimap_rect` (size/position), `paint_minimap` (overview + viewport marker)
+  and `minimap_navigate` (click/drag to jump, wheel to zoom). The minimap's
+  `ui.allocate_rect` happens *after* the canvas painter allocation — egui
+  resolves overlapping widgets top-down by allocation order, so this is what
+  lets a press on the minimap move the view instead of panning the board.
 
 ## Editor panes (split view)
 

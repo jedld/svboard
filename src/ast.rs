@@ -36,6 +36,7 @@ impl PType {
 
 #[derive(Clone, Debug)]
 pub enum Expr {
+    Unconnected,
     Num(String),
     Id(String),
     Scoped(Vec<String>),
@@ -90,6 +91,7 @@ pub enum Stmt {
         body: Box<Stmt>,
     },
     Block(String, Vec<Stmt>),
+    Call(String, Vec<Expr>),
     Empty,
 }
 
@@ -105,6 +107,8 @@ pub struct Always {
 pub enum GenItem {
     Assign(Expr, Expr),
     Always(Always),
+    Task(String, Stmt),
+    SimulationWarning(String),
     Inst {
         module: String,
         params: Vec<(String, Expr)>,

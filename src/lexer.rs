@@ -78,11 +78,17 @@ pub fn tokenize(src: &str) -> Vec<Tok> {
             while i < b.len() && (b[i].is_ascii_hexdigit() || b[i] == '_') {
                 i += 1;
             }
-            // sized literal: 8'hFF etc.
+            // sized literal: 8'hFF, 8'shFF (signed) etc.
             if i < b.len() && b[i] == '\'' {
                 let nb = if i + 1 < b.len() { b[i + 1] } else { ' ' };
-                if matches!(nb, 'b' | 'B' | 'o' | 'O' | 'h' | 'H' | 'd' | 'D') {
-                    i += 2;
+                let sgn = matches!(nb, 's' | 'S');
+                let radix_char = if sgn && i + 2 < b.len() {
+                    b[i + 2]
+                } else {
+                    nb
+                };
+                if matches!(radix_char, 'b' | 'B' | 'o' | 'O' | 'h' | 'H' | 'd' | 'D') {
+                    i += if sgn { 3 } else { 2 };
                     while i < b.len()
                         && (b[i].is_ascii_alphanumeric() || b[i] == '_' || b[i] == '?')
                     {

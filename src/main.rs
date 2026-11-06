@@ -19,6 +19,9 @@ mod parser;
 mod preproc;
 mod pytb;
 mod session;
+mod source_resolve;
+#[cfg(test)]
+mod example_parity;
 mod sim;
 mod svbuild;
 mod term;
@@ -240,7 +243,7 @@ impl Pane {
 /// stepping on its own clock while it is running.
 struct SimSlot {
     key: String,
-    stamp: Option<std::time::SystemTime>,
+    stamp: Option<Vec<(std::path::PathBuf, std::time::SystemTime, u64)>>,
     sim: Sim,
     lay: Layout,
     files: Vec<String>,
@@ -448,14 +451,40 @@ enum SimAct {
     RunAll,
 }
 
-fn file_stamp(p: &str) -> Option<std::time::SystemTime> {
-    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+fn design_stamp(p: &str) -> Option<Vec<(std::path::PathBuf, std::time::SystemTime, u64)>> {
+    let path = std::path::Path::new(p);
+    let mut paths = vec![path.to_path_buf()];
+    if matches!(path.extension().and_then(|s| s.to_str()), Some("sv" | "v")) {
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        paths.clear();
+        for entry in std::fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let candidate = entry.path();
+            if n_is_verilog(&candidate) && candidate.is_file() {
+                paths.push(candidate);
+            }
+        }
+    }
+    paths.sort();
+    paths.into_iter().map(|path| {
+        let meta = std::fs::metadata(&path).ok()?;
+        Some((path, meta.modified().ok()?, meta.len()))
+    }).collect()
+}
+
+struct GateDetail {
+    scope: usize,
+    title: String,
+    net: gates::Net,
+    zoom: f32,
 }
 
 struct App {
     sim: Sim,
     /// Path of the design currently in the foreground fields below.
     cur_key: Option<String>,
+    cur_stamp: Option<Vec<(std::path::PathBuf, std::time::SystemTime, u64)>>,
     /// Other designs' simulations, each independently runnable.
     parked: Vec<SimSlot>,
     show_sims: bool,
@@ -469,6 +498,7 @@ struct App {
     // pristine git baseline per path (None = untracked / not a repo)
     git_baseline: std::collections::HashMap<String, Option<String>>,
     lay: Layout,
+    gate_detail: Option<GateDetail>,
     cam: Vec2,
     zoom: f32,
     files: Vec<String>,
@@ -492,6 +522,7 @@ struct App {
     path_chain: Vec<usize>,
     hover_port: Option<usize>,
     hover_net: Option<usize>,
+    hover_gate_wire: Option<(usize, usize)>,
     /// Canvas hover targets for the kind-of-component tooltip: a gate symbol
     /// (scope, node index) or a module/gen box (scope).
     hover_gate: Option<(usize, usize)>,
@@ -617,10 +648,12 @@ impl App {
                 packages: vec![],
             }),
             cur_key: None,
+            cur_stamp: None,
             parked: Vec::new(),
             show_sims: false,
             index: index::ProjectIndex::default(),
             lay: Layout::default(),
+            gate_detail: None,
             gutter_cache: Default::default(),
             git_baseline: Default::default(),
             cam: Vec2::new(20.0, 20.0),
@@ -638,6 +671,7 @@ impl App {
             path_chain: Vec::new(),
             hover_port: None,
             hover_net: None,
+            hover_gate_wire: None,
             hover_gate: None,
             hover_box: None,
             node_val: Default::default(),
@@ -844,6 +878,15 @@ impl App {
     }
 
     fn build_design(files: &[String], path: &str) -> Result<(Sim, String), String> {
+        if files.len() == 1 && files[0] == path && (path.ends_with(".sv") || path.ends_with(".v")) {
+            let (design, top) = source_resolve::resolve(std::path::Path::new(path))?;
+            let mut sim = Sim::new(design);
+            sim.build(&top);
+            if sim.top == usize::MAX || sim.top >= sim.scopes.len() {
+                return Err(format!("cannot elaborate top module in {}", path));
+            }
+            return Ok((sim, top));
+        }
         let mut design = ast::Design {
             modules: Vec::new(),
             packages: Vec::new(),
@@ -855,7 +898,8 @@ impl App {
                 .map(|p| p.to_path_buf())
                 .unwrap_or_default();
             pp.add_include_dir(&dir);
-            let t = std::fs::read_to_string(f).unwrap_or_default();
+            let t = std::fs::read_to_string(f)
+                .map_err(|e| format!("cannot read {}: {}", f, e))?;
             let t = pp.run(&t, &dir);
             let toks = lexer::tokenize(&t);
             let mut p = parser::Parser::new(toks, f);
@@ -894,13 +938,14 @@ impl App {
             return None;
         }
         let key = self.cur_key.take()?;
+        self.gate_detail = None;
         if self.py.is_some() {
             // a script drives the foreground sim and cannot follow it into the background
             self.stop_script();
         }
         self.loaded = false;
         Some(SimSlot {
-            stamp: file_stamp(&key),
+            stamp: self.cur_stamp.take(),
             key,
             sim: std::mem::replace(&mut self.sim, Self::blank_sim()),
             lay: std::mem::take(&mut self.lay),
@@ -922,7 +967,9 @@ impl App {
     }
 
     fn put_slot(&mut self, s: SimSlot) {
+        self.gate_detail = None;
         self.cur_key = Some(s.key);
+        self.cur_stamp = s.stamp;
         self.sim = s.sim;
         self.lay = s.lay;
         self.files = s.files;
@@ -953,7 +1000,7 @@ impl App {
             return;
         }
         if let Some(i) = self.parked.iter().position(|s| s.key == path) {
-            if self.parked[i].stamp == file_stamp(path) {
+            if self.parked[i].stamp.is_some() && self.parked[i].stamp == design_stamp(path) {
                 let s = self.parked.remove(i);
                 if let Some(prev) = self.take_slot() {
                     self.parked.push(prev);
@@ -997,6 +1044,7 @@ impl App {
             }
         }
         self.cur_key = Some(path.to_string());
+        self.cur_stamp = design_stamp(path);
         self.files = if path.ends_with(".f") {
             vec![path.to_string()]
         } else {
@@ -1017,6 +1065,7 @@ impl App {
             }
         }
         self.lay = l;
+        self.gate_detail = None;
         self.focus = self.sim.top;
         self.path_chain = vec![self.sim.top];
         self.status = format!(
@@ -2943,11 +2992,9 @@ fn n_is_verilog(p: &std::path::Path) -> bool {
 fn pick_top(design: &ast::Design) -> String {
     let mut instantiated = std::collections::HashSet::new();
     for m in &design.modules {
-        for it in &m.items {
-            if let ast::GenItem::Inst { module, .. } = it {
-                instantiated.insert(module.clone());
-            }
-        }
+        let mut children = Vec::new();
+        source_resolve::instances(&m.items, &mut children);
+        instantiated.extend(children);
     }
     let roots: Vec<&ast::ModuleDef> = design
         .modules
@@ -3840,7 +3887,7 @@ impl App {
             }
         } else {
             ui.label(
-                egui::RichText::new("Click a port or wire to inspect.\n\n• click a port = toggle its value\n• drag = pan, scroll = zoom\n• double-click a chip = zoom in\n• space = run/pause, → = step")
+                egui::RichText::new("Click a port or wire to inspect.\n\n• click a port = toggle its value\n• drag = pan, scroll = zoom\n• double-click a chip = zoom in\n• minimap (bottom-right) = click/drag to jump\n• space = run/pause, → = step")
                     .color(th.dim),
             );
         }
@@ -5828,8 +5875,23 @@ impl eframe::App for App {
                 let rect = resp.rect;
                 self.origin = rect.min.to_vec2();
                 painter.rect_filled(rect, 0.0, th.board);
+                // Navigation minimap (bottom-right overlay): allocated after the
+                // canvas so it sits above it in the hover stack — pressing on it
+                // drags its viewport, not the board underneath.
+                let mm = self.minimap_rect(rect);
+                let mresp = mm.map(|m| ui.allocate_rect(m, Sense::click_and_drag()));
                 self.paint_board(&resp, &painter, rect, &ctx);
+                if let (Some(m), Some(mr)) = (mm, mresp) {
+                    let hot = mr.hovered() || mr.dragged();
+                    if hot {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    self.minimap_navigate(&mr, m, &ctx);
+                    self.paint_minimap(&painter, rect, m, hot);
+                }
             });
+
+        self.gate_detail_window(&ctx);
 
         match self.help {
             about::HelpWindow::About => {
@@ -6092,6 +6154,51 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn open_gate_detail(&mut self, sid: usize, node: usize) {
+        let Some(net) = self.lay.gates.get(&sid) else {
+            self.status = "Cannot open summary: schematic no longer exists".into();
+            return;
+        };
+        let Some(detail) = gates::summary_detail(net, node) else {
+            self.status = "Cannot open summary: detailed logic is unavailable".into();
+            return;
+        };
+        let name = &net.nodes[node];
+        let title = format!(
+            "{} / {}",
+            self.sim.scopes[sid].path,
+            name.sig.as_deref().unwrap_or(&name.label)
+        );
+        self.gate_detail = Some(GateDetail { scope: sid, title, net: detail, zoom: 1.0 });
+    }
+
+    fn gate_detail_window(&mut self, ctx: &Context) {
+        let Some(detail) = &mut self.gate_detail else { return };
+        let mut open = true;
+        let th = self.th;
+        let sim = &self.sim;
+        egui::Window::new("Logic detail")
+            .open(&mut open)
+            .resizable(true)
+            .default_size([850.0, 600.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(&detail.title);
+                    ui.add(egui::Slider::new(&mut detail.zoom, 0.2..=2.0).text("Zoom"));
+                    if ui.button("100%").clicked() {
+                        detail.zoom = 1.0;
+                    }
+                });
+                ui.label(egui::RichText::new("Named signals are shown as inputs; scroll to explore.").color(th.dim));
+                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                    gate_detail_canvas(ui, &detail.net, sim, detail.scope, detail.zoom, &th);
+                });
+            });
+        if !open {
+            self.gate_detail = None;
+        }
+    }
+
     fn paint_board(
         &mut self,
         resp: &egui::Response,
@@ -6124,24 +6231,15 @@ impl App {
         // highlight plus the "what kind of thing is this" tooltip
         self.hover_port = None;
         self.hover_net = None;
+        self.hover_gate_wire = None;
         self.hover_gate = None;
         self.hover_box = None;
         if let Some(mp) = resp.hover_pos() {
             let wp = self.to_world(mp);
             let hit = 9.0 / zoom;
-            for (i, p) in self.lay.ports.iter().enumerate() {
-                if (p.pos.x - wp.x).abs() < hit && (p.pos.y - wp.y).abs() < hit {
-                    self.hover_port = Some(i);
-                    break;
-                }
-            }
+            self.hover_port = nearest_port(&self.lay.ports, wp, hit);
             if self.hover_port.is_none() {
-                for (i, w) in self.lay.wires.iter().enumerate() {
-                    if polyline_near(&w.pts, wp, hit) {
-                        self.hover_net = Some(i);
-                        break;
-                    }
-                }
+                self.hover_net = nearest_wire(&self.lay.wires, wp, hit);
             }
             // gate symbols are the innermost thing under the pointer (deepest
             // scope wins when nested modules overlap)
@@ -6178,10 +6276,27 @@ impl App {
                 if let Some((sid, ni, _)) = best {
                     self.hover_gate = Some((sid, ni));
                 }
+                if self.hover_port.is_none() && self.hover_net.is_none() && self.hover_gate.is_none() {
+                    let mut closest = hit;
+                    for b in &self.lay.boxes {
+                        let (Some(net), Some(o)) = (self.lay.gates.get(&b.scope), self.lay.gate_origin.get(&b.scope)) else { continue };
+                        let local = Pos2::new(wp.x - o[0], wp.y - o[1]);
+                        if local.x < -hit || local.y < -hit || local.x > net.w + hit || local.y > net.h + hit { continue; }
+                        for w in &net.wires {
+                            for pair in w.pts.windows(2) {
+                                let distance = seg_distance(Pos2::new(pair[0].0, pair[0].1), Pos2::new(pair[1].0, pair[1].1), local);
+                                if distance < closest {
+                                    closest = distance;
+                                    self.hover_gate_wire = Some((b.scope, w.src));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             // module / generate box: fallback when nothing more specific is
             // under the pointer; the shallowest (outermost) box wins
-            if self.hover_port.is_none() && self.hover_net.is_none() && self.hover_gate.is_none() {
+            if self.hover_port.is_none() && self.hover_net.is_none() && self.hover_gate.is_none() && self.hover_gate_wire.is_none() {
                 let mut best: Option<(usize, usize)> = None; // (scope, depth)
                 for b in &self.lay.boxes {
                     if b.rect[0] <= wp.x
@@ -6200,22 +6315,36 @@ impl App {
         if self.hover_net.is_some()
             || self.hover_port.is_some()
             || self.hover_gate.is_some()
+            || self.hover_gate_wire.is_some()
             || self.hover_box.is_some()
         {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
+        // A summary takes precedence over crossing board wires.
+        let hovered_summary = if self.hover_port.is_none() {
+            self.hover_gate.filter(|&(sid, ni)| {
+                self.lay.gates.get(&sid)
+                    .and_then(|net| net.nodes.get(ni))
+                    .is_some_and(|node| node.summary_target.is_some())
+            })
+        } else {
+            None
+        };
+        if hovered_summary.is_some() {
+            self.hover_net = None;
+        }
+        if resp.clicked() {
+            if let Some((sid, ni)) = hovered_summary {
+                self.open_gate_detail(sid, ni);
+            }
+        }
+
         // click
-        if let Some(pp) = resp.interact_pointer_pos() {
+        if let Some(pp) = resp.interact_pointer_pos().filter(|_| hovered_summary.is_none()) {
             let wp = self.to_world(pp);
             let hit = 9.0 / zoom;
-            let mut hit_port = None;
-            for (i, p) in self.lay.ports.iter().enumerate() {
-                if (p.pos.x - wp.x).abs() < hit && (p.pos.y - wp.y).abs() < hit {
-                    hit_port = Some(i);
-                    break;
-                }
-            }
+            let hit_port = nearest_port(&self.lay.ports, wp, hit);
             if let Some(pi) = hit_port {
                 let p = self.lay.ports[pi].clone();
                 if p.dir != "output" && !self.running {
@@ -6228,13 +6357,7 @@ impl App {
                 self.sel_name = format!("{}.{}", self.sim.scopes[p.scope].path, p.name);
                 self.edit_buf.clear();
             } else {
-                let mut hit_wire = None;
-                for (i, w) in self.lay.wires.iter().enumerate() {
-                    if polyline_near(&w.pts, wp, hit) {
-                        hit_wire = Some(i);
-                        break;
-                    }
-                }
+                let hit_wire = nearest_wire(&self.lay.wires, wp, hit);
                 if let Some(wi) = hit_wire {
                     let w = self.lay.wires[wi].clone();
                     self.selected = Some(w.loc.clone());
@@ -6245,7 +6368,7 @@ impl App {
         }
 
         // double-click to dive into a chip
-        if resp.double_clicked() {
+        if resp.double_clicked() && hovered_summary.is_none() {
             if let Some(pp) = resp.hover_pos().or_else(|| resp.interact_pointer_pos()) {
                 let wp = self.to_world(pp);
                 let mut best: Option<(usize, usize)> = None; // (scope, depth)
@@ -6266,7 +6389,10 @@ impl App {
         }
 
         // boxes: deepest on top
-        let mut boxes = self.lay.boxes.clone();
+        let vis_min = self.to_world(rect.min);
+        let vis_max = self.to_world(rect.max);
+        let world_vis = Rect::from_min_max(vis_min, vis_max).expand(8.0);
+        let mut boxes: Vec<&layout::BoxNode> = self.lay.boxes.iter().collect();
         boxes.sort_by_key(|b| b.depth as i64);
         for b in boxes {
             let r = Rect::from_min_max(
@@ -6320,7 +6446,7 @@ impl App {
                     for p in self.lay.ports.iter().filter(|p| p.scope == b.scope) {
                         let mut txt = p.name.clone();
                         if p.loc.w > 1 {
-                            txt = format!("{} {}", txt, self.sim.read(&p.loc).fmt_auto());
+                            txt = format!("{} {}", txt, self.sim.read(&p.loc).fmt_compact());
                         } else if self.sim.read(&p.loc).top() {
                             txt = format!("{} ●", txt);
                         }
@@ -6428,12 +6554,15 @@ impl App {
             }
         }
 
-        // wires (over box fills, under ports)
+        // Wires and connected pins are highlighted as one net, above other traces.
+        let highlight = self.lay.highlight(self.hover_net, self.hover_port);
         let sel_key = self.selected.as_ref().map(|l| loc_key(l));
         for (i, w) in self.lay.wires.iter().enumerate() {
+            if !polyline_visible(&w.pts, world_vis) {
+                continue;
+            }
             let col = th.wire(pal_rgb(w.color));
-            let hot =
-                self.hover_net == Some(i) || sel_key.as_deref() == Some(loc_key(&w.loc).as_str());
+            let hot = sel_key.as_deref() == Some(loc_key(&w.loc).as_str());
             let pts: Vec<Pos2> = w
                 .pts
                 .iter()
@@ -6442,21 +6571,76 @@ impl App {
             if pts.len() >= 2 {
                 painter.add(egui::Shape::line(
                     pts,
-                    Stroke::new(if hot { 2.8 } else { 1.2 }, col),
+                    Stroke::new(if hot { 2.8 } else if w.bold { 2.4 } else { 1.2 }, col),
                 ));
             }
         }
-        for d in &self.lay.dots {
+        for (_, w) in self.lay.wires.iter().enumerate().filter(|(i, _)| highlight.wires[*i]) {
+            if !polyline_visible(&w.pts, world_vis) || w.pts.len() < 2 {
+                continue;
+            }
+            let pts: Vec<Pos2> = w.pts.iter().map(|p| self.to_screen(Pos2::new(p.x, p.y))).collect();
+            painter.add(egui::Shape::line(pts.clone(), Stroke::new(6.0, th.board)));
+            painter.add(egui::Shape::line(pts, Stroke::new(3.2, th.accent)));
+        }
+        if self.hover_net.is_some() || self.hover_port.is_some() {
+            let endpoints: std::collections::HashSet<_> = self.lay.wires.iter()
+                .zip(&highlight.wires)
+                .filter(|(_, hot)| **hot)
+                .flat_map(|(w, _)| w.pts.first().into_iter().chain(w.pts.last()))
+                .map(|p| (p.x.to_bits(), p.y.to_bits()))
+                .collect();
+            for (&sid, net) in &self.lay.gates {
+                let Some(origin) = self.lay.gate_origin.get(&sid) else { continue };
+                for n in &net.nodes {
+                    let x = match n.kind {
+                        gates::Kind::Input => n.x,
+                        gates::Kind::Output => n.x + n.w,
+                        _ => continue,
+                    };
+                    let anchor = (origin[0] + x, origin[1] + n.y + n.h / 2.0);
+                    if endpoints.contains(&(anchor.0.to_bits(), anchor.1.to_bits())) {
+                        let r = Rect::from_min_max(
+                            self.to_screen(Pos2::new(origin[0] + n.x - 2.5, origin[1] + n.y - 2.5)),
+                            self.to_screen(Pos2::new(origin[0] + n.x + n.w + 2.5, origin[1] + n.y + n.h + 2.5)),
+                        );
+                        painter.rect_stroke(r, 3.0, Stroke::new(1.5, th.accent), egui::StrokeKind::Middle);
+                    }
+                }
+            }
+        }
+        if let Some((sid, src)) = self.hover_gate_wire {
+            if let (Some(net), Some(origin)) = (self.lay.gates.get(&sid), self.lay.gate_origin.get(&sid)) {
+                let canvas = EguiCanvas {
+                    painter,
+                    origin: self.to_screen(Pos2::new(origin[0], origin[1])),
+                    k: zoom,
+                };
+                draw_gate_wire_highlight(&canvas, net, src, th.board, th.accent);
+            }
+        }
+        for (i, d) in self.lay.dots.iter().enumerate() {
+            if !world_vis.contains(Pos2::new(d.pos.x, d.pos.y)) {
+                continue;
+            }
             let p = self.to_screen(Pos2::new(d.pos.x, d.pos.y));
-            painter.circle_filled(p, 2.6, th.wire(pal_rgb(d.color)));
+            painter.circle_filled(p, if highlight.dots[i] { 4.0 } else { 2.6 },
+                if highlight.dots[i] { th.accent } else { th.wire(pal_rgb(d.color)) });
         }
 
         // ports with live values
         for (i, p) in self.lay.ports.iter().enumerate() {
+            if !world_vis.contains(Pos2::new(p.pos.x, p.pos.y)) {
+                continue;
+            }
             let sp = self.to_screen(Pos2::new(p.pos.x, p.pos.y));
-            let hot = self.hover_port == Some(i);
+            let hot = self.hover_port == Some(i) || highlight.ports[i];
             let is_out = p.dir == "output";
             let v = self.sim.read(&p.loc);
+            if hot {
+                painter.circle_filled(sp, 7.0, th.board);
+                painter.circle_stroke(sp, 6.0, Stroke::new(2.0, th.accent));
+            }
             if p.loc.w == 1 {
                 let bc = if v.top() { th.pin_on } else { th.pin_off };
                 painter.circle_filled(sp, if hot { 4.6 } else { 3.4 }, bc);
@@ -6473,11 +6657,11 @@ impl App {
                 if p.loc.w > 1 {
                     // Full value: wide buses (e.g. a 26-bit counter as
                     // 26'h04c4b20) must be readable, not elided.
-                    txt = format!("{} {}", p.name, v.fmt_auto());
+                    txt = format!("{} {}", p.name, v.fmt_compact());
                 } else if v.top() {
                     txt = format!("{} ●", p.name);
                 }
-                let col = if is_out { th.out_text } else { th.in_text };
+                let col = if hot { th.text } else if is_out { th.out_text } else { th.in_text };
                 let align = if is_out {
                     egui::Align2::RIGHT_CENTER
                 } else {
@@ -6515,13 +6699,159 @@ impl App {
         }
     }
 
+    /// The minimap panel's rect: a whole-design overview pinned to the bottom
+    /// right of the canvas, sized ~26% of the view but never over 240×170 px,
+    /// keeping a 10 px margin from the edges. `None` when there is nothing laid
+    /// out yet or the view is too small to be worth one.
+    fn minimap_rect(&self, area: Rect) -> Option<Rect> {
+        let b = self.lay.bounds();
+        if b[2] <= 0.0 || b[3] <= 0.0 {
+            return None;
+        }
+        let max_w = (area.width() * 0.26).min(240.0);
+        let max_h = (area.height() * 0.30).min(170.0);
+        if max_w < 90.0 || max_h < 60.0 {
+            return None;
+        }
+        let k = (max_w / b[2]).min(max_h / b[3]).min(2.0);
+        let size = Vec2::new(b[2] * k, b[3] * k);
+        Some(Rect::from_min_size(area.max - size - Vec2::splat(10.0), size))
+    }
+
+    /// Draw the minimap: a flat overview of the whole layout (net routes,
+    /// module fills, port pins — no gate internals, no text) plus the current
+    /// viewport as an accent rectangle. This is what makes long-distance
+    /// navigation possible while zoomed in.
+    fn paint_minimap(&self, painter: &egui::Painter, canvas: Rect, mm: Rect, hot: bool) {
+        let th = self.th;
+        let b = self.lay.bounds();
+        let k = mm.width() / b[2].max(1e-3);
+        let m2p = |p: Pos2| Pos2::new(mm.min.x + (p.x - b[0]) * k, mm.min.y + (p.y - b[1]) * k);
+
+        // panel behind the overview, slightly translucent over the board
+        painter.rect_filled(mm, 4.0, th.tab_bar.gamma_multiply(0.88));
+
+        // wires first, under the chips: one polyline per net, same colors
+        for w in &self.lay.wires {
+            if w.pts.len() < 2 {
+                continue;
+            }
+            let pts: Vec<Pos2> = w.pts.iter().map(|p| m2p(Pos2::new(p.x, p.y))).collect();
+            painter.add(egui::Shape::line(
+                pts,
+                Stroke::new(1.0, th.wire(pal_rgb(w.color)).gamma_multiply(0.55)),
+            ));
+        }
+        // module boxes over the wiring
+        for bx in &self.lay.boxes {
+            if bx.is_gen {
+                continue;
+            }
+            let r = Rect::from_min_max(
+                m2p(Pos2::new(bx.rect[0], bx.rect[1])),
+                m2p(Pos2::new(bx.rect[2], bx.rect[3])),
+            );
+            let fill = if bx.leaf { th.box_leaf } else { th.box_node };
+            painter.rect_filled(r, 1.0, fill.gamma_multiply(0.85));
+        }
+        // port pins as tiny dots
+        for p in &self.lay.ports {
+            let col = if p.dir == "output" { th.out_body } else { th.in_body };
+            painter.circle_filled(m2p(Pos2::new(p.pos.x, p.pos.y)), 1.2, col);
+        }
+
+        // viewport: the world rect the canvas currently shows, clipped to the
+        // design bounds so the marker stays inside the panel
+        let wr = Rect::from_min_max(self.to_world(canvas.min), self.to_world(canvas.max))
+            .intersect(Rect::from_min_max(Pos2::new(b[0], b[1]), Pos2::new(b[2], b[3])));
+        if wr.min.x <= wr.max.x && wr.min.y <= wr.max.y {
+            let vr = Rect::from_min_max(m2p(wr.min), m2p(wr.max));
+            if vr.width() > 1.0 && vr.height() > 1.0 {
+                painter.rect_filled(vr, 1.0, th.accent.gamma_multiply(0.12));
+            }
+            painter.rect_stroke(
+                vr,
+                1.0,
+                Stroke::new(
+                    if hot { 1.6 } else { 1.2 },
+                    th.accent.gamma_multiply(if hot { 1.0 } else { 0.7 }),
+                ),
+                egui::StrokeKind::Middle,
+            );
+        }
+
+        // frame + quiet label (the label only brightens while hovered)
+        painter.rect_stroke(mm, 4.0, Stroke::new(1.0, th.border), egui::StrokeKind::Middle);
+        painter.text(
+            mm.min + Vec2::new(5.0, 4.0),
+            egui::Align2::LEFT_TOP,
+            "minimap",
+            egui::FontId::proportional(9.0),
+            th.dim.gamma_multiply(if hot { 1.4 } else { 0.9 }),
+        );
+    }
+
+    /// Handle the minimap's input: click or drag recenters the viewport on the
+    /// pressed point (VS Code's minimap gesture), and the wheel zooms in place
+    /// while hovering it. Drag keeps following even if the pointer leaves the
+    /// panel, because egui holds the drag on this widget until release.
+    fn minimap_navigate(&mut self, resp: &egui::Response, mm: Rect, ctx: &Context) {
+        let b = self.lay.bounds();
+        let k = mm.width() / b[2].max(1e-3);
+        let inv = |sp: Pos2| {
+            Pos2::new(
+                (b[0] + (sp.x - mm.min.x) / k).clamp(b[0], b[2]),
+                (b[1] + (sp.y - mm.min.y) / k).clamp(b[1], b[3]),
+            )
+        };
+        if resp.dragged() || resp.drag_started() || resp.clicked() {
+            if let Some(pp) = resp.interact_pointer_pos().or_else(|| resp.hover_pos()) {
+                self.need_fit = false;
+                // center the canvas view on the clicked minimap point
+                let wc = inv(pp);
+                self.cam = Vec2::new(
+                    self.avail.x * 0.5 - wc.x * self.zoom,
+                    self.avail.y * 0.5 - wc.y * self.zoom,
+                );
+            }
+        }
+        if let Some(sd) = ctx.input(|i| Some(i.smooth_scroll_delta)) {
+            if sd.y != 0.0 && resp.hovered() {
+                self.need_fit = false;
+                let factor = (1.0 + sd.y * 0.0016).max(0.5).min(2.0);
+                self.zoom = (self.zoom * factor).clamp(0.05, 4.0);
+            }
+        }
+    }
+
     /// Floating tooltip naming the kind of thing the pointer is over on the
     /// canvas: a logic-gate symbol (with its current live value), a module
     /// instance, a generate block, or the top module.
     fn canvas_tooltip(&self, ctx: &Context, at: Pos2) {
         let th = self.th;
         let mut lines: Vec<(String, String)> = Vec::new();
-        if let Some((sid, ni)) = self.hover_gate {
+        if self.hover_port.is_some() || self.hover_net.is_some() {
+            let highlight = self.lay.highlight(self.hover_net, self.hover_port);
+            let endpoints: Vec<String> = self.lay.ports.iter().zip(&highlight.ports)
+                .filter(|(_, connected)| **connected)
+                .map(|(p, _)| format!("{}.{}", self.sim.scopes[p.scope].path, p.name))
+                .collect();
+            let shown = endpoints.iter().take(6).cloned().collect::<Vec<_>>().join(", ");
+            let suffix = if endpoints.len() > 6 { format!(" +{} more", endpoints.len() - 6) } else { String::new() };
+            let title = if let Some(pi) = self.hover_port {
+                let p = &self.lay.ports[pi];
+                format!("{} — {}.{} · {}", p.dir, self.sim.scopes[p.scope].path, p.name, self.sim.read(&p.loc).fmt_compact())
+            } else {
+                format!("net — {}", self.lay.wires[self.hover_net.unwrap()].label)
+            };
+            lines.push((title, if endpoints.is_empty() { "click to inspect".into() } else { format!("Connected: {shown}{suffix}") }));
+        } else if let Some((sid, src)) = self.hover_gate_wire {
+            let net = &self.lay.gates[&sid];
+            let node = &net.nodes[src];
+            let name = node.sig.as_deref().filter(|s| !s.is_empty()).unwrap_or(&node.label);
+            lines.push((format!("logic trace — {name}"),
+                format!("{} connected symbol(s)", gate_wire_nodes(net, src).len())));
+        } else if let Some((sid, ni)) = self.hover_gate {
             let Some(net) = self.lay.gates.get(&sid) else {
                 return;
             };
@@ -6541,6 +6871,10 @@ impl App {
                 title = format!("{title} [{}-bit]", n.bits);
             }
             let mut detail = why.to_string();
+            if n.summary_target.is_some() {
+                title = format!("{} — {}", n.label, n.sig.as_deref().unwrap_or("?"));
+                detail = "Click to inspect the detailed logic".to_string();
+            }
             if let Some(lv) = gates::live_value(&self.sim, sid, n) {
                 if !lv.text.is_empty() {
                     detail = format!("{detail} · value {}", lv.text);
@@ -6874,6 +7208,139 @@ impl gates::Canvas for EguiCanvas<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetailHover {
+    Trace(usize),
+    Node(usize),
+}
+
+fn gate_detail_hit(net: &gates::Net, point: Pos2, tolerance: f32) -> Option<DetailHover> {
+    if let Some((i, node)) = net.nodes.iter().enumerate().find(|(_, n)| {
+        n.kind != gates::Kind::Dummy
+            && point.x >= n.x && point.x <= n.x + n.w
+            && point.y >= n.y && point.y <= n.y + n.h
+    }) {
+        if matches!(node.kind, gates::Kind::Input | gates::Kind::Output) {
+            let source = if node.kind == gates::Kind::Input {
+                Some(i)
+            } else {
+                node.ins.first().and_then(|&input| gate_real_source(net, input))
+            };
+            if let Some(src) = source.filter(|&src| net.wires.iter().any(|w| w.src == src)) {
+                return Some(DetailHover::Trace(src));
+            }
+        }
+        return Some(DetailHover::Node(i));
+    }
+    net.wires.iter().filter_map(|wire| {
+        let distance = wire.pts.windows(2).map(|p| {
+            seg_distance(Pos2::new(p[0].0, p[0].1), Pos2::new(p[1].0, p[1].1), point)
+        }).fold(f32::INFINITY, f32::min);
+        (distance <= tolerance).then_some((wire.src, distance))
+    }).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(src, _)| DetailHover::Trace(src))
+}
+
+fn gate_detail_canvas(
+    ui: &mut egui::Ui, net: &gates::Net, sim: &Sim, scope: usize, zoom: f32, th: &Theme,
+) -> Option<DetailHover> {
+    let pad = 24.0;
+    let size = Vec2::new((net.w + 2.0 * pad) * zoom, (net.h + 2.0 * pad) * zoom);
+    let (resp, painter) = ui.allocate_painter(size, Sense::hover());
+    painter.rect_filled(resp.rect, 0.0, th.box_leaf);
+    let mut canvas = EguiCanvas {
+        painter: &painter,
+        origin: resp.rect.min + Vec2::splat(pad * zoom),
+        k: zoom,
+    };
+    gates::draw(net, &mut canvas, th, th.box_leaf, &|i| gates::live_value(sim, scope, &net.nodes[i]));
+    let hover = resp.hover_pos().filter(|pos| ui.clip_rect().contains(*pos)).and_then(|pos| {
+        let local = (pos - canvas.origin) / zoom;
+        gate_detail_hit(net, Pos2::new(local.x, local.y), 9.0 / zoom)
+    });
+    match hover {
+        Some(DetailHover::Trace(src)) => {
+            draw_gate_wire_highlight(&canvas, net, src, th.box_leaf, th.accent);
+            let node = &net.nodes[src];
+            let name = node.sig.as_deref().filter(|s| !s.is_empty()).unwrap_or(&node.label);
+            let endpoints = gate_wire_nodes(net, src).into_iter().map(|i| {
+                let n = &net.nodes[i];
+                let (kind, _) = n.kind.describe();
+                if n.label.is_empty() { kind.to_string() } else { format!("{kind} — {}", n.label) }
+            }).collect::<Vec<_>>();
+            let suffix = if endpoints.len() > 6 { format!(" +{} more", endpoints.len() - 6) } else { String::new() };
+            resp.on_hover_text(format!("logic trace — {name}\nConnected: {}{suffix}", endpoints.iter().take(6).cloned().collect::<Vec<_>>().join(", ")));
+        }
+        Some(DetailHover::Node(i)) => {
+            let node = &net.nodes[i];
+            let (name, description) = node.kind.describe();
+            let value = gates::live_value(sim, scope, node);
+            resp.on_hover_text(format!(
+                "{}{}\n{}{}",
+                name,
+                if node.label.is_empty() { String::new() } else { format!(" — {}", node.label) },
+                description,
+                value.map_or_else(String::new, |v| format!("\nValue: {}", v.text))
+            ));
+        }
+        None => {}
+    }
+    hover
+}
+
+fn draw_gate_wire_highlight(
+    canvas: &EguiCanvas<'_>, net: &gates::Net, src: usize, background: Color32, accent: Color32,
+) {
+    for wire in net.wires.iter().filter(|wire| wire.src == src && wire.pts.len() >= 2) {
+        let pts: Vec<Pos2> = wire.pts.iter().map(|&point| canvas.p(point)).collect();
+        canvas.painter.add(egui::Shape::line(pts.clone(), Stroke::new(6.0, background)));
+        canvas.painter.add(egui::Shape::line(pts, Stroke::new(3.2, accent)));
+    }
+    for i in gate_wire_nodes(net, src) {
+        let node = &net.nodes[i];
+        let rect = Rect::from_min_max(
+            canvas.p((node.x - 2.5, node.y - 2.5)),
+            canvas.p((node.x + node.w + 2.5, node.y + node.h + 2.5)),
+        );
+        canvas.painter.rect_stroke(rect, 3.0, Stroke::new(1.5, accent), egui::StrokeKind::Middle);
+    }
+}
+
+fn polyline_visible(pts: &[layout::Pos], vis: Rect) -> bool {
+    let mut lo = Pos2::new(f32::MAX, f32::MAX);
+    let mut hi = Pos2::new(f32::MIN, f32::MIN);
+    for p in pts {
+        lo.x = lo.x.min(p.x);
+        lo.y = lo.y.min(p.y);
+        hi.x = hi.x.max(p.x);
+        hi.y = hi.y.max(p.y);
+    }
+    Rect::from_min_max(lo, hi).intersects(vis)
+}
+
+fn gate_wire_nodes(net: &gates::Net, src: usize) -> Vec<usize> {
+    let mut result = vec![src];
+    for (i, node) in net.nodes.iter().enumerate() {
+        if node.kind == gates::Kind::Dummy || i == src {
+            continue;
+        }
+        if node.ins.iter().any(|&input| gate_real_source(net, input) == Some(src)) {
+            result.push(i);
+        }
+    }
+    result
+}
+
+fn gate_real_source(net: &gates::Net, mut node: usize) -> Option<usize> {
+    for _ in 0..net.nodes.len() {
+        let current = net.nodes.get(node)?;
+        if current.kind != gates::Kind::Dummy {
+            return Some(node);
+        }
+        node = *current.ins.first()?;
+    }
+    None
+}
+
 fn polyline_near(pts: &[layout::Pos], p: Pos2, tol: f32) -> bool {
     for w in pts.windows(2) {
         let a = Pos2::new(w[0].x, w[0].y);
@@ -6885,15 +7352,36 @@ fn polyline_near(pts: &[layout::Pos], p: Pos2, tol: f32) -> bool {
     false
 }
 
+fn nearest_wire(wires: &[layout::WireNode], p: Pos2, tol: f32) -> Option<usize> {
+    wires.iter().enumerate().filter_map(|(i, wire)| {
+        let distance = wire.pts.windows(2).map(|pair| {
+            seg_distance(Pos2::new(pair[0].x, pair[0].y), Pos2::new(pair[1].x, pair[1].y), p)
+        }).fold(f32::INFINITY, f32::min);
+        (distance <= tol).then_some((i, distance))
+    }).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+}
+
+fn nearest_port(ports: &[layout::PortNode], p: Pos2, tol: f32) -> Option<usize> {
+    ports.iter().enumerate().filter_map(|(i, port)| {
+        let dx = port.pos.x - p.x;
+        let dy = port.pos.y - p.y;
+        (dx.abs() < tol && dy.abs() < tol).then_some((i, dx * dx + dy * dy))
+    }).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+}
+
 fn seg_near(a: Pos2, b: Pos2, p: Pos2, tol: f32) -> bool {
+    seg_distance(a, b, p) <= tol
+}
+
+fn seg_distance(a: Pos2, b: Pos2, p: Pos2) -> f32 {
     let ab = b - a;
     let len2 = ab.length_sq();
     if len2 < 1e-6 {
-        return p.distance(a) <= tol;
+        return p.distance(a);
     }
     let tt = ((p - a).x * ab.x + (p - a).y * ab.y).clamp(0.0, len2) / len2;
     let proj = a + ab * tt;
-    p.distance(proj) <= tol
+    p.distance(proj)
 }
 
 fn hex_r(h: &str) -> u8 {
@@ -7051,4 +7539,267 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("svboard", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+#[cfg(test)]
+mod gate_detail_tests {
+    use super::*;
+
+    #[test]
+    fn detail_hover_highlights_wires_and_terminals_when_zoomed_and_scrolled() {
+        let mut sv = String::from("module top(input a, input b);\n");
+        for i in 0..80 {
+            sv.push_str(&format!("wire y{i}; assign y{i} = (a & b) | a;\n"));
+        }
+        sv.push_str("endmodule");
+        let design = parser::Parser::new(lexer::tokenize(&sv), "test.sv").parse_design();
+        let mut sim = Sim::new(design);
+        sim.build("top");
+        let summary = gates::from_scope(&sim, sim.top).unwrap();
+        let index = summary.nodes.iter().position(|node| node.summary_target.is_some()).unwrap();
+        let net = gates::summary_detail(&summary, index).unwrap();
+        let input = net.nodes.iter().enumerate().find(|(i, node)| node.kind == gates::Kind::Input
+            && net.wires.iter().filter(|w| w.src == *i).count() >= 2).map(|(i, _)| i).unwrap();
+        let output = net.nodes.iter().position(|node| node.kind == gates::Kind::Output).unwrap();
+        let output_src = gate_real_source(&net, net.nodes[output].ins[0]).unwrap();
+        let connector_point = |i: usize| {
+            let n = &net.nodes[i];
+            Pos2::new(n.x + n.w / 2.0, n.y + n.h / 2.0)
+        };
+        let (src, trace_point) = net.wires.iter().find_map(|wire| {
+            wire.pts.windows(2).find_map(|pair| {
+                let p = Pos2::new((pair[0].0 + pair[1].0) / 2.0, (pair[0].1 + pair[1].1) / 2.0);
+                (gate_detail_hit(&net, p, 0.1) == Some(DetailHover::Trace(wire.src)))
+                    .then_some((wire.src, p))
+            })
+        }).expect("detail has a clear trace");
+        assert!(gate_wire_nodes(&net, input).len() >= 3, "fan-out includes source and consumers");
+        let th = Theme::dark();
+        for zoom in [0.5_f32, 2.0] {
+            let ctx = Context::default();
+            let mut observed_scroll = false;
+            let frame = |pointer: Option<Pos2>, offset: Vec2| {
+                let mut canvas_origin = Pos2::ZERO;
+                let mut hit = None;
+                let mut actual_offset = Vec2::ZERO;
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
+                    events: pointer.map(|p| vec![egui::Event::PointerMoved(p)]).unwrap_or_default(),
+                    ..Default::default()
+                };
+                let output = ctx.run_ui(input, |ui| {
+                    let scroll = egui::ScrollArea::both().id_salt(("detail-test", zoom.to_bits()))
+                        .max_width(500.0).max_height(350.0)
+                        .scroll_offset(offset).show(ui, |ui| {
+                            canvas_origin = ui.cursor().min + Vec2::splat(24.0 * zoom);
+                            hit = gate_detail_canvas(ui, &net, &sim, sim.top, zoom, &th);
+                        });
+                    actual_offset = scroll.state.offset();
+                });
+                (output, canvas_origin, hit, actual_offset)
+            };
+            for (p, expected) in [(trace_point, src), (connector_point(input), input), (connector_point(output), output_src)] {
+                let offset = Vec2::new((p.x * zoom - 180.0).max(0.0), (p.y * zoom - 120.0).max(0.0));
+                let (mut first, origin, _, actual_offset) = frame(None, offset);
+                observed_scroll |= actual_offset.x > 0.0 || actual_offset.y > 0.0;
+                first.textures_delta.clear();
+                let screen = origin + p.to_vec2() * zoom;
+                let (mut result, _, hit, _) = frame(Some(screen), offset);
+                result.textures_delta.clear();
+                assert_eq!(hit, Some(DetailHover::Trace(expected)), "zoom {zoom}");
+                let highlighted = result.shapes.iter().filter(|shape| matches!(
+                    &shape.shape, egui::Shape::Path(path) if path.stroke.width == 3.2
+                )).count();
+                assert_eq!(highlighted, net.wires.iter().filter(|w| w.src == expected && w.pts.len() >= 2).count());
+                let outlined = result.shapes.iter().filter(|shape| matches!(
+                    &shape.shape, egui::Shape::Rect(rect) if rect.stroke.width == 1.5 && rect.stroke.color == th.accent
+                )).count();
+                assert_eq!(outlined, gate_wire_nodes(&net, expected).len());
+            }
+            if zoom == 2.0 {
+                assert!(observed_scroll, "zoomed fixture must actually scroll");
+            }
+            let (_, _, hit, _) = frame(Some(Pos2::new(900.0, 600.0)), Vec2::ZERO);
+            assert_eq!(hit, None, "leaving the canvas clears hover");
+        }
+    }
+
+    #[test]
+    fn hover_wire_and_connector_updates_connected_highlight() {
+        let sv = "module child(input a, output y); assign y = a; endmodule
+                  module top(input a, output y); child u(.a(a), .y(y)); endmodule";
+        let design = parser::Parser::new(lexer::tokenize(sv), "test.sv").parse_design();
+        let mut app = App::blank();
+        app.sim = Sim::new(design);
+        app.sim.build("top");
+        app.params.logic = false;
+        app.lay = layout::build_layout(&app.sim, &app.params);
+        app.zoom = 1.0;
+        let (wi, target) = app.lay.wires.iter().enumerate().find_map(|(i, w)| {
+            w.pts.windows(2).find_map(|pair| {
+                let a = Pos2::new(pair[0].x, pair[0].y);
+                let b = Pos2::new(pair[1].x, pair[1].y);
+                let mid = a + (b - a) * 0.5;
+                ((a.distance(b) > 25.0)
+                    && app.lay.ports.iter().all(|p| mid.distance(Pos2::new(p.pos.x, p.pos.y)) > 12.0)
+                    && nearest_wire(&app.lay.wires, mid, 9.0) == Some(i))
+                    .then_some((i, mid))
+            })
+        }).expect("fixture has a hittable wire");
+        let port = app.lay.highlight(Some(wi), None).ports.iter().position(|v| *v).unwrap();
+        let port_pos = app.lay.ports[port].pos;
+        let ctx = Context::default();
+        let screen_target = Pos2::new(300.0, 250.0);
+        app.cam = screen_target.to_vec2() - target.to_vec2();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let (resp, painter) = ui.allocate_painter(Vec2::new(800.0, 600.0), Sense::click_and_drag());
+            app.origin = resp.rect.min.to_vec2();
+            app.paint_board(&resp, &painter, resp.rect, &ctx);
+        });
+        output.textures_delta.clear();
+        for (world, expected_wire, expected_port) in [
+            (target, Some(wi), None),
+            (Pos2::new(port_pos.x, port_pos.y), None, Some(port)),
+            (Pos2::new(-1000.0, -1000.0), None, None),
+        ] {
+            let screen = app.to_screen(world);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                events: vec![egui::Event::PointerMoved(screen)],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let (resp, painter) = ui.allocate_painter(Vec2::new(800.0, 600.0), Sense::click_and_drag());
+                app.origin = resp.rect.min.to_vec2();
+                app.paint_board(&resp, &painter, resp.rect, &ctx);
+            });
+            output.textures_delta.clear();
+            assert_eq!(app.hover_net, expected_wire);
+            assert_eq!(app.hover_port, expected_port);
+            if expected_wire.is_some() || expected_port.is_some() {
+                let active = app.lay.highlight(app.hover_net, app.hover_port);
+                assert!(active.wires[wi]);
+                assert!(active.ports[port]);
+            }
+        }
+    }
+
+    #[test]
+    fn closest_trace_wins_when_hit_areas_overlap() {
+        let wire = |y| layout::WireNode {
+            pts: vec![layout::Pos { x: 0.0, y }, layout::Pos { x: 30.0, y }],
+            loc: Loc { sig: 0, path: vec![], lo: 0, w: 1 },
+            color: 0, label: String::new(), net_sig: 0, bold: false,
+        };
+        assert_eq!(nearest_wire(&[wire(0.0), wire(5.0)], Pos2::new(15.0, 4.0), 9.0), Some(1));
+    }
+
+    #[test]
+    fn hovering_logic_trace_highlights_source_and_consumers() {
+        let sv = "module top(input a, input b, input c, output y); assign y = (a & b) | c; endmodule";
+        let design = parser::Parser::new(lexer::tokenize(sv), "test.sv").parse_design();
+        let mut app = App::blank();
+        app.sim = Sim::new(design);
+        app.sim.build("top");
+        app.lay = layout::build_layout(&app.sim, &app.params);
+        app.zoom = 1.0;
+        let sid = app.sim.top;
+        let net = &app.lay.gates[&sid];
+        let origin = app.lay.gate_origin[&sid];
+        let (src, point) = net.wires.iter().find_map(|wire| {
+            wire.pts.windows(2).find_map(|pair| {
+                let local = Pos2::new((pair[0].0 + pair[1].0) / 2.0, (pair[0].1 + pair[1].1) / 2.0);
+                let world = local + Vec2::new(origin[0], origin[1]);
+                let clear = net.nodes.iter().all(|n| n.kind == gates::Kind::Dummy ||
+                    local.x < n.x - 3.0 || local.x > n.x + n.w + 3.0 ||
+                    local.y < n.y - 3.0 || local.y > n.y + n.h + 3.0);
+                let distinct = net.wires.iter().filter(|w| w.src != wire.src).all(|w|
+                    w.pts.windows(2).all(|p| seg_distance(
+                        Pos2::new(p[0].0, p[0].1), Pos2::new(p[1].0, p[1].1), local) > 1.0));
+                (clear && distinct && nearest_wire(&app.lay.wires, world, 9.0).is_none() &&
+                    app.lay.ports.iter().all(|p| world.distance(Pos2::new(p.pos.x, p.pos.y)) > 12.0))
+                    .then_some((wire.src, world))
+            })
+        }).expect("fixture has a clear internal wire");
+        let nodes = gate_wire_nodes(net, src);
+        assert!(nodes.len() >= 2);
+        assert_eq!(nodes[0], src);
+        app.cam = Vec2::new(350.0 - point.x, 250.0 - point.y);
+        let ctx = Context::default();
+        for move_pointer in [false, true] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                events: if move_pointer { vec![egui::Event::PointerMoved(app.to_screen(point))] } else { vec![] },
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let (resp, painter) = ui.allocate_painter(Vec2::new(800.0, 600.0), Sense::click_and_drag());
+                app.origin = resp.rect.min.to_vec2();
+                app.paint_board(&resp, &painter, resp.rect, &ctx);
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(app.hover_gate_wire, Some((sid, src)));
+    }
+
+    #[test]
+    fn clicking_summary_opens_detail_and_design_switch_clears_it() {
+        let mut sv = String::from("module top(input a, input b);\n");
+        for i in 0..80 {
+            sv.push_str(&format!("wire y{i}; assign y{i} = a + b;\n"));
+        }
+        sv.push_str("endmodule");
+        let design = parser::Parser::new(lexer::tokenize(&sv), "test.sv").parse_design();
+        let mut app = App::blank();
+        app.sim = Sim::new(design);
+        app.sim.build("top");
+        app.lay = layout::build_layout(&app.sim, &app.params);
+        app.loaded = true;
+        app.cur_key = Some("test.sv".into());
+        app.zoom = 1.0;
+        let sid = app.sim.top;
+        let net = &app.lay.gates[&sid];
+        let node = net.nodes.iter().find(|n| n.summary_target.is_some()).unwrap();
+        let origin = app.lay.gate_origin[&sid];
+        let target = Pos2::new(400.0, 300.0);
+        app.cam = target.to_vec2() - Vec2::new(origin[0] + node.x + node.w / 2.0, origin[1] + node.y + node.h / 2.0);
+        let ctx = Context::default();
+        for events in [
+            vec![egui::Event::PointerMoved(target)],
+            vec![egui::Event::PointerMoved(target), egui::Event::PointerButton {
+                pos: target, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerMoved(target), egui::Event::PointerButton {
+                pos: target, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let (resp, painter) = ui.allocate_painter(Vec2::new(800.0, 600.0), Sense::click_and_drag());
+                app.origin = resp.rect.min.to_vec2();
+                app.paint_board(&resp, &painter, resp.rect, &ctx);
+            });
+            output.textures_delta.clear();
+        }
+        let detail = app.gate_detail.as_ref().expect("click opens detail");
+        assert_eq!(detail.scope, sid);
+        assert!(detail.net.nodes.iter().any(|n| n.kind == gates::Kind::Block && n.label == "+"));
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |_| app.gate_detail_window(&ctx));
+        output.textures_delta.clear();
+        assert!(app.gate_detail.is_some());
+        assert!(app.take_slot().is_some());
+        assert!(app.gate_detail.is_none());
+    }
 }

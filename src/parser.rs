@@ -8,6 +8,7 @@ pub struct Parser<'a> {
     toks: Vec<Tok>,
     pos: usize,
     pub errors: Vec<String>,
+    simulation_warnings: Vec<String>,
     _f: &'a str,
 }
 
@@ -85,11 +86,19 @@ const KEYWORDS: &[&str] = &[
 ];
 
 impl<'a> Parser<'a> {
+    fn note_delay(&mut self) {
+        let warning = "procedural delays are ignored in cycle-based simulation";
+        if !self.simulation_warnings.iter().any(|w| w == warning) {
+            self.simulation_warnings.push(warning.into());
+        }
+    }
+
     pub fn new(toks: Vec<Tok>, f: &'a str) -> Self {
         Parser {
             toks,
             pos: 0,
             errors: Vec::new(),
+            simulation_warnings: Vec::new(),
             _f: f,
         }
     }
@@ -275,6 +284,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_module(&mut self) -> ModuleDef {
+        self.simulation_warnings.clear();
         self.eat_kw("module");
         let name = self.word_string().unwrap_or_default();
         let mut params = Vec::new();
@@ -384,6 +394,17 @@ impl<'a> Parser<'a> {
         let raw_items = self.parse_items(&["endmodule"]);
         self.eat_kw("endmodule");
         let (items, typedefs) = self.extract_typedefs(raw_items);
+        let tasks: std::collections::HashMap<String, Stmt> = items.iter().filter_map(|item| {
+            if let GenItem::Task(name, body) = item {
+                Some((name.clone(), body.clone()))
+            } else {
+                None
+            }
+        }).collect();
+        let mut items = items;
+        for item in &mut items {
+            self.expand_task_item(item, &tasks);
+        }
         // Non-ANSI: pull dir+type for `pending` ports from body `port:<dir>` decls.
         if ports.iter().any(|p| !p.inline) {
             for it in &items {
@@ -398,10 +419,16 @@ impl<'a> Parser<'a> {
             }
         }
         // Remove body port decls so elaboration does not re-declare them.
-        let items: Vec<GenItem> = items
+        let mut items: Vec<GenItem> = items
             .into_iter()
             .filter(|it| !matches!(it, GenItem::Decl { kind, .. } if kind.starts_with("port:")))
             .collect();
+        if ports.iter().any(|port| port.dir == "inout") {
+            self.simulation_warnings.push(
+                "inout ports do not have four-state bidirectional net resolution".into()
+            );
+        }
+        items.extend(self.simulation_warnings.drain(..).map(GenItem::SimulationWarning));
         ModuleDef {
             name,
             params,
@@ -560,17 +587,38 @@ impl<'a> Parser<'a> {
             self.skip_to_semi();
             return None;
         }
-        if self.is_kw("function") || self.is_kw("task") {
-            let endk = if self.is_kw("function") {
-                "endfunction"
-            } else {
-                "endtask"
-            };
+        if self.is_kw("task") {
             self.pos += 1;
-            while self.peek().is_some() && !self.is_kw(endk) {
+            self.eat_kw("automatic");
+            let name = self.word_string().unwrap_or_default();
+            if self.is_p("(") && matches!(self.peek_at(1), Some(Tok::P(")"))) {
+                self.pos += 2;
+            }
+            if !self.eat(";") {
+                self.errors.push(format!("task '{}' with arguments is unsupported", name));
+                while self.peek().is_some() && !self.is_kw("endtask") {
+                    self.pos += 1;
+                }
+                self.eat_kw("endtask");
+                return None;
+            }
+            let mut body = Vec::new();
+            while self.peek().is_some() && !self.is_kw("endtask") {
+                let before = self.pos;
+                body.push(self.parse_stmt());
+                if self.pos == before {
+                    self.pos += 1;
+                }
+            }
+            self.eat_kw("endtask");
+            return Some(GenItem::Task(name, Stmt::Seq(body)));
+        }
+        if self.is_kw("function") {
+            self.pos += 1;
+            while self.peek().is_some() && !self.is_kw("endfunction") {
                 self.pos += 1;
             }
-            self.pos += 1;
+            self.eat_kw("endfunction");
             return None;
         }
         if self.is_p("#") {
@@ -580,7 +628,7 @@ impl<'a> Parser<'a> {
         }
         // module instantiation or declaration
         if let Some(Tok::Word(w)) = self.peek().cloned() {
-            if KEYWORDS.contains(&w.as_str()) {
+            if KEYWORDS.contains(&w.as_str()) && w != "or" {
                 // type keywords produce declarations (handled in parse_items),
                 // everything else here is unsupported syntax: skip token
                 self.pos += 1;
@@ -624,10 +672,10 @@ impl<'a> Parser<'a> {
                 return None;
             }
             // declaration: Type name (dims)* [= init] (, name ...)* ;
-            // Type may be scoped: Word :: Word
+            // Type may be scoped: Word :: Word (lexer emits `::` as one token)
             let mut path = vec![ty_or_mod];
-            while self.is_p(":") && self.is_p2col() {
-                self.pos += 2;
+            while self.is_p2col() {
+                self.pos += 1;
                 if let Some(w2) = self.word_string() {
                     path.push(w2);
                 }
@@ -773,7 +821,10 @@ impl<'a> Parser<'a> {
                 kind = format!("port:{}", w);
             }
         }
-        let mut ty = self.parse_type();
+        let bare_port = kind.starts_with("port:")
+            && matches!(self.peek(), Some(Tok::Word(w)) if !KEYWORDS.contains(&w.as_str()))
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::P("," | ";")));
+        let mut ty = if bare_port { PType::new_logic() } else { self.parse_type() };
         // `output reg y` etc. — parse_type may leave a trailing reg/wire when the
         // type keyword came after the direction.
         if self.is_kw("reg") || self.is_kw("wire") || self.is_kw("var") {
@@ -824,7 +875,9 @@ impl<'a> Parser<'a> {
     }
 
     fn is_p2col(&self) -> bool {
-        matches!(self.peek(), Some(Tok::P(":"))) && matches!(self.peek_at(1), Some(Tok::P(":")))
+        // The lexer emits `::` as a single POPS token; matching two separate
+        // `:` tokens never fires, which silently dropped scoped types/paths.
+        matches!(self.peek(), Some(Tok::P("::")))
     }
 
     fn parse_packed_dims(&mut self) -> Vec<(Expr, Expr)> {
@@ -863,7 +916,11 @@ impl<'a> Parser<'a> {
             if self.eat(".") {
                 let pn = self.word_string().unwrap_or_default();
                 self.expect_p("(");
-                let e = self.parse_expr();
+                let e = if self.is_p(")") {
+                    Expr::Unconnected
+                } else {
+                    self.parse_expr()
+                };
                 self.expect_p(")");
                 conns.push((pn, e));
                 self.eat(",");
@@ -994,7 +1051,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 ty.pkg_path = vec![w];
                 while self.is_p2col() {
-                    self.pos += 2;
+                    self.pos += 1;
                     if let Some(w2) = self.word_string() {
                         ty.pkg_path.push(w2);
                     }
@@ -1036,6 +1093,9 @@ impl<'a> Parser<'a> {
                     let e = self.word_string().unwrap();
                     let sig = self.word_string().unwrap_or_default();
                     events.push(format!("{} {}", e, sig));
+                    if !self.is_p(")") && !self.is_kw("or") && !self.is_p(",") {
+                        self.errors.push("only simple named edge signals are supported".into());
+                    }
                     self.eat_kw("or");
                     self.eat(",");
                     continue;
@@ -1043,6 +1103,9 @@ impl<'a> Parser<'a> {
                 if self.is_p("*") {
                     self.pos += 1;
                     events.push("*".into());
+                    if !paren {
+                        break;
+                    }
                     self.eat_kw("or");
                     self.eat(",");
                     continue;
@@ -1184,6 +1247,7 @@ impl<'a> Parser<'a> {
             return Stmt::Empty;
         }
         if self.is_p("#") {
+            self.note_delay();
             self.pos += 1;
             if matches!(self.peek(), Some(Tok::Num(_))) {
                 self.pos += 1; // delay amount
@@ -1205,7 +1269,55 @@ impl<'a> Parser<'a> {
             return Stmt::Assign(e, rhs, false);
         }
         self.eat(";");
-        Stmt::Empty
+        if let Expr::Call(name, args) = e {
+            Stmt::Call(name, args)
+        } else if let Expr::Id(name) = e {
+            Stmt::Call(name, Vec::new())
+        } else {
+            Stmt::Empty
+        }
+    }
+
+    fn expand_task_item(&mut self, item: &mut GenItem, tasks: &std::collections::HashMap<String, Stmt>) {
+        match item {
+            GenItem::Always(a) => self.expand_task_stmt(&mut a.body, tasks, &mut Vec::new()),
+            GenItem::ForGen { items, .. } => {
+                for item in items { self.expand_task_item(item, tasks); }
+            }
+            GenItem::IfGen { t, e, .. } => {
+                for item in t.iter_mut().chain(e.iter_mut()) { self.expand_task_item(item, tasks); }
+            }
+            _ => {}
+        }
+    }
+
+    fn expand_task_stmt(&mut self, stmt: &mut Stmt, tasks: &std::collections::HashMap<String, Stmt>, stack: &mut Vec<String>) {
+        match stmt {
+            Stmt::Call(name, args) => {
+                if !args.is_empty() || stack.contains(name) || !tasks.contains_key(name) {
+                    self.errors.push(format!("unsupported task call '{}'", name));
+                    return;
+                }
+                stack.push(name.clone());
+                let mut body = tasks[name].clone();
+                self.expand_task_stmt(&mut body, tasks, stack);
+                stack.pop();
+                *stmt = body;
+            }
+            Stmt::Seq(stmts) | Stmt::Block(_, stmts) => {
+                for stmt in stmts { self.expand_task_stmt(stmt, tasks, stack); }
+            }
+            Stmt::If(_, t, e) => {
+                self.expand_task_stmt(t, tasks, stack);
+                if let Some(e) = e { self.expand_task_stmt(e, tasks, stack); }
+            }
+            Stmt::Case { items, default, .. } => {
+                for (_, stmt) in items { self.expand_task_stmt(stmt, tasks, stack); }
+                if let Some(stmt) = default { self.expand_task_stmt(stmt, tasks, stack); }
+            }
+            Stmt::For { body, .. } => self.expand_task_stmt(body, tasks, stack),
+            _ => {}
+        }
     }
 
     // ---------------- expressions ----------------
@@ -1330,6 +1442,16 @@ impl<'a> Parser<'a> {
     fn parse_primary(&mut self) -> Expr {
         match self.peek().cloned() {
             Some(Tok::Num(n)) => {
+                if let Some((_, rest)) = n.split_once('\'') {
+                    let digits = rest.trim_start_matches(['s', 'S']);
+                    let digits = if digits.len() > 1 { &digits[1..] } else { digits };
+                    if digits.chars().any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?')) {
+                        let warning = "X/Z literals are not represented in two-state simulation";
+                        if !self.simulation_warnings.iter().any(|w| w == warning) {
+                            self.simulation_warnings.push(warning.into());
+                        }
+                    }
+                }
                 self.pos += 1;
                 Expr::Num(n)
             }
@@ -1341,11 +1463,14 @@ impl<'a> Parser<'a> {
             }
             Some(Tok::P("{")) => {
                 self.pos += 1;
-                // { a, b } or { N{ a } }
+                // { a, b } or { N{ a } } (a repeat must be the sole element)
                 let first = self.parse_expr();
                 if self.is_p("{") {
                     self.pos += 1;
                     let inner = self.parse_concat_inner();
+                    // parse_concat_inner consumed the `}` closing `N{...}`;
+                    // the enclosing concatenation must close immediately.
+                    self.expect_p("}");
                     return Expr::Repeat(Box::new(first), Box::new(inner));
                 }
                 let mut items = vec![first];
@@ -1363,7 +1488,7 @@ impl<'a> Parser<'a> {
                 }
                 let mut path = vec![w];
                 while self.is_p2col() {
-                    self.pos += 2;
+                    self.pos += 1;
                     if let Some(w2) = self.word_string() {
                         path.push(w2);
                     }
@@ -1380,6 +1505,7 @@ impl<'a> Parser<'a> {
             }
             Some(Tok::P("#")) => {
                 // delay term inside an expression (#1 x) — ignore the delay
+                self.note_delay();
                 self.pos += 1;
                 if matches!(self.peek(), Some(Tok::Num(_))) {
                     self.pos += 1;

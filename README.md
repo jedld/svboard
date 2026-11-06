@@ -55,11 +55,54 @@ Verilog. Load any single file, or the whole set:
 ```sh
 cargo run --release -- examples/16by1_hier.v   # hierarchical mux, positional ports
 cargo run --release -- examples/tlfsm.v        # `define macros, `include, @*, #delay
-cargo run --release -- examples/examples.f      # all bundled modules in one design
+cargo run --release -- examples/examples.f      # bundled sources; mux16 is the selected top
 ```
 
 Sources & licenses vary per upstream repo; bundled here for interoperability
 testing. Browse them in the UI via the project panel (open folder = `examples`).
+The examples contain two different modules named `mux4`; `examples.f` selects
+the definition used by `mux16`. The other definition is in `4by1.v`, although
+automatic top selection currently chooses `mux4_t` for that file.
+`onehzclk.v` and `tlfsm.v` require a `cntclk` module. The original was not
+found; `examples/cntclk.v` is an independently written replacement, not a
+verified reconstruction. The callers indicate a loadable counter with a
+bidirectional value bus, a clock output, and a zero indication; `onehzclk`
+describes a half-period of `COMPARE + 1` input cycles. They do not specify
+the counter's exact reset, reload, or zero-indication timing. A search of
+public GitHub code found another copy of the
+[traffic-light caller](https://github.com/jitendra-bhandari/LLM-Aided-Testbench-Generation-for-FSM/tree/main/FSM92)
+but no matching `cntclk` implementation.
+
+The replacement's explicit contract is: an active-low asynchronous reset
+clears the count, saved period and clock; a rising edge with load asserted
+loads and saves the external bus value and clears the output clock; otherwise
+the count decrements, or reloads and toggles the output clock when already
+zero. The zero output is high while the count equals zero. The bus is released
+during load and otherwise drives the current count. A saved period `N` therefore
+produces an output-clock half-period of `N + 1` input edges; `N = 0` toggles on
+every non-load edge. This chosen behavior is not proof of equivalence to the
+missing original.
+
+The optional Icarus differential checks for the examples require `iverilog` and
+`vvp` on PATH and run with `cargo test example_parity -- --ignored --nocapture`.
+The traffic-light comparison currently fails because its delayed combinational
+process executes differently from the cycle-oriented simulator. The clock
+divider comparison uses the replacement above and a reduced period.
+Independent resolved-bus fixtures also currently fail: a floating bus is
+reported as 0 instead of Z, and conflicting drivers produce a Boolean value
+instead of X. These tests are intentionally retained in the explicit suite.
+Passing cases compare specified initialized observations, not every possible
+input, tri-state bus, delay, or asynchronous behavior. The regular `cargo test`
+does not require Icarus and reports these checks as ignored.
+
+The simulator processes named rising/falling edge signals, including derived
+clocks and asynchronous resets, until they settle. It supports module-local
+tasks without arguments by expanding them into their callers; recursive tasks
+and task arguments are unsupported. This remains a two-state, cycle-oriented
+simulator: delays and four-state net resolution are not modeled.
+Elaboration warnings flag procedural delays, X/Z literals and inout ports
+encountered by the parser, but do not cover every unsupported timing or
+four-state construct.
 
 ## Run
 
@@ -73,6 +116,15 @@ cargo run --release -- examples/python/alu.sv
 
 A `.f` filelist is supported: every non-comment line is treated as a source
 file path, resolved relative to the filelist's own directory.
+
+When opening a single `.sv` or `.v` file, svboard also looks in the same
+directory for transitively instantiated modules and referenced packages. The
+top is selected from the opened file, not unrelated sibling testbenches.
+Ambiguous dependency definitions are reported; use a `.f` filelist to specify
+the intended sources and their order. Automatic discovery does not search
+subdirectories or infer compilation-unit macro definitions from sibling files;
+use includes or a filelist for those designs. Reload explicitly after changing
+include files outside the source directory.
 
 Headless self-check (useful in CI / debugging; no GUI):
 
@@ -98,6 +150,7 @@ SVBOARD_TREE=1 cargo run --release -- --check examples/python/alu.sv   # print s
 - **Drag** canvas = pan, **scroll** = zoom (centered on cursor).
 - **Click a port** = inspect + toggle its value (while paused).
 - **Click a wire** = inspect that net.
+- **Hover a trace or edge connector** = highlight its connected routed branches and pins; the tooltip lists connected ports. Inside logic schematics, hover a trace to highlight its branches and connected symbols.
 - **Double-click a chip** = dive in (zoom to that scope). Use the breadcrumb or
   the `fit`/`－` buttons to zoom back out.
 - **Space** = run/pause, **→** = single full clock cycle, **Ctrl+S** = save, **Ctrl+R** = run the active `.py` testbench (use the ⟲ Reset button to reset the design).
@@ -252,8 +305,17 @@ AND, OR, XOR, NAND, NOR, XNOR, NOT (bubbles for inversion), multiplexers (from `
 D flip-flops with clock notch (and async reset pins) for `always_ff`, and boxes for arithmetic,
 comparison and shift operators. Wires are coloured by live value, and wide buses show their value.
 Zoom in (or focus a module) to read it; symbols are hidden when zoomed far out. Toggle it in
-**Settings → show internal logic gates**. Very large modules (more than 120 nodes) and modules with
-no logic are shown as plain boxes. Schematics are included in SVG/PNG exports.
+**Settings → show internal logic gates**. Schematics with more than 160 nodes use labeled
+per-output logic or register summaries connected to their source signals rather than individual
+gates. These summaries omit intermediate operations and stop at named signals. Modules with no
+logic remain plain boxes. Click a summary block to open its detailed logic in a scrollable,
+zoomable window with live values. Hover a trace or its input/output connector to highlight its
+branches and connected symbols; close the window to return to the board. The detail stops at
+named source signals, matching the summary's boundaries. Schematics are included in SVG/PNG exports.
+Named, zero-delay `and`, `or`, `xor`, `nand`, `nor`, `xnor`, `not`, and `buf`
+gate primitives also participate in the schematic and the two-state simulator;
+gate delays, drive strengths, and unnamed or arrayed instances are not covered
+by this support.
 
 ### Menu bar & Help
 The menu bar has **File** (export, quit), **View** (fit, settings, theme) and **Help**. Help → **About svboard**
