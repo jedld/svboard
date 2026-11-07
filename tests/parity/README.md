@@ -105,10 +105,38 @@ a claim of coverage: whatever they expose is minimized and added to
 `fixtures/` as a checked-in regression (that is how `parity_expr_ctx` came to
 exist) and pinned by a Rust unit test in the owning module.
 
-Current state of the seeded search: four batches of 240 fixtures
-(seeds 100…3000 step 100) plus an unseen-seed holdout (120 fixtures at seeds
-3100, 3250, 3400, 3555, 3707) — **840 generated expression designs, all matching
-Icarus 12.0**, and no open `expected_fail` fixture in the suite.  Earlier counts
+The shape set grew as the search paid off, and now also draws:
+
+* a replication inside a concatenation — `{ {3{b[11]}}, b }` — which is how a
+  soft core builds a sign-extended field, and which exercises width arithmetic
+  from the replication side rather than the select side;
+* a **narrow signed source** (`$signed({ a[13:6], 1'b0 })`) whose sign has to
+  reach every bit of whatever it is assigned to;
+* a part select of a signed value, where the select itself is unsigned and the
+  question is where the signedness came from;
+* a second lvalue-concatenation scatter whose source is narrower than the
+  concatenation and signed, in blocking and non-blocking form — the general
+  shape of a RISC-V jump-offset rebuild, and the shape whose sign the engine had
+  been discarding.
+
+The first failures of that extension were **generator** defects, not engine
+defects: the generated module declared `js_q` twice (as an output wire and as a
+reg) and drove one register from two processes (a blocking `always @*` and a
+non-blocking clocked one).  Both compile, and both make a differential result
+meaningless, because the value is then whatever the last process to run happened
+to leave — scheduling, not semantics.  They appeared as traces full of `x` and as
+a divergence in a signal that had no reason to diverge, and are now pinned by a
+structural test (`generated_sources_declare_each_name_once_and_drive_state_from_
+one_process`) which inspects the emitted text over 120 seeds and costs no
+simulation time.  A search is only as trustworthy as the generator, so the
+generator gets regressions too.
+
+Current state of the seeded search: batches of 24 fixtures covering seeds
+100…3000 step 100 and 4000…4700 step 100, plus unseen-seed holdouts at
+3100, 3250, 3400, 3555, 3707, 4800, 4950, 5123, 6007 and 7001 — **1152 generated
+expression designs, all matching Icarus 12.0**, with the original 840-seed corpus
+re-measured after the shape set grew, and no open `expected_fail` fixture in the
+suite.  Earlier counts
 of the same seeds are history, not current results, and they are what rejected
 wrong models: 231/240 before the product-width and operand-conversion fixes;
 207/240 while an incorrect "a cast propagates its type into its argument" model
