@@ -5,6 +5,7 @@ mod board;
 mod capstone;
 mod config;
 mod dialogs;
+mod diag;
 mod editor;
 mod export;
 mod extensions;
@@ -501,6 +502,12 @@ struct App {
     // pristine baseline is re-fetched only when the file is (re)opened or saved;
     // the line diff is recomputed only when the buffer text changes.
     gutter_cache: std::collections::HashMap<String, (u64, Option<git::Gutter>)>,
+    /// Syntax diagnostics per open buffer: (text hash, when computed, diags).
+    /// The editor squiggles these; see `diag::check`.
+    diag_cache: std::collections::HashMap<String, (u64, f64, Vec<diag::Diag>)>,
+    /// Syntax diagnostics of the *loaded design's* source files, so the circuit
+    /// board can list what the front end could not parse (file, line, message).
+    load_diags: Vec<(String, diag::Diag)>,
     // pristine git baseline per path (None = untracked / not a repo)
     git_baseline: std::collections::HashMap<String, Option<String>>,
     lay: Layout,
@@ -509,6 +516,10 @@ struct App {
     zoom: f32,
     files: Vec<String>,
     status: String,
+    /// The last design the front end refused to elaborate, plus its message. A
+    /// failed load leaves the previous board on the canvas (a running design is
+    /// not thrown away because one tab has a typo), so the canvas has to say so.
+    load_error: Option<(String, String)>,
     running: bool,
     rate_mhz: f64,
     acc: f64,
@@ -661,11 +672,14 @@ impl App {
             lay: Layout::default(),
             gate_detail: None,
             gutter_cache: Default::default(),
+            diag_cache: Default::default(),
+            load_diags: Vec::new(),
             git_baseline: Default::default(),
             cam: Vec2::new(20.0, 20.0),
             zoom: 1.0,
             files: Vec::new(),
             status: String::new(),
+            load_error: None,
             running: false,
             rate_mhz: 1.0,
             acc: 0.0,
@@ -841,7 +855,9 @@ impl App {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) => {
-                self.status = format!("cannot read {}: {}", path, e);
+                let e = format!("cannot read {}: {}", path, e);
+                self.status = e.clone();
+                self.load_error = Some((path.to_string(), e));
                 return;
             }
         };
@@ -875,10 +891,20 @@ impl App {
             Self::build_design(&files, path)
         }));
         match built {
-            Ok(Ok((sim, top))) => self.install_design(sim, top, &files, path),
-            Ok(Err(e)) => self.status = e,
+            Ok(Ok((sim, top))) => {
+                self.load_error = None;
+                self.install_design(sim, top, &files, path)
+            }
+            Ok(Err(e)) => {
+                self.status = e.clone();
+                self.load_error = Some((path.to_string(), e));
+                self.load_diags = Self::diagnose(&files);
+            }
             Err(_) => {
-                self.status = format!("cannot elaborate {}: invalid or unsupported source", path)
+                let e = format!("cannot elaborate {}: invalid or unsupported source", path);
+                self.status = e.clone();
+                self.load_error = Some((path.to_string(), e));
+                self.load_diags = Self::diagnose(&files);
             }
         }
     }
@@ -1033,17 +1059,41 @@ impl App {
         self.view_source = false;
     }
 
+    /// Syntax diagnostics of a design's own source files, read from disk (that
+    /// is what the elaboration used). The circuit-board overlay lists these so a
+    /// file the parser could not read is visible where the circuit is shown.
+    /// Languages are asked through `diag::checker`, so a file svboard has no
+    /// checker for simply contributes nothing.
+    fn diagnose(files: &[String]) -> Vec<(String, diag::Diag)> {
+        let mut out = Vec::new();
+        for f in files {
+            if diag::checker(editor::lang_of(f)).is_none() {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            for d in diag::check(f, &text) {
+                out.push((f.clone(), d));
+            }
+        }
+        out
+    }
+
     fn install_design(&mut self, sim: Sim, top: String, files: &[String], path: &str) {
         let l = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             layout::build_layout(&sim, &self.params)
         })) {
             Ok(l) => l,
             Err(_) => {
-                self.status = format!("cannot lay out {}", path);
+                let e = format!("cannot lay out {}", path);
+                self.status = e.clone();
+                self.load_error = Some((path.to_string(), e));
                 return;
             }
         };
         self.parked.retain(|s| s.key != path);
+        self.load_diags = Self::diagnose(files);
         if self.cur_key.as_deref() != Some(path) {
             if let Some(prev) = self.take_slot() {
                 self.parked.push(prev);
@@ -1404,6 +1454,7 @@ impl App {
                 index,
                 loaded,
                 fold_cache,
+                diag_cache,
                 ..
             } = self;
             for &(id, r) in &leaves {
@@ -1439,6 +1490,7 @@ impl App {
                     *loaded,
                     &mut goto_requests,
                     fold_cache,
+                    diag_cache,
                 );
                 // click-to-focus, and keyboard focus follows the focused editor
                 if want_focus
@@ -3062,7 +3114,11 @@ fn count_items(items: &[ast::GenItem]) -> usize {
     items
         .iter()
         .map(|i| match i {
-            ast::GenItem::Inst { .. } => 1,
+            // gate primitives (`not n1 (o, i);`) are wired, not built: they say
+            // nothing about how much of a hierarchy a module heads
+            ast::GenItem::Inst { module, .. } => {
+                usize::from(!source_resolve::is_primitive_gate(module))
+            }
             ast::GenItem::ForGen { items, .. } => 1 + count_items(items),
             ast::GenItem::IfGen { t, e, .. } => count_items(t) + count_items(e),
             _ => 0,
@@ -3152,6 +3208,23 @@ enum TabOp {
     CopyPath(String),
 }
 
+/// What clicking a row of the board diagnostics overlay does.
+#[derive(Clone, PartialEq)]
+enum NoticeJump {
+    /// open this file at this line in the source view
+    Line(String, usize),
+    /// open the elaboration notes & warnings window
+    Notes,
+}
+
+/// One laid-out line of that overlay.
+struct NoticeRow {
+    rect: Rect,
+    gal: std::sync::Arc<egui::Galley>,
+    color: Color32,
+    jump: Option<NoticeJump>,
+}
+
 /// Draw one leaf pane: its tab strip and the editor for its active tab.
 /// Returns `true` when the user clicked/typed inside it (focus this pane).
 #[allow(clippy::too_many_arguments)]
@@ -3175,6 +3248,7 @@ fn draw_leaf(
     loaded: bool,
     goto_requests: &mut Vec<(String, usize)>,
     fold_cache: &mut std::collections::HashMap<String, std::collections::BTreeSet<usize>>,
+    diag_cache: &mut std::collections::HashMap<String, (u64, f64, Vec<diag::Diag>)>,
 ) -> bool {
     let mut focus = false;
     if !leaf.tabs.is_empty() {
@@ -3305,6 +3379,22 @@ fn draw_leaf(
     index.set(&t, text, lang);
     let hints = build_value_hints(sim, index, &t, loaded);
 
+    // Syntax diagnostics of the buffer on screen. The front end is re-run when
+    // the text changed *and* the last edit was a moment ago, so typing on a big
+    // file stays smooth while the squiggles still follow the edits (a short,
+    // slightly stale set is far better than none).
+    let now = ctx.input(|i| i.time);
+    if diag::checker(lang).is_some()
+        && match diag_cache.get(&t) {
+            Some((ch, at, _)) => *ch != h && now - *at >= 0.35,
+            None => true,
+        }
+    {
+        let d = diag::check(&t, text);
+        diag_cache.insert(t.clone(), (h, now, d));
+    }
+    let diags = diag_cache.get(&t).map(|(_, _, d)| d.clone()).unwrap_or_default();
+
     // Fold regions for this buffer and its per-path set of collapsed headers.
     let regions = fold::fold_regions(text, lang);
     let folded = fold_cache.entry(t.clone()).or_default();
@@ -3320,6 +3410,7 @@ fn draw_leaf(
         pane_active,
         gptr,
         &hints,
+        &diags,
         &mut goto_off,
         &regions,
         folded,
@@ -5178,6 +5269,48 @@ impl eframe::App for App {
                                 }
                             }
                         }
+                        // Syntax problems in the buffer on screen: the editor
+                        // squiggles the lines and ticks the overview rail, this
+                        // counts them and lists them on hover. When the language
+                        // has no parser it says so plainly — no mark does not
+                        // mean no error, it means nothing looked.
+                        let cur = self
+                            .root
+                            .find_leaf(self.active_pane)
+                            .and_then(|l| l.active_tab.clone());
+                        let diags: Vec<&diag::Diag> = cur
+                            .as_deref()
+                            .and_then(|p| self.diag_cache.get(p))
+                            .map(|(_, _, d)| d.iter().collect())
+                            .unwrap_or_default();
+                        if !diags.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!("\u{2715} {} syntax", diags.len()))
+                                    .color(self.th.bad)
+                                    .size(12.0),
+                            )
+                            .on_hover_ui(|ui| {
+                                for d in diags.iter().take(10) {
+                                    ui.label(format!("line {}: {}", d.line, d.msg));
+                                }
+                                if diags.len() > 10 {
+                                    ui.label(format!("\u{2026} +{} more", diags.len() - 10));
+                                }
+                            });
+                        } else if cur
+                            .as_deref()
+                            .is_some_and(|p| diag::checker(editor::lang_of(p)).is_none())
+                        {
+                            ui.label(
+                                egui::RichText::new("syntax not checked")
+                                    .color(self.th.dim)
+                                    .size(12.0),
+                            )
+                            .on_hover_text(format!(
+                                "svboard reports syntax problems for {}; this file's language has no parser here, so a clean file and an unchecked one look the same",
+                                diag::supported().join(", ")
+                            ));
+                        }
                         if let Some(b) = &self.board {
                             ui.label(
                                 egui::RichText::new(format!("board: {}", b.id))
@@ -5919,7 +6052,44 @@ impl eframe::App for App {
                 // drags its viewport, not the board underneath.
                 let mm = self.minimap_rect(rect);
                 let mresp = mm.map(|m| ui.allocate_rect(m, Sense::click_and_drag()));
+                // The diagnostics overlay sits above the canvas in the hover
+                // stack as well: hovering a problem does not hover a net under it,
+                // and clicking one opens its line instead of probing a port.
+                let (npanel, nrows) = self.diag_notice(&painter, rect);
+                let nhits: Vec<(usize, egui::Response, NoticeJump)> = nrows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, r)| {
+                        r.jump
+                            .clone()
+                            .map(|j| (i, ui.allocate_rect(r.rect, Sense::click()), j))
+                    })
+                    .collect();
                 self.paint_board(&resp, &painter, rect, &ctx);
+                self.paint_diag_notice(&painter, npanel, &nrows);
+                let mut jump: Option<NoticeJump> = None;
+                for (i, rr, j) in nhits {
+                    if !rr.hovered() {
+                        continue;
+                    }
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    let row = &nrows[i];
+                    painter.line_segment(
+                        [
+                            Pos2::new(row.rect.min.x + 3.5, row.rect.min.y + 1.0),
+                            Pos2::new(row.rect.min.x + 3.5, row.rect.max.y - 1.0),
+                        ],
+                        Stroke::new(2.0, self.th.warn),
+                    );
+                    if rr.clicked() {
+                        jump = Some(j);
+                    }
+                }
+                match jump {
+                    Some(NoticeJump::Line(p, line)) => self.open_diag_line(&ctx, &p, line),
+                    Some(NoticeJump::Notes) => self.warnings_open = true,
+                    None => {}
+                }
                 if let (Some(m), Some(mr)) = (mm, mresp) {
                     let hot = mr.hovered() || mr.dragged();
                     if hot {
@@ -6235,6 +6405,184 @@ impl App {
         if !open {
             self.gate_detail = None;
         }
+    }
+
+    /// Lay out `text` as one line, dropping characters until it fits `max_w`.
+    /// Each pass strictly shrinks the string, so this always terminates.
+    fn elide(
+        painter: &egui::Painter,
+        text: &str,
+        max_w: f32,
+        font: &egui::FontId,
+        color: Color32,
+    ) -> std::sync::Arc<egui::Galley> {
+        let mut s = text.to_string();
+        let mut gal = painter.layout_no_wrap(s.clone(), font.clone(), color);
+        while gal.rect.width() > max_w {
+            let n = s.chars().count();
+            if n <= 12 {
+                break;
+            }
+            s = s.chars().take(n - 8).collect::<String>() + "…";
+            gal = painter.layout_no_wrap(s.clone(), font.clone(), color);
+        }
+        gal
+    }
+
+    /// The circuit board's diagnostics overlay: what the front end refused to
+    /// elaborate, the syntax problems it found in the design's own files, and the
+    /// count of elaboration notes. A clean design shows nothing at all.
+    ///
+    /// Laid out here, before painting, so the caller can allocate the clickable
+    /// rows first: clicking a problem must open that line, not probe the wire
+    /// underneath the notice (the same trick the navigation minimap uses).
+    fn diag_notice(&self, painter: &egui::Painter, rect: Rect) -> (Rect, Vec<NoticeRow>) {
+        let th = self.th;
+        let head = egui::FontId::proportional(12.5);
+        let sub = egui::FontId::proportional(11.0);
+        let max_w = (rect.width() - 44.0).max(180.0);
+        let mut lines: Vec<(String, Color32, egui::FontId, Option<NoticeJump>)> = Vec::new();
+
+        // A file that fails to elaborate does not throw the running design away:
+        // the canvas keeps the board it already had, so say which file failed and
+        // what is actually on screen — otherwise a broken tab looks like it drew
+        // somebody else's circuit.
+        if let Some((p, e)) = self.load_error.as_ref() {
+            let shown = self
+                .cur_key
+                .as_deref()
+                .map(short_name)
+                .unwrap_or_else(|| "no design".to_string());
+            lines.push((
+                format!("\u{26a0} {} did not elaborate: {}", short_name(p), e),
+                th.warn,
+                head.clone(),
+                None,
+            ));
+            lines.push((
+                format!("the board on screen still belongs to {shown}"),
+                th.dim,
+                sub.clone(),
+                None,
+            ));
+        }
+        // Syntax problems in the files this design was built from: one row each,
+        // each opening that line in the source view.
+        if !self.load_diags.is_empty() {
+            let n = self.load_diags.len();
+            lines.push((
+                format!("\u{2715} {n} syntax problem(s) in the loaded design"),
+                th.warn,
+                head.clone(),
+                None,
+            ));
+            for (file, d) in self.load_diags.iter().take(6) {
+                lines.push((
+                    format!("  {}:{}  {}", short_name(file), d.line, d.msg),
+                    th.text,
+                    sub.clone(),
+                    Some(NoticeJump::Line(file.clone(), d.line)),
+                ));
+            }
+            if n > 6 {
+                lines.push((
+                    format!("  \u{2026} +{} more", n - 6),
+                    th.dim,
+                    sub.clone(),
+                    None,
+                ));
+            }
+        }
+        // Elaboration notes: they do not stop the design, but they say parts of
+        // it were dropped or assumed — reachable from the board too.
+        if !self.sim.warnings.is_empty() {
+            lines.push((
+                format!(
+                    "\u{2691} {} elaboration note(s) \u{2014} click to read",
+                    self.sim.warnings.len()
+                ),
+                th.dim,
+                sub.clone(),
+                Some(NoticeJump::Notes),
+            ));
+        }
+        if lines.is_empty() {
+            return (Rect::NOTHING, Vec::new());
+        }
+        let mut rows: Vec<NoticeRow> = Vec::new();
+        for (text, color, font, jump) in lines {
+            rows.push(NoticeRow {
+                rect: Rect::NOTHING,
+                gal: Self::elide(painter, &text, max_w, &font, color),
+                color,
+                jump,
+            });
+        }
+        let w = rows.iter().fold(0.0f32, |a, r| a.max(r.gal.rect.width()));
+        let h = rows.iter().fold(0.0f32, |a, r| a + r.gal.rect.height());
+        let panel = Rect::from_min_size(
+            rect.min + Vec2::new(12.0, 10.0),
+            Vec2::new(w, h) + Vec2::new(20.0, 16.0),
+        );
+        let mut y = panel.min.y + 8.0;
+        for r in &mut rows {
+            r.rect = Rect::from_min_max(
+                Pos2::new(panel.min.x, y),
+                Pos2::new(panel.max.x, y + r.gal.rect.height()),
+            );
+            y += r.gal.rect.height();
+        }
+        (panel, rows)
+    }
+
+    /// Paint the diagnostics overlay; see `diag_notice`.
+    fn paint_diag_notice(&self, painter: &egui::Painter, panel: Rect, rows: &[NoticeRow]) {
+        if rows.is_empty() {
+            return;
+        }
+        let th = self.th;
+        let border = if self.load_error.is_some() {
+            th.bad
+        } else {
+            th.warn
+        };
+        painter.rect_filled(panel, 6.0, th.pill);
+        painter.rect_stroke(
+            panel,
+            6.0,
+            Stroke::new(1.2, border),
+            egui::StrokeKind::Middle,
+        );
+        for r in rows {
+            painter.galley(
+                Pos2::new(r.rect.min.x + 10.0, r.rect.min.y),
+                r.gal.clone(),
+                r.color,
+            );
+        }
+    }
+
+    /// Jump from a board diagnostic to the offending line: open the file, switch
+    /// to the source view, and scroll its editor to that line.
+    fn open_diag_line(&mut self, ctx: &Context, path: &str, line: usize) {
+        if !self.src_cache.contains_key(path) {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            self.src_cache.insert(path.to_string(), text);
+        }
+        let text = self.src_cache.get(path).cloned().unwrap_or_default();
+        let (start, end) = diag::line_range(&text, line);
+        if !self.file_open_anywhere(path) {
+            self.open_file_tab(path);
+        }
+        let pane = self.root.leaf_id_for_tab(path).unwrap_or(self.active_pane);
+        if let Some(leaf) = self.root.find_leaf_mut(pane) {
+            leaf.active_tab = Some(path.to_string());
+            let id = leaf.id;
+            editor::jump(ctx, &mut leaf.editor, path, id, start, end);
+        }
+        self.active_pane = pane;
+        self.view_source = true;
+        self.status = format!("\u{2192} {}:{} (syntax)", short_name(path), line);
     }
 
     fn paint_board(
@@ -7469,11 +7817,16 @@ fn main() -> eframe::Result {
         for w in &a.sim.warnings {
             println!("warn: {}", w);
         }
+        // Syntax diagnostics with the line they belong to — the same report the
+        // editor squiggles, so a headless run says what a squiggle says.
+        for (f, d) in &a.load_diags {
+            println!("diag: {}:{}: {}", short_name(f), d.line, d.msg);
+        }
         for _ in 0..20 {
             a.sim.full_cycle();
         }
         println!("after 20 cycles, top scope signals:");
-        if a.sim.top != usize::MAX {
+        if a.sim.top != usize::MAX && a.sim.top < a.sim.scopes.len() {
             for &sid in &a.sim.scopes[a.sim.top].sig_order {
                 let v = a.sim.read(&Loc {
                     sig: sid,

@@ -175,13 +175,20 @@ A `.f` filelist is supported: every non-comment line is treated as a source
 file path, resolved relative to the filelist's own directory.
 
 When opening a single `.sv` or `.v` file, svboard also looks in the same
-directory for transitively instantiated modules and referenced packages. The
-top is selected from the opened file, not unrelated sibling testbenches.
-Ambiguous dependency definitions are reported; use a `.f` filelist to specify
-the intended sources and their order. Automatic discovery does not search
-subdirectories or infer compilation-unit macro definitions from sibling files;
-use includes or a filelist for those designs. Reload explicitly after changing
-include files outside the source directory.
+directory for transitively instantiated modules and referenced packages. The top
+is a module the opened file *declares itself*: a definition that is only present
+there because the file `` `include ``d another one (a flip-flop, a shared helper)
+is a dependency, not the board you asked to see. A dependency counts as ambiguous
+only when two files in the directory declare different definitions of it; a file
+that merely `` `include ``s the declaring file does not compete for it. Use a `.f`
+filelist to specify the intended sources and their order. Automatic discovery does
+not search subdirectories or infer compilation-unit macro definitions from sibling
+files; use includes or a filelist for those designs. Reload explicitly after
+changing include files outside the source directory.
+
+A tab that cannot be elaborated does not throw away a running design: the
+previous board stays on the canvas, and the canvas then carries a red notice
+naming the file that failed, why, and which design is actually being displayed.
 
 Headless self-check (useful in CI / debugging; no GUI):
 
@@ -196,7 +203,7 @@ SVBOARD_TREE=1 cargo run --release -- --check examples/python/alu.sv   # print s
 |---|---|
 | **Top bar** | 📂 Open design · 🗂 Project (toggle browser) · ⟲ Reload · ▶ Run / ⏸ Pause · ⏭ Step · ⟲ Reset · 🔨 Build / 🚀 Deploy (FPGA board) · clock-rate slider (MHz) · cycle + time counters · warnings |
 | **Left panel** | **Project browser** (📂 native folder/file dialogs, drag-and-drop, or paste a path; **New file / New folder** buttons): browse `.sv`/`.v` files, ▶ Load project (all sources). Clicking a file opens it in a source tab. |
-| **Center tabs** | tabbed editor strip (double-click / ✕ to close) with a **⚡ Board / Source** toggle; Source view is a full code editor (see below), ▶ load compiles it. |
+| **Center tabs** | tabbed editor strip (double-click / ✕ to close) with a **⚡ Board / Source** toggle; Source view is a full code editor (see below), ▶ load compiles it. Lines the front end could not parse are squiggled, dotted in the gutter and ticked on the overview rail; the status bar counts them |
 | **2nd bar** | 🔍 fit · ＋/－ zoom · breadcrumb of the zoom scope chain (`top › u_core › g_pe_rows[0] › …`) |
 | **Canvas** | the circuit board: nested chips, routed wires, live per-port value badges. Hovering a gate symbol, module instance, or generate block shows a tooltip naming its kind (e.g. *D flip-flop — clocked storage*, with its live value); state symbols (FFs such as a counter's) pulse a subtle ring for a moment after they update. Wide-bus values print in full (`26'h04c4b20`, never elided) |
 | **Right panel** | Inspector (selected port/net value, set 0/1, text entry) + clickable signal list of the current scope + "add to waveforms" |
@@ -323,6 +330,33 @@ no gutter. Markers refresh when you reopen a tab or save the file.
 | Ctrl+\ | split the focused pane **right** (side by side) |
 | Ctrl+Alt+\ | split the focused pane **down** (stacked) |
 | Ctrl+1 … Ctrl+4 | focus editor pane 1…4 (left→right / top→bottom) |
+
+### Syntax errors are marked where they are
+A file that does not parse is not left to a status-bar count. The line the front
+end gave up on gets a **wavy red underline**, a **red dot in the gutter**, and a
+**red tick on the overview rail** (so it stays findable once it has scrolled
+away); hovering the line gives the parser's own reason (e.g. *expected ';' near
+'DFlipFlop'*, *'def' expects ':' before the end of the line*), and the status bar
+shows **✕ N syntax** with the list on hover.
+
+The circuit board says the same thing where the circuit is drawn: a panel at the
+top-left lists syntax problems in the files the design was built from —
+*RippleUp.v:31 expected ';' near 'DFlipFlop'* — plus a row counting the
+elaboration notes (constructs that were dropped or assumed). Clicking a listed
+line opens the file at that line in the source view. A design that failed to
+load keeps the board it had, and the panel names the file, the reason, and whose
+circuit is actually on screen. `svboard --check design.v` prints the same report
+as `diag: file:line: message`, so a headless run says what a squiggle says.
+
+Only languages svboard has a parser for are checked: **SystemVerilog/Verilog**
+(the same front end that elaborates the design, so a squiggle means exactly
+"this will not build") and **Python** testbenches (a structural check for the
+mistakes that make a script unrunnable — unclosed brackets, runaway quotes, a
+block header missing its colon; the real interpreter's traceback stays the
+authority for anything subtler). For anything else the status bar says
+*syntax not checked*, because a clean file and an unchecked one otherwise look
+identical. Adding a language is one `Checker` implementation plus one line in
+the registry — see `src/diag.rs` and `AGENTS.md`.
 
 ### Pane splitting
 The source editor can be split into multiple panes, like VS Code editor groups.
@@ -625,14 +659,18 @@ hit 🔨 to build with apio or drive the LEDs/buttons widgets while simulating.
 src/
   preproc.rs Verilog preprocessor (`define/`undef/`ifdef/`include + expansion)
   lexer.rs   tokenizer (identifiers, sized literals, punctuation)
-  parser.rs  recursive-descent parser → ast.rs
+  parser.rs  recursive-descent parser → ast.rs (parse errors carry the char span
+             they were raised at, so they can be put back on a source line)
+  diag.rs    syntax diagnostics: the reporting type, one Checker per language and
+             the registry that maps a file to its checker (see AGENTS.md)
   ast.rs     AST types (ModuleDef, GenItem, Stmt, Expr, PType)
   sim.rs     elaborator + cycle simulator (scopes, signals, Loc = signal+range,
              value model Val, expr/statement eval, settle/step_half)
   layout.rs  circuit-board placement, port anchors, wire routing
   board.rs   board JSON parsing, discovery, port matching, xdc/apio.ini generation
   flow.rs    one-click compile/deploy runner (streams toolchain output)
-  pytb.rs    Python bridge (line protocol, script process, SDK export)
+  pytb.rs    Python bridge (line protocol, script process, SDK export) and the
+             structural Python syntax checker registered with diag.rs
   theme.rs   Dark+/Light+ themes, vector icons, tabs
   editor.rs  code editor: tokenizer/highlighting, auto-indent, find/replace, line ops
   files.rs   Explorer file operations (new/rename/delete) and file templates

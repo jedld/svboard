@@ -50,8 +50,10 @@ preproc.rs → lexer.rs → parser.rs → ast.rs → sim.rs → layout.rs → pa
 |---|---|
 | `preproc.rs` | `` `define/`undef/`ifdef/`include `` and macro expansion |
 | `lexer.rs`   | tokenizer (identifiers, sized literals, punctuation) |
-| `parser.rs`  | recursive-descent parser → `ast.rs` types |
+| `parser.rs`  | recursive-descent parser → `ast.rs` types; parse errors keep the char span they were raised at (`errors` / `error_spans` are parallel) |
+| `diag.rs` | language-neutral syntax diagnostics: `Diag` (line + message), a `Checker` trait per language, and `checker()` — the one registry mapping `editor::Lang` to its analysis; also maps parser token spans back onto the lines of the file being shown (`preproc::line_map`) |
 | `ast.rs`     | AST types (`ModuleDef`, `GenItem`, `Stmt`, `Expr`, `PType`) |
+| `source_resolve.rs` | opening one file: sibling dependency + package discovery, ambiguity, choosing the opened file's own top |
 | `sim.rs`     | elaborator + cycle simulator (scopes, signals, `Loc`, `Val`, eval, step) |
 | `layout.rs`  | board placement, port anchors, wire routing; `Params` spacing knobs |
 | `board.rs`   | FPGA board support: board JSON defs (bundled/user/workspace), discovery, resource↔port matching, xdc + apio.ini generation |
@@ -66,7 +68,7 @@ preproc.rs → lexer.rs → parser.rs → ast.rs → sim.rs → layout.rs → pa
 | `files.rs`   | Explorer file ops (new/rename/delete) + starter templates |
 | `config.rs`  | VS Code-style JSON settings (see below) |
 | `dialogs.rs` | native file/folder dialogs queued off the UI thread (`dialogs::Runner`; `App::start_dialog` / `App::apply_dialog`) |
-| `pytb.rs`    | Python testbench bridge (line protocol, subprocess, SDK export) |
+| `pytb.rs`    | Python testbench bridge (line protocol, subprocess, SDK export); also the `diag::Checker` for `.py` (structural: brackets, quotes, block-header colons) |
 | `export.rs`  | SVG / PNG export of the board |
 | `about.rs`   | build info (`BUILD`), About + shortcuts windows |
 | `main.rs`    | the `App`: panels, canvas painting, waveforms, controls, dialogs |
@@ -85,6 +87,49 @@ silently dropped. (2) Any edge-triggered always block — including plain
 edge), never `Scope::combs` (re-run each `settle()` pass, multiplying the
 update); `parser::parse_always` sets kind="ff" whenever an event uses
 posedge/negedge/edge.
+
+Opening **one** file goes through `source_resolve::resolve`, which separates
+*declaring* a definition from merely *mentioning* it: `Preproc` records the
+output-line ranges that arrived through an `` `include ``, and
+`preproc::declared_modules` turns them into the module names the requested file
+declares itself. Two rules depend on that list: the top is chosen among the
+opened file's own modules (so `` `include ``ing a busy helper cannot steal the
+board — Johnson.v used to draw DFlipFlop.v), and a dependency is ambiguous only
+between files that *declare* it (examples/RippleUp.v used to fail outright
+because Johnson.v contains DFlipFlop through an include of DFlipFlop.v). A `.f`
+filelist keeps the plain `pick_top` heuristic instead. On the board, port
+name/value pills are painted *inside* their scope's border, so `layout::edge_w`
+holds a non-leaf's child grid back from its left and right edges by its widest
+pill (capped at `GATE_MARGIN`); without that lip a top-level bus pill lands on
+the outermost child's port pills.
+
+**Syntax diagnostics.** `src/diag.rs` is the reporting side of "show me what did
+not parse"; the analysis side belongs to each language. `Diag { line, msg }` is
+language-neutral, every analysis implements `Checker`, and `checker(Lang)` is
+the *only* registration — the editor, the board overlay, the status bar and
+`--check` all go through `check()`, so a new language (Tcl, `.FDC`, TOML) needs
+a `Checker` next to whatever parsing that language already has plus one line in
+that match arm. Verilog uses the real front end (`Parser::with_spans` over
+`lexer::tokenize_spans`): `preproc` now records `line_map`, the source line each
+preprocessed line came from, so token char spans become source lines and text
+that arrived through an `` `include `` is blamed on the `` `include `` line — the
+line the reader can act on. Two placement refinements keep the mark where the
+hand goes: `expected ';'` steps back to the statement that lost the semicolon,
+and `expected 'endmodule'` names the module's own header. Both apply only to
+lines the file owns. Python (`pytb::SyntaxChecker`) has no grammar here — the
+testbench runs in a real interpreter — so it checks structure only (unclosed /
+mismatched brackets, unterminated strings, block keywords with no `:`), using
+`editor::tokenize` with a code/island bitmap so brackets and colons inside
+strings and comments are ignored; it deliberately reports nothing about anything
+subtler. `App::diag_cache` (per open buffer, re-run after ~0.35 s of typing) is
+what the editor squiggles; `App::load_diags` (computed in `install_design` and
+on failed loads by `App::diagnose`) is what the board lists. The board overlay
+rows are allocated as clickable rects *before* `paint_board`, like the minimap,
+so a click opens that line instead of probing the port underneath; a load that
+failed keeps the old board and `App::load_error` says whose circuit that is.
+Parser messages name tokens the way a person would (`'DFlipFlop'`, `end of
+file`) via `parser::tok_name`, never the `Debug` form, because they are read by
+users now.
 
 ## Settings / configuration
 

@@ -2,15 +2,42 @@
 #![allow(dead_code)]
 
 use crate::ast::*;
-use crate::lexer::Tok;
+use crate::lexer::{Spanned, Tok};
 
 pub struct Parser<'a> {
     toks: Vec<Tok>,
+    /// Char range `[start, end)` of each token in the text that was lexed,
+    /// parallel to `toks`. `(usize::MAX, usize::MAX)` when the caller supplied
+    /// a bare token stream, i.e. when positions are unavailable.
+    spans: Vec<(usize, usize)>,
     pos: usize,
     pub errors: Vec<String>,
+    /// Where each `errors` entry was raised, parallel to it, as a char range in
+    /// the lexed text — so the editor can underline it. `usize::MAX` when the
+    /// parser cannot say (a position-free token stream, or a note raised while
+    /// expanding a task body).
+    pub error_spans: Vec<(usize, usize)>,
+    /// Stray top-level tokens already reported (see `parse_design`): a file that
+    /// loses its way reports once per token otherwise.
+    strays: usize,
     simulation_warnings: Vec<String>,
     timescale: Option<Result<TimeScale, String>>,
     _f: &'a str,
+}
+
+/// How a token is *named* in a parse error. The `Debug` form — `Some(Word(
+/// "DFlipFlop"))` — is exact but reads like a panic, and these strings now go
+/// where people read them: the editor's squiggle tooltip, the board's
+/// diagnostics list, `--check`. So they are written the way someone would say
+/// it out loud: expected ';' near 'DFlipFlop'.
+fn tok_name(t: Option<&Tok>) -> String {
+    match t {
+        None => "end of file".to_string(),
+        Some(Tok::Word(w)) => format!("'{w}'"),
+        Some(Tok::Num(n)) => n.clone(),
+        Some(Tok::P(p)) => format!("'{p}'"),
+        Some(Tok::Directive(d)) => d.clone(),
+    }
 }
 
 const KEYWORDS: &[&str] = &[
@@ -168,13 +195,58 @@ impl<'a> Parser<'a> {
     }
 
     pub fn new(toks: Vec<Tok>, f: &'a str) -> Self {
+        let unknown = vec![(usize::MAX, usize::MAX); toks.len()];
         Parser {
             toks,
+            spans: unknown,
             pos: 0,
             errors: Vec::new(),
+            error_spans: Vec::new(),
+            strays: 0,
             simulation_warnings: Vec::new(),
             timescale: None,
             _f: f,
+        }
+    }
+
+    /// Parse a span-tagged stream so diagnostics can be placed back on the text.
+    pub fn with_spans(spans: Vec<Spanned>, f: &'a str) -> Self {
+        let toks = spans.iter().map(|s| s.tok.clone()).collect();
+        let ranges = spans.iter().map(|s| (s.start, s.end)).collect();
+        Parser {
+            toks,
+            spans: ranges,
+            pos: 0,
+            errors: Vec::new(),
+            error_spans: Vec::new(),
+            strays: 0,
+            simulation_warnings: Vec::new(),
+            timescale: None,
+            _f: f,
+        }
+    }
+
+    /// Record a diagnostic at the token the parser is looking at. `errors` keeps
+    /// its exact message list and order: the parity and capstone suites compare
+    /// it against what each fixture expects.
+    fn fail(&mut self, message: impl Into<String>) {
+        let span = self.at_span();
+        self.fail_at(message, span);
+    }
+
+    /// Record a diagnostic whose place is known (or unknown: `MAX..MAX`).
+    fn fail_at(&mut self, message: impl Into<String>, span: (usize, usize)) {
+        self.errors.push(message.into());
+        self.error_spans.push(span);
+    }
+
+    /// Char range of the current token; at EOF the last token is blamed, which
+    /// is where an "unexpected end of file" is worth pointing.
+    fn at_span(&self) -> (usize, usize) {
+        let last = self.spans.len().saturating_sub(1);
+        match self.spans.get(self.pos.min(last)) {
+            Some(s @ (start, _)) if *start != usize::MAX => *s,
+            _ => (usize::MAX, usize::MAX),
         }
     }
 
@@ -227,8 +299,7 @@ impl<'a> Parser<'a> {
         if self.eat(p) {
             true
         } else {
-            self.errors
-                .push(format!("expected '{}' near {:?}", p, self.peek()));
+            self.fail(format!("expected '{p}' near {}", tok_name(self.peek())));
             false
         }
     }
@@ -321,7 +392,7 @@ impl<'a> Parser<'a> {
                 } else {
                     let scale = parse_timescale(&directive);
                     if let Err(message) = &scale {
-                        self.errors.push(message.clone());
+                        self.fail(message.clone());
                     }
                     self.timescale = Some(scale);
                 }
@@ -331,6 +402,13 @@ impl<'a> Parser<'a> {
             } else if self.is_kw("package") {
                 let p = parse_package_impl(self);
                 d.packages.push(p);
+            } else if self.is_kw("import") || self.is_kw("export") {
+                // A compilation-unit import: names are resolved through the
+                // package at elaboration, so the declaration is skipped whole.
+                while self.peek().is_some() && !self.is_p(";") {
+                    self.pos += 1;
+                }
+                self.eat(";");
             } else if self.is_kw("function") || self.is_kw("task") {
                 let endk = if self.is_kw("function") {
                     "endfunction"
@@ -343,6 +421,16 @@ impl<'a> Parser<'a> {
                 }
                 self.pos += 1;
             } else {
+                // A token that starts nothing is a typo (a misspelled keyword, a
+                // dropped 'endmodule' above it). Report a bounded number of them:
+                // after that the file is lost and every token would complain.
+                if self.strays < 20 {
+                    self.strays += 1;
+                    self.fail(format!(
+                        "unexpected {} outside a module or package",
+                        tok_name(self.peek())
+                    ));
+                }
                 self.pos += 1;
             }
         }
@@ -508,10 +596,23 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect_p(")");
+            // A port list must be closed with ';' — without it the body used to
+            // swallow the first statement as if it were another port.
+            if !self.eat(";") {
+                self.fail(format!(
+                    "expected ';' after the port list near {}",
+                    tok_name(self.peek())
+                ));
+            }
         }
         self.eat(";");
         let raw_items = self.parse_items(&["endmodule"]);
-        self.eat_kw("endmodule");
+        if !self.eat_kw("endmodule") {
+            self.fail(format!(
+                "expected 'endmodule' to close module '{name}' near {}",
+                tok_name(self.peek())
+            ));
+        }
         let (items, typedefs) = self.extract_typedefs(raw_items);
         let tasks: std::collections::HashMap<String, Stmt> = items.iter().filter_map(|item| {
             if let GenItem::Task(name, body) = item {
@@ -559,7 +660,7 @@ impl<'a> Parser<'a> {
             if let Some(Tok::Directive(directive)) = self.peek().cloned() {
                 self.pos += 1;
                 let message = format!("directive inside a definition is unsupported: {directive}");
-                self.errors.push(message.clone());
+                self.fail(message.clone());
                 self.simulation_warnings.push(message);
                 continue;
             }
@@ -682,7 +783,7 @@ impl<'a> Parser<'a> {
             return Some(GenItem::IfGen { cond, t, e });
         }
         if self.is_kw("final") {
-            self.errors.push("ignored 'final' block".to_string());
+            self.fail("ignored 'final' block");
             self.pos += 1;
             self.parse_stmt(); // consume whole block, discard
             return None;
@@ -703,9 +804,8 @@ impl<'a> Parser<'a> {
             }
             let stmt = self.parse_stmt();
             if delayed || stmt_needs_time(&stmt) {
-                self.errors.push(
+                self.fail(
                     "timed or event-controlled initial block is unsupported (initial blocks run at time 0)"
-                        .to_string(),
                 );
                 return None;
             }
@@ -740,7 +840,7 @@ impl<'a> Parser<'a> {
                 self.pos += 2;
             }
             if !self.eat(";") {
-                self.errors.push(format!("task '{}' with arguments is unsupported", name));
+                self.fail(format!("task '{}' with arguments is unsupported", name));
                 while self.peek().is_some() && !self.is_kw("endtask") {
                     self.pos += 1;
                 }
@@ -1258,7 +1358,7 @@ impl<'a> Parser<'a> {
                     let sig = self.word_string().unwrap_or_default();
                     events.push(format!("{} {}", e, sig));
                     if !self.is_p(")") && !self.is_kw("or") && !self.is_p(",") {
-                        self.errors.push("only simple named edge signals are supported".into());
+                        self.fail("only simple named edge signals are supported");
                     }
                     self.eat_kw("or");
                     self.eat(",");
@@ -1316,7 +1416,7 @@ impl<'a> Parser<'a> {
         } else if matches!(self.peek(), Some(Tok::Num(_)) | Some(Tok::Word(_))) {
             self.parse_primary()
         } else {
-            self.errors.push("expected delay value after '#'".into());
+            self.fail("expected delay value after '#'");
             Expr::Unconnected
         }
     }
@@ -1538,7 +1638,12 @@ impl<'a> Parser<'a> {
         match stmt {
             Stmt::Call(name, args) => {
                 if !args.is_empty() || stack.contains(name) || !tasks.contains_key(name) {
-                    self.errors.push(format!("unsupported task call '{}'", name));
+                    // the task body is expanded after parsing, so the parser's
+                    // position no longer has anything to do with this call
+                    self.fail_at(
+                        format!("unsupported task call '{}'", name),
+                        (usize::MAX, usize::MAX),
+                    );
                     return;
                 }
                 stack.push(name.clone());

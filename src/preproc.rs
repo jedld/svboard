@@ -9,6 +9,17 @@ pub struct Preproc {
     include_dirs: Vec<PathBuf>,
     depth: usize,
     timescale: Option<String>,
+    /// Line ranges (1-based, inclusive) inside the text returned by the most
+    /// recent *top-level* `run` whose lines came from an `` `include `` file
+    /// rather than from the requested source itself. Nested includes are
+    /// covered because their text is part of the block the top-level frame
+    /// splices in.
+    included: Vec<(usize, usize)>,
+    /// Output line → 1-based line of the requested source that produced it, for
+    /// the most recent top-level `run` (`0` for a line the preprocessor itself
+    /// injected). One entry per emitted line, so a diagnostic raised in the
+    /// preprocessed text can be pointed back at the file on disk.
+    line_map: Vec<u32>,
 }
 
 #[derive(Clone)]
@@ -24,6 +35,8 @@ impl Preproc {
             include_dirs: Vec::new(),
             depth: 0,
             timescale: None,
+            included: Vec::new(),
+            line_map: Vec::new(),
         }
     }
 
@@ -31,18 +44,37 @@ impl Preproc {
         self.include_dirs.push(d.as_ref().to_path_buf());
     }
 
+    /// Line ranges of the current run's output that were pulled in by an
+    /// `` `include `` (see the `included` field).
+    pub fn included_ranges(&self) -> &[(usize, usize)] {
+        &self.included
+    }
+
+    /// Output line → source line of the requested file (see the `line_map`
+    /// field). Empty until a top-level `run` fills it.
+    pub fn line_map(&self) -> &[u32] {
+        &self.line_map
+    }
+
     pub fn run(&mut self, src: &str, base_dir: &Path) -> String {
         let mut out = String::new();
-        if self.depth == 0 {
+        let top = self.depth == 0;
+        if top {
+            self.included.clear();
+            self.line_map.clear();
             if let Some(timescale) = &self.timescale {
                 out.push_str(timescale);
                 out.push('\n');
+                self.line_map.push(0); // injected, not from a source line
             }
         }
         // conditional stack: (taking_this_branch, any_branch_taken_so_far)
         let mut stack: Vec<(bool, bool)> = Vec::new();
         let active = |stack: &Vec<(bool, bool)>| stack.iter().all(|(a, _)| *a);
-        for raw in src.lines() {
+        for (i, raw) in src.lines().enumerate() {
+            // every '\n' appended to `out` below must get exactly one line_map
+            // entry, or the map stops agreeing with the text it describes
+            let srcline = (i + 1) as u32;
             let t = raw.trim_start();
             if t.starts_with('`') {
                 let word = directive_word(&t[1..]);
@@ -53,11 +85,25 @@ impl Preproc {
                             let p = resolve(&path, base_dir, &self.include_dirs);
                             if let Ok(txt) = std::fs::read_to_string(&p) {
                                 if self.depth < 16 {
+                                    let top_level = self.depth == 0;
                                     self.depth += 1;
                                     let inc = self.run(&txt, p.parent().unwrap_or(base_dir));
                                     self.depth -= 1;
+                                    let start = out.matches('\n').count() + 1;
+                                    let lines = inc.matches('\n').count() + 1; // + the blank line
                                     out.push_str(&inc);
                                     out.push('\n');
+                                    if top_level {
+                                        let end = out.matches('\n').count();
+                                        self.included.push((start, end));
+                                    }
+                                    // blame the `include line itself for the text
+                                    // it dragged in — that is the line to open
+                                    if top {
+                                        for _ in 0..lines {
+                                            self.line_map.push(srcline);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -119,15 +165,24 @@ impl Preproc {
                     }
                 }
                 out.push('\n'); // preserve line count
+                if top {
+                    self.line_map.push(srcline);
+                }
                 continue;
             }
             if !active(&stack) {
                 out.push('\n');
+                if top {
+                    self.line_map.push(srcline);
+                }
                 continue;
             }
             let expanded = self.expand(raw);
             out.push_str(&expanded);
             out.push('\n');
+            if top {
+                self.line_map.push(srcline);
+            }
         }
         out
     }
@@ -204,6 +259,69 @@ impl Preproc {
         }
         out
     }
+}
+
+/// Module names *declared by the preprocessed text itself*, as opposed to the
+/// ones it only mentions because an `` `include `` dragged in another file.
+/// `included` comes from `Preproc::included_ranges`. Comment text is skipped,
+/// and a `module` keyword landing on an included line never starts a name.
+pub fn declared_modules(text: &str, included: &[(usize, usize)]) -> Vec<String> {
+    let mut names = Vec::new();
+    // (word, line) pairs in source order
+    let mut words: Vec<(String, usize)> = Vec::new();
+    let mut line = 1usize;
+    let b: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    let mut in_block_comment = false;
+    while i < b.len() {
+        let c = b[i];
+        if c == '\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if c == '*' && b.get(i + 1) == Some(&'/') {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && b.get(i + 1) == Some(&'/') {
+            while i < b.len() && b[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && b.get(i + 1) == Some(&'*') {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if c.is_alphabetic() || c == '_' {
+            let start = i;
+            while i < b.len() && (b[i].is_alphanumeric() || b[i] == '_' || b[i] == '$') {
+                i += 1;
+            }
+            words.push((b[start..i].iter().collect(), line));
+            continue;
+        }
+        i += 1;
+    }
+    let owned = |ln: usize| !included.iter().any(|&(s, e)| ln >= s && ln <= e);
+    for (k, (w, ln)) in words.iter().enumerate() {
+        if w != "module" && w != "macromodule" || !owned(*ln) {
+            continue;
+        }
+        // the name is the next word, whatever line it landed on
+        let Some((name, _)) = words.get(k + 1) else { continue };
+        if name != "module" && !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    names
 }
 
 fn directive_word(s: &str) -> String {
@@ -290,4 +408,40 @@ fn resolve(path: &str, base_dir: &Path, dirs: &[PathBuf]) -> PathBuf {
         }
     }
     cand
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declared_modules_skips_comments_and_included_text() {
+        let text = "// module in_a_line_comment(a);\n\
+                    /* module in_a_block_comment(); */\n\
+                    module real (a);\n\
+                    endmodule\n\
+                    module helper();\n\
+                    endmodule\n";
+        // the helper block (lines 5-6) arrived through an `include
+        assert_eq!(declared_modules(text, &[(5, 6)]), vec!["real".to_string()]);
+        assert_eq!(
+            declared_modules(text, &[]),
+            vec!["real".to_string(), "helper".to_string()]
+        );
+    }
+
+    /// The ranges a real `include produces cover the whole nested block, so a
+    /// declaration in an indirectly included file is not credited to the opener.
+    #[test]
+    fn include_ranges_follow_nested_files() {
+        let dir = std::env::temp_dir().join(format!("svboard-pp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("leaf.v"), "module leaf();\nendmodule\n").unwrap();
+        std::fs::write(dir.join("mid.v"), "`include \"leaf.v\"\nmodule mid();\nendmodule\n").unwrap();
+        let mut pp = Preproc::new();
+        let text = pp.run("`include \"mid.v\"\nmodule opener();\nendmodule\n", &dir);
+        let names = declared_modules(&text, pp.included_ranges());
+        assert_eq!(names, vec!["opener".to_string()]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

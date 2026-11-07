@@ -157,6 +157,28 @@ fn n_children(sim: &Sim, sid: usize) -> usize {
     sim.scopes[sid].children.len()
 }
 
+/// Width of the pill a port pin gets in the board paint: the name, plus a
+/// value for buses (`outBus 0`, `io 26'h04c4b20`), plus the 8 px the pill is
+/// offset in from the border and its own padding.
+fn pill_w(name: &str, bits: usize) -> f32 {
+    let digits = bits.div_ceil(4).max(1) + 3; // "<w>'h" prefix + hex digits
+    let chars = name.chars().count() + if bits > 1 { 1 + digits } else { 2 };
+    11.0 + chars as f32 * 6.2
+}
+
+/// Space a scope must keep clear along its own left/right borders for the
+/// pills of its edge ports. Pills are painted *inside* the box, so a scope
+/// full of children has to hold its children back by this much, otherwise its
+/// output pill lands on the outermost child's own port pills (a leaf keeps
+/// this space as `GATE_MARGIN` around its schematic instead).
+fn edge_w(sim: &Sim, sid: usize) -> f32 {
+    let mut w = 0.0f32;
+    for (name, sig, _) in &sim.scopes[sid].ports {
+        w = w.max(pill_w(name, sim.sigs[*sig].w));
+    }
+    (w + 6.0).min(GATE_MARGIN) // 6 px kept clear of the child border
+}
+
 impl Layout {
     /// Whether the schematic of `scope` sits on a leaf-module background.
     pub fn gate_on_leaf(&self, scope: usize) -> bool {
@@ -273,7 +295,14 @@ fn measure(sim: &Sim, sid: usize, lay: &mut Layout, depth: usize, p: &Params) ->
         for &c in &sim.scopes[sid].children {
             sizes.push(measure(sim, c, lay, depth + 1, p));
         }
-        let (gw, gh) = grid_size(&sizes, &cells(sim, sid, &sizes), kids, channel_w(sim, sid, p), p);
+        let (gw, gh) = grid_size(
+            &sizes,
+            &cells(sim, sid, &sizes),
+            kids,
+            channel_w(sim, sid, p),
+            edge_w(sim, sid),
+            p,
+        );
         match lay.gates.get(&sid) {
             // the module's own (glue) logic gets a strip below its children
             Some(n) => (gw.max(n.w + 2.0 * GATE_MARGIN), gh + strip_h(n)),
@@ -315,15 +344,16 @@ fn leaf_size(sim: &Sim, sid: usize, p: &Params, net: Option<&crate::gates::Net>)
     }
 }
 
-fn grid_size(sizes: &[(f32, f32)], cells: &[(usize, usize)], n: usize, gx: f32, p: &Params) -> (f32, f32) {
+fn grid_size(sizes: &[(f32, f32)], cells: &[(usize, usize)], n: usize, gx: f32, edge: f32, p: &Params) -> (f32, f32) {
     if n == 0 {
         return (120.0, 60.0);
     }
     let (_, col_w, row_h) = grid_dims(sizes, cells, n);
     let w = col_w.iter().sum::<f32>() + gx * (col_w.len() - 1) as f32;
     let h = row_h.iter().sum::<f32>() + p.gap * (row_h.len() - 1) as f32;
-    // left pad hosts the lanes of the first column; right pad is small
-    (w + gx + 16.0, h + HEADER + 16.0 + 16.0)
+    // left pad hosts the lanes of the first column *and* this scope's input
+    // pills; the right pad is its lip, enough for its output pills
+    (w + gx.max(edge) + edge, h + HEADER + 16.0 + 16.0)
 }
 
 /// One child dwarfs its siblings: put it in the middle column and stack the
@@ -503,10 +533,11 @@ fn place(sim: &Sim, sid: usize, x: f32, y: f32, lay: &mut Layout, depth: usize, 
     }
     let n = kids.len();
     let gx = channel_w(sim, sid, p);
+    let edge = edge_w(sim, sid);
     let sizes: Vec<(f32, f32)> = kids.iter().map(|c| lay.size[c]).collect();
     let cl = cells(sim, sid, &sizes);
     let (_cols, col_w, row_h) = grid_dims(&sizes, &cl, n);
-    let inner_x = x + gx;
+    let inner_x = x + gx.max(edge);
     let inner_y = y + HEADER + 16.0;
     for (i, &kid) in kids.iter().enumerate() {
         let (r, col) = cl[i];
@@ -1207,5 +1238,43 @@ mod tests {
         let c = super::anchored(&sizes).unwrap();
         assert_eq!(c, vec![(0, 0), (0, 1), (0, 2), (1, 2)]);
         assert!(super::anchored(&[(10.0, 10.0); 4]).is_none());
+    }
+
+    /// A scope's port pills are painted *inside* its own border, so its child
+    /// grid has to be held back far enough to leave them a clear lip. With only
+    /// the old 16 px lip, the top-level `outBus` pill of examples/RippleUp.v
+    /// landed on F4's q/qBar pills.
+    #[test]
+    fn parent_keeps_a_clear_lip_for_its_own_port_pills() {
+        let sv = "module dff(input logic clk, output logic q, output logic qBar);\n\
+                   assign q = clk; assign qBar = ~clk;\nendmodule\n\
+                  module top(input logic clk, input logic rst, output logic [3:0] outBus);\n\
+                  wire n1, n2, n3, n4;\n\
+                  dff F1(.clk(clk), .q(outBus[0]), .qBar(n1));\n\
+                  dff F2(.clk(clk), .q(outBus[1]), .qBar(n2));\n\
+                  dff F3(.clk(clk), .q(outBus[2]), .qBar(n3));\n\
+                  dff F4(.clk(clk), .q(outBus[3]), .qBar(n4));\nendmodule\n";
+        let design = Parser::new(lexer::tokenize(sv), "t.sv").parse_design();
+        let mut sim = Sim::new(design);
+        sim.build("top");
+        let lay = build_layout(&sim, &Params::default());
+        let parent = lay.rect[&sim.top];
+        let kids: Vec<usize> = sim.scopes[sim.top].children.clone();
+        assert_eq!(kids.len(), 4);
+        let right = kids.iter().map(|&k| lay.rect[&k][2]).fold(f32::MIN, f32::max);
+        let left = kids.iter().map(|&k| lay.rect[&k][0]).fold(f32::MAX, f32::min);
+        let out = lay.ports.iter().find(|p| p.scope == sim.top && p.name == "outBus").unwrap();
+        let inp = lay.ports.iter().find(|p| p.scope == sim.top && p.name == "clk").unwrap();
+        assert_eq!((out.pos.x, inp.pos.x), (parent[2], parent[0]));
+        assert!(
+            out.pos.x - right >= pill_w("outBus", 4),
+            "right lip {} is too narrow for the outBus pill",
+            out.pos.x - right
+        );
+        assert!(
+            left - inp.pos.x >= pill_w("clk", 1),
+            "left lip {} is too narrow for the clk pill",
+            left - inp.pos.x
+        );
     }
 }

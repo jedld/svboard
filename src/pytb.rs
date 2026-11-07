@@ -5,6 +5,8 @@
 //   script -> svboard   "<id>\t<op>\t<arg>..."     id 0 = notification (no reply)
 //   svboard -> script   "<id>\tok\t<field>..."  or  "<id>\terr\t<message>"
 use crate::App;
+use crate::diag::{self, Diag};
+use crate::editor;
 use crate::logic4::Bit;
 use crate::sim::{Loc, Val};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -584,6 +586,181 @@ fn reply(run: &mut PyRun, id: u64, r: Result<Vec<String>, String>) {
     }
 }
 
+// ---------------------------------------------------- Python syntax checking
+//
+// svboard has no Python grammar: a testbench runs in whatever real interpreter
+// `python3` is, and its traceback is the authority on anything subtle. What is
+// worth doing in-process, while the script is still being typed, is catching the
+// mistakes that make a file unrunnable and are invisible in a flat-text editor —
+// a bracket that never closes, a quote that runs away, a block header that lost
+// its colon. This is a `diag::Checker`, so the editor squiggles the line and the
+// circuit board can list it like any other diagnostic; `diag::checker` is where
+// it is registered, and it is the example a new language (Tcl, .FDC, TOML)
+// would follow.
+
+/// The checker registered for `.py` buffers.
+pub struct SyntaxChecker;
+
+impl diag::Checker for SyntaxChecker {
+    fn language(&self) -> &'static str {
+        "python"
+    }
+
+    fn check(&self, _path: &str, text: &str) -> Vec<Diag> {
+        syntax(text)
+    }
+}
+
+/// Words that open a block, so a `:` must appear before their suite starts.
+/// `match` and `case` are left out on purpose: they are soft keywords, and a line
+/// that merely *starts* with `match` is likelier an assignment target.
+const BLOCK_KW: &[&str] = &[
+    "async", "class", "def", "elif", "else", "except", "finally", "for", "if", "try", "while",
+    "with",
+];
+
+/// Structural syntax problems in a Python file, by 1-based line, oldest first.
+pub fn syntax(text: &str) -> Vec<Diag> {
+    let b: Vec<char> = text.chars().collect();
+    let n = b.len();
+    let starts = diag::line_starts(text);
+    let line_of = |off: usize| -> usize {
+        match starts.binary_search(&off) {
+            Ok(i) => i + 1,
+            Err(i) => i.max(1),
+        }
+    };
+    let toks = editor::tokenize(text, editor::Lang::Python);
+
+    // Strings and comments are text, not code: their brackets and colons mean
+    // nothing to the grammar, and `tb.get("out[3:0]")` reads fine only once the
+    // bracket inside the string is ignored.
+    let mut code = vec![true; n];
+    for t in &toks {
+        if matches!(t.kind, editor::Kind::Str | editor::Kind::Comment) && t.end <= n {
+            for c in code[t.start..t.end].iter_mut() {
+                *c = false;
+            }
+        }
+    }
+
+    let mut out: Vec<Diag> = Vec::new();
+    // A quoted run the tokenizer never saw close is an unterminated one. Prefix
+    // letters (f"", r'', b'') sit before the opening quote, so find the quote.
+    for t in &toks {
+        if t.kind != editor::Kind::Str {
+            continue;
+        }
+        let s: String = b[t.start..t.end].iter().collect();
+        let q = match s.chars().find(|c| *c == '"' || *c == '\'') {
+            Some(q) => q,
+            None => continue,
+        };
+        let body: String = s.chars().skip_while(|c| *c != q).collect();
+        let triple = body.starts_with(&format!("{q}{q}{q}"));
+        let closer: String = if triple {
+            std::iter::repeat_n(q, 3).collect()
+        } else {
+            q.to_string()
+        };
+        let closed = body.len() >= closer.len() * 2 && body.ends_with(&closer);
+        if !closed {
+            out.push(Diag {
+                line: line_of(t.start),
+                msg: "unterminated string — this quote is never closed".to_string(),
+            });
+        }
+    }
+
+    // Brackets, colons and the leading word of each statement, in one pass over
+    // the code characters. A statement in Python is a *logical* line — it may run
+    // over several physical ones inside brackets or after `\` — so the colon a
+    // block header needs can be on any of them.
+    let mut open: Vec<(usize, char)> = Vec::new();
+    let mut logical: Option<(usize, String, bool)> = None; // start line, first word, colon seen
+    for (li, ls) in starts.iter().enumerate() {
+        let le = *starts.get(li + 1).unwrap_or(&n);
+        let mut word = String::new();
+        let mut word_done = false;
+        let mut colon = false;
+        let mut tail: Option<char> = None;
+        for k in *ls..le {
+            let c = b[k];
+            if !code[k] {
+                continue;
+            }
+            match c {
+                '(' | '[' | '{' => open.push((li + 1, c)),
+                ')' | ']' | '}' => {
+                    let want = match c {
+                        ')' => '(',
+                        ']' => '[',
+                        _ => '{',
+                    };
+                    match open.pop() {
+                        Some((_, o)) if o != want => out.push(Diag {
+                            line: line_of(k),
+                            msg: format!("'{o}' is closed by '{c}'"),
+                        }),
+                        None => out.push(Diag {
+                            line: line_of(k),
+                            msg: format!("'{c}' has nothing open to close"),
+                        }),
+                        _ => {}
+                    }
+                }
+                ':' if open.is_empty() => colon = true,
+                _ => {}
+            }
+            if !word_done {
+                if word.is_empty() {
+                    if c == ' ' || c == '\t' {
+                        // indentation: the first word has not started yet
+                    } else if c.is_alphanumeric() || c == '_' {
+                        word.push(c);
+                    } else {
+                        word_done = true; // the line starts with punctuation
+                    }
+                } else if c.is_alphanumeric() || c == '_' {
+                    word.push(c);
+                } else {
+                    word_done = true;
+                }
+            }
+            if !c.is_whitespace() {
+                tail = Some(c);
+            }
+        }
+        if let Some((_, w, c)) = logical.as_mut() {
+            *c |= colon;
+            if w.is_empty() {
+                *w = word.clone();
+            }
+        } else if !word.is_empty() {
+            logical = Some((li + 1, word.clone(), colon));
+        }
+        // brackets still open, or `\` at the end: the statement keeps going
+        if !open.is_empty() || tail == Some('\\') {
+            continue;
+        }
+        match logical.take() {
+            Some((sl, w, c)) if BLOCK_KW.contains(&w.as_str()) && !c => out.push(Diag {
+                line: sl,
+                msg: format!("'{w}' expects ':' before the end of the line"),
+            }),
+            _ => {}
+        }
+    }
+    for (ln, o) in &open {
+        out.push(Diag {
+            line: *ln,
+            msg: format!("'{o}' opened here is never closed"),
+        });
+    }
+    diag::normalize(&mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,5 +793,81 @@ mod tests {
         app.serve(&mut run, 6, "reset", &[]).unwrap().unwrap();
         assert_eq!(app.serve(&mut run, 7, "time", &[]).unwrap().unwrap(), vec!["0", "0.000"]);
         run.child.wait().unwrap();
+    }
+
+    // --- structural Python syntax checking (the diag::Checker example) ------
+
+    #[test]
+    fn python_syntax_finds_the_three_mistakes_a_editor_hides() {
+        let d = syntax("def wait(clk)\n  pass\n");
+        assert!(
+            d.iter().any(|x| x.line == 1 && x.msg.contains("':'")),
+            "block header without a colon: {d:?}"
+        );
+        let d = syntax("x = foo(a, b\n");
+        assert!(
+            d.iter().any(|x| x.line == 1 && x.msg.contains('(')),
+            "bracket never closed: {d:?}"
+        );
+        let d = syntax("msg = 'run it\n");
+        assert!(
+            d.iter().any(|x| x.line == 1 && x.msg.contains("string")),
+            "quote never closed: {d:?}"
+        );
+    }
+
+    #[test]
+    fn python_syntax_blames_the_line_that_can_be_fixed() {
+        // an opener three lines up is where the user types the missing ')'
+        let d = syntax("tb.set(\n  \"a\",\n  1,\n");
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].line, 1, "{d:?}");
+        // a bracket closed by the wrong partner names both, on the line that did
+        // it — and leaves the outer bracket to report itself as unclosed
+        let d = syntax("x = foo(a, [b, c)\n");
+        assert!(
+            d.iter()
+                .any(|x| x.line == 1 && x.msg.contains('[') && x.msg.contains(')')),
+            "{d:?}"
+        );
+        // a stray closer, with nothing open
+        let d = syntax("x = 1)\n");
+        assert!(d.iter().any(|x| x.msg.contains('\'') && x.msg.contains("nothing")), "{d:?}");
+        // a colon missing from a header whose arguments span lines: the header line
+        let d = syntax("def f(a,\n  b)\n  pass\n");
+        assert_eq!(d[0].line, 1, "{d:?}");
+    }
+
+    #[test]
+    fn python_syntax_stays_quiet_on_a_testbench_that_is_fine() {
+        let src = "\
+from svboard import TB
+
+tb = TB()
+
+@tb.task
+def drive(a, b):
+    \"\"\"Set inputs and step. Usage: run it ( with a stray quote ' inside.\"\"\"
+    tb.set(\"a\", a)
+    tb.step(2)
+    return tb.get(\"out[3:0]\")  # a colon and brackets in a comment and a string
+
+if tb.top == \"dut\":
+    for i in range(
+        3,
+    ):
+        print({\"i\": i, \"s\": \"text with ) } brackets\"})
+value = (1 if drive(1, 2)
+         else 0)
+total = 1 + \\
+        2
+";
+        assert_eq!(syntax(src), vec![], "{:#?}", syntax(src));
+    }
+
+    #[test]
+    fn python_syntax_reports_at_most_one_problem_per_line() {
+        let d = syntax("def a()\ndef b()\n");
+        assert_eq!(d.len(), 2, "{d:?}");
     }
 }

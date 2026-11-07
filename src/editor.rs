@@ -1130,9 +1130,11 @@ pub fn jump(
 /// `true` when the text was modified.
 ///
 /// `hints` are inline decorations: `(1-based line, label)` shown right-aligned
-/// at the end of that line (used for simulation value hints). `goto_req` is set
-/// to the char offset under a Ctrl+Click so the caller can resolve go-to-
-/// definition (the `TextEdit` has already moved the caret there).
+/// at the end of that line (used for simulation value hints). `diags` are the
+/// syntax diagnostics of this very buffer: the line is squiggled, the gutter gets
+/// a red dot, the overview rail a red tick, and hovering names the problem.
+/// `goto_req` is set to the char offset under a Ctrl+Click so the caller can
+/// resolve go-to-definition (the `TextEdit` has already moved the caret there).
 pub fn show(
     ui: &mut egui::Ui,
     th: &Theme,
@@ -1143,6 +1145,7 @@ pub fn show(
     active: bool,
     gutter: Option<&crate::git::Gutter>,
     hints: &[(usize, String)],
+    diags: &[crate::diag::Diag],
     goto_req: &mut Option<usize>,
     regions: &[crate::index::Region],
     folded: &mut std::collections::BTreeSet<usize>,
@@ -1223,6 +1226,14 @@ pub fn show(
         .iter()
         .filter_map(|(l, s)| fold::shown_line_for_real(&proj, *l).map(|sl| (sl, s)))
         .collect();
+    // Diagnostics are keyed by real line; a folded-away line has no shown line,
+    // so its squiggle is simply hidden along with the line.
+    let mut diag_map: std::collections::HashMap<usize, Vec<String>> = Default::default();
+    for d in diags {
+        if let Some(sl) = fold::shown_line_for_real(&proj, d.line) {
+            diag_map.entry(sl).or_default().push(d.msg.clone());
+        }
+    }
 
     // ---- editing commands (applied before the TextEdit sees the keys). These
     // run against the *shown* buffer in shown coordinates; the projection
@@ -1339,6 +1350,11 @@ pub fn show(
     let ppos = ui.input(|i| i.pointer.hover_pos());
     let pclicked = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
     let mut fold_click: Option<usize> = None;
+    // Syntax diagnostics: hit rects for the hover tooltip (collected while the
+    // rows are painted, shown after the scroll area so it floats above it) and
+    // the shown lines that need a mark on the overview rail.
+    let mut diag_hits: Vec<(Rect, Vec<String>)> = Vec::new();
+    let mut diag_rail: Vec<usize> = Vec::new();
     // Wrap on → only a vertical scrollbar (lines fit the pane width); wrap off
     // → allow horizontal scrolling for long lines.
     let scroll = if st.word_wrap {
@@ -1497,6 +1513,36 @@ pub fn show(
                                 hint_col,
                             );
                         }
+                        // Syntax diagnostics: a wavy underline beneath the text of
+                        // the line the parser gave up on, plus a red dot in the
+                        // gutter. Hovering the line names the problem.
+                        if let Some(msgs) = diag_map.get(&shown_line) {
+                            let x0 = origin.x + row.pos.x;
+                            let x1 = x0 + row.size.x.max(3.0 * size);
+                            let yb = y + row.size.y - 1.5;
+                            let mut pts: Vec<Pos2> = Vec::new();
+                            let mut x = x0;
+                            let mut up = true;
+                            while x <= x1 {
+                                pts.push(Pos2::new(x, if up { yb - 1.5 } else { yb + 0.5 }));
+                                x += 3.0;
+                                up = !up;
+                            }
+                            ui.painter().line(pts, Stroke::new(1.2, th.bad));
+                            ui.painter().circle_filled(
+                                Pos2::new(origin.x - gutter_w + 10.0, y + row.size.y / 2.0),
+                                2.8,
+                                th.bad,
+                            );
+                            diag_rail.push(shown_line);
+                            diag_hits.push((
+                                Rect::from_min_max(
+                                    Pos2::new(origin.x - gutter_w, y),
+                                    Pos2::new(x1.max(origin.x + 30.0), y + row.size.y),
+                                ),
+                                msgs.clone(),
+                            ));
+                        }
                     }
                     new_line = row.ends_with_newline;
                     if new_line {
@@ -1614,6 +1660,24 @@ pub fn show(
                     }
                 }
 
+                // red ticks on the overview rail: a syntax error stays findable
+                // when its line is scrolled out of view
+                if !diag_rail.is_empty() {
+                    let n = galley.rows.len().max(1) as f32;
+                    let rx = clip.right() - 3.0;
+                    for sl in &diag_rail {
+                        let t = ((*sl - 1) as f32 / n).clamp(0.0, 1.0);
+                        ui.painter().rect_filled(
+                            Rect::from_min_max(
+                                Pos2::new(rx, clip.top() + clip.height() * t),
+                                Pos2::new(rx + 3.0, clip.top() + clip.height() * (t + 1.0 / n)),
+                            ),
+                            0.0,
+                            th.bad,
+                        );
+                    }
+                }
+
                 if let Some(target) = st.scroll_to.take() {
                     // `target` is a REAL char offset (goto/find); translate to
                     // the shown buffer's coordinate space for the galley.
@@ -1628,6 +1692,44 @@ pub fn show(
             });
         });
     let _ = scroll_target;
+
+    // Diagnostic tooltip. The TextEdit owns pointer interaction in the text
+    // area, so the hit test is done by hand; the tip itself is an egui Area in
+    // tooltip order, which floats above every pane and window and is never
+    // clipped by this one.
+    if let Some(p) = ppos {
+        if let Some(msgs) = diag_at(&diag_hits, p) {
+            egui::Area::new(egui::Id::new(("svboard-diag-tip", path.to_string())))
+                .fixed_pos(p + Vec2::new(12.0, 14.0))
+                .order(egui::Order::Tooltip)
+                // a label, not a widget: it must never take a click from the
+                // text underneath it
+                .interactable(false)
+                .constrain(true)
+                .show(&ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(th.sidebar)
+                        .stroke(Stroke::new(1.0, th.bad))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                            ui.label(
+                                egui::RichText::new(if msgs.len() > 1 {
+                                    format!("{} syntax errors on this line", msgs.len())
+                                } else {
+                                    "syntax error".to_string()
+                                })
+                                .strong()
+                                .color(th.bad),
+                            );
+                            for m in msgs {
+                                ui.label(egui::RichText::new(m).color(th.text));
+                            }
+                        });
+                });
+        }
+    }
 
     // A chevron was clicked: toggle the fold for that real header line. The
     // projection is already built, so reflect it by flagging changed → the next
@@ -1647,6 +1749,16 @@ pub fn show(
         changed = true;
     }
     changed
+}
+
+/// The messages of the line the pointer is over, if any. Scoped to the row on
+/// purpose: a tip that followed the cursor anywhere in the pane would be a guess
+/// about which line the reader meant. `hits` are the rows painted this frame, in
+/// painter space.
+fn diag_at(hits: &[(Rect, Vec<String>)], p: Pos2) -> Option<Vec<String>> {
+    hits.iter()
+        .find(|(r, _)| r.contains(p))
+        .map(|(_, m)| m.clone())
 }
 
 /// The find/replace/go-to-line bar. Returns `true` if it modified the text.
@@ -2037,5 +2149,152 @@ mod tests {
             assert_eq!(job.text, "module m; endmodule");
             assert!(job.sections.len() >= 3);
         }
+    }
+
+    // --- syntax diagnostics in the editor ---------------------------------
+    //
+    // A squiggle nobody can see is a bug nobody can find, so the marks the
+    // painter makes are asserted on the shape list, the way the canvas hover
+    // tests in main.rs do.
+
+    #[test]
+    fn a_diagnostic_line_is_squiggled_marked_in_the_gutter_and_ticked_on_the_rail() {
+        let th = Theme::dark();
+        let ctx = egui::Context::default();
+        let diags = vec![crate::diag::Diag {
+            line: 2,
+            msg: "expected ';' near 'endmodule'".to_string(),
+        }];
+        let run = |pointer: Option<egui::Pos2>, diags: &[crate::diag::Diag]| {
+            let mut st = EditorState::default();
+            let mut text = "module m(input a);\n  wire w\nendmodule\n".to_string();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(520.0, 320.0),
+                )),
+                events: pointer
+                    .map(|p| vec![egui::Event::PointerMoved(p)])
+                    .unwrap_or_default(),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut goto = None;
+                let mut folded = std::collections::BTreeSet::new();
+                show(
+                    ui,
+                    &th,
+                    &mut st,
+                    "dut.v",
+                    &mut text,
+                    0,
+                    true,
+                    None,
+                    &[],
+                    diags,
+                    &mut goto,
+                    &[],
+                    &mut folded,
+                );
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let marks = |out: &egui::FullOutput| -> (usize, usize, usize) {
+            (
+                out.shapes
+                    .iter()
+                    .filter(|s| {
+                        matches!(&s.shape, egui::Shape::Path(p) if p.stroke.width == 1.2 && p.points.len() > 8)
+                    })
+                    .count(),
+                out.shapes
+                    .iter()
+                    .filter(|s| {
+                        matches!(&s.shape, egui::Shape::Circle(c) if c.fill == th.bad)
+                    })
+                    .count(),
+                out.shapes
+                    .iter()
+                    .filter(|s| {
+                        matches!(&s.shape, egui::Shape::Rect(r) if r.fill == th.bad && r.stroke.width == 0.0)
+                    })
+                    .count(),
+            )
+        };
+
+        let out = run(None, &diags);
+        let (squiggles, dots, ticks) = marks(&out);
+        assert_eq!(squiggles, 1, "one wavy underline under the bad line");
+        assert_eq!(dots, 1, "a dot in the gutter, so the mark survives long files");
+        assert_eq!(ticks, 1, "a tick on the overview rail, so it is findable off-screen");
+        assert_eq!(marks(&run(None, &[])), (0, 0, 0), "a clean buffer shows no marks");
+
+        // hovering the squiggled line names the problem: the reason, not a guess
+        let mid = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Path(p) if p.stroke.width == 1.2 && p.points.len() > 8 => {
+                    let pts = &p.points;
+                    Some(pts[pts.len() / 2])
+                }
+                _ => None,
+            })
+            .expect("the squiggle is on screen");
+        let tip = run(Some(mid + egui::Vec2::new(2.0, -4.0)), &diags);
+        assert_eq!(
+            tip.shapes
+                .iter()
+                .filter(|s| matches!(&s.shape, egui::Shape::Path(pp) if pp.stroke.width == 1.2))
+                .count(),
+            1,
+            "hovering does not add a second mark"
+        );
+
+        // The reason shown on hover belongs to the row under the pointer, not to
+        // the pane. The tip is painted in egui's own tooltip layer, whose shapes
+        // do not come back through `run_ui`, so what can be pinned here is the
+        // mapping from a pointer position to the line it names — over the row
+        // rect the frame above actually painted (gutter to end of the squiggle,
+        // one line box tall).
+        let dot = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Circle(c) if c.fill == th.bad => Some(c.center),
+                _ => None,
+            })
+            .expect("the gutter dot is on screen");
+        let reach = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Path(pp) if pp.stroke.width == 1.2 => {
+                    Some(pp.points.iter().fold(0.0f32, |a, p| a.max(p.x)))
+                }
+                _ => None,
+            })
+            .fold(0.0f32, f32::max);
+        let hits = [(
+            Rect::from_min_max(
+                Pos2::new(dot.x - 10.0, mid.y - 12.0),
+                Pos2::new(reach + 3.0, mid.y + 3.0),
+            ),
+            vec!["expected ';' near 'endmodule'".to_string()],
+        )];
+        assert_eq!(
+            diag_at(&hits, mid + egui::Vec2::new(2.0, -4.0)).unwrap(),
+            vec!["expected ';' near 'endmodule'".to_string()],
+            "the pointer on the marked line gets its reason"
+        );
+        assert!(
+            diag_at(&hits, Pos2::new(reach + 30.0, mid.y)).is_none(),
+            "beside the text there is nothing to say"
+        );
+        assert!(
+            diag_at(&hits, Pos2::new(dot.x, mid.y + 20.0)).is_none(),
+            "one row down there is nothing to say"
+        );
     }
 }

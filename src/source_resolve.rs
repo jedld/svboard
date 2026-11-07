@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 struct Source {
     path: PathBuf,
     design: ast::Design,
+    /// Modules this file declares itself; a module that only shows up here
+    /// through an `` `include `` of another file is not in this list.
+    own_modules: Vec<String>,
     packages_used: Vec<String>,
     package_dependencies: HashMap<String, Vec<String>>,
 }
@@ -16,6 +19,7 @@ fn read_source(path: &Path) -> Result<Source, String> {
     let mut pp = preproc::Preproc::new();
     pp.add_include_dir(dir);
     let text = pp.run(&text, dir);
+    let own_modules = preproc::declared_modules(&text, pp.included_ranges());
     let tokens = lexer::tokenize(&text);
     let packages_used = tokens.windows(2).filter_map(|pair| match pair {
         [lexer::Tok::Word(name), lexer::Tok::P("::")] => Some(name.clone()),
@@ -42,7 +46,18 @@ fn read_source(path: &Path) -> Result<Source, String> {
         }
     }
     let design = parser::Parser::new(tokens, &path.to_string_lossy()).parse_design();
-    Ok(Source { path: path.to_path_buf(), design, packages_used, package_dependencies })
+    Ok(Source { path: path.to_path_buf(), design, own_modules, packages_used, package_dependencies })
+}
+
+/// Verilog gate primitives, which are instantiated with module-like syntax
+/// (`not n1 (qBar, q);`) but say nothing about how busy a module is.
+pub fn is_primitive_gate(module: &str) -> bool {
+    matches!(
+        module,
+        "and" | "andif" | "buf" | "bufif0" | "bufif1" | "nand" | "nandif" | "nor"
+            | "norif" | "not" | "notif0" | "notif1" | "or" | "orif" | "tran"
+            | "tranif0" | "tranif1" | "trireg" | "xnor" | "xnorif" | "xor" | "xorif"
+    )
 }
 
 pub(crate) fn instances(items: &[ast::GenItem], found: &mut Vec<String>) {
@@ -91,7 +106,7 @@ pub fn resolve(path: &Path) -> Result<(ast::Design, String), String> {
     if root.design.modules.is_empty() {
         return Err(format!("no modules found in {}", path.display()));
     }
-    let top = crate::pick_top(&root.design);
+    let top = pick_own_top(&root);
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let mut siblings = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))? {
@@ -116,9 +131,27 @@ pub fn resolve(path: &Path) -> Result<(ast::Design, String), String> {
             package_sources.entry(package.name.clone()).or_default().push(i);
         }
     }
+    let body_of = |i: usize, name: &str| -> String {
+        sources[i].design.modules.iter().find(|m| m.name == name)
+            .map(|m| format!("{m:?}")).unwrap_or_default()
+    };
     let choose = |name: &str, candidates: &[usize], kind: &str| -> Result<usize, String> {
         if candidates.contains(&0) { return Ok(0); }
         if candidates.len() == 1 { return Ok(candidates[0]); }
+        // Most of the siblings may only *mention* this definition because they
+        // `include the file that declares it; only declaring files can compete.
+        let owners: Vec<usize> = candidates.iter().copied().filter(|&i| sources[i].declares(name)).collect();
+        if owners.len() == 1 { return Ok(owners[0]); }
+        if owners.is_empty() {
+            // Nothing here declares it, so every candidate read the same
+            // included file; matching copies leave nothing to choose.
+            if candidates.windows(2).all(|w| body_of(w[0], name) == body_of(w[1], name)) {
+                let home = candidates.iter().copied()
+                    .find(|&i| sources[i].path.file_stem().and_then(|s| s.to_str()) == Some(name))
+                    .unwrap_or(candidates[0]);
+                return Ok(home);
+            }
+        }
         Err(format!("ambiguous {kind} '{name}' in {}; use a file list to choose sources",
             candidates.iter().map(|&i| sources[i].path.display().to_string()).collect::<Vec<_>>().join(", ")))
     };
@@ -160,6 +193,25 @@ pub fn resolve(path: &Path) -> Result<(ast::Design, String), String> {
         order_packages(&name, &selected_packages, &sources, &mut visiting, &mut done, &mut design.packages)?;
     }
     Ok((design, top))
+}
+
+/// The top of a single opened file is picked from the modules *that file*
+/// declares. A definition that is only present because the file `include`d
+/// another one (a D flip-flop, a shared helper, ...) is a dependency, not the
+/// board the reader asked to see.
+fn pick_own_top(root: &Source) -> String {
+    let own = ast::Design {
+        modules: root.design.modules.iter()
+            .filter(|m| root.declares(&m.name)).cloned().collect(),
+        packages: Vec::new(),
+    };
+    if own.modules.is_empty() { crate::pick_top(&root.design) } else { crate::pick_top(&own) }
+}
+
+impl Source {
+    fn declares(&self, name: &str) -> bool {
+        self.own_modules.iter().any(|n| n == name)
+    }
 }
 
 #[cfg(test)]
@@ -266,5 +318,71 @@ mod tests {
         f.write("nested.sv", "module nested; endmodule");
         app.switch_design(&top);
         assert!(app.sim.scopes.iter().any(|s| s.module == "nested"));
+    }
+
+    /// A sibling that merely `` `include ``s a definition does not *declare* it,
+    /// so it is not a rival source for it. examples/RippleUp.v used to fail
+    /// outright because examples/Johnson.v also contains DFlipFlop — pulled in
+    /// by an include of the very file that declares it.
+    #[test]
+    fn an_including_sibling_does_not_make_a_dependency_ambiguous() {
+        let f = Fixture::new();
+        f.write("DFF.v", "module DFF(input clk, output q, output qBar); reg q; assign qBar = ~q; endmodule");
+        f.write("other.v", "`include \"DFF.v\"\nmodule other(input clk, output [1:0] bus); DFF a(.q(bus[0]), .qBar(), .clk(clk)); endmodule");
+        let top = f.write("top.v", "module top(input clk, output [3:0] bus); DFF F1(.q(bus[0]), .qBar(), .clk(clk)); DFF F2(.q(bus[1]), .qBar(), .clk(clk)); DFF F3(.q(bus[2]), .qBar(), .clk(clk)); DFF F4(.q(bus[3]), .qBar(), .clk(clk)); endmodule");
+        let (sim, chosen) = App::build_design(&[top.clone()], &top).unwrap();
+        assert_eq!(chosen, "top");
+        assert_eq!(sim.scopes.iter().filter(|s| s.module == "DFF").count(), 4);
+    }
+
+    /// The board of an opened file is the module that file declares. An
+    /// `` `include ``d helper is a dependency, even one with more internal
+    /// wiring than the module being looked at (examples/Johnson.v, whose board
+    /// used to be drawn from examples/DFlipFlop.v instead, without outBus).
+    #[test]
+    fn opened_file_keeps_its_own_top_over_an_included_helper() {
+        let f = Fixture::new();
+        f.write("helper.v", "module helper(input a, output y); reg q; not n1 (y, q); not n2 (q, a); endmodule");
+        let thin = f.write("thin.v", "`include \"helper.v\"\nmodule thin(input a, output y); assign y = a; endmodule");
+        let (sim, chosen) = App::build_design(&[thin.clone()], &thin).unwrap();
+        assert_eq!(chosen, "thin");
+        assert_eq!(sim.scopes[sim.top].module, "thin");
+    }
+
+    #[test]
+    fn bundled_single_file_examples_board_their_own_module() {
+        for (file, top, kids) in [("examples/Johnson.v", "Johnson", 0), ("examples/RippleUp.v", "RippleUp", 4)] {
+            let (sim, chosen) = App::build_design(&[file.to_string()], file).unwrap();
+            assert_eq!(chosen, top, "{file}");
+            assert_eq!(sim.scopes[sim.top].module, top, "{file}");
+            assert_eq!(sim.scopes[sim.top].children.len(), kids, "{file}");
+            assert!(sim.scopes[sim.top].signals.contains_key("outBus"), "{file} has no outBus");
+            let lay = crate::layout::build_layout(&sim, &crate::layout::Params::default());
+            assert!(lay.boxes.iter().any(|b| b.scope == sim.top && b.module == top), "{file}");
+        }
+    }
+
+    /// A design that fails to load is reported on the board as well as in the
+    /// status line: the canvas keeps the previous design, and a silent
+    /// hand-over reads as the opened file drawing somebody else's circuit.
+    #[test]
+    fn a_failed_load_keeps_the_running_board_and_records_the_reason() {
+        let f = Fixture::new();
+        let good = f.write("good.sv", "module good(input a, output y); assign y = ~a; endmodule");
+        f.write("one.sv", "module leaf(input a, output y); assign y = ~a; endmodule");
+        f.write("two.sv", "module leaf(input a, output y); assign y = a & a; endmodule");
+        let bad = f.write("bad.sv", "module bad(input a, output y); leaf u(.a(a), .y(y)); endmodule");
+        let mut app = App::blank();
+        app.load_file(&good);
+        assert!(app.loaded && app.load_error.is_none());
+        app.load_file(&bad);
+        let (path, why) = app.load_error.clone().unwrap();
+        assert_eq!(path, bad);
+        assert!(why.contains("ambiguous module 'leaf'"), "{why}");
+        assert_eq!(app.status, why);
+        assert!(app.loaded && app.cur_key.as_deref() == Some(good.as_str()));
+        assert_eq!(app.sim.scopes[app.sim.top].module, "good");
+        app.load_file(&good);
+        assert!(app.load_error.is_none(), "a good reload clears the notice");
     }
 }
