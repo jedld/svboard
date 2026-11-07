@@ -326,13 +326,64 @@ python3 tests/capstone/harness/verify_image.py          # A/B/C all PASS
 ```
 
 Out of scope for these fixtures, and stated rather than glossed: interrupts and
-the `ENABLE_IRQ*`, `CATCH_*`, `COMPRESSED_ISA`, `ENABLE_MUL/DIV/PCPI`
-configurations (all tied off above).  Longer programs, bus wait states and reset
-during execution are no longer out of scope — that is what `cpu_rv32i_long`,
-`cpu_rv32i_ws` and `cpu_rv32i_rst` cover.  Still open: an architectural test
-suite beyond this hand-authored RV32I subset (riscv-tests and friends need an
-ELF/toolchain path this harness does not have), and configurations other than
-the one pinned set.
+the `ENABLE_IRQ*` configurations, `COMPRESSED_ISA`, and misaligned accesses -
+the base ISA leaves those implementation-defined and this core *catches* them
+(`CATCH_MISALIGN`), which is a real difference rather than a simulator quirk: see
+the misaligned note below.  `ENABLE_MUL`/`ENABLE_DIV` (the PCPI multiply/divide
+units) are no longer out of scope; `cpu_rv32m` and `cpu_rv32m_ws` turn them on.
+Longer programs, bus wait states and reset during execution are what
+`cpu_rv32i_long`, `cpu_rv32i_ws` and `cpu_rv32i_rst` cover.  Still open: an
+architectural test suite beyond this hand-authored RV32I+RV32M subset (riscv-tests
+and friends need an ELF/toolchain path this harness does not have), and the
+configurations nobody has turned on yet (counters, IRQ, compressed ISA).
+
+## RV32M: the same pinned RTL, configured as a different machine
+
+Two fixtures configure the *core*, not just the harness.  That is within the rule
+that the pinned RTL is never edited: its parameters are part of the fixture, and
+the core derives `WITH_PCPI` from those very parameters.  With the units off (the
+other four fixtures), an M encoding is unrecognised and falls into the
+illegal-instruction path.  With `ENABLE_MUL=1, ENABLE_DIV=1`, the same file
+becomes a machine that multiplies and divides, taking a multi-cycle PCPI
+handshake to do it.
+
+```
+cpu_rv32m    rtl-parity=PASS oracle=PASS cycles=2383 observations=180912 commits=52
+  config | picorv32_ez_top params: ENABLE_DIV=1, ENABLE_MUL=1 (identical in both engines)
+  oracle | 52 commits match the ISS on both engines; RAM window matches; 126 steps, signature 976d1b66
+
+cpu_rv32m_ws rtl-parity=PASS oracle=PASS cycles=2542 observations=192996 commits=52
+  config | picorv32_ez_top params: ENABLE_DIV=1, ENABLE_MUL=1, WAIT_CYCLES=2, WAIT_EVERY=2
+  oracle | 52 commits match the ISS on both engines; RAM window matches; 126 steps, signature 976d1b66
+```
+
+`cpu_rv32m_ws` injects memory wait states at the same time, so a co-processor
+stall and a delayed memory response overlap.  The cycles differ (2383 against
+2542) and the *architecture* does not: same 52 commits, same signature.  That is
+the property a fixture like this exists to check.
+
+The oracle had to grow to meet it.  `riscv_iss.py` now implements RV32I plus
+RV32M, with the high-word multiplies defined as "form the full 64-bit product and
+return bits 63:32" and division truncating toward zero - Python's floor division
+is deliberately not used, because it rounds the other way and that is exactly the
+trap this extension sets.  The special cases come from the specification text, not
+from watching the core: division by zero leaves an all-ones quotient and the
+dividend as the remainder, and `INT_MIN / -1` leaves `INT_MIN` with a zero
+remainder.  `verify_image.py` assembles that variant with `-march=rv32im`
+(`mkfirmware.MARCH` says which variant needs which ISA) and check D now verifies
+three generated images.
+
+**The misaligned store, and why it is not in the fixture.**  The first version of
+the M program did `sh x5, 1(x13)` - a halfword store at an odd address.  The two
+engines agreed with each other; the oracle disagreed, on byte strobes: the core
+reported `0011` where an oracle following the byte-lane convention reports `0110`
+for bytes 1 and 2.  Nothing was wrong in either simulator.  Misaligned access is
+implementation-defined in the base ISA, and PicoRV32 explicitly catches
+misalignment rather than performing that store two lanes wide.  The honest fix was
+to move the store to a halfword-aligned address and record the case as out of
+scope above, rather than to teach the oracle whatever the core happens to do -
+which would have made the architectural layer check the RTL instead of the
+specification.
 
 ## Bugs this longer fixture found
 

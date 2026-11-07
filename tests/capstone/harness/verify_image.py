@@ -48,7 +48,7 @@ def find(tool):
     return hits[-1] if hits else None
 
 
-def clang_encode(asmlines, cc, objcopy, entry="_start"):
+def clang_encode(asmlines, cc, objcopy, entry="_start", march="rv32i"):
     """Assemble `asmlines` (list) and return the little-endian word list."""
     with tempfile.TemporaryDirectory() as d:
         src = os.path.join(d, "prog.S")
@@ -56,7 +56,7 @@ def clang_encode(asmlines, cc, objcopy, entry="_start"):
         binf = os.path.join(d, "prog.bin")
         open(src, "w").write("\n".join(asmlines) + "\n")
         r = subprocess.run(
-            [cc, "--target=riscv32", "-march=rv32i", "-mabi=ilp32",
+            [cc, "--target=riscv32", f"-march={march}", "-mabi=ilp32",
              "-Wl,-Ttext=0", f"-Wl,--entry={entry}", "-nostdlib", src, "-o", elf],
             capture_output=True, text=True)
         if r.returncode != 0:
@@ -91,7 +91,7 @@ def check_program(cc, objcopy):
     listing = [t for _, _, t in words]
     lines = [l.split("#")[0].rstrip() for l in program_text().splitlines()]
     asm = [".text", ".globl _start"] + [l for l in lines if l.strip()]
-    theirs = clang_encode(asm, cc, objcopy)
+    theirs = clang_encode(asm, cc, objcopy, march=mkfirmware.march_of(VARIANT))
     if len(theirs) != len(ours):
         print(f"FAIL A: word count ours {len(ours)}, clang {len(theirs)}")
         return False

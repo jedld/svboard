@@ -32,7 +32,17 @@
 // wall-clock time, so both engines see exactly the same schedule.
 module picorv32_ez_top #(
     parameter WAIT_CYCLES = 0,
-    parameter WAIT_EVERY  = 1
+    parameter WAIT_EVERY  = 1,
+    // The core's own configuration is part of the fixture, not of the harness,
+    // so both engines build the same machine.  The defaults keep the baseline
+    // exactly as it was: with no multiply or divide unit, RV32M encodings reach
+    // the illegal-instruction path.  A fixture that wants RV32M turns these on,
+    // which pulls the core's PCPI units in (WITH_PCPI is derived inside the core
+    // from these very parameters) and adds multi-cycle PCPI handshakes to the
+    // timing picture.
+    parameter ENABLE_MUL      = 0,
+    parameter ENABLE_FAST_MUL = 0,
+    parameter ENABLE_DIV      = 0
 ) (
     input         clk,
     input         rst,          // active-high synchronous reset to the core
@@ -92,9 +102,9 @@ module picorv32_ez_top #(
         .CATCH_MISALIGN      (0),
         .CATCH_ILLINSN       (0),
         .ENABLE_PCPI         (0),
-        .ENABLE_MUL          (0),
-        .ENABLE_FAST_MUL     (0),
-        .ENABLE_DIV          (0),
+        .ENABLE_MUL          (ENABLE_MUL),
+        .ENABLE_FAST_MUL     (ENABLE_FAST_MUL),
+        .ENABLE_DIV          (ENABLE_DIV),
         .ENABLE_IRQ          (0),
         .ENABLE_IRQ_QREGS    (0),
         .ENABLE_IRQ_TIMER    (0),

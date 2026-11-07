@@ -704,6 +704,9 @@ make parity-extended     # fast + elaboration/package/composition tiers
 make parity-list         # fixture inventory
 make parity-random       # seeded random expression search (SEED=, N=, VECTORS=)
 make capstone            # pinned PicoRV32: RTL parity + architectural oracle
+                         # (6 fixtures: baseline, bus wait states, reset during
+                         #  execution, a 276-word RV32I program, RV32M, and
+                         #  RV32M with wait states — see tests/capstone/README.md)
                          # (4 fixtures: baseline, bus wait states, reset during
                          #  execution, and a 276-word program with wider RV32I
                          #  coverage — see tests/capstone/README.md)
@@ -737,7 +740,7 @@ the emitted text is checked structurally over many seeds.
 Fixtures live in `tests/parity/duts` + `tests/parity/fixtures` (schema
 `svboard-parity/1`); the capstone — pinned unmodified PicoRV32 (ISC, see
 `tests/capstone/picorv32/PROVENANCE.md`), an authored SoC harness, a
-deterministic RV32I program image and an independent ISS oracle — lives in
+deterministic RV32I (plus RV32M in two fixtures) program images and an independent ISS oracle — lives in
 `tests/capstone`. Both suites print the two results separately: RTL parity is
 only Icarus vs svboard, and the ISS result is never merged into it. Unknown
 values fail unless a fixture declares an exclusion, and every excluded sample is

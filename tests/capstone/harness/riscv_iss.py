@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent RV32I architectural oracle (ISS) for the capstone program.
+"""Independent RV32I + RV32M architectural oracle (ISS) for the capstone program.
 
 Written from the RISC-V Unprivileged ISA specification's RV32I semantics
 (field names and immediate layouts are cited per instruction below), with no
@@ -8,9 +8,14 @@ check the *architectural* behaviour of the PicoRV32 SoC in
 tests/capstone/harness/cpu_top.v, independently of any HDL simulator, and its
 decoder is machine-checked against an external decoder by verify_image.py.
 
-Implements exactly the RV32I base integer ISA. Anything outside that subset
-reports a trap instead of guessing; the capstone configuration has no
-extensions and no trap handler, so a trap means the test is invalid.
+Implements the RV32I base integer ISA plus the RV32M multiply/divide
+extension, because a fixture that turns the core's multiply/divide units on needs
+an oracle that knows them.  M's specified corner cases are implemented from the
+specification text rather than from anything observed in the RTL: division by
+zero leaves an all-ones quotient and the dividend as the remainder, and signed
+overflow (INT_MIN / -1) leaves INT_MIN with a zero remainder.  Anything outside I
+and M reports a trap instead of guessing; a trap in a capstone run means the test
+is invalid.
 
 Usage:
   python3 riscv_iss.py [firmware.hex] [--trace] [--quiet]
@@ -42,6 +47,50 @@ def sx(v, bits):
     m = 1 << (bits - 1)
     v &= (1 << bits) - 1
     return v - (1 << bits) if v & m else v
+
+
+def muldiv(f3, a, b):
+    """RV32M multiply/divide, written from the specification text: the high-word
+    forms take a full 64-bit product and return bits 63:32, division truncates
+    toward zero, and the two special cases are stated by the spec rather than
+    inferred from an implementation - division by zero leaves an all-ones
+    quotient and the dividend as the remainder, and signed overflow leaves
+    INT_MIN with a zero remainder.  Python's floor division is deliberately not
+    used for the signed forms; it rounds the other way, which is the trap this
+    extension sets."""
+    au, bu = a & DATA_MASK, b & DATA_MASK
+    as_, bs = sx(au, 32), sx(bu, 32)
+    if f3 == 0:                                              # MUL
+        return (au * bu) & DATA_MASK
+    if f3 == 1:                                              # MULH
+        return ((as_ * bs) >> 32) & DATA_MASK
+    if f3 == 2:                                              # MULHSU
+        return ((as_ * bu) >> 32) & DATA_MASK
+    if f3 == 3:                                              # MULHU
+        return ((au * bu) >> 32) & DATA_MASK
+    if f3 == 4:                                              # DIV
+        if bu == 0:
+            return DATA_MASK
+        if as_ == -(1 << 31) and bs == -1:
+            return (1 << 31) & DATA_MASK
+        q = abs(as_) // abs(bs)
+        if (as_ < 0) != (bs < 0):
+            q = -q
+        return q & DATA_MASK
+    if f3 == 5:                                              # DIVU
+        return DATA_MASK if bu == 0 else (au // bu) & DATA_MASK
+    if f3 == 6:                                              # REM
+        if bu == 0:
+            return au
+        if as_ == -(1 << 31) and bs == -1:
+            return 0
+        q = abs(as_) // abs(bs)
+        if (as_ < 0) != (bs < 0):
+            q = -q
+        return (as_ - q * bs) & DATA_MASK
+    if f3 == 7:                                              # REMU
+        return au if bu == 0 else (au % bu) & DATA_MASK
+    raise ValueError(f"bad RV32M funct3 {f3}")
 
 
 def decode(insn):
@@ -108,8 +157,11 @@ def decode(insn):
             if f3 not in (0, 5):
                 return None
             d["mnemonic"] = {0: "sub", 5: "sra"}[f3]
+        elif f7 == 0x01:                             # RV32M
+            d["mnemonic"] = {0: "mul", 1: "mulh", 2: "mulhsu", 3: "mulhu",
+                             4: "div", 5: "divu", 6: "rem", 7: "remu"}[f3]
         else:
-            return None                              # M/SV extension bits set
+            return None                              # other extension bits set
     elif op == 0x13:                                 # ALU immediate
         if f3 == 1:                                  # SLLI: funct7 must be 0
             if f7 != 0x00:
@@ -243,8 +295,16 @@ class Iss:
                 res = {0: a + b, 1: a << sh, 2: 1 if a_s < b_s else 0,
                        3: 1 if a < b else 0, 4: a ^ b, 5: a >> sh,
                        6: a | b, 7: a & b}[f3]
-            else:                                            # sub / sra
+            elif f7 == 0x20:                                 # sub / sra
+                if f3 not in (0, 5):
+                    self.trapped = f"funct7 0x20 with funct3 {f3} at pc {pc:08x}"
+                    return
                 res = a - b if f3 == 0 else (a_s >> sh)
+            elif f7 == 0x01:                                 # RV32M
+                res = muldiv(f3, a, b)
+            else:
+                self.trapped = f"unsupported funct7 {f7:02x} at pc {pc:08x}"
+                return
             res &= DATA_MASK
         elif op == 0x13:                                     # ALU immediate
             sh = d["sh"]                                     # shamt field

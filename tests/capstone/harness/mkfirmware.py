@@ -30,6 +30,15 @@ R33 = {  # rd, rs2, rs1, funct3, funct7
     "srl":  (0x5, 0x00), "sra":  (0x5, 0x20), "or":   (0x6, 0x00),
     "and":  (0x7, 0x00),
 }
+
+# RV32M: same opcode, funct7 = 0x01.  PicoRV32 routes these to its PCPI
+# multiply/divide units, so they are only legal in a core configured with
+# ENABLE_MUL / ENABLE_FAST_MUL / ENABLE_DIV.
+R33M = {
+    "mul":    (0x0, 0x01), "mulh":   (0x1, 0x01), "mulhsu": (0x2, 0x01),
+    "mulhu":  (0x3, 0x01), "div":    (0x4, 0x01), "divu":   (0x5, 0x01),
+    "rem":    (0x6, 0x01), "remu":   (0x7, 0x01),
+}
 R33SH = {"slli": (0x1, 0), "srli": (0x5, 0), "srai": (0x5, 0x20)}
 IMM3 = {"addi": 0x0, "slti": 0x2, "sltiu": 0x3, "xori": 0x4, "ori": 0x6, "andi": 0x7}
 LOADS = {"lb": 0x0, "lh": 0x1, "lw": 0x2, "lbu": 0x4, "lhu": 0x5}
@@ -138,8 +147,8 @@ def assemble(src):
                 i = chk(N(rest[0]) if len(rest) > 1 else 0, 12, op, l)
                 rs2 = reg(args[0])
                 w = ((i & 0x7C0) << 20) | (rs2 << 20) | (reg(rest[1].strip()) << 15) | (STORES[op] << 12) | ((i & 0x1F) << 7) | 0x23
-            elif op in R33:
-                f3, f7 = R33[op]
+            elif op in R33 or op in R33M:
+                f3, f7 = (R33M if op in R33M else R33)[op]
                 w = (f7 << 25) | (reg(args[2]) << 20) | (reg(args[1]) << 15) | (f3 << 12) | (reg(args[0]) << 7) | 0x33
             elif op in R33SH:
                 f3, f7 = R33SH[op]
@@ -636,6 +645,151 @@ call2:
 """
 
 
+# RV32M: every value this program traces is the result of a multiply, divide or
+# remainder, so each one follows directly from the specification text rather than
+# from anything the core happens to do.  The comments carry the expected bits for
+# the same reason: a reader can check the oracle by eye.
+PROGRAM_M = """
+_start:
+    # --- operands, built the only way the base ISA can build them
+    lui x15, 0x40000          # trace port base
+    lui x14, 0x80000          # halt port base
+    lui x13, 0x1
+    srli x13, x13, 1          # data base (RAM) = 0x0000_0800
+    lui x1, 0x80000
+    addi x1, x1, -1           # x1 = 0x7FFF_FFFF (INT_MAX, 2147483647 unsigned)
+    lui x2, 0x80000           # x2 = 0x8000_0000 (INT_MIN; lui sign extends)
+    lui x3, 0xFFFFF
+    addi x3, x3, -1           # x3 = 0xFFFF_FFFF (-1 signed, 4294967295 unsigned)
+    lui x8, 0x10              # x8 = 0x0001_0000: two of these multiply to exactly one word
+                              # too big, which is the case mul has to get right
+    addi x9, x0, 2
+    addi x7, x0, -7
+    addi x11, x0, -3
+    addi x12, x0, 7
+    lui x10, 0xFFFFF
+    addi x10, x10, -9         # x10 = 0xFFFF_FFF7 (-9 signed, 4294967287 unsigned)
+    sw x1, 0(x15)             # 7fffffff
+    sw x2, 0(x15)             # 80000000
+    sw x3, 0(x15)             # ffffffff
+    sw x8, 0(x15)             # 00010000
+    sw x10, 0(x15)            # fffffff7
+    # --- multiplication: which half of the product survives, and whose sign
+    mul x4, x8, x8            # 00000000 - 2^16 * 2^16 is exactly 2^32: the low word is zero
+    sw x4, 0(x15)
+    mulhu x4, x8, x8          # 00000001 - the high word of that same product is 1
+    sw x4, 0(x15)
+    mulh x4, x8, x8           # 00000001 - both operands positive, so the same high word
+    sw x4, 0(x15)
+    mulhsu x4, x8, x8         # 00000001 - a signed, b unsigned, both positive: still the same
+    sw x4, 0(x15)
+    mulh x4, x2, x8           # ffff8000 - -2^31 * 2^16 = -2^47, high word 0xFFFF_8000
+    sw x4, 0(x15)
+    mulhsu x4, x2, x8         # ffff8000 - the same as mulh here, because b is positive
+    sw x4, 0(x15)
+    mulhu x4, x2, x8          # 00008000 - 2^31 * 2^16 read unsigned is 2^47: high word 0x0000_8000
+    sw x4, 0(x15)
+    mulh x4, x1, x3           # ffffffff - 0x7FFF_FFFF * -1
+    sw x4, 0(x15)
+    mulhsu x4, x1, x3         # 7ffffffe - signed 2147483647 times unsigned 4294967295
+    sw x4, 0(x15)
+    mulhu x4, x1, x3          # 7ffffffe - the same bits read unsigned
+    sw x4, 0(x15)
+    mul x4, x2, x3            # 80000000 - INT_MIN * -1 keeps this low word
+    sw x4, 0(x15)
+    mulh x4, x2, x3           # 00000000 - and this high word
+    sw x4, 0(x15)
+    mulhu x4, x3, x3          # fffffffe - (2^32-1) squared: the top of 2^64 - 2^33 + 1
+    sw x4, 0(x15)
+    # --- division and remainder: truncation toward zero, not floor
+    div x4, x12, x9           # 00000003 - 7 / 2
+    sw x4, 0(x15)
+    rem x4, x12, x9           # 00000001 - the remainder carries the dividend's sign
+    sw x4, 0(x15)
+    div x4, x7, x9            # fffffffd - -7 / 2 truncates toward zero: -3, where floor would say -4
+    sw x4, 0(x15)
+    rem x4, x7, x9            # ffffffff - and leaves -1
+    sw x4, 0(x15)
+    div x4, x12, x11          # fffffffe - 7 / -3
+    sw x4, 0(x15)
+    rem x4, x12, x11          # 00000001 - with remainder 1, not -2
+    sw x4, 0(x15)
+    div x4, x7, x11           # 00000002 - -7 / -3
+    sw x4, 0(x15)
+    rem x4, x7, x11           # ffffffff - with remainder -1
+    sw x4, 0(x15)
+    divu x4, x10, x9          # 7ffffffb - the same bits read unsigned: 4294967287 / 2
+    sw x4, 0(x15)
+    remu x4, x10, x9          # 00000001 - unsigned remainder
+    sw x4, 0(x15)
+    div x4, x10, x9           # fffffffc - the same bits read signed: operand type changes the answer
+    sw x4, 0(x15)
+    # --- the specified corner cases: division by zero and signed overflow
+    div x4, x12, x0           # ffffffff - the quotient of division by zero has all bits set
+    sw x4, 0(x15)
+    rem x4, x12, x0           # 00000007 - the remainder of division by zero is the dividend
+    sw x4, 0(x15)
+    divu x4, x10, x0          # ffffffff - the unsigned forms specify the same two things
+    sw x4, 0(x15)
+    remu x4, x10, x0          # fffffff7
+    sw x4, 0(x15)
+    div x4, x2, x3            # 80000000 - INT_MIN / -1 overflows: the result is INT_MIN
+    sw x4, 0(x15)
+    rem x4, x2, x3            # 00000000 - and the remainder is zero
+    sw x4, 0(x15)
+    # --- an M result through memory: sub-word stores keep the lanes they did not touch
+    # NOTE: the halfword store below is halfword *aligned* on purpose.  A
+    # misaligned access is implementation-defined in the base ISA, and PicoRV32
+    # catches misalignment (CATCH_MISALIGN) instead of performing the two-lane
+    # store the way an oracle following the natural convention would - the first
+    # version of this program did exactly that, and the engines and the oracle
+    # disagreed about the byte strobes.  Nothing here tests that case.
+    mulh x4, x2, x8           # ffff8000
+    sw x4, 0(x13)             # whole word into RAM
+    lw x5, 0(x13)             # ffff8000 - round trip
+    sw x5, 0(x15)
+    lb x5, 2(x13)             # byte 2 of that word, sign extended
+    lbu x6, 2(x13)            # the same byte zero extended
+    sw x5, 0(x15)
+    sw x6, 0(x15)
+    addi x5, x0, 0x1FF
+    sw x11, 0(x13)            # reset the word: the halfword store below overlaps bytes 2 and 3
+    sh x5, 2(x13)             # a halfword store, halfword aligned: bytes 2 and 3
+    lw x6, 0(x13)             # bytes 0 and 1 still hold what the whole-word store put there
+    sw x6, 0(x15)
+    lw x5, 0(x13)
+    sw x5, 0(x15)
+    # --- a loop that multiplies and decides from what RAM said, not from a register
+    addi x5, x0, 1            # accumulator
+    addi x6, x0, 3            # three iterations
+    addi x7, x0, 5            # multiply by 5 each time
+    addi x11, x0, 125         # what three multiplies of 5 must reach
+mulloop:
+    mul x5, x5, x7            # accumulator *= 5
+    addi x6, x6, -1
+    sw x5, 0(x13)             # publish it
+    lw x12, 0(x13)            # read it back: the branch tests what RAM holds, not the register
+    bne x12, x11, mulloop     # until the RAM copy reads 125
+    sw x12, 0(x15)            # 125 - so the loop body ran exactly three times
+    sw x6, 0(x15)             # 0 - and the countdown is what ended it
+    # --- an M result as a computed offset, and one as a branch condition
+    addi x5, x0, 4
+    mul x5, x5, x9            # 00000008 - a stride built by multiplication
+    sw x11, 4(x13)
+    lw x12, 4(x13)            # loaded through that offset
+    sw x12, 0(x15)            # 125
+    mul x4, x9, x9            # 00000004
+    bne x4, x9, mskip         # 4 != 2, so this branch is taken
+    addi x4, x0, 1            # not executed
+mskip:
+    sw x4, 0(x15)             # 1 - proving the branch landed past it
+    # --- halt: a store to the halt port ends the run
+    sw x0, 0(x14)
+end:
+    j end
+"""
+
+
 # variant -> (program text, directory its generated image lives in).  The
 # directory is part of the variant, so a fixture that picks a variant cannot
 # accidentally point at another variant's image.
@@ -648,7 +802,25 @@ call2:
 VARIANTS = {
     "capstone-1": (PROGRAM, "../firmware/capstone-1"),
     "capstone-2": (PROGRAM_LONG, "../firmware/capstone-2"),
+    # The same pinned core, configured with ENABLE_MUL/ENABLE_DIV so the M
+    # encodings reach its PCPI multiply/divide units instead of trapping.  The
+    # program is short and pointed rather than broad: its job is the M extension.
+    "capstone-3": (PROGRAM_M, "../firmware/capstone-3"),
 }
+
+# The instruction set each variant needs, for the external assembler that
+# verify_image.py cross-checks against: a variant using RV32M has to be
+# assembled as rv32im, and a core that has not enabled its multiply/divide units
+# would trap on it.
+MARCH = {
+    "capstone-1": "rv32i",
+    "capstone-2": "rv32i",
+    "capstone-3": "rv32im",
+}
+
+
+def march_of(variant):
+    return MARCH.get(variant, "rv32i")
 
 
 def main():

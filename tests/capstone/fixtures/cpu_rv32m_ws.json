@@ -1,0 +1,472 @@
+{
+  "schema": "svboard-capstone/1",
+  "id": "cpu_rv32m_ws",
+  "tier": "extended",
+  "description": "RV32M through the PCPI multiply/divide units *and* injected bus wait states at the same time: the core stalls on a co-processor handshake while its memory response is also delayed, so the two multi-cycle mechanisms interact.  Same pinned core and same 118-word program as cpu_rv32m; only the harness memory schedule differs.  Commit count and the architectural signature must be unchanged from cpu_rv32m, because neither mechanism is allowed to alter architectural results.",
+  "top": "picorv32_ez_top",
+  "files": [
+    "tests/capstone/picorv32/picorv32.v",
+    "tests/capstone/harness/cpu_top.v"
+  ],
+  "include_dirs": [
+    "tests/capstone/picorv32",
+    "tests/capstone/firmware/capstone-3"
+  ],
+  "params": {
+    "ENABLE_MUL": 1,
+    "ENABLE_DIV": 1,
+    "WAIT_CYCLES": 2,
+    "WAIT_EVERY": 2
+  },
+  "clock": {
+    "high_ns": 5,
+    "low_ns": 5
+  },
+  "reset_cycles": 3,
+  "observe_from_cycle": 3,
+  "reset_port": "rst",
+  "timeout_cycles": 12000,
+  "halt_signal": "o_done",
+  "inputs": [
+    {
+      "name": "rst",
+      "width": 1
+    }
+  ],
+  "observations": [
+    {
+      "name": "o_store",
+      "width": 1
+    },
+    {
+      "name": "o_waddr",
+      "width": 32
+    },
+    {
+      "name": "o_wdata",
+      "width": 32
+    },
+    {
+      "name": "o_wstrb",
+      "width": 4
+    },
+    {
+      "name": "o_trace",
+      "width": 32
+    },
+    {
+      "name": "o_trace_stb",
+      "width": 1
+    },
+    {
+      "name": "o_done",
+      "width": 1
+    },
+    {
+      "name": "o_trap",
+      "width": 1
+    },
+    {
+      "name": "mem_valid",
+      "width": 1,
+      "path": "mem_valid",
+      "port": false
+    },
+    {
+      "name": "mem_instr",
+      "width": 1,
+      "path": "mem_instr",
+      "port": false
+    },
+    {
+      "name": "mem_ready",
+      "width": 1,
+      "path": "mem_ready",
+      "port": false
+    },
+    {
+      "name": "mem_addr",
+      "width": 32,
+      "path": "mem_addr",
+      "port": false
+    },
+    {
+      "name": "mem_wdata",
+      "width": 32,
+      "path": "mem_wdata",
+      "port": false
+    },
+    {
+      "name": "mem_wstrb",
+      "width": 4,
+      "path": "mem_wstrb",
+      "port": false
+    },
+    {
+      "name": "mem_rdata",
+      "width": 32,
+      "path": "mem_rdata",
+      "port": false
+    },
+    {
+      "name": "c_reg_pc",
+      "path": "core.reg_pc",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_next_pc",
+      "path": "core.reg_next_pc",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_cpu_state",
+      "path": "core.cpu_state",
+      "width": 8,
+      "port": false
+    },
+    {
+      "name": "c_decoded_imm",
+      "path": "core.decoded_imm",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_reg_op1",
+      "path": "core.reg_op1",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_reg_op2",
+      "path": "core.reg_op2",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_reg_out",
+      "path": "core.reg_out",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_insn",
+      "path": "core.mem_rdata_q",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_insn_latched",
+      "path": "core.mem_rdata_latched",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_is_alu_reg_imm",
+      "path": "core.is_alu_reg_imm",
+      "width": 1,
+      "port": false
+    },
+    {
+      "name": "c_cpuregs_write",
+      "path": "core.cpuregs_write",
+      "width": 1,
+      "port": false
+    },
+    {
+      "name": "c_cpuregs_wrdata",
+      "path": "core.cpuregs_wrdata",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_latched_rd",
+      "path": "core.latched_rd",
+      "width": 5,
+      "port": false
+    },
+    {
+      "name": "c_latched_store",
+      "path": "core.latched_store",
+      "width": 1,
+      "port": false
+    },
+    {
+      "name": "c_latched_stalu",
+      "path": "core.latched_stalu",
+      "width": 1,
+      "port": false
+    },
+    {
+      "name": "c_alu_out_q",
+      "path": "core.alu_out_q",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_reg_x1",
+      "path": "core.cpuregs[1]",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_reg_x2",
+      "path": "core.cpuregs[2]",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_rs1",
+      "path": "core.decoded_rs1",
+      "width": 5,
+      "port": false
+    },
+    {
+      "name": "c_rs2",
+      "path": "core.decoded_rs2",
+      "width": 5,
+      "port": false
+    },
+    {
+      "name": "c_rd",
+      "path": "core.decoded_rd",
+      "width": 5,
+      "port": false
+    },
+    {
+      "name": "c_cpuregs_rs1",
+      "path": "core.cpuregs_rs1",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_insn_latch",
+      "path": "core.mem_rdata_latched",
+      "width": 32,
+      "port": false
+    }
+  ],
+  "memory_signature": {
+    "scope_path": "",
+    "signal": "mem",
+    "first_word": 512,
+    "last_word": 543,
+    "width": 32
+  },
+  "oracle": {
+    "tool": "python3",
+    "script": "tests/capstone/harness/riscv_iss.py",
+    "image": "tests/capstone/firmware/capstone-3/firmware.hex"
+  },
+  "tags": [
+    "picorv32",
+    "rv32m",
+    "pcpi",
+    "wait-states",
+    "capstone"
+  ],
+  "profile": [
+    "two-state",
+    "single-clock",
+    "sync-reset",
+    "verilog-2001-subset"
+  ],
+  "expected_warnings": [],
+  "parser_errors": [],
+  "allow_unknown": [
+    {
+      "signal": "c_alu_out_q",
+      "from_cycle": 3,
+      "until_cycle": 2540,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_cpuregs_rs1",
+      "from_cycle": 3,
+      "until_cycle": 8,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_cpuregs_wrdata",
+      "from_cycle": 3,
+      "until_cycle": 2541,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 3,
+      "until_cycle": 9,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 129,
+      "until_cycle": 2028,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2171,
+      "until_cycle": 2211,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2244,
+      "until_cycle": 2284,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2317,
+      "until_cycle": 2357,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2409,
+      "until_cycle": 2449,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2473,
+      "until_cycle": 2516,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_insn",
+      "from_cycle": 3,
+      "until_cycle": 8,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_insn_latch",
+      "from_cycle": 3,
+      "until_cycle": 7,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_insn_latched",
+      "from_cycle": 3,
+      "until_cycle": 7,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_is_alu_reg_imm",
+      "from_cycle": 3,
+      "until_cycle": 8,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_latched_rd",
+      "from_cycle": 3,
+      "until_cycle": 9,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_rd",
+      "from_cycle": 3,
+      "until_cycle": 8,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_reg_op1",
+      "from_cycle": 3,
+      "until_cycle": 10,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 3,
+      "until_cycle": 10,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 24,
+      "until_cycle": 30,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2038,
+      "until_cycle": 2074,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2116,
+      "until_cycle": 2143,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2227,
+      "until_cycle": 2236,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2300,
+      "until_cycle": 2309,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2373,
+      "until_cycle": 2382,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2459,
+      "until_cycle": 2468,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_out",
+      "from_cycle": 3,
+      "until_cycle": 2541,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_rs1",
+      "from_cycle": 3,
+      "until_cycle": 8,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_rs2",
+      "from_cycle": 3,
+      "until_cycle": 8,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "mem_addr",
+      "from_cycle": 3,
+      "until_cycle": 4,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "mem_instr",
+      "from_cycle": 3,
+      "until_cycle": 4,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "mem_wdata",
+      "from_cycle": 3,
+      "until_cycle": 93,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "mem_wstrb",
+      "from_cycle": 3,
+      "until_cycle": 4,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    }
+  ],
+  "expected_fail": null
+}
