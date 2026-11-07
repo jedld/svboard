@@ -723,3 +723,45 @@ For a same-design comparison against another simulator, give it the identical
 file list and the identical number of clock cycles, and compare wall time and
 peak RSS (Linux: `/usr/bin/time -v`, macOS: `time -l`); the `--stats` model
 rows say what each tool had to elaborate to get there.
+
+#### Engine throughput, and the change that got caught
+
+Cycle simulation of the pinned-capstone design used to run at about 815 cycles/s
+(616 cycles in 756 ms).  It now runs at about 2,000 cycles/s (620 cycles in
+309 ms): 2.5x faster, with identical outputs.  Four things were wrong, all of
+them repeated work that scales with the size of the design rather than with the
+work of the cycle:
+
+* **Edge events were re-parsed and re-evaluated on every settle iteration.**
+  The sensitivity list of every sequential process was stored as text, and each
+  pass split the string and evaluated an identifier expression to read one bit.
+  They are now classified once per design and, where the expression is a plain
+  signal reference, resolved to a location that is sampled directly.
+* **Firing a process deep-cloned its statement tree.**  The pinned core's single
+  `always` block is a few hundred statements, cloned on every clock.  Bodies are
+  now shared behind an `Rc`.
+* **Every write copied the destination signal's whole storage.**  Writes are now
+  in place, through one helper that also records that a bit really changed.
+* **Combinational settling compared two whole-design bit snapshots per pass** -
+  every signal in the design, twice, on every pass, on every half cycle.  It now
+  uses a change clock bumped by that write helper, and falls back to snapshot
+  comparison only when a network has failed to settle in a few passes, which is
+  the only situation where recognising an oscillation matters.
+
+The optimization introduced a bug, and the suite caught it immediately: the
+multi-driver (`resolved`) net path wrote storage directly, bypassing the change
+clock, so the fixed-point test believed a pass had done nothing and a deep chain
+of continuous assignments stalled after a single propagation step.  The failing
+test was `deep_combinational_chain_settles_after_input_changes`, which had looked
+like cheap insurance when it was written.  Every path that mutates signal storage
+now goes through `store_bit`, and that invariant is stated where the counter is
+read.
+
+Verification that the speed came free: 283 unit tests, 7 fast + 12 extended
+parity fixtures, and the four capstone fixtures with *identical* cycles,
+observation counts, commit counts and oracle signatures to the run before the
+change, plus 192 seeded random fixtures.  The remaining gap to `vvp` (which did
+the same 620 cycles in 20 ms) is about 15x, down from about 38x, and is still an
+open item.  What it costs is the per-bit value representation and the whole-design
+fixed-point structure of combinational settling, not the event table that this
+pass removed.

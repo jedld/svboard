@@ -239,6 +239,40 @@ pub struct Env {
     pub locals: HashMap<String, i128>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EdgeKind {
+    Posedge,
+    Negedge,
+    Edge,
+    Other,
+}
+
+/// One entry of a sequential process sensitivity list: what edge to look for,
+/// and where to read it when the expression is a plain signal reference.  When
+/// `loc` is None the generic evaluator is used, which keeps hierarchical or
+/// indexed sensitivity expressions working exactly as before.
+#[derive(Clone)]
+struct FFEvent {
+    kind: EdgeKind,
+    loc: Option<Loc>,
+}
+
+/// `posedge clk` -> (Posedge, "clk").  Splitting once and matching on a kind is
+/// both cheaper and clearer than re-running `starts_with` on the event text in
+/// the innermost loop of simulation.
+fn split_event(ev: &str) -> (EdgeKind, &str) {
+    for (prefix, kind) in [
+        ("posedge ", EdgeKind::Posedge),
+        ("negedge ", EdgeKind::Negedge),
+        ("edge ", EdgeKind::Edge),
+    ] {
+        if let Some(rest) = ev.strip_prefix(prefix) {
+            return (kind, rest.trim());
+        }
+    }
+    (EdgeKind::Other, ev.trim())
+}
+
 #[derive(Clone)]
 enum ProcessAction {
     Statement(Stmt),
@@ -267,6 +301,20 @@ pub struct Sim {
     pub clk_period: f64,
     pub time_ns: f64,
     event_levels: Vec<Vec<Vec<bool>>>,
+    /// Edge events of every sequential process, classified once per design and -
+    /// where the sensitivity expression is a plain signal reference - resolved to
+    /// the location to sample.  The settle loop used to re-parse the event text
+    /// and evaluate an identifier expression for every process on every iteration
+    /// of every half cycle, which dominated simulation of a design with a large
+    /// always block.
+    ff_events: Vec<Vec<Vec<FFEvent>>>,
+    /// The same process bodies behind an Rc, so firing a process costs a
+    /// reference count rather than a deep clone of its statement tree.
+    ff_bodies: Vec<Vec<std::rc::Rc<Stmt>>>,
+    /// Bumped whenever a stored bit actually changes.  Combinational settling
+    /// uses it as its fixed-point test instead of copying every signal in the
+    /// design twice per pass and comparing the copies.
+    change_seq: u64,
     delayed_updates: Vec<(f64, Loc, Val)>,
     suspended_processes: Vec<SuspendedProcess>,
     /// Union-find over signal ids: continuous-assign and bidirectional
@@ -309,6 +357,24 @@ impl Sim {
     /// keeps the single non-Z driver's value, agrees when drivers match, and
     /// goes X on contention; bits every assign drives but none drives with a
     /// known value float to Z. Nets with one driver keep direct writes.
+    /// Write one stored bit and bump the change clock if it really differs.
+    /// Every path that mutates signal storage has to go through here, or the
+    /// combinational fixed-point test can believe a pass did nothing when a
+    /// resolved (multi-driver) net in fact moved - which stalls a deep chain of
+    /// continuous assignments after a single propagation step.
+    fn store_bit(&mut self, sig: usize, idx: usize, b: Bit) -> bool {
+        let slot = match self.sigs[sig].bits.get_mut(idx) {
+            Some(s) => s,
+            None => return false,
+        };
+        if *slot == b {
+            return false;
+        }
+        *slot = b;
+        self.change_seq = self.change_seq.wrapping_add(1);
+        true
+    }
+
     fn apply_net_updates(&mut self, updates: Vec<(Loc, Val)>) {
         // Resolve each update's target to a storage group up front, keeping
         // the original Loc so direct writes keep their exact element path.
@@ -331,11 +397,14 @@ impl Sim {
         }
         for &root in resolved_roots.iter() {
             let w = self.sigs[root].w;
-            for (r, off, l, _) in targets.iter() {
-                if *r == root {
-                    for k in 0..(l.w).min(w.saturating_sub(*off)) {
-                        self.sigs[root].bits[off + k] = Bit::Z;
-                    }
+            let ranges: Vec<(usize, usize)> = targets
+                .iter()
+                .filter(|(r, _, _, _)| *r == root)
+                .map(|(_, off, l, _)| (*off, (l.w).min(w.saturating_sub(*off))))
+                .collect();
+            for (off, len) in ranges {
+                for k in 0..len {
+                    self.store_bit(root, off + k, Bit::Z);
                 }
             }
         }
@@ -353,7 +422,7 @@ impl Sim {
             for k in 0..rv.width() {
                 if off + k < self.sigs[root].bits.len() {
                     let cur = self.sigs[root].bits[off + k];
-                    self.sigs[root].bits[off + k] = cur.resolve(rv.bits[k]);
+                    self.store_bit(root, off + k, cur.resolve(rv.bits[k]));
                 }
             }
         }
@@ -428,6 +497,9 @@ impl Sim {
             clk_period: 10.0,
             time_ns: 0.0,
             event_levels: Vec::new(),
+            ff_events: Vec::new(),
+            ff_bodies: Vec::new(),
+            change_seq: 0,
             top_params: Vec::new(),
             delayed_updates: Vec::new(),
             suspended_processes: Vec::new(),
@@ -648,6 +720,8 @@ impl Sim {
         self.suspended_processes.clear();
         self.clk_sig = usize::MAX;
         self.scopes.clear();
+        self.ff_events.clear();
+        self.ff_bodies.clear();
         self.sigs.clear();
         self.pkg_consts.clear();
         self.pkg_types.clear();
@@ -676,6 +750,8 @@ impl Sim {
             }
         }
         self.scopes.clear();
+        self.ff_events.clear();
+        self.ff_bodies.clear();
         self.sigs.clear();
         // re-seed typedefs/consts for real scopes
         for p in &self.design.packages {
@@ -1447,14 +1523,14 @@ impl Sim {
         let rv = v.resize(l.w.max(1), v.signed);
         let off = self.bit_off(leaf, &l.path);
         let base = off + l.lo;
-        let bits = self.sigs[leaf].bits.clone();
-        let mut nb = bits;
+        // Written in place, and only the bits that actually differ are touched:
+        // copying the signal's whole storage here used to allocate on every one
+        // of the hundreds of thousands of writes a capstone run performs.  The
+        // return value keeps its previous meaning (the write was applied), while
+        // `change_seq` records the strictly narrower fact that a bit changed.
         for k in 0..rv.width() {
-            if base + k < nb.len() {
-                nb[base + k] = rv.bits[k];
-            }
+            self.store_bit(leaf, base + k, rv.bits[k]);
         }
-        self.sigs[leaf].bits = nb;
         true
     }
 
@@ -2676,12 +2752,20 @@ impl Sim {
     // ---------------- simulation ----------------
     fn settle_combinational(&mut self) {
         const MAX_SETTLE_PASSES: usize = 1024;
+        // Fixed-point detection uses `change_seq`: "no stored bit changed during
+        // this pass" is the same condition as "the whole-design bit snapshot is
+        // unchanged", without copying every signal twice per pass.  An
+        // oscillation is only interesting once the network has already failed to
+        // settle, and only then is a snapshot taken: a design that converges (all
+        // of the checked-in ones) never pays for the copy.
+        const SNAPSHOT_FROM_PASS: usize = 3;
         let snapshot = |sigs: &[Sig]| -> Vec<Vec<Bit>> {
             sigs.iter().map(|sig| sig.bits.clone()).collect()
         };
-        let mut previous = snapshot(&self.sigs);
-        let mut previous_previous = None;
-        for _ in 0..MAX_SETTLE_PASSES {
+        let mut previous: Option<Vec<Vec<Bit>>> = None;
+        let mut previous_previous: Option<Vec<Vec<Bit>>> = None;
+        for pass in 0..MAX_SETTLE_PASSES {
+            let seq_before = self.change_seq;
             let nsc = self.scopes.len();
             // All continuous assignments are concurrent: evaluate every
             // scope's drivers first, then apply them together so resolved
@@ -2766,24 +2850,90 @@ impl Sim {
                 }
                 self.scopes[s].combs = combs;
             }
-            let current = snapshot(&self.sigs);
-            if current == previous {
+            if self.change_seq == seq_before {
                 return;
             }
-            if previous_previous.as_ref() == Some(&current) {
-                self.warn("combinational simulation oscillates and did not settle");
-                return;
+            if pass >= SNAPSHOT_FROM_PASS {
+                let current = snapshot(&self.sigs);
+                if previous.as_ref() == Some(&current) {
+                    return;
+                }
+                if previous_previous.as_ref() == Some(&current) {
+                    self.warn("combinational simulation oscillates and did not settle");
+                    return;
+                }
+                previous_previous = previous;
+                previous = Some(current);
             }
-            previous_previous = Some(std::mem::replace(&mut previous, current));
         }
         self.warn(format!("combinational simulation did not settle after {MAX_SETTLE_PASSES} passes"));
     }
 
-    fn event_snapshot(&self) -> Vec<Vec<Vec<bool>>> {
+    /// Build the per-design edge-event table (idempotent).  Resolution is
+    /// deliberately conservative: only plain identifiers are resolved to a
+    /// location, everything else keeps the generic path.
+    fn ff_table(&mut self) {
+        let up_to_date = self.ff_events.len() == self.scopes.len()
+            && self
+                .ff_events
+                .iter()
+                .zip(self.scopes.iter())
+                .all(|(per, scope)| per.len() == scope.ffs.len());
+        if up_to_date {
+            return;
+        }
+        let mut events: Vec<Vec<Vec<FFEvent>>> = Vec::new();
+        let mut bodies: Vec<Vec<std::rc::Rc<Stmt>>> = Vec::new();
+        for (s, scope) in self.scopes.iter().enumerate() {
+            let env = self.mk_env(s);
+            let mut per_ff: Vec<Vec<FFEvent>> = Vec::new();
+            let mut per_bodies: Vec<std::rc::Rc<Stmt>> = Vec::new();
+            for a in scope.ffs.iter() {
+                let mut per_ev: Vec<FFEvent> = Vec::new();
+                for ev in a.events.iter() {
+                    let (kind, name) = split_event(ev);
+                    let plain = !name.contains('.')
+                        && !name.contains('[')
+                        && !name.contains(' ')
+                        && !name.is_empty();
+                    let loc = if kind == EdgeKind::Other || !plain {
+                        None
+                    } else {
+                        self.try_resolve(&Expr::Id(name.to_string()), &env)
+                    };
+                    per_ev.push(FFEvent { kind, loc });
+                }
+                per_ff.push(per_ev);
+                per_bodies.push(std::rc::Rc::new(a.body.clone()));
+            }
+            events.push(per_ff);
+            bodies.push(per_bodies);
+        }
+        self.ff_events = events;
+        self.ff_bodies = bodies;
+    }
+
+    /// One bit of a location, with no value allocation.  Unknown and missing
+    /// bits read as false, which is what the event test has always meant: only a
+    /// resolved 1 counts as high.
+    fn bit_at(&self, l: &Loc) -> bool {
+        let leaf = match self.leaf_of(l) {
+            Some(s) => self.net_root(s),
+            None => return false,
+        };
+        let off = self.bit_off(leaf, &l.path);
+        let base = off + l.lo;
+        matches!(self.sigs[leaf].bits.get(base).copied(), Some(Bit::One))
+    }
+
+    fn event_snapshot(&mut self) -> Vec<Vec<Vec<bool>>> {
         self.scopes.iter().enumerate().map(|(s, scope)| {
             let env = self.mk_env(s);
-            scope.ffs.iter().map(|a| {
-                a.events.iter().map(|event| {
+            scope.ffs.iter().enumerate().map(|(i, a)| {
+                a.events.iter().enumerate().map(|(j, event)| {
+                    if let Some(loc) = self.ff_events[s][i][j].loc.clone() {
+                        return self.bit_at(&loc);
+                    }
                     let name = event.split_whitespace().nth(1).unwrap_or("");
                     self.eval_expr(&Expr::Id(name.to_string()), &env)
                         .map_or(false, |v| {
@@ -2800,6 +2950,7 @@ impl Sim {
 
     fn settle_with_updates(&mut self, mut scheduled: Vec<(Loc, Val)>) {
         self.settle_combinational();
+        self.ff_table();
         if self.event_levels.len() != self.scopes.len() {
             self.event_levels = self.event_snapshot();
             return;
@@ -2809,15 +2960,18 @@ impl Sim {
             let mut active = Vec::new();
             for (s, scope) in self.scopes.iter().enumerate() {
                 for (i, a) in scope.ffs.iter().enumerate() {
-                    let fired = a.events.iter().enumerate().any(|(j, event)| {
+                    let fired = a.events.iter().enumerate().any(|(j, _event)| {
                         let before = self.event_levels[s][i][j];
                         let after = levels[s][i][j];
-                        (event.starts_with("posedge ") && !before && after)
-                            || (event.starts_with("negedge ") && before && !after)
-                            || (event.starts_with("edge ") && before != after)
+                        match self.ff_events[s][i][j].kind {
+                            EdgeKind::Posedge => !before && after,
+                            EdgeKind::Negedge => before && !after,
+                            EdgeKind::Edge => before != after,
+                            EdgeKind::Other => false,
+                        }
                     });
                     if fired && !self.suspended_processes.iter().any(|p| p.scope == s && p.process == i) {
-                        active.push((s, i, a.body.clone()));
+                        active.push((s, i, self.ff_bodies[s][i].clone()));
                     }
                 }
             }
@@ -2838,7 +2992,7 @@ impl Sim {
                     if self.scopes[s].timescale.is_some() && Self::has_suspending_delay(&body) {
                         let process = SuspendedProcess {
                             due: self.time_ns, scope: s, process: i, env: self.mk_env(s),
-                            actions: vec![ProcessAction::Statement(body)],
+                            actions: vec![ProcessAction::Statement((*body).clone())],
                         };
                         self.run_suspending_process(process, &mut scheduled);
                     } else {
