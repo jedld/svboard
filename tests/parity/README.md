@@ -56,8 +56,8 @@ accepts it but no differential evidence; **unsupported** = recorded gap.
 | Elaboration | package `localparam` (int and sized-logic) | tested | `parity_fsm`, `parity_pkg` |
 | Types | enum typedef with narrow base; enum case labels vs wide constants | tested | `parity_fsm`, `parity_pkg` |
 | Types | packed struct via module-local `typedef struct packed` | tested | `parity_select` |
-| Types | inline anonymous `struct {...} var;` declaration | **unsupported** | parser silently skips — recorded gap, do not rely on |
-| Types | file-level (non-package, non-module) `typedef` | **unsupported** | dropped by `parse_design` — recorded gap |
+| Types | inline anonymous `struct {...} var;` declaration | **engine parses it now** (it used to fall over) | probe `parity_type_gaps` (XFAIL for two other reasons) |
+| Types | file-level (non-package, non-module) `typedef` | **engine parses it now**: it names a type for every module in the compilation unit | probe `parity_type_gaps` (XFAIL: values still diverge) |
 | Types | explicit enum-to-enum casts | unverified | Icarus requires them for some patterns; untested |
 | Storage | unpacked arrays sized (`[N]`) and range-bounded (`[0:N-1]`) | tested | `parity_mp_mem`; range-bounds class was a defect |
 | Storage | multiport memory, packed read ports, RW collision | tested | `parity_mp_mem` |
