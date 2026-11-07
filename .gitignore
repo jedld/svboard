@@ -4,4 +4,7 @@ _build/
 *.vcd
 *.fst
 *.hex
+# ...but the capstone firmware images *are* pinned artifacts: they are generated,
+# deterministic, and check D of verify_image.py proves they match their source.
+!tests/capstone/firmware/**/*.hex
 __pycache__/
