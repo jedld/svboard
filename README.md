@@ -664,7 +664,14 @@ make parity-list         # fixture inventory
 make parity-random       # seeded random expression search (SEED=, N=, VECTORS=)
 make capstone            # pinned PicoRV32: RTL parity + architectural oracle
 make capstone-list       # manifest, source presence, unknown exclusions, provenance
+make ci                  # the whole required sequence, exactly as CI runs it
 ```
+
+`.github/workflows/ci.yml` runs that same sequence on every push and pull
+request (unit tests, both parity tiers, the capstone and its image oracle, the
+measurement rows, and upload of the failure artifacts), and
+`.github/workflows/random-parity.yml` runs a scheduled seeded expression sweep on
+seeds it has never used before — exploratory, so it reports rather than gates.
 
 Alongside the authored fixtures, `make parity-random` generates expression
 designs from a seed and runs both engines on them — 840 of them currently match

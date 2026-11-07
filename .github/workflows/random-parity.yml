@@ -1,0 +1,85 @@
+name: Random differential parity (exploratory)
+
+# Seeded expression search against Icarus.  This job is exploratory, not a gate:
+# every scheduled run uses seeds it has never used before (the run id is folded
+# into the seed), so the suite cannot drift into being tuned to a fixed seed
+# list.  Any mismatch it finds is minimized into tests/parity/fixtures/ as a
+# checked-in regression plus a unit test, and then this job is expected to pass
+# on that seed again.
+
+on:
+  schedule:
+    - cron: "17 3 * * 1" # Mondays, 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      base_seed:
+        description: "Base seed (0 = derive from the run id)"
+        required: false
+        default: "0"
+      batches:
+        description: "How many seed batches to run"
+        required: false
+        default: "6"
+      per_batch:
+        description: "Fixtures per batch"
+        required: false
+        default: "24"
+      vectors:
+        description: "Vectors per fixture"
+        required: false
+        default: "6"
+
+jobs:
+  sweep:
+    name: seeded expression sweep vs Icarus
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y iverilog
+          rustup show
+
+      - name: Build
+        run: make build
+
+      - name: Sweep
+        id: sweep
+        continue-on-error: true    # exploratory: reported, not a gate
+        run: |
+          set -uo pipefail
+          base="${{ github.event.inputs.base_seed || '0' }}"
+          if [ "$base" = "0" ]; then base=$((1000000 + ${{ github.run_number }} * 100)); fi
+          batches="${{ github.event.inputs.batches || '6' }}"
+          per="${{ github.event.inputs.per_batch || '24' }}"
+          vec="${{ github.event.inputs.vectors || '6' }}"
+          tp=0; tf=0; failed_seeds=""
+          for i in $(seq 0 $((batches - 1))); do
+            seed=$((base + i * 100))
+            out=$(./target/release/svboard --parity --random "$per" --seed "$seed" \
+                    --vectors "$vec" 2>&1)
+            line=$(printf '%s\n' "$out" | grep -o 'summary: pass=[0-9]* fail=[0-9]*' | tail -1)
+            p=$(printf '%s' "$line" | sed 's/.*pass=\([0-9]*\).*/\1/'); p=${p:-0}
+            f=$(printf '%s' "$line" | sed 's/.*fail=\([0-9]*\).*/\1/');  f=${f:-0}
+            tp=$((tp + p)); tf=$((tf + f))
+            echo "seed $seed: $line"
+            if [ "$f" != "0" ]; then
+              failed_seeds="$failed_seeds $seed"
+              printf '%s\n' "$out" | grep '^FAIL' | head -5
+            fi
+          done
+          echo "total: pass=$tp fail=$tf over $((batches * per)) generated fixtures (base seed $base)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "failed seeds:${failed_seeds:- none}" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "seeds_base=$base" >> "$GITHUB_OUTPUT"
+
+      - name: Upload generated failures (RTL + manifest + traces + replay)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: random-parity-failures-${{ steps.sweep.outputs.seeds_base }}
+          path: target/parity-failures
+          if-no-files-found: ignore
+          retention-days: 14

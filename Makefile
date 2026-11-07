@@ -12,7 +12,8 @@
 #   make capstone   # pinned-CPU capstone: RTL parity + architectural oracle
 #   make capstone-list    # list capstone fixtures
 #   make parity-random    # seeded random differential fixtures (SEED=, N=, VECTORS=)
-#   make stats FILE=… CYCLES=…  # elaboration/simulation/schematic/memory numbers#   make install    # copy the binary into ~/.local/bin (override: PREFIX=…)
+#   make stats FILE=… CYCLES=…  # elaboration/simulation/schematic/memory numbers
+#   make ci           # the full required gate sequence, exactly as CI runs it#   make install    # copy the binary into ~/.local/bin (override: PREFIX=…)
 #   make desktop    # install an app-menu entry (GNOME/KDE) pointing at run.sh
 #   make uninstall  # remove installed binary + desktop entry
 #   make clean
@@ -27,7 +28,7 @@ ICONDIR := $(PREFIX)/share/icons/hicolor/scalable/apps
 HERE := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 BIN  := $(HERE)/target/release/svboard
 
-.PHONY: all build run debug check test parity parity-extended parity-list capstone capstone-list install desktop uninstall clean
+.PHONY: all build run debug check test parity parity-extended parity-list parity-random capstone capstone-list stats ci install desktop uninstall clean
 
 all: build
 
@@ -68,6 +69,17 @@ parity-list: build
 parity-random: build
 	$(BIN) --parity --random $(or $(N),24) --seed $(or $(SEED),100) \
 	    --vectors $(or $(VECTORS),6)
+
+# The required gate sequence, run exactly as .github/workflows/ci.yml runs it, so
+# a green local run means the same commands were green in CI.  Nothing here is
+# optional: the parity and capstone suites set *_REQUIRED=1 and exit non-zero on
+# a skipped tool, a mismatch, or an unexpected pass.
+ci: build
+	$(MAKE) test
+	$(MAKE) parity
+	$(MAKE) parity-extended
+	$(MAKE) capstone
+	$(MAKE) capstone-list
 
 # Model, elaboration, simulation, schematic and memory measurements for one
 # design: make stats FILE=tests/capstone/cpu_top.f CYCLES=200

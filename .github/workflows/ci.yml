@@ -1,0 +1,89 @@
+name: CI
+
+# Milestone 5 of SVBOARD_PARITY_TEST_PLAN.md: the required gates.  A skipped
+# suite is a failure here (SVBOARD_PARITY_REQUIRED=1 / SVBOARD_CAPSTONE_REQUIRED=1
+# are set inside the make targets), so a missing Icarus or a mismatched trace
+# turns the job red rather than quietly reporting "0 fixtures".
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  parity:
+    name: unit tests + Icarus differential parity + CPU capstone
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y iverilog clang python3 python3-pip
+          python3 -m pip install --break-system-packages capstone
+          rustup show
+
+      - name: Tool versions (recorded in the log; the suites print them too)
+        run: |
+          set -euo pipefail
+          iverilog -V | head -2
+          vvp -V 2>/dev/null | head -2 || true
+          clang --version | head -1
+          python3 -c "import capstone; print('capstone', capstone.__version__)"
+          cargo --version
+
+      - name: Build
+        run: make build
+
+      - name: Rust unit and harness tests
+        run: make test
+
+      - name: Differential parity — fast tier (required)
+        run: make parity
+
+      - name: Differential parity — extended tier (required)
+        run: make parity-extended
+
+      - name: "Pinned-CPU capstone: RTL parity + architectural oracle (required)"
+        run: make capstone
+
+      - name: Capstone manifest and provenance audit
+        run: make capstone-list
+
+      # Resource/elaboration numbers, recorded on the run summary so a change in
+      # model or simulation cost is visible across commits (same measurements the
+      # GUI uses; see `svboard --stats`).
+      - name: Model and simulation measurements
+        run: |
+          set -euo pipefail
+          ./target/release/svboard --stats tests/capstone/cpu_top.f \
+              --top picorv32_ez_top --cycles 616 | tee stats-capstone.txt
+          ./target/release/svboard --stats tests/capstone/cpu_top.f \
+              --top picorv32_ez_top --scope core --cycles 616 | tee stats-capstone-core.txt
+          {
+            echo '```'
+            cat stats-capstone.txt stats-capstone-core.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The failure artifacts are the point of the suite: they contain the exact
+      # manifest, generated bench, Icarus logs and both normalized traces, so a
+      # red run is reviewable without re-running anything.
+      - name: Upload parity failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-failures
+          path: target/parity-failures
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload capstone failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capstone-failures
+          path: target/capstone-failures
+          if-no-files-found: ignore
+          retention-days: 14

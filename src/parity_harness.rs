@@ -1118,7 +1118,6 @@ pub struct Generated {
     pub id: String,
     pub source_path: PathBuf,
     pub manifest_path: PathBuf,
-    pub source: String,
 }
 
 /// One random expression.  `w` is the signal width the result is assigned
@@ -1373,7 +1372,6 @@ pub fn generate_random(root: &Path, seed: u64, vectors: usize) -> Result<(Genera
             id,
             source_path,
             manifest_path,
-            source: src,
         },
         fixture,
     ))
@@ -1511,7 +1509,9 @@ pub fn cli(args: &[String]) -> i32 {
                             g.seed,
                             a.join(format!("{}.sv", g.id)).display()
                         );
+                        println!("  | manifest: {}", g.manifest_path.display());
                         println!("  | reproduce: cargo run --release -- --parity --random 1 --seed {}", g.seed);
+                        println!("  |            cargo run --release -- --parity {}", g.manifest_path.display());
                     }
                     println!("  | replay: {}", a.join("REPLAY.txt").display());
                 }
