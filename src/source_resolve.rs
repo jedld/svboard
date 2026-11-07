@@ -155,7 +155,7 @@ pub fn resolve(path: &Path) -> Result<(ast::Design, String), String> {
         Err(format!("ambiguous {kind} '{name}' in {}; use a file list to choose sources",
             candidates.iter().map(|&i| sources[i].path.display().to_string()).collect::<Vec<_>>().join(", ")))
     };
-    let mut design = ast::Design { modules: Vec::new(), packages: Vec::new() };
+    let mut design = ast::Design { modules: Vec::new(), packages: Vec::new(), typedefs: Vec::new() };
     let mut queue = VecDeque::from([top.clone()]);
     let mut seen_modules = HashSet::new();
     let mut pending_packages: VecDeque<String> = VecDeque::new();
@@ -204,6 +204,13 @@ fn pick_own_top(root: &Source) -> String {
         modules: root.design.modules.iter()
             .filter(|m| root.declares(&m.name)).cloned().collect(),
         packages: Vec::new(),
+        // file-scope typedefs travel with the files that declared them, so a
+        // design narrowed to one source keeps the types that source defined.
+        typedefs: if root.design.modules.iter().any(|m| root.declares(&m.name)) {
+            root.design.typedefs.clone()
+        } else {
+            Vec::new()
+        },
     };
     if own.modules.is_empty() { crate::pick_top(&root.design) } else { crate::pick_top(&own) }
 }

@@ -1,0 +1,197 @@
+{
+  "schema": "svboard-parity/1",
+  "id": "parity_type_gaps",
+  "tier": "extended",
+  "clocked": true,
+  "description": "file-scope typedefs (packed struct + alias) shared by two modules, a module-scope typedef that shadows a file-scope name with a different field split, an inline anonymous packed struct in a declaration, and an inline anonymous enum in a declaration. The struct fields are reassembled field-by-field into vectors so that choosing the wrong typedef changes the observed bits.",
+  "top": "parity_type_gaps",
+  "files": [
+    "tests/parity/duts/parity_type_gaps.sv"
+  ],
+  "inputs": [
+    {
+      "name": "rst",
+      "width": 1
+    },
+    {
+      "name": "a",
+      "width": 4
+    },
+    {
+      "name": "b",
+      "width": 4
+    },
+    {
+      "name": "en",
+      "width": 1
+    }
+  ],
+  "outputs": [
+    {
+      "name": "y_octet",
+      "width": 8
+    },
+    {
+      "name": "w_hi",
+      "width": 4
+    },
+    {
+      "name": "w_lo",
+      "width": 4
+    },
+    {
+      "name": "mode_q",
+      "width": 2
+    },
+    {
+      "name": "p_flat",
+      "width": 4
+    },
+    {
+      "name": "an_up",
+      "width": 2
+    },
+    {
+      "name": "an_dn",
+      "width": 2
+    },
+    {
+      "name": "sub_flat",
+      "width": 5
+    },
+    {
+      "name": "sub_bit",
+      "width": 1
+    }
+  ],
+  "vectors": [
+    {
+      "drive": [
+        "1'h1",
+        "4'h0",
+        "4'h0",
+        "1'h0"
+      ],
+      "observe": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+      ]
+    },
+    {
+      "drive": [
+        "1'h0",
+        "4'hc",
+        "4'h5",
+        "1'h1"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "1'h0",
+        "4'h1",
+        "4'hf",
+        "1'h0"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "1'h0",
+        "4'hf",
+        "4'hf",
+        "1'h1"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "1'h0",
+        "4'h8",
+        "4'h1",
+        "1'h0"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "1'h0",
+        "4'h2",
+        "4'hb",
+        "1'h1"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    }
+  ],
+  "profile": [
+    "two-state",
+    "single-clock",
+    "sync-reset"
+  ],
+  "tags": [
+    "packed-struct",
+    "typedef",
+    "enum",
+    "shadowing",
+    "file-scope"
+  ],
+  "timeout_cycles": 9,
+  "expected_fail": "svboard still cannot declare a variable whose type is an inline anonymous enum: `enum logic [1:0] { OFF, RUN, HALT } mode;` consumes tokens past the declaration, so the instance that follows it is rejected with \"expected ';' near 'gap_filesplit'\". With that declaration deleted the file elaborates on both engines but the two traces diverge at observation 7 of 90, so the file-scope-typedef / module-scope-shadowing part is not yet value-correct either. Both facts are recorded rather than hidden: before this fixture none of the four shapes parsed at all, because file-level typedefs outside a package were silently dropped and inline anonymous packed struct and enum declarations fell over."
+}

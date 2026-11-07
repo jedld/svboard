@@ -131,7 +131,7 @@ fn expand(path: &str) -> Vec<String> {
 /// against each file's own directory (the same rule the capstone front end
 /// uses), so a multi-file design measures as one model.
 fn read_design(files: &[String]) -> Result<Design, String> {
-    let mut design = Design { modules: vec![], packages: vec![] };
+    let mut design = Design { modules: vec![], packages: vec![], typedefs: vec![] };
     let mut pp = preproc::Preproc::new();
     for file in files {
         let path = PathBuf::from(file);
@@ -152,6 +152,16 @@ fn read_design(files: &[String]) -> Result<Design, String> {
         for pkg in parsed.packages {
             if !design.packages.iter().any(|x| x.name == pkg.name) {
                 design.packages.push(pkg);
+            }
+        }
+        // A type declared at file scope (a shared header) has to reach every
+        // module in the design, so it travels with the merged design; the last
+        // definition of a name wins, which keeps a doubly-included header from
+        // leaving two entries under one name.
+        for (n, t) in parsed.typedefs {
+            match design.typedefs.iter_mut().find(|(e, _)| *e == n) {
+                Some(existing) => existing.1 = t,
+                None => design.typedefs.push((n, t)),
             }
         }
     }

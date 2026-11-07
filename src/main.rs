@@ -663,6 +663,7 @@ impl App {
             sim: Sim::new(ast::Design {
                 modules: vec![],
                 packages: vec![],
+                                                typedefs: Vec::new(),
             }),
             cur_key: None,
             cur_stamp: None,
@@ -922,6 +923,7 @@ impl App {
         let mut design = ast::Design {
             modules: Vec::new(),
             packages: Vec::new(),
+            typedefs: Vec::new(),
         };
         let mut pp = preproc::Preproc::new();
         for f in files {
@@ -944,6 +946,16 @@ impl App {
             for pk in d2.packages {
                 design.packages.push(pk);
             }
+            // Types declared at file scope belong to the compilation unit, so a
+            // design assembled from several files keeps the typedefs each file
+            // declared; a repeated header must not leave two entries under one
+            // name, so the last definition wins.
+            for (n, t) in d2.typedefs {
+                match design.typedefs.iter_mut().find(|(e, _)| *e == n) {
+                    Some(existing) => existing.1 = t,
+                    None => design.typedefs.push((n, t)),
+                }
+            }
         }
         if design.modules.is_empty() {
             return Err(format!("no modules found in {}", path));
@@ -961,6 +973,7 @@ impl App {
         Sim::new(ast::Design {
             modules: vec![],
             packages: vec![],
+            typedefs: vec![],
         })
     }
 

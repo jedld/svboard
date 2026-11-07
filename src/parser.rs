@@ -383,6 +383,7 @@ impl<'a> Parser<'a> {
         let mut d = Design {
             modules: Vec::new(),
             packages: Vec::new(),
+            typedefs: Vec::new(),
         };
         while self.peek().is_some() {
             if let Some(Tok::Directive(directive)) = self.peek().cloned() {
@@ -402,6 +403,23 @@ impl<'a> Parser<'a> {
             } else if self.is_kw("package") {
                 let p = parse_package_impl(self);
                 d.packages.push(p);
+            } else if self.is_kw("typedef") {
+                // A typedef at file scope names a type for every module in the
+                // compilation unit.  Falling through to the "unexpected token"
+                // arm made types declared in a shared header unusable.
+                match self.parse_typedef_item() {
+                    Some((name, ty)) => {
+                        self.eat(";");
+                        d.typedefs.push((name, ty));
+                    }
+                    None => {
+                        self.fail("unsupported typedef outside a module or package");
+                        while self.peek().is_some() && !self.is_p(";") {
+                            self.pos += 1;
+                        }
+                        self.eat(";");
+                    }
+                }
             } else if self.is_kw("import") || self.is_kw("export") {
                 // A compilation-unit import: names are resolved through the
                 // package at elaboration, so the declaration is skipped whole.
@@ -1218,55 +1236,68 @@ impl<'a> Parser<'a> {
 
     fn parse_typedef_item(&mut self) -> Option<(String, PType)> {
         self.eat_kw("typedef");
+        // The type is parsed by the same routine a declaration uses, so an
+        // alias (`typedef existing_t new_t;`), an enum and a packed struct all
+        // arrive the same way instead of through three hand-written arms.
+        let ty = self.parse_type();
+        let name = self.word_string()?;
+        Some((name, ty))
+    }
+
+    /// `struct packed { ... }` in type position.  This used to be reachable only
+    /// through `typedef`; an inline anonymous struct in a declaration fell into
+    /// the "named type" arm of `parse_type`, never resolved, and the declaration
+    /// was dropped without a word.
+    fn parse_struct_body(&mut self) -> PType {
         let mut ty = PType::new_logic();
-        if self.eat_kw("enum") {
-            let base = self.parse_type();
-            ty.enum_base = Some(Box::new(base));
-            if self.is_p("{") {
+        self.eat_kw("struct");
+        self.eat_kw("packed");
+        ty.signed = self.eat_kw("signed");
+        self.expect_p("{");
+        while self.peek().is_some() && !self.is_p("}") {
+            let ft = self.parse_type();
+            if let Some(fn_) = self.word_string() {
+                ty.struct_fields.push((fn_, ft));
+                self.expect_p(";");
+            } else {
                 self.pos += 1;
-                let mut val = 0i128;
-                while self.peek().is_some() && !self.is_p("}") {
-                    if let Some(n) = self.word_string() {
-                        let mut v = val;
-                        if self.eat("=") {
-                            if let Tok::Num(num) =
-                                self.peek().cloned().unwrap_or(Tok::Num("0".into()))
-                            {
-                                if let Ok(x) = num.parse::<i128>() {
-                                    v = x;
-                                }
-                                self.pos += 1;
-                            }
-                        }
-                        ty.enum_members.push((n, v));
-                        val = v + 1;
-                    }
-                    self.eat(",");
-                }
-                self.eat("}");
             }
-            let name = self.word_string()?;
-            return Some((name, ty));
         }
-        if self.is_kw("struct") || self.is_kw("packed") {
-            self.eat_kw("struct");
-            self.eat_kw("packed");
-            self.eat_kw("signed");
-            self.expect_p("{");
+        self.eat("}");
+        ty
+    }
+
+    /// `enum { A, B = 5, C }`, optionally with a base type, in type position.
+    fn parse_enum_body(&mut self) -> PType {
+        let mut ty = PType::new_logic();
+        self.eat_kw("enum");
+        if !self.is_p("{") {
+            ty.enum_base = Some(Box::new(self.parse_type()));
+        }
+        if self.is_p("{") {
+            self.pos += 1;
+            let mut val = 0i128;
             while self.peek().is_some() && !self.is_p("}") {
-                let ft = self.parse_type();
-                if let Some(fn_) = self.word_string() {
-                    self.expect_p(";");
-                    ty.struct_fields.push((fn_, ft));
-                } else {
-                    self.pos += 1;
+                if let Some(n) = self.word_string() {
+                    let mut v = val;
+                    if self.eat("=") {
+                        if let Tok::Num(num) =
+                            self.peek().cloned().unwrap_or(Tok::Num("0".into()))
+                        {
+                            if let Ok(x) = num.parse::<i128>() {
+                                v = x;
+                            }
+                            self.pos += 1;
+                        }
+                    }
+                    ty.enum_members.push((n, v));
+                    val = v + 1;
                 }
+                self.eat(",");
             }
             self.eat("}");
-            let name = self.word_string()?;
-            return Some((name, ty));
         }
-        None
+        ty
     }
 
     fn extract_typedefs(&mut self, items: Vec<GenItem>) -> (Vec<GenItem>, Vec<(String, PType)>) {
@@ -1285,6 +1316,14 @@ impl<'a> Parser<'a> {
     }
 
     // ---------------- types ----------------
+    /// `packed struct` (the order SystemVerilog allows either way round).
+    fn packed_then_struct(&self) -> bool {
+        if !self.is_kw("packed") {
+            return false;
+        }
+        matches!(self.peek_at(1), Some(Tok::Word(w)) if w == "struct")
+    }
+
     fn parse_type(&mut self) -> PType {
         let mut ty = PType::new_logic();
         if self.eat_kw("signed") {
@@ -1292,6 +1331,12 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("unsigned") {
             ty.signed = false;
+        }
+        if self.is_kw("struct") || self.packed_then_struct() {
+            return self.parse_struct_body();
+        }
+        if self.is_kw("enum") {
+            return self.parse_enum_body();
         }
         match self.peek().cloned() {
             Some(Tok::Word(w))

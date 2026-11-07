@@ -610,7 +610,7 @@ fn resolve_top_path(sim: &Sim, path: &str) -> Result<Loc, String> {
 /// Drive the svboard engine from the fixture and emit its normalized trace.
 pub fn run_svboard(f: &Fixture) -> Result<(Vec<Obs>, Vec<String>), String> {
     let root = crate_root();
-    let mut design = Design { modules: vec![], packages: vec![] };
+    let mut design = Design { modules: vec![], packages: vec![] , typedefs: Vec::new()};
     let mut preproc = preproc::Preproc::new();
     for file in &f.files {
         let path = root.join(file);
@@ -634,6 +634,16 @@ pub fn run_svboard(f: &Fixture) -> Result<(Vec<Obs>, Vec<String>), String> {
             }
         }
         design.packages.extend(parsed.packages);
+        // File-scope typedefs travel with the design: a type declared in a
+        // shared header has to be visible to every module that includes it.
+        // A header pulled in by two files must not leave two entries under one
+        // name, so the last definition wins.
+        for (n, t) in parsed.typedefs {
+            match design.typedefs.iter_mut().find(|(e, _)| *e == n) {
+                Some(existing) => existing.1 = t,
+                None => design.typedefs.push((n, t)),
+            }
+        }
     }
     let mut sim = Sim::new(design);
     if f.params.is_empty() {

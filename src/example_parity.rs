@@ -530,7 +530,7 @@ fn expected_warnings(top: &str) -> Vec<String> {
 fn compare(case: Case) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let scratch = Scratch::new();
-    let mut design = ast::Design { modules: vec![], packages: vec![] };
+    let mut design = ast::Design { modules: vec![], packages: vec![] , typedefs: Vec::new()};
     let mut preproc = preproc::Preproc::new();
     for file in &case.files {
         let path = root.join(file);
@@ -554,6 +554,13 @@ fn compare(case: Case) {
             }
         }
         design.packages.extend(parsed.packages);
+        // File-scope typedefs travel with the design (see the parity harness).
+        for (n, t) in parsed.typedefs {
+            match design.typedefs.iter_mut().find(|(e, _)| *e == n) {
+                Some(existing) => existing.1 = t,
+                None => design.typedefs.push((n, t)),
+            }
+        }
     }
     let mut sim = Sim::new(design);
     sim.build(case.top);

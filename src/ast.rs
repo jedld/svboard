@@ -182,4 +182,8 @@ pub struct PkgDef {
 pub struct Design {
     pub modules: Vec<ModuleDef>,
     pub packages: Vec<PkgDef>,
+    /// `typedef` at file scope, i.e. outside any module or package.  These name
+    /// a type for every module in the compilation unit; a module or package that
+    /// declares the same name shadows them.
+    pub typedefs: Vec<(String, PType)>,
 }

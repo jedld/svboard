@@ -290,6 +290,9 @@ struct SuspendedProcess {
 pub struct Sim {
     pub design: Design,
     pub pkg_types: HashMap<String, PType>,
+    /// Types declared with `typedef` at file scope, outside every module and
+    /// package: what a shared header gives to the whole compilation unit.
+    pub file_types: HashMap<String, PType>,
     pub pkg_consts: HashMap<String, i128>,
     pub scopes: Vec<Scope>,
     pub sigs: Vec<Sig>,
@@ -475,6 +478,7 @@ impl Sim {
     pub fn new(design: Design) -> Sim {
         let mut pkg_types = HashMap::new();
         let mut pkg_consts = HashMap::new();
+        let file_types = design.typedefs.iter().cloned().collect();
         for p in &design.packages {
             for (n, t) in &p.typedefs {
                 for (m, v) in &t.enum_members {
@@ -486,6 +490,7 @@ impl Sim {
         Sim {
             design,
             pkg_types,
+            file_types,
             pkg_consts,
             scopes: Vec::new(),
             sigs: Vec::new(),
@@ -564,7 +569,10 @@ impl Sim {
     fn lookup_typedef<'a>(&'a self, sid: usize, nm: &str) -> Option<&'a PType> {
         let mut s = sid;
         if s == NO_PARENT {
-            return self.pkg_types.get(nm);
+            return self
+                .pkg_types
+                .get(nm)
+                .or_else(|| self.file_types.get(nm));
         }
         loop {
             if let Some(t) = self.scopes[s].typedefs.get(nm) {
@@ -575,7 +583,9 @@ impl Sim {
             }
             s = self.scopes[s].parent;
         }
-        self.pkg_types.get(nm)
+        // Package types shadow file-scope types; file-scope types are the last
+        // resort, and are what a header shared between modules provides.
+        self.pkg_types.get(nm).or_else(|| self.file_types.get(nm))
     }
 
     // returns (w, elem_w, dims, signed, struct fields)

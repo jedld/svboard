@@ -610,7 +610,7 @@ fn blank_fixture() -> CapFixture {
 /// named by the fixture rather than silently swallowed.
 pub fn elaborate(f: &CapFixture) -> Result<Sim, String> {
     let root = ph::crate_root();
-    let mut design = Design { modules: vec![], packages: vec![] };
+    let mut design = Design { modules: vec![], packages: vec![] , typedefs: Vec::new()};
     let mut pp = preproc::Preproc::new();
     for extra in &f.include_dirs {
         pp.add_include_dir(&root.join(extra));
@@ -636,6 +636,15 @@ pub fn elaborate(f: &CapFixture) -> Result<Sim, String> {
             }
         }
         design.packages.extend(parsed.packages);
+        // File-scope typedefs travel with the design (see the parity harness):
+        // the last definition of a name wins, so a header included by two files
+        // cannot leave two entries under one name.
+        for (n, t) in parsed.typedefs {
+            match design.typedefs.iter_mut().find(|(e, _)| *e == n) {
+                Some(existing) => existing.1 = t,
+                None => design.typedefs.push((n, t)),
+            }
+        }
     }
     let mut sim = Sim::new(design);
     if f.params.is_empty() {
