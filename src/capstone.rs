@@ -1063,6 +1063,10 @@ pub struct CapReport {
     pub unknown_notes: Vec<String>,
     pub elapsed_ms: u128,
     pub artifact: Option<PathBuf>,
+    /// Top-level parameter overrides, rendered so the run log states which
+    /// configuration produced these numbers (the same overrides go to both
+    /// engines, but a reader has to be able to see it).
+    pub config: String,
 }
 
 impl CapReport {
@@ -1107,6 +1111,19 @@ pub fn run_cap_fixture(f: &CapFixture) -> CapReport {
         unknown_notes: vec![],
         elapsed_ms: 0,
         artifact: None,
+        config: if f.params.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{} params: {}",
+                f.top,
+                f.params
+                    .iter()
+                    .map(|(n, v)| format!("{n}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        },
     };
     if f.id.starts_with("INVALID:") {
         rep.parity_detail = Some("malformed capstone fixture manifest (see stderr)".into());
@@ -1487,6 +1504,16 @@ pub fn cap_cli(args: &[String]) -> i32 {
                 }
                 println!("  source: {} [{}]", file, if ok { "present" } else { "MISSING" });
             }
+            if !f.params.is_empty() {
+                println!(
+                    "  params: {}",
+                    f.params
+                        .iter()
+                        .map(|(n, v)| format!("{n}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
             println!(
                 "  clock: port={} period={} ns reset_cycles={} observe_from_cycle={}",
                 f.clock_port,
@@ -1578,6 +1605,9 @@ pub fn cap_cli(args: &[String]) -> i32 {
     for f in &fixtures {
         let r = run_cap_fixture(f);
         println!("{}", r.line());
+        if !r.config.is_empty() {
+            println!("  config | {r} (identical in both engines)", r = r.config);
+        }
         if !r.unknown_notes.is_empty() {
             // The unknown-value audit trail: every sample that was excluded
             // because it had no logic value in one engine is counted here.

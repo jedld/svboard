@@ -23,7 +23,17 @@
 //
 // `timescale deliberately NOT declared here: the fixture testbench owns it.
 
-module picorv32_ez_top (
+// WAIT_CYCLES / WAIT_EVERY shape the memory's response latency so the bus
+// handshake (valid held, ready arriving late) is exercised reproducibly:
+// every WAIT_EVERY-th bus transaction (counted from reset) is held for
+// WAIT_CYCLES extra cycles before mem_ready rises.  WAIT_CYCLES=0 (the
+// default) is the original one-cycle memory, so the existing fixture is
+// unaffected.  The pattern depends only on the transaction count, never on
+// wall-clock time, so both engines see exactly the same schedule.
+module picorv32_ez_top #(
+    parameter WAIT_CYCLES = 0,
+    parameter WAIT_EVERY  = 1
+) (
     input         clk,
     input         rst,          // active-high synchronous reset to the core
     output reg        o_store,      // 1-cycle pulse: a store committed
@@ -127,7 +137,14 @@ module picorv32_ez_top (
         `include "cpu_firmware.svh"
     end
 
+    reg     stalled;        // a request has been claimed and is being held
+    integer wait_cnt;       // remaining wait cycles for the claimed request
+    integer txn_no;         // requests claimed since reset (the wait pattern)
+
     initial begin
+        stalled  = 1'b0;
+        wait_cnt = 0;
+        txn_no   = 0;
         mem_ready = 1'b0;
         mem_rdata = 32'h0000_0000;
         o_store = 1'b0;
@@ -139,12 +156,12 @@ module picorv32_ez_top (
         o_done = 1'b0;
     end
 
-    // Single-wait-state RAM with the documented valid/ready handshake.
-    always @(posedge clk) begin
-        o_store <= 1'b0;
-        o_trace_stb <= 1'b0;
-        mem_ready <= 1'b0;
-        if (mem_valid && !mem_ready) begin
+    // RAM and ports, completing a request in the cycle mem_ready rises.  The
+    // documented valid/ready handshake is the only timing contract: the core
+    // holds addr/wdata/wstrb/valid stable until ready, so the payload may be
+    // sampled whenever the response is produced, including after a wait.
+    task do_respond;
+        begin
             if (mem_addr >= PORT_HALT) begin
                 if (mem_wstrb != 4'b0) o_done <= 1'b1;
                 mem_rdata <= 32'h0000_0000;
@@ -174,5 +191,37 @@ module picorv32_ez_top (
                 o_wstrb  <= mem_wstrb;
             end
         end
+    endtask
+
+    // Which requests are delayed is a function of the request number only, so
+    // the schedule is identical in both engines and reproducible from the
+    // parameters.  A delayed request is claimed on its first cycle and
+    // answered WAIT_CYCLES cycles later; a non-delayed one is answered in the
+    // cycle after it appears, exactly as before.
+    wire [31:0] next_wait =
+        ((WAIT_CYCLES > 0) && (WAIT_EVERY > 0) && ((txn_no % WAIT_EVERY) == 0))
+            ? WAIT_CYCLES[31:0] : 32'd0;
+
+    always @(posedge clk) begin
+        o_store <= 1'b0;
+        o_trace_stb <= 1'b0;
+        mem_ready <= 1'b0;
+        if (mem_valid && !mem_ready) begin
+            if (!stalled) begin
+                stalled  <= 1'b1;
+                txn_no   <= txn_no + 1;
+                wait_cnt <= next_wait[31:0];
+                if (next_wait == 32'd0) begin
+                    stalled <= 1'b0;
+                    do_respond;
+                end
+            end else if (wait_cnt <= 1) begin
+                stalled <= 1'b0;
+                do_respond;
+            end else begin
+                wait_cnt <= wait_cnt - 1;
+            end
+        end
     end
+
 endmodule

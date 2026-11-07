@@ -1,0 +1,406 @@
+{
+  "schema": "svboard-capstone/1",
+  "id": "cpu_rv32i_ws",
+  "tier": "extended",
+  "description": "Same pinned core, same 95-word program and memory map as cpu_rv32i, but the harness memory answers late: every 3rd bus transaction counted from reset is held WAIT_CYCLES=2 extra cycles before mem_ready rises.  That exercises the valid/ready handshake with the core stalling (valid held, address and write data stable) and checks that no transaction is duplicated or lost across the wait.",
+  "top": "picorv32_ez_top",
+  "files": [
+    "tests/capstone/picorv32/picorv32.v",
+    "tests/capstone/harness/cpu_top.v"
+  ],
+  "include_dirs": [
+    "tests/capstone/picorv32",
+    "tests/capstone/harness"
+  ],
+  "params": {
+    "WAIT_CYCLES": 2,
+    "WAIT_EVERY": 3
+  },
+  "clock": {
+    "high_ns": 5,
+    "low_ns": 5
+  },
+  "reset_cycles": 3,
+  "observe_from_cycle": 3,
+  "reset_port": "rst",
+  "timeout_cycles": 12000,
+  "halt_signal": "o_done",
+  "inputs": [
+    {
+      "name": "rst",
+      "width": 1
+    }
+  ],
+  "observations": [
+    {
+      "name": "o_store",
+      "width": 1
+    },
+    {
+      "name": "o_waddr",
+      "width": 32
+    },
+    {
+      "name": "o_wdata",
+      "width": 32
+    },
+    {
+      "name": "o_wstrb",
+      "width": 4
+    },
+    {
+      "name": "o_trace",
+      "width": 32
+    },
+    {
+      "name": "o_trace_stb",
+      "width": 1
+    },
+    {
+      "name": "o_done",
+      "width": 1
+    },
+    {
+      "name": "o_trap",
+      "width": 1
+    },
+    {
+      "name": "mem_valid",
+      "width": 1,
+      "path": "mem_valid",
+      "port": false
+    },
+    {
+      "name": "mem_instr",
+      "width": 1,
+      "path": "mem_instr",
+      "port": false
+    },
+    {
+      "name": "mem_ready",
+      "width": 1,
+      "path": "mem_ready",
+      "port": false
+    },
+    {
+      "name": "mem_addr",
+      "width": 32,
+      "path": "mem_addr",
+      "port": false
+    },
+    {
+      "name": "mem_wdata",
+      "width": 32,
+      "path": "mem_wdata",
+      "port": false
+    },
+    {
+      "name": "mem_wstrb",
+      "width": 4,
+      "path": "mem_wstrb",
+      "port": false
+    },
+    {
+      "name": "mem_rdata",
+      "width": 32,
+      "path": "mem_rdata",
+      "port": false
+    },
+    {
+      "name": "c_reg_pc",
+      "path": "core.reg_pc",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_next_pc",
+      "path": "core.reg_next_pc",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_cpu_state",
+      "path": "core.cpu_state",
+      "width": 8,
+      "port": false
+    },
+    {
+      "name": "c_decoded_imm",
+      "path": "core.decoded_imm",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_reg_op1",
+      "path": "core.reg_op1",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_reg_op2",
+      "path": "core.reg_op2",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_reg_out",
+      "path": "core.reg_out",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_insn",
+      "path": "core.mem_rdata_q",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_insn_latched",
+      "path": "core.mem_rdata_latched",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_is_alu_reg_imm",
+      "path": "core.is_alu_reg_imm",
+      "width": 1,
+      "port": false
+    },
+    {
+      "name": "c_cpuregs_write",
+      "path": "core.cpuregs_write",
+      "width": 1,
+      "port": false
+    },
+    {
+      "name": "c_cpuregs_wrdata",
+      "path": "core.cpuregs_wrdata",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_latched_rd",
+      "path": "core.latched_rd",
+      "width": 5,
+      "port": false
+    },
+    {
+      "name": "c_latched_store",
+      "path": "core.latched_store",
+      "width": 1,
+      "port": false
+    },
+    {
+      "name": "c_latched_stalu",
+      "path": "core.latched_stalu",
+      "width": 1,
+      "port": false
+    },
+    {
+      "name": "c_alu_out_q",
+      "path": "core.alu_out_q",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_reg_x1",
+      "path": "core.cpuregs[1]",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_reg_x2",
+      "path": "core.cpuregs[2]",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_rs1",
+      "path": "core.decoded_rs1",
+      "width": 5,
+      "port": false
+    },
+    {
+      "name": "c_rs2",
+      "path": "core.decoded_rs2",
+      "width": 5,
+      "port": false
+    },
+    {
+      "name": "c_rd",
+      "path": "core.decoded_rd",
+      "width": 5,
+      "port": false
+    },
+    {
+      "name": "c_cpuregs_rs1",
+      "path": "core.cpuregs_rs1",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_insn_latch",
+      "path": "core.mem_rdata_latched",
+      "width": 32,
+      "port": false
+    }
+  ],
+  "memory_signature": {
+    "scope_path": "",
+    "signal": "mem",
+    "first_word": 512,
+    "last_word": 543,
+    "width": 32
+  },
+  "oracle": {
+    "tool": "python3",
+    "script": "tests/capstone/harness/riscv_iss.py",
+    "image": "tests/capstone/harness/firmware.hex"
+  },
+  "tags": [
+    "cpu",
+    "picorv32",
+    "rv32i",
+    "capstone",
+    "bus-wait-states",
+    "handshake"
+  ],
+  "profile": [
+    "two-state",
+    "single-clock",
+    "sync-reset",
+    "verilog-2001-subset"
+  ],
+  "expected_warnings": [],
+  "parser_errors": [],
+  "allow_unknown": [
+    {
+      "signal": "mem_addr",
+      "until_cycle": 4,
+      "note": "picorv32 drives mem_addr from a register that is X in a four-state simulator until the core starts its first bus cycle; svboard zero-initializes it. Samples with no logic value are excluded, not equated; from cycle 4 on every sample is compared."
+    },
+    {
+      "signal": "mem_instr",
+      "until_cycle": 4,
+      "note": "same initialization difference as mem_addr: X in Icarus, 0 in svboard, before the core drives the request."
+    },
+    {
+      "signal": "mem_wdata",
+      "note": "picorv32 drives mem_wdata only for write transactions, so it carries no logic value at all between them in a four-state simulator. The write contract that matters is the harness commit (o_store/o_waddr/o_wdata/o_wstrb), which is compared at every cycle with no exclusion.",
+      "until_cycle": 56
+    },
+    {
+      "signal": "mem_wstrb",
+      "note": "same as mem_wdata: the core's write-lane output is undriven outside write transactions.",
+      "until_cycle": 4
+    },
+    {
+      "signal": "c_reg_pc",
+      "note": "pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement (e.g. `decoded_imm <= 1'bx`) and its pipeline registers hold no logic value outside the cycles that use them. Samples with no logic value on either side are excluded and counted, never equated with a zero; every sample that has a value in both engines is compared."
+    },
+    {
+      "signal": "c_next_pc",
+      "note": "pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement (e.g. `decoded_imm <= 1'bx`) and its pipeline registers hold no logic value outside the cycles that use them. Samples with no logic value on either side are excluded and counted, never equated with a zero; every sample that has a value in both engines is compared."
+    },
+    {
+      "signal": "c_cpu_state",
+      "note": "pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement (e.g. `decoded_imm <= 1'bx`) and its pipeline registers hold no logic value outside the cycles that use them. Samples with no logic value on either side are excluded and counted, never equated with a zero; every sample that has a value in both engines is compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "note": "pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement (e.g. `decoded_imm <= 1'bx`) and its pipeline registers hold no logic value outside the cycles that use them. Samples with no logic value on either side are excluded and counted, never equated with a zero; every sample that has a value in both engines is compared.",
+      "until_cycle": 635
+    },
+    {
+      "signal": "c_reg_op1",
+      "note": "pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement (e.g. `decoded_imm <= 1'bx`) and its pipeline registers hold no logic value outside the cycles that use them. Samples with no logic value on either side are excluded and counted, never equated with a zero; every sample that has a value in both engines is compared.",
+      "until_cycle": 10
+    },
+    {
+      "signal": "c_reg_op2",
+      "note": "pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement (e.g. `decoded_imm <= 1'bx`) and its pipeline registers hold no logic value outside the cycles that use them. Samples with no logic value on either side are excluded and counted, never equated with a zero; every sample that has a value in both engines is compared.",
+      "until_cycle": 358
+    },
+    {
+      "signal": "c_reg_out",
+      "note": "pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement (e.g. `decoded_imm <= 1'bx`) and its pipeline registers hold no logic value outside the cycles that use them. Samples with no logic value on either side are excluded and counted, never equated with a zero; every sample that has a value in both engines is compared.",
+      "until_cycle": 724
+    },
+    {
+      "signal": "c_insn",
+      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples without a logic value on both sides are excluded and counted, never equated with zero.",
+      "until_cycle": 8
+    },
+    {
+      "signal": "c_insn_latched",
+      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples without a logic value on both sides are excluded and counted, never equated with zero.",
+      "until_cycle": 7
+    },
+    {
+      "signal": "c_is_alu_reg_imm",
+      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples without a logic value on both sides are excluded and counted, never equated with zero.",
+      "until_cycle": 8
+    },
+    {
+      "signal": "c_cpuregs_write",
+      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples with no logic value on either side are excluded and counted, never equated with zero."
+    },
+    {
+      "signal": "c_cpuregs_wrdata",
+      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples with no logic value on either side are excluded and counted, never equated with zero.",
+      "until_cycle": 724
+    },
+    {
+      "signal": "c_latched_rd",
+      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples with no logic value on either side are excluded and counted, never equated with zero.",
+      "until_cycle": 9
+    },
+    {
+      "signal": "c_latched_store",
+      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples with no logic value on either side are excluded and counted, never equated with zero."
+    },
+    {
+      "signal": "c_latched_stalu",
+      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples with no logic value on either side are excluded and counted, never equated with zero."
+    },
+    {
+      "signal": "c_alu_out_q",
+      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples with no logic value on either side are excluded and counted, never equated with zero.",
+      "until_cycle": 724
+    },
+    {
+      "signal": "c_reg_x1",
+      "note": "architectural register file element, probed to locate a divergence; X samples are excluded and counted."
+    },
+    {
+      "signal": "c_reg_x2",
+      "note": "architectural register file element, probed to locate a divergence; X samples are excluded and counted."
+    },
+    {
+      "signal": "c_rs1",
+      "note": "decode-stage probe: holds no logic value outside the cycles that use it; X samples are excluded and counted, never equated with zero.",
+      "until_cycle": 8
+    },
+    {
+      "signal": "c_rs2",
+      "note": "decode-stage probe: holds no logic value outside the cycles that use it; X samples are excluded and counted, never equated with zero.",
+      "until_cycle": 8
+    },
+    {
+      "signal": "c_rd",
+      "note": "decode-stage probe: holds no logic value outside the cycles that use it; X samples are excluded and counted, never equated with zero.",
+      "until_cycle": 8
+    },
+    {
+      "signal": "c_cpuregs_rs1",
+      "note": "decode-stage probe: holds no logic value outside the cycles that use it; X samples are excluded and counted, never equated with zero.",
+      "until_cycle": 8
+    },
+    {
+      "signal": "c_insn_latch",
+      "note": "decode-stage probe: holds no logic value outside the cycles that use it; X samples are excluded and counted, never equated with zero.",
+      "until_cycle": 7
+    }
+  ],
+  "expected_fail": null
+}

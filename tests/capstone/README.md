@@ -89,6 +89,12 @@ the first committed edge while svboard zero-initializes, so "before reset" is
 not a comparable state.  The excluded region is stated in the manifest and
 printed with the result; it is not hidden.
 
+The wait pattern is a function of the *transaction count*, never of wall-clock
+time or of how fast a simulator runs, which is why the two engines see the same
+schedule; `--capstone` prints the parameter set on the run line (`config |`) and
+in `--capstone --list`, so a configuration difference cannot hide inside a
+number.
+
 ## Unknown values are declared, never tolerated
 
 Unknowns fail by default.  A signal may only be excused by a structured
@@ -105,6 +111,14 @@ audit, are counted per engine and signal, and the counts are printed with the
 result — e.g. `Icarus: 740 of 1226 sample(s) of c_alu_out_q had no logic value
 (cycles 3..=615) … 486 sample(s) … are still compared`.  An unknown outside a
 declaration's window, or on a signal with no declaration, is a hard failure.
+
+Unbounded declarations are a trap: they keep passing while the signal goes
+unknown anywhere, including in places nobody meant to excuse.  Both capstone
+fixtures therefore carry `until_cycle` bounds set to the *observed* last unknown
+cycle of each signal (read from the audit output, not guessed), so an unknown
+appearing later in the run — or an unknown that a change in the engine starts
+producing — fails instead of quietly disappearing.  Tightening the bounds did not
+change either fixture's verdict, which is the check that the bound is honest.
 
 ## The commit contract (what the oracle checks)
 
@@ -152,23 +166,42 @@ sample; the ISS, run separately on the same image, produces the same 31-commit
 stream and the same RAM window.  27 unknown declarations apply, and the printed
 per-signal counts show exactly what was excluded and what was still compared.
 
+`cpu_rv32i_ws` is the same pinned core, same image, same memory map — only the
+memory's latency changes, through top-level parameters that both engines receive
+identically (`WAIT_CYCLES=2`, `WAIT_EVERY=3`: every third bus transaction
+counted from reset is held two extra cycles before `mem_ready` rises):
+
+```
+cpu_rv32i_ws rtl-parity=PASS oracle=PASS cycles=725 observations=54904 commits=31
+  config | picorv32_ez_top params: WAIT_CYCLES=2, WAIT_EVERY=3 (identical in both engines)
+  oracle | 31 commits match the ISS on both engines; RAM window matches; 112 steps, signature deef47df
+```
+
+The interesting part of that pair of rows is what did *not* change: 164 bus
+transactions in both configurations (measured directly on the harness), 31
+commits, the same RAM window and the same halt signature, while the run grew by
+109 cycles and the longest `valid && !ready` stretch went from 1 to 3 cycles.
+A memory model that duplicated or dropped a request across a wait would change
+the commit stream or the signature, and both engines would still have to agree
+sample-for-sample.
+
 Reproduce the evidence trail (2026-11-07, Icarus 12.0, clang 18.1.3,
 Python capstone 5.0.7):
 
 ```bash
-cargo test --release                                    # 262 passed, 0 failed, 25 ignored
+cargo test --release                                    # 276 passed, 0 failed, 25 ignored
 ./target/release/svboard --parity --tier fast           # pass=7  fail=0 skip=0
-./target/release/svboard --parity --tier extended       # pass=9  fail=0 skip=0
+./target/release/svboard --parity --tier extended       # pass=12 fail=0 skip=0
 SVBOARD_CAPSTONE_REQUIRED=1 \
   ./target/release/svboard --capstone --tier extended   # rtl-parity=PASS oracle=PASS
 python3 tests/capstone/harness/verify_image.py          # A/B/C all PASS
 ```
 
-Out of scope for this fixture, and stated rather than glossed: interrupts and
+Out of scope for these fixtures, and stated rather than glossed: interrupts and
 the `ENABLE_IRQ*`, `CATCH_*`, `COMPRESSED_ISA`, `ENABLE_MUL/DIV/PCPI`
-configurations (all tied off above), bus wait states longer than the harness
-memory model, reset asserted during execution, and programs longer than the
-95-word image.
+configurations (all tied off above), reset asserted during execution, and
+programs longer than the 95-word image.  (Bus wait states are no longer
+out of scope — that is what `cpu_rv32i_ws` covers.)
 
 ## Engine gaps this capstone found (all fixed in svboard, not in the RTL)
 

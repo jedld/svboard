@@ -281,11 +281,13 @@
     },
     {
       "signal": "mem_wdata",
-      "note": "picorv32 drives mem_wdata only for write transactions, so it carries no logic value at all between them in a four-state simulator. The write contract that matters is the harness commit (o_store/o_waddr/o_wdata/o_wstrb), which is compared at every cycle with no exclusion."
+      "note": "picorv32 drives mem_wdata only for write transactions, so it carries no logic value at all between them in a four-state simulator. The write contract that matters is the harness commit (o_store/o_waddr/o_wdata/o_wstrb), which is compared at every cycle with no exclusion.",
+      "until_cycle": 48
     },
     {
       "signal": "mem_wstrb",
-      "note": "same as mem_wdata: the core's write-lane output is undriven outside write transactions."
+      "note": "same as mem_wdata: the core's write-lane output is undriven outside write transactions.",
+      "until_cycle": 4
     },
     {
       "signal": "c_reg_pc",
@@ -301,31 +303,38 @@
     },
     {
       "signal": "c_decoded_imm",
-      "note": "pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement (e.g. `decoded_imm <= 1'bx`) and its pipeline registers hold no logic value outside the cycles that use them. Samples with no logic value on either side are excluded and counted, never equated with a zero; every sample that has a value in both engines is compared."
+      "note": "pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement (e.g. `decoded_imm <= 1'bx`) and its pipeline registers hold no logic value outside the cycles that use them. Samples with no logic value on either side are excluded and counted, never equated with a zero; every sample that has a value in both engines is compared.",
+      "until_cycle": 540
     },
     {
       "signal": "c_reg_op1",
-      "note": "pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement (e.g. `decoded_imm <= 1'bx`) and its pipeline registers hold no logic value outside the cycles that use them. Samples with no logic value on either side are excluded and counted, never equated with a zero; every sample that has a value in both engines is compared."
+      "note": "pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement (e.g. `decoded_imm <= 1'bx`) and its pipeline registers hold no logic value outside the cycles that use them. Samples with no logic value on either side are excluded and counted, never equated with a zero; every sample that has a value in both engines is compared.",
+      "until_cycle": 8
     },
     {
       "signal": "c_reg_op2",
-      "note": "pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement (e.g. `decoded_imm <= 1'bx`) and its pipeline registers hold no logic value outside the cycles that use them. Samples with no logic value on either side are excluded and counted, never equated with a zero; every sample that has a value in both engines is compared."
+      "note": "pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement (e.g. `decoded_imm <= 1'bx`) and its pipeline registers hold no logic value outside the cycles that use them. Samples with no logic value on either side are excluded and counted, never equated with a zero; every sample that has a value in both engines is compared.",
+      "until_cycle": 305
     },
     {
       "signal": "c_reg_out",
-      "note": "pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement (e.g. `decoded_imm <= 1'bx`) and its pipeline registers hold no logic value outside the cycles that use them. Samples with no logic value on either side are excluded and counted, never equated with a zero; every sample that has a value in both engines is compared."
+      "note": "pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement (e.g. `decoded_imm <= 1'bx`) and its pipeline registers hold no logic value outside the cycles that use them. Samples with no logic value on either side are excluded and counted, never equated with a zero; every sample that has a value in both engines is compared.",
+      "until_cycle": 615
     },
     {
       "signal": "c_insn",
-      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples without a logic value on both sides are excluded and counted, never equated with zero."
+      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples without a logic value on both sides are excluded and counted, never equated with zero.",
+      "until_cycle": 6
     },
     {
       "signal": "c_insn_latched",
-      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples without a logic value on both sides are excluded and counted, never equated with zero."
+      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples without a logic value on both sides are excluded and counted, never equated with zero.",
+      "until_cycle": 5
     },
     {
       "signal": "c_is_alu_reg_imm",
-      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples without a logic value on both sides are excluded and counted, never equated with zero."
+      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples without a logic value on both sides are excluded and counted, never equated with zero.",
+      "until_cycle": 6
     },
     {
       "signal": "c_cpuregs_write",
@@ -333,11 +342,13 @@
     },
     {
       "signal": "c_cpuregs_wrdata",
-      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples with no logic value on either side are excluded and counted, never equated with zero."
+      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples with no logic value on either side are excluded and counted, never equated with zero.",
+      "until_cycle": 615
     },
     {
       "signal": "c_latched_rd",
-      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples with no logic value on either side are excluded and counted, never equated with zero."
+      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples with no logic value on either side are excluded and counted, never equated with zero.",
+      "until_cycle": 7
     },
     {
       "signal": "c_latched_store",
@@ -349,7 +360,8 @@
     },
     {
       "signal": "c_alu_out_q",
-      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples with no logic value on either side are excluded and counted, never equated with zero."
+      "note": "pipeline-internal probe: holds no logic value outside the cycles that use it; samples with no logic value on either side are excluded and counted, never equated with zero.",
+      "until_cycle": 615
     },
     {
       "signal": "c_reg_x1",
@@ -361,23 +373,28 @@
     },
     {
       "signal": "c_rs1",
-      "note": "decode-stage probe: holds no logic value outside the cycles that use it; X samples are excluded and counted, never equated with zero."
+      "note": "decode-stage probe: holds no logic value outside the cycles that use it; X samples are excluded and counted, never equated with zero.",
+      "until_cycle": 6
     },
     {
       "signal": "c_rs2",
-      "note": "decode-stage probe: holds no logic value outside the cycles that use it; X samples are excluded and counted, never equated with zero."
+      "note": "decode-stage probe: holds no logic value outside the cycles that use it; X samples are excluded and counted, never equated with zero.",
+      "until_cycle": 6
     },
     {
       "signal": "c_rd",
-      "note": "decode-stage probe: holds no logic value outside the cycles that use it; X samples are excluded and counted, never equated with zero."
+      "note": "decode-stage probe: holds no logic value outside the cycles that use it; X samples are excluded and counted, never equated with zero.",
+      "until_cycle": 6
     },
     {
       "signal": "c_cpuregs_rs1",
-      "note": "decode-stage probe: holds no logic value outside the cycles that use it; X samples are excluded and counted, never equated with zero."
+      "note": "decode-stage probe: holds no logic value outside the cycles that use it; X samples are excluded and counted, never equated with zero.",
+      "until_cycle": 6
     },
     {
       "signal": "c_insn_latch",
-      "note": "decode-stage probe: holds no logic value outside the cycles that use it; X samples are excluded and counted, never equated with zero."
+      "note": "decode-stage probe: holds no logic value outside the cycles that use it; X samples are excluded and counted, never equated with zero.",
+      "until_cycle": 5
     }
   ],
   "expected_fail": null
