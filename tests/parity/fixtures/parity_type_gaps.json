@@ -189,9 +189,14 @@
     "packed-struct",
     "typedef",
     "enum",
+    "enum-members",
     "shadowing",
-    "file-scope"
+    "file-scope",
+    "port-actual",
+    "part-select-actual",
+    "const-tie-off",
+    "instance"
   ],
   "timeout_cycles": 9,
-  "expected_fail": "svboard still cannot declare a variable whose type is an inline anonymous enum: `enum logic [1:0] { OFF, RUN, HALT } mode;` consumes tokens past the declaration, so the instance that follows it is rejected with \"expected ';' near 'gap_filesplit'\". With that declaration deleted the file elaborates on both engines but the two traces diverge at observation 7 of 90, so the file-scope-typedef / module-scope-shadowing part is not yet value-correct either. Both facts are recorded rather than hidden: before this fixture none of the four shapes parsed at all, because file-level typedefs outside a package were silently dropped and inline anonymous packed struct and enum declarations fell over."
+  "note": "Every shape here was silently wrong before: a file-scope typedef reaching an instance, a module-scope typedef shadowing it, an inline anonymous packed struct, an inline anonymous enum whose members name constants, a `.z(b[1:0])` port actual, and a constant port tie-off. See tests/parity/README.md for the four defects this found."
 }

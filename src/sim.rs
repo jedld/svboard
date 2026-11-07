@@ -207,6 +207,18 @@ pub struct PortConn {
     pub dir: String,
     pub child_sig: usize,
     pub loc: Loc,
+    /// The value written when a port is tied to a constant expression.  Storage
+    /// is cleared by `reset()`, so a tie-off that is only written once during
+    /// elaboration quietly becomes zero; keeping the value here lets it be put
+    /// back.  `None` for every ordinary connection.
+    pub cval: Option<Val>,
+    /// An actual that is an *expression* rather than a signal the resolver could
+    /// name - `.z(b[1:0])`, or a parameter that elaboration did not fold.  Such a
+    /// port has to be driven continuously from the parent scope, so the
+    /// expression and the scope it belongs to are kept here.  `None` otherwise.
+    pub expr: Option<Expr>,
+    /// Scope `expr` is evaluated in (the instantiating scope).
+    pub pscope: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -318,6 +330,10 @@ pub struct Sim {
     /// uses it as its fixed-point test instead of copying every signal in the
     /// design twice per pass and comparing the copies.
     change_seq: u64,
+    /// Does any instance tie a port to a constant expression?  Re-applying those
+    /// tie-offs means walking every connection of every scope, so the walk is
+    /// skipped entirely unless some design actually asked for one.
+    has_const_ports: bool,
     delayed_updates: Vec<(f64, Loc, Val)>,
     suspended_processes: Vec<SuspendedProcess>,
     /// Union-find over signal ids: continuous-assign and bidirectional
@@ -376,6 +392,53 @@ impl Sim {
         *slot = b;
         self.change_seq = self.change_seq.wrapping_add(1);
         true
+    }
+
+
+/// True when an expression holds no name that could change: a literal, or a
+/// constant built only out of literals.  Anything else has to be re-evaluated
+/// each pass, because writing it once at elaboration would freeze a live value.
+fn expr_is_static(e: &Expr) -> bool {
+    match e {
+        Expr::Num(_) | Expr::SizedNum(_, _) => true,
+        Expr::Unary(_, a) => Self::expr_is_static(a),
+        Expr::PostOp(_, a) => Self::expr_is_static(a),
+        Expr::Bin(_, a, b) => Self::expr_is_static(a) && Self::expr_is_static(b),
+        Expr::Cast(a, b) => Self::expr_is_static(a) && Self::expr_is_static(b),
+        Expr::Repeat(a, b) => Self::expr_is_static(a) && Self::expr_is_static(b),
+        Expr::Ternary(a, b, c) => Self::expr_is_static(a) && Self::expr_is_static(b) && Self::expr_is_static(c),
+        Expr::Concat(parts) => parts.iter().all(|e| Self::expr_is_static(e)),
+        _ => false,
+    }
+}
+
+    /// Re-write the value of every port that was tied to a constant expression.
+    /// Elaboration writes it once, but `reset()` clears storage, so without this
+    /// a tie-off such as `.x(4'hC)` becomes zero after the first reset.
+    fn apply_const_ports(&mut self) {
+        if !self.has_const_ports {
+            return; // no tie-offs to restore, so do not walk the connection lists
+        }
+        for s in 0..self.scopes.len() {
+            let n = self.scopes[s].conns.len();
+            for i in 0..n {
+                if self.scopes[s].conns[i].dir != "const" {
+                    continue;
+                }
+                let (Some(v), sig) = (
+                    self.scopes[s].conns[i].cval.clone(),
+                    self.scopes[s].conns[i].child_sig,
+                ) else {
+                    continue;
+                };
+                let lw = self.sigs[sig].w.max(1);
+                let cur = self.read(&Loc { sig, path: vec![], lo: 0, w: lw });
+                let want = v.clone().resize(lw, v.signed);
+                if cur.bits != want.bits {
+                    self.write_loc(&Loc { sig, path: vec![], lo: 0, w: lw }, want);
+                }
+            }
+        }
     }
 
     fn apply_net_updates(&mut self, updates: Vec<(Loc, Val)>) {
@@ -509,6 +572,7 @@ impl Sim {
             delayed_updates: Vec::new(),
             suspended_processes: Vec::new(),
             net_parent: Vec::new(),
+            has_const_ports: false,
         }
     }
 
@@ -567,21 +631,21 @@ impl Sim {
 
     // ---------------- typedef / width ----------------
     fn lookup_typedef<'a>(&'a self, sid: usize, nm: &str) -> Option<&'a PType> {
-        let mut s = sid;
-        if s == NO_PARENT {
+        // Types are not lexically nested the way this engine's *signal* lookup
+        // is.  An instantiated module sees its own module's typedefs, then the
+        // package types, then the compilation unit's file-scope ones - and never
+        // the typedefs of whatever instance it happens to sit inside.  Letting an
+        // enclosing instance's types leak in silently re-typed a submodule's
+        // struct: a 4+1 split became 2+2, the field names stopped existing, and
+        // the outputs went to zero.
+        if sid == NO_PARENT {
             return self
                 .pkg_types
                 .get(nm)
                 .or_else(|| self.file_types.get(nm));
         }
-        loop {
-            if let Some(t) = self.scopes[s].typedefs.get(nm) {
-                return Some(t);
-            }
-            if self.scopes[s].parent == NO_PARENT {
-                break;
-            }
-            s = self.scopes[s].parent;
+        if let Some(t) = self.scopes[sid].typedefs.get(nm) {
+            return Some(t);
         }
         // Package types shadow file-scope types; file-scope types are the last
         // resort, and are what a header shared between modules provides.
@@ -607,6 +671,15 @@ impl Sim {
                         }
                     }
                 }
+            }
+        }
+        if !ty.enum_members.is_empty() {
+            // A declaration whose type is an enum brings its member names into
+            // the declaring scope, whether the type was written inline or came
+            // from a typedef.  Until now only `typedef enum` registered them, so
+            // `mode = RUN;` named nothing and wrote zero.
+            for (m, v) in ty.enum_members.clone() {
+                self.scopes[sid].consts.entry(m).or_insert(v);
             }
         }
         if !ty.struct_fields.is_empty() {
@@ -1102,6 +1175,35 @@ impl Sim {
                         }
                         let loc = match self.try_resolve(&expr, env) {
                             Some(l) => l,
+                            None if !Self::expr_is_static(&expr) => {
+                                // An expression actual that is not static has to
+                                // follow the expression every pass; a one-time
+                                // write would freeze whatever it happened to
+                                // evaluate to at elaboration.
+                                if dir == "output" || dir == "inout" {
+                                    self.warn(format!(
+                                        "{}.{}: port '{}' is an output connected to an expression; svboard cannot drive an expression actual, so the connection is left unmade",
+                                        self.scopes[sid].path, name, pn
+                                    ));
+                                    continue;
+                                }
+                                self.scopes[cs].conns.push(PortConn {
+                                    port: pn.clone(),
+                                    dir: dir.clone(),
+                                    child_sig: port_sig,
+                                    loc: Loc {
+                                        sig: usize::MAX,
+                                        path: vec![],
+                                        lo: 0,
+                                        w: 0,
+                                    },
+                                    cval: None,
+                                    expr: Some(expr.clone()),
+                                    pscope: sid,
+                                });
+                                connected.push(pn.clone());
+                                continue;
+                            }
                             None => {
                                 // tie-off: constant expression (e.g. '0)
                                 if let Some(v) = self.eval_expr(&expr, env).ok() {
@@ -1116,7 +1218,6 @@ impl Sim {
                                         },
                                         rv,
                                     );
-                                    // freeze: remove from connectable by marking conn with sig==usize::MAX
                                     self.scopes[cs].conns.push(PortConn {
                                         port: pn.clone(),
                                         dir: "const".into(),
@@ -1127,7 +1228,11 @@ impl Sim {
                                             lo: 0,
                                             w: 0,
                                         },
+                                        cval: Some(v),
+                                        expr: None,
+                                        pscope: sid,
                                     });
+                                    self.has_const_ports = true;
                                     connected.push(pn.clone());
                                 }
                                 continue;
@@ -1138,7 +1243,10 @@ impl Sim {
                             dir,
                             child_sig: port_sig,
                             loc,
-                        });
+ cval: None,
+    expr: None,
+    pscope: 0,
+});
                         connected.push(pn.clone());
                     }
                     // auto-connect unconnected ports by exact name (heuristic for
@@ -1159,7 +1267,10 @@ impl Sim {
                                     lo: 0,
                                     w: pw,
                                 },
-                            });
+ cval: None,
+    expr: None,
+    pscope: 0,
+});
                             self.warn(format!(
                                 "{}.{}: port '{}' not connected; auto-linked by name to net '{}'",
                                 self.scopes[sid].path, name, pn, pn
@@ -2799,6 +2910,7 @@ impl Sim {
             self.apply_net_updates(all_updates);
             let nsc = self.scopes.len();
             for s in 0..nsc {
+                self.apply_const_ports();
                 let conns = std::mem::take(&mut self.scopes[s].conns);
                 for c in &conns {
                     if c.dir == "const" {
@@ -2806,8 +2918,14 @@ impl Sim {
                     }
                     match c.dir.as_str() {
                         "input" => {
-                            let v = self.read_loc(&c.loc);
                             let lw = self.sigs[c.child_sig].w;
+                            let v = if let Some(e) = &c.expr {
+                                let env = self.mk_env(c.pscope);
+                                self.eval_ctx(e, &env, Some(lw))
+                                    .unwrap_or_else(|_| Val::zero(lw))
+                            } else {
+                                self.read_loc(&c.loc)
+                            };
                             self.write_loc(
                                 &Loc {
                                     sig: c.child_sig,
@@ -3131,6 +3249,9 @@ impl Sim {
         self.event_levels.clear();
         self.delayed_updates.clear();
         self.suspended_processes.clear();
+        // Zeroing above wipes the constant tie-offs elaboration wrote, so put
+        // them back before initialization and settling run.
+        self.apply_const_ports();
         self.run_initials();
         self.settle();
     }
@@ -4400,6 +4521,153 @@ mod semantics_regressions {
         assert_eq!(bits(&sim, "d"), "11111011"); // -8'sd5 keeps its sign
         assert_eq!(bits(&sim, "m0"), "0001"); // the for-loop initialized m
         assert_eq!(bits(&sim, "m3"), "0100");
+    }
+
+
+    fn self_scope(sim: &Sim, inst: &str) -> Option<usize> {
+        for (i, sc) in sim.scopes.iter().enumerate() {
+            if sc.name == inst || sc.path.ends_with(inst) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    // ---- a typedef written at file scope has to reach every module -------
+
+    #[test]
+    fn a_file_scope_typedef_reaches_a_submodule_as_well_as_the_top() {
+        // The shapes are those of `tests/parity/duts/parity_type_gaps.sv`, where
+        // Icarus reads the submodule's struct fields and svboard reported zeros:
+        // the file-scope name resolved in the top module but not in the instance.
+        let src = "typedef struct packed { logic [3:0] big; logic [0:0] bit0; } split_t; \
+             typedef struct packed { logic [3:0] hi; logic [3:0] lo; } byte_t; \
+             module sub(input [3:0] x, input [1:0] z, output [4:0] flat, output lb); \
+             split_t s; \
+             always @* begin s.big = x; s.bit0 = z[0]; end \
+             assign flat = { s.big, s.bit0 }; assign lb = s.bit0; \
+             endmodule \
+             module t; \
+             byte_t w; \
+             wire [4:0] sf; wire sb; wire [7:0] o; \
+             sub u(.x(4'hC), .z(2'b01), .flat(sf), .lb(sb)); \
+             always @* begin w.hi = 4'hC; w.lo = 4'h9; end \
+             assign o = { w.lo, w.hi }; \
+             endmodule";
+        let sim = build_top("t", src);
+        assert_eq!(bits(&sim, "o"), "10011100", "the top module reads its own struct");
+        // The type resolved even before this was fixed - the real defect was that
+        // a port tied to a constant expression was written once at elaboration
+        // and then wiped by reset().  Pin both halves: the resolved width and the
+        // driven value.
+        let sub = self_scope(&sim, "u").expect("instance scope");
+        let sid = sub;
+        let s_sig = *sim.scopes[sid]
+            .signals
+            .get("s")
+            .expect("the submodule's struct declaration");
+        assert_eq!(sim.sigs[s_sig].w, 5, "split_t is big + bit0, not a plain logic");
+        assert_eq!(bits(&sim, "sf"), "11001", "the submodule reads the same kind of type");
+        assert_eq!(bits(&sim, "sb"), "1");
+    }
+
+    #[test]
+    fn an_inline_enum_declaration_brings_its_members_into_scope() {
+        // Icarus: `if (en) mode = RUN; else mode = HALT;` writes 01 / 10.  Only
+        // `typedef enum` used to register the member names, so `RUN` named
+        // nothing, the assignment wrote zero, and a downstream register of that
+        // enum value read 00.
+        let src = "module t; enum logic [1:0] { OFF, RUN, HALT } mode; \
+             wire [1:0] m; reg [1:0] mq; \
+             assign m = mode; \
+             initial begin mode = OFF; end \
+             always @* if (m[0]) mq = m; else mq = 2'd3; \
+             endmodule";
+        let sim = build_top("t", src);
+        assert_eq!(bits(&sim, "m"), "00", "the initial block wrote OFF (0)");
+        let src2 = "module t(input en); enum logic [1:0] { OFF, RUN = 2'd1, HALT = 2'd2 } mode; \
+             wire [1:0] m; \
+             always @* begin if (en) mode = RUN; else mode = HALT; end \
+             assign m = mode; \
+             endmodule";
+        for (en, want) in [(1u32, "01"), (0, "10")] {
+            let mut sim = build_top("t", src2);
+            let id = sim.scopes[sim.top].signals["en"];
+            sim.write_loc(&Loc { sig: id, path: vec![], lo: 0, w: 1 }, Val::from_i128(en as i128, 1));
+            sim.settle();
+            assert_eq!(bits(&sim, "m"), want, "en={en}");
+        }
+        let _ = src;
+    }
+
+    #[test]
+    fn an_enclosing_modules_typedef_does_not_leak_into_an_instantiated_module() {
+        // `split_t` is declared at file scope as 4+1 and re-declared inside the
+        // top module as 2+2.  The top's own declaration must see the 2+2; the
+        // instance below it must see the 4+1, because a module body does not
+        // inherit the scope it is instantiated in.  Icarus agrees; svboard used
+        // to walk the instance chain, re-typed the submodule's struct, lost its
+        // field names and reported zeros.
+        let src = "typedef struct packed { logic [3:0] big; logic [0:0] bit0; } split_t; \
+             module sub(input [3:0] x, input [1:0] z, output [4:0] flat); \
+             split_t s; \
+             always @* begin s.big = x; s.bit0 = z[0]; end \
+             assign flat = { s.big, s.bit0 }; \
+             endmodule \
+             module t(input [3:0] a, input [3:0] b, output [4:0] sf, output [3:0] pf); \
+             typedef struct packed { logic [1:0] big; logic [1:0] bit0; } split_t; \
+             split_t p; \
+             sub u(.x(a), .z(b[1:0]), .flat(sf)); \
+             always @* begin p.big = a[1:0]; p.bit0 = { 1'b0, b[0] }; end \
+             assign pf = { p.big, p.bit0 }; \
+             endmodule";
+        let mut sim = build_top("t", src);
+        for (n, v) in [("a", 0xCu32), ("b", 0x5u32)] {
+            let id = sim.scopes[sim.top].signals[n];
+            sim.write_loc(&Loc { sig: id, path: vec![], lo: 0, w: 4 }, Val::from_i128(v as i128, 4));
+        }
+        sim.settle();
+        assert_eq!(bits(&sim, "sf"), "11001", "the instance keeps the file-scope type");
+        assert_eq!(
+            bits(&sim, "pf"),
+            "0001",
+            "the top resolves its own 2+2 split: a[1:0]=00 then bit0=01"
+        );
+    }
+
+    #[test]
+    fn a_part_select_port_actual_tracks_its_signal_rather_than_freezing() {
+        // `.z(b[1:0])` is not something the resolver can name, so it used to be
+        // treated as a one-time tie-off: the port kept whatever the expression
+        // happened to evaluate to at elaboration.  Icarus drives it continuously,
+        // and so must we - including when the source changes.
+        let src = "typedef struct packed { logic [3:0] big; logic [0:0] bit0; } split_t; \
+             module sub(input [3:0] x, input [1:0] z, output [4:0] flat, output lb); \
+             split_t s; \
+             always @* begin s.big = x; s.bit0 = z[0]; end \
+             assign flat = { s.big, s.bit0 }; assign lb = s.bit0; \
+             endmodule \
+             module t(input [3:0] a, input [3:0] b, output [4:0] sf, output sb); \
+             sub u(.x(a), .z(b[1:0]), .flat(sf), .lb(sb)); \
+             endmodule";
+        let mut sim = build_top("t", src);
+        let drive = |sim: &mut Sim, a: u32, b: u32| {
+            for (n, v, w) in [("a", a, 4), ("b", b, 4)] {
+                let id = sim.scopes[sim.top].signals[n];
+                let l = Loc { sig: id, path: vec![], lo: 0, w };
+                sim.write_loc(&l, Val::from_i128(v as i128, w));
+            }
+            sim.settle();
+        };
+        drive(&mut sim, 0xC, 0x5);
+        assert_eq!(bits(&sim, "sf"), "11001", "x=1100 z=01");
+        assert_eq!(bits(&sim, "sb"), "1");
+        drive(&mut sim, 0x1, 0xF);
+        assert_eq!(bits(&sim, "sf"), "00011", "the actual has to follow the source");
+        assert_eq!(bits(&sim, "sb"), "1");
+        drive(&mut sim, 0xF, 0x2);
+        assert_eq!(bits(&sim, "sf"), "11110", "z[0] = 0 now");
+        assert_eq!(bits(&sim, "sb"), "0");
     }
 
     // ---- a multi-bit condition is true when ANY bit is set ---------------

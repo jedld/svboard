@@ -715,6 +715,18 @@ make ci                  # the whole required sequence, exactly as CI runs it
 ```
 
 `.github/workflows/ci.yml` runs that same sequence on every push and pull
+Current counts: 310 unit tests, 7 fast + 13 extended differential fixtures, six
+capstone fixtures (baseline, wait states, reset during execution, the 276-word long
+program, RV32M, RV32M with wait states) and the firmware image oracle.
+
+The extended tier includes `parity_type_gaps`, which probes packed-struct and enum
+types declared at file scope, inline anonymous `struct`/`enum` declarations, and a
+module-scope typedef shadowing a file-scope one.  It started life as an expected
+failure and turned out to hide four unrelated engine defects - a constant port tie-off
+erased by `reset()`, an expression port actual (`.z(b[1:0])`) frozen at its elaboration
+value, a submodule inheriting its container's typedefs, and enum member names from an
+inline declaration never being registered.  See `tests/parity/README.md`.
+
 request (unit tests, both parity tiers, the capstone and its image oracle, the
 measurement rows, and upload of the failure artifacts), and
 `.github/workflows/random-parity.yml` runs a scheduled seeded expression sweep on

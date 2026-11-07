@@ -50,14 +50,24 @@ accepts it but no differential evidence; **unsupported** = recorded gap.
 | Expressions | bit select, ascending `+:` and descending `-:` part selects | tested | `parity_select`; `-:` folded to `base-:w ≡ (base-w+1)+:w` |
 | Expressions | selects on value bases (package constants, literals) | tested | slicing fallback in evaluator |
 | Elaboration | named/positional ports, hierarchy, parameter overrides | tested | `parity_elab` |
+| Elaboration | port actual that is an expression, part select included (`.z(b[1:0])`) | **tested** - driven continuously; a one-time write froze it at elaboration's value | `parity_type_gaps` |
+| Elaboration | port tied to a constant expression (`.x(4'hC)`) surviving `reset()` | **tested** - elaboration wrote it, reset zeroed it, nothing put it back | `parity_type_gaps` submodule, plus a unit test |
+| Elaboration | output port connected to an expression actual | **unsupported** - cannot be driven; svboard warns and leaves the connection unmade instead of inventing a value | recorded, do not rely on |
 | Elaboration | parameter defaults incl. derived (`N = M*2`) | tested | `parity_elab`, `parity_pipe` |
 | Elaboration | generate for/if, genvar, block labels | tested | `parity_elab`, `parity_pipe`, `parity_pkg` |
 | Elaboration | packages, `::` scoped names, `import pkg::*` | tested | `parity_fsm`, `parity_pkg` |
 | Elaboration | package `localparam` (int and sized-logic) | tested | `parity_fsm`, `parity_pkg` |
 | Types | enum typedef with narrow base; enum case labels vs wide constants | tested | `parity_fsm`, `parity_pkg` |
 | Types | packed struct via module-local `typedef struct packed` | tested | `parity_select` |
-| Types | inline anonymous `struct {...} var;` declaration | **engine parses it now** (it used to fall over) | probe `parity_type_gaps` (XFAIL for two other reasons) |
-| Types | file-level (non-package, non-module) `typedef` | **engine parses it now**: it names a type for every module in the compilation unit | probe `parity_type_gaps` (XFAIL: values still diverge) |
+| Types | inline anonymous `enum {...} var;` declaration + its member names as constants | **tested** (members used to be unresolvable names, so `mode = RUN` wrote zero) | `parity_type_gaps` |
+| Types | a module-scope `typedef` shadowing a file-scope one of the same name | **tested** | `parity_type_gaps` |
+| Types | an instance must **not** see the enclosing instance's module typedefs | **tested** (the walk up the instance chain re-typed a submodule's struct) | `parity_type_gaps` |
+| Types | explicit enum-to-enum casts | unverified | Icarus requires them for some patterns; untested |
+| Types | packed struct assigned whole to a packed vector | Icarus refuses without an explicit structural cast - write `{ s.big, s.bit0 }` | learned writing `parity_type_gaps` |
+| Types | integer or conditional assigned to an enum variable | Icarus requires an explicit cast; `if (en) mode = RUN; else mode = HALT;` is accepted | same |
+| Types | two inline enums with the same member names in one scope | redeclaration of the members | same |
+| Types | inline anonymous `struct {...} var;` declaration | **tested** | `parity_type_gaps` |
+| Types | file-level (non-package, non-module) `typedef`, seen by every module incl. instances | **tested** | `parity_type_gaps` |
 | Types | explicit enum-to-enum casts | unverified | Icarus requires them for some patterns; untested |
 | Storage | unpacked arrays sized (`[N]`) and range-bounded (`[0:N-1]`) | tested | `parity_mp_mem`; range-bounds class was a defect |
 | Storage | multiport memory, packed read ports, RW collision | tested | `parity_mp_mem` |
@@ -105,12 +115,42 @@ matters more than it sounds: the file-scope typedef path was *missing* it and th
 inline-struct path was *eating* it, which is what made the statement following an inline
 anonymous struct look like a syntax error.
 
-Two things stay broken and are pinned rather than hidden, in one XFAIL fixture with the
-reason spelled out: an inline anonymous **enum** declaration still eats tokens past
-itself, so the instance after it is rejected; and with that declaration deleted both
-engines elaborate the file but diverge at observation 7 of 90, so the file-scope-typedef
-/ module-scope-shadowing values are not right either. Neither has been diagnosed
-further — the fixture exists so that a fix has to show itself.
+The fixture then became an **XFAIL that hid four unrelated engine defects**, and
+resolving them one observation at a time is a better story than the parsing was:
+
+1. **A port tied to a constant expression was written once.** Elaboration evaluated
+   `.x(4'hC)`, wrote the port, and marked the connection `const` so nothing would
+   overwrite it. `reset()` zeroes every signal and nothing put the value back, so the
+   port read zero for the rest of the run. Fixed by keeping the value on the connection
+   and re-applying it - but only for designs that have such a tie-off at all, since
+   walking every connection of every scope on every settling pass cost 10 % on the
+   capstone design.
+2. **A non-constant expression actual was treated as a tie-off.** `.z(b[1:0])` is not
+   something the resolver can name, so it took the same one-time path and froze at
+   whatever it evaluated to at elaboration - zero. Such a port is now re-evaluated in
+   the *instantiating* scope on every pass. An output port driven by an expression
+   cannot be driven at all, so it now warns and leaves the connection unmade instead of
+   inventing a value.
+3. **An instance inherited the enclosing instance's typedefs.** `lookup_typedef` walked
+   up the instance chain - the same nesting this engine uses for signal lookup - so a
+   `split_t` declared inside the top module was visible inside a submodule that had its
+   own meaning for that name at file scope. The submodule's struct was silently re-typed
+   from 4+1 to 2+2, its field names stopped existing, and its outputs went to zero.
+   Types are not lexically nested: an instance sees its own module's typedefs, then
+   packages, then file scope, and never its container's.
+4. **Enum member names from an inline declaration were never registered.** Only
+   `typedef enum` put its members into scope, so `mode = RUN` named nothing and wrote
+   zero; a register downstream of that enum value read `00` where Icarus read `01`.
+
+My first hypothesis was wrong and worth recording: I assumed the file-scope typedef was
+not resolving, and it *was* - printing the resolved width of the submodule's struct
+(5, correct) killed that theory in one line and sent me to port driving instead. Measure
+before editing.
+
+The fixture now passes on all four shapes, so `expected_fail` was removed: the harness
+reports an unexpected pass as a hard failure, which is what forced the fixture to be
+updated rather than quietly left behind. `--tier extended` is 13 fixtures, no expected
+failures.
 
 ## Seeded random differential fixtures
 
