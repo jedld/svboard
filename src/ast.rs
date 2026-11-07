@@ -90,6 +90,9 @@ pub enum Stmt {
         init: Option<Expr>,
         cond: Expr,
         step: Expr,
+        /// True for an explicit-assignment step (`i = i + 1`): `step` holds
+        /// the next value rather than an increment amount.
+        step_is_assign: bool,
         body: Box<Stmt>,
     },
     Block(String, Vec<Stmt>),
@@ -133,6 +136,10 @@ pub enum GenItem {
         init: Expr,
         cond: Expr,
         step: Expr,
+        /// True when the generate step was an explicit assignment
+        /// (`i = i + 1`): `step` is the next value itself rather than an
+        /// increment amount.
+        step_is_assign: bool,
         items: Vec<GenItem>,
         name: Option<String>,
     },

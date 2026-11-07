@@ -603,6 +603,14 @@ impl<'a> Parser<'a> {
             cond = self.parse_expr();
             self.expect_p(";");
             step = self.parse_expr();
+            // Canonical generate steps: `i = i + 1`, `i++`, or a bare
+            // counter. `i = expr` parses as bare `i` (expression parsing
+            // stops at `=`); the RHS must then be consumed as the actual
+            // step, and elaboration takes it as the next value directly.
+            let step_is_assign = self.eat("=");
+            if step_is_assign {
+                step = self.parse_expr();
+            }
             self.expect_p(")");
             let (name, items) = self.parse_labeled_block_items(&["end"]);
             return Some(GenItem::ForGen {
@@ -610,6 +618,7 @@ impl<'a> Parser<'a> {
                 init,
                 cond,
                 step,
+                step_is_assign,
                 items,
                 name,
             });
@@ -979,9 +988,28 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             let a = self.parse_expr();
             if self.eat(":") {
-                let _b = self.parse_expr();
+                // Index range [msb:lsb] (either direction): element count is
+                // |a-b|+1. Encoded as a pure expression so parameter bounds
+                // like [0:DEPTH-1] elaborate correctly instead of silently
+                // producing zero elements.
+                let b = self.parse_expr();
+                dims.push(Expr::Bin(
+                    "+".into(),
+                    Box::new(Expr::Ternary(
+                        // cond: (a-b) is nonzero and positive => take (a-b)
+                        Box::new(Expr::Bin(
+                            ">".into(),
+                            Box::new(a.clone()),
+                            Box::new(b.clone()),
+                        )),
+                        Box::new(Expr::Bin("-".into(), Box::new(a.clone()), Box::new(b.clone()))),
+                        Box::new(Expr::Bin("-".into(), Box::new(b), Box::new(a))),
+                    )),
+                    Box::new(Expr::Num("1".into())),
+                ));
+            } else {
+                dims.push(a);
             }
-            dims.push(a);
             self.expect_p("]");
         }
         dims
@@ -1317,7 +1345,14 @@ impl<'a> Parser<'a> {
             self.expect_p(";");
             let cond = self.parse_expr();
             self.expect_p(";");
-            let step = self.parse_expr();
+            let mut step = self.parse_expr();
+            // Canonical loop steps: `i = i + 1`, `i++`, `i--`, or a bare
+            // counter. `i = expr` parses as bare `i` (expression parsing
+            // stops at `=`); the RHS is then the actual next value.
+            let step_is_assign = self.eat("=");
+            if step_is_assign {
+                step = self.parse_expr();
+            }
             self.expect_p(")");
             let body = self.parse_stmt();
             return Stmt::For {
@@ -1325,6 +1360,7 @@ impl<'a> Parser<'a> {
                 init,
                 cond,
                 step,
+                step_is_assign,
                 body: Box::new(body),
             };
         }
@@ -1552,7 +1588,19 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     let w = self.parse_expr();
                     self.expect_p("]");
-                    e = Expr::Part(Box::new(e), Box::new(a), Box::new(w));
+                    // x[base -: w] spans bits base downto base-w+1; fold the
+                    // descending form into the ascending base form so part
+                    // resolution reads the correct span (LRM 11.5.1).
+                    let base = Expr::Bin(
+                        "+".into(),
+                        Box::new(Expr::Bin(
+                            "-".into(),
+                            Box::new(a.clone()),
+                            Box::new(w.clone()),
+                        )),
+                        Box::new(Expr::Num("1".into())),
+                    );
+                    e = Expr::Part(Box::new(e), Box::new(base), Box::new(w));
                 } else {
                     self.expect_p("]");
                     e = Expr::Index(Box::new(e), Box::new(a));

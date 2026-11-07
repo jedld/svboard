@@ -1,0 +1,39 @@
+{
+  "schema": "svboard-parity/1",
+  "id": "parity_pipe",
+  "top": "parity_pipe",
+  "files": ["tests/parity/duts/parity_pipe.sv"],
+  "clocked": true,
+  "tier": "extended",
+  "params": {"STAGES": "2 + 1", "DEPTH": "4"},
+  "tags": ["composed", "pipeline", "fifo", "handshake", "generate", "hierarchy", "push-while-full", "derived-param-default", "same-cycle-pointer-update"],
+  "profile": ["two-state", "single-clock", "sync-reset-zero-init"],
+  "note": "Vector 0 (before the first rising edge) is fully excluded: Icarus registers, pointers and FIFO memory initialize to X until the synchronous reset edge commits; svboard zero-inits. rd_data additionally excluded on vector 1: the lookahead read mem[rptr] targets cell 0 which the same edge first writes (X before the edge in Icarus, 0 in svboard); every later sample (pre or post) reads a cell written by an earlier edge, so all are required observations. Sequence: 4 pushes fill the FIFO (full asserts), a 5th push is gated while full (pointer must not advance), then 4 pops drain it (empty re-asserts). Pipeline: STAGES=3 registered accumulate stages with valid chain.",
+  "inputs": [
+    {"name": "rst", "width": 1},
+    {"name": "push", "width": 1},
+    {"name": "pop", "width": 1},
+    {"name": "data", "width": 8},
+    {"name": "addend", "width": 8}
+  ],
+  "outputs": [
+    {"name": "out_v", "width": 1},
+    {"name": "out_acc", "width": 8},
+    {"name": "rd_data", "width": 8},
+    {"name": "fifo_empty", "width": 1},
+    {"name": "fifo_full", "width": 1}
+  ],
+  "vectors": [
+    {"drive": ["1", "0", "0", "0", "0"], "observe": [false, false, false, false, false]},
+    {"drive": ["0", "1", "0", "5", "1"], "observe": [true, true, false, true, true]},
+    {"drive": ["0", "1", "0", "3", "1"], "observe": [true, true, true, true, true]},
+    {"drive": ["0", "1", "0", "7", "1"], "observe": [true, true, true, true, true]},
+    {"drive": ["0", "1", "0", "1", "1"], "observe": [true, true, true, true, true]},
+    {"drive": ["0", "1", "0", "2", "1"], "observe": [true, true, true, true, true]},
+    {"drive": ["0", "0", "1", "0", "0"], "observe": [true, true, true, true, true]},
+    {"drive": ["0", "0", "1", "0", "0"], "observe": [true, true, true, true, true]},
+    {"drive": ["0", "0", "1", "0", "0"], "observe": [true, true, true, true, true]},
+    {"drive": ["0", "0", "1", "0", "0"], "observe": [true, true, true, true, true]}
+  ],
+  "timeout_cycles": 32
+}

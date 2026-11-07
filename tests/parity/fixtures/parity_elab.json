@@ -1,0 +1,28 @@
+{
+  "schema": "svboard-parity/1",
+  "id": "parity_elab",
+  "top": "parity_elab",
+  "files": ["tests/parity/duts/parity_elab.sv"],
+  "clocked": false,
+  "params": {"WIDTH": "8 + 8", "LANES": "3"},
+  "tier": "fast",
+  "tags": ["elaboration", "parameter-override", "parameter-expr", "derived-default", "generate", "hierarchy", "named-ports", "positional-ports", "generate-if"],
+  "profile": ["two-state", "combinational", "hierarchy"],
+  "note": "DERIVED intentionally not overridden: both engines must evaluate the derived default DERIVED = LANES + 1 = 4 in the top module's own parameter scope; bus = WIDTH*LANES = 48 bits.",
+  "inputs": [
+    {"name": "bus", "width": 48}
+  ],
+  "outputs": [
+    {"name": "swapped", "width": 48},
+    {"name": "tail_xor", "width": 16},
+    {"name": "reduced", "width": 1}
+  ],
+  "vectors": [
+    {"drive": ["0x0123456789ab"]},
+    {"drive": ["0x000000000000"]},
+    {"drive": ["0xffffffffffff"]},
+    {"drive": ["0x0000ff00ff00"]},
+    {"drive": ["0x111122223333"]}
+  ],
+  "timeout_cycles": 16
+}

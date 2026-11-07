@@ -5,6 +5,10 @@
 #   make ARGS=examples/16by1_hier.v run
 #   make debug      # build a debug binary
 #   make check      # headless elaboration self-test on the bundled examples
+#   make test       # full Rust test suite
+#   make parity     # required Icarus-differential parity suite (fast tier)
+#   make parity-extended  # parity suite, extended tier (composed designs)
+#   make parity-list      # list discovered fixtures and their tiers
 #   make install    # copy the binary into ~/.local/bin (override: PREFIX=…)
 #   make desktop    # install an app-menu entry (GNOME/KDE) pointing at run.sh
 #   make uninstall  # remove installed binary + desktop entry
@@ -20,7 +24,7 @@ ICONDIR := $(PREFIX)/share/icons/hicolor/scalable/apps
 HERE := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 BIN  := $(HERE)/target/release/svboard
 
-.PHONY: all build run debug check install desktop uninstall clean
+.PHONY: all build run debug check test parity parity-extended parity-list install desktop uninstall clean
 
 all: build
 
@@ -36,6 +40,22 @@ run:
 
 check: build
 	$(BIN) --check examples/examples.f
+
+# Rust unit/integration tests (includes the parity-harness self-tests).
+test:
+	$(CARGO) test
+
+# Differential Icarus parity suite. The required job fails on any mismatch,
+# skip, unexpected pass, or missing tool (iverilog/vvp); without Icarus the
+# local run skips visibly instead of failing.
+parity: build
+	SVBOARD_PARITY_REQUIRED=1 $(BIN) --parity --tier fast
+
+parity-extended: build
+	SVBOARD_PARITY_REQUIRED=1 $(BIN) --parity --tier extended
+
+parity-list: build
+	$(BIN) --parity --list --tier extended
 
 install: build
 	@mkdir -p "$(BINDIR)"

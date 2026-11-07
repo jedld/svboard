@@ -1,0 +1,30 @@
+{
+  "schema": "svboard-parity/1",
+  "id": "parity_sched",
+  "top": "parity_sched",
+  "files": ["tests/parity/duts/parity_sched.sv"],
+  "clocked": true,
+  "tier": "fast",
+  "tags": ["schedule", "pre-edge", "post-nba", "blocking", "nonblocking", "sync-reset"],
+  "profile": ["two-state", "single-clock", "sync-reset"],
+  "inputs": [
+    {"name": "rst", "width": 1},
+    {"name": "d", "width": 1}
+  ],
+  "outputs": [
+    {"name": "q", "width": 1},
+    {"name": "q2", "width": 1},
+    {"name": "b1", "width": 1},
+    {"name": "b2", "width": 1}
+  ],
+  "note": "Vector 0 samples (before the first rising edge) are excluded: Icarus regs initialize to X until the synchronous reset edge commits, while svboard zero-initializes. All post-reset samples are required observations.",
+  "vectors": [
+    {"drive": ["1", "0"], "observe": [false, false, false, false]},
+    {"drive": ["0", "1"]},
+    {"drive": ["0", "1"]},
+    {"drive": ["0", "0"]},
+    {"drive": ["0", "1"]},
+    {"drive": ["0", "0"]}
+  ],
+  "timeout_cycles": 16
+}

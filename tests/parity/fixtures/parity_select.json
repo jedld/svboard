@@ -1,0 +1,35 @@
+{
+  "schema": "svboard-parity/1",
+  "id": "parity_select",
+  "top": "parity_select",
+  "files": ["tests/parity/duts/parity_select.sv"],
+  "clocked": true,
+  "tier": "fast",
+  "tags": ["bit-select", "part-select", "indexed-partial", "packed-dims", "unpacked-array", "packed-struct", "loop-index"],
+  "profile": ["two-state", "single-clock"],
+  "note": "cell_v is unobserved for the first two vectors: cells[] is uninitialized until the first commit edge completes (storage model gap); all committed samples are required observations.",
+  "inputs": [
+    {"name": "nib_flat", "width": 32},
+    {"name": "idx", "width": 2},
+    {"name": "data", "width": 8},
+    {"name": "cidx", "width": 2},
+    {"name": "commit", "width": 1}
+  ],
+  "outputs": [
+    {"name": "flat", "width": 32},
+    {"name": "elems", "width": 32},
+    {"name": "ranges", "width": 32},
+    {"name": "parts", "width": 32},
+    {"name": "cell_v", "width": 8},
+    {"name": "sum", "width": 8}
+  ],
+  "vectors": [
+    {"drive": ["0x89abcdef", "0", "0", "0", "1"], "observe": [true, true, true, true, false, true]},
+    {"drive": ["0x12345678", "1", "0xab", "2", "0"], "observe": [true, true, true, true, false, true]},
+    {"drive": ["0x0f0f0f0f", "3", "0", "0", "0"], "observe": [true, true, true, true, true, true]},
+    {"drive": ["0xf0f0f0f0", "2", "0x11", "3", "1"], "observe": [true, true, true, true, true, true]},
+    {"drive": ["0xffffffff", "0", "0", "0", "0"], "observe": [true, true, true, true, true, true]},
+    {"drive": ["0x00000000", "1", "0", "1", "0"], "observe": [true, true, true, true, true, true]}
+  ],
+  "timeout_cycles": 32
+}

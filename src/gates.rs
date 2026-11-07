@@ -809,8 +809,9 @@ impl Builder<'_> {
                 init,
                 cond,
                 step,
+                step_is_assign,
                 body,
-            } => self.unroll(var, init, cond, step, body, env),
+            } => self.unroll(var, init, cond, step, *step_is_assign, body, env),
             Stmt::Empty | Stmt::Call(_, _) => {}
             Stmt::Decl { vars } => {
                 // Block-level local variable; its initializer drives the name
@@ -827,7 +828,16 @@ impl Builder<'_> {
     }
 
     /// Unroll a constant-bounded `for` loop (capped) by binding the loop variable.
-    fn unroll(&mut self, var: &str, init: &Option<Expr>, cond: &Expr, step: &Expr, body: &Stmt, env: &mut Env0) {
+    fn unroll(
+        &mut self,
+        var: &str,
+        init: &Option<Expr>,
+        cond: &Expr,
+        step: &Expr,
+        step_is_assign: bool,
+        body: &Stmt,
+        env: &mut Env0,
+    ) {
         let mut p = self.src.params.clone();
         let mut i = match init.as_ref().and_then(|e| const_int(e, &p)) {
             Some(v) => v,
@@ -844,6 +854,12 @@ impl Builder<'_> {
             self.stmt(&b, env);
             match step {
                 Expr::PostOp(op, _) => i += if *op == "++" { 1 } else { -1 },
+                // Explicit `i = <expr>` step: evaluate the RHS in the
+                // current unrolled parameter environment.
+                _ if step_is_assign => match const_int(step, &p) {
+                    Some(v) => i = v,
+                    None => break,
+                },
                 _ => break,
             }
         }

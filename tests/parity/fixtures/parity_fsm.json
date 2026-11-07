@@ -1,0 +1,34 @@
+{
+  "schema": "svboard-parity/1",
+  "id": "parity_fsm",
+  "top": "parity_fsm",
+  "files": ["tests/parity/duts/parity_pkg.sv", "tests/parity/duts/parity_fsm.sv"],
+  "clocked": true,
+  "tier": "fast",
+  "tags": ["package", "scoped-type", "enum", "case-sizing", "fsm", "localparam"],
+  "profile": ["two-state", "single-clock", "sync-reset-zero-init"],
+  "note": "Vector 0 samples (before the first rising edge) are excluded: Icarus regs/enum state initialize to X until the synchronous reset edge commits, while svboard zero-initializes. Every sample after the reset edge is a required observation.",
+  "inputs": [
+    {"name": "rst", "width": 1},
+    {"name": "start", "width": 1},
+    {"name": "finish", "width": 1}
+  ],
+  "outputs": [
+    {"name": "state", "width": 2},
+    {"name": "acc", "width": 5},
+    {"name": "hit", "width": 1}
+  ],
+  "vectors": [
+    {"drive": ["1", "0", "0"], "observe": [false, false, false]},
+    {"drive": ["0", "1", "0"]},
+    {"drive": ["0", "0", "0"]},
+    {"drive": ["0", "0", "0"]},
+    {"drive": ["0", "0", "0"]},
+    {"drive": ["0", "0", "0"]},
+    {"drive": ["0", "0", "1"]},
+    {"drive": ["0", "0", "0"]},
+    {"drive": ["0", "1", "0"]},
+    {"drive": ["1", "0", "0"]}
+  ],
+  "timeout_cycles": 32
+}

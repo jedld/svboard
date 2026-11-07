@@ -1,0 +1,38 @@
+{
+  "schema": "svboard-parity/1",
+  "id": "parity_expr",
+  "top": "parity_expr",
+  "files": ["tests/parity/duts/parity_expr.sv"],
+  "clocked": false,
+  "tier": "fast",
+  "tags": ["arith", "signed", "width", "literal", "concat", "replication"],
+  "profile": ["two-state", "combinational", "unsigned-ports"],
+  "inputs": [
+    {"name": "au", "width": 8},
+    {"name": "bu", "width": 8}
+  ],
+  "outputs": [
+    {"name": "mul_s", "width": 16},
+    {"name": "mul_u", "width": 16},
+    {"name": "add8", "width": 8},
+    {"name": "add16", "width": 16},
+    {"name": "sra", "width": 8},
+    {"name": "shr", "width": 8},
+    {"name": "lt", "width": 2},
+    {"name": "sext", "width": 16},
+    {"name": "repl", "width": 16},
+    {"name": "cast16", "width": 16},
+    {"name": "add_lit", "width": 16}
+  ],
+  "vectors": [
+    {"drive": ["0x00", "0x00"]},
+    {"drive": ["0x01", "0x01"]},
+    {"drive": ["0x80", "0x01"]},
+    {"drive": ["0xFF", "0xFF"]},
+    {"drive": ["0xFB", "0xB8"]},
+    {"drive": ["0x7F", "0x80"]},
+    {"drive": ["0x0F", "0xF0"]},
+    {"drive": ["0xB8", "0xFB"]}
+  ],
+  "timeout_cycles": 16
+}

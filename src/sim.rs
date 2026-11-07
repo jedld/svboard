@@ -33,6 +33,12 @@ impl Val {
             signed: true,
         }
     }
+    /// Override the signed flag (from_i128 defaults to signed so that
+    /// `to_int` sign-extends for parameters and locals).
+    pub fn with_signed(mut self, signed: bool) -> Val {
+        self.signed = signed;
+        self
+    }
     pub fn width(&self) -> usize {
         self.bits.len()
     }
@@ -249,6 +255,9 @@ pub struct Sim {
     /// (inout) connections that describe the same net share one storage
     /// group; group members are resolved with equal-strength wire semantics.
     net_parent: Vec<usize>,
+    /// Pending top-level parameter overrides consumed by `build` (see
+    /// `build_params`); always empty outside an active build call.
+    top_params: Vec<(String, Expr)>,
 }
 
 impl Sim {
@@ -399,6 +408,7 @@ impl Sim {
             clk_period: 10.0,
             time_ns: 0.0,
             event_levels: Vec::new(),
+            top_params: Vec::new(),
             delayed_updates: Vec::new(),
             suspended_processes: Vec::new(),
             net_parent: Vec::new(),
@@ -601,6 +611,16 @@ impl Sim {
     }
 
     // ---------------- elaboration ----------------
+    /// Elaborate `top_name` with explicit top-level parameter overrides,
+    /// each evaluated in the (empty) top environment before any child scope
+    /// exists. Defaults for unoverridden parameters still evaluate in the
+    /// module's own parameter scope. Used by the parity harness so both
+    /// engines receive the identical override expressions.
+    pub fn build_params(&mut self, top_name: &str, overrides: &[(String, Expr)]) {
+        self.top_params = overrides.to_vec();
+        self.build(top_name);
+    }
+
     pub fn build(&mut self, top_name: &str) {
         self.event_levels.clear();
         self.delayed_updates.clear();
@@ -656,7 +676,9 @@ impl Sim {
             scope: NO_PARENT,
             locals: HashMap::new(),
         };
-        let top = self.elaborate(&def, NO_PARENT, &env0, &[], top_name, top_name);
+        let ovr = std::mem::take(&mut self.top_params);
+        let top = self.elaborate(&def, NO_PARENT, &env0, &ovr, top_name, top_name);
+        self.top_params = ovr;
         self.top = top;
         for (pn, sid, _) in self.scopes[top].ports.clone() {
             if pn == "clk" || pn.ends_with("_clk") || pn.ends_with("clk") {
@@ -1047,6 +1069,7 @@ impl Sim {
                     init,
                     cond,
                     step,
+                    step_is_assign,
                     items,
                     name,
                 } => {
@@ -1080,10 +1103,12 @@ impl Sim {
                         self.add_items(items, sub, &mut e3);
                         // remove signal map copies that belong to the scope itself
                         // (they alias parent sigs on purpose)
-                        // `i++`/`i--` already evaluate to the updated value; a bare
-                        // expression (parser stops at `=`) is treated as a +1 step.
+                        // Step semantics: `i++`/`i--` and an explicit
+                        // `i = <expr>` step evaluate to the next value
+                        // directly (the RHS may read the current `i`); a
+                        // bare expression is treated as a +1 step.
                         let next = self.eval_expr_in(step, &e2);
-                        i = if matches!(step, Expr::PostOp(..)) {
+                        i = if matches!(step, Expr::PostOp(..)) || *step_is_assign {
                             next
                         } else {
                             next + 1
@@ -1390,6 +1415,16 @@ impl Sim {
 
     // ---------------- expressions ----------------
     pub fn eval_expr(&self, e: &Expr, env: &Env) -> Result<Val, String> {
+        self.eval_ctx(e, env, None)
+    }
+
+    /// Evaluate with an optional assignment context (width, signedness) per
+    /// LRM 11.4.1.2: context-determined operands are extended to the
+    /// context width *before* the operation, so overflow in a narrow
+    /// operand pair does not discard high bits an assignment would keep.
+    /// Self-determined forms (casts, concatenations, comparisons, `*`)
+    /// ignore the outer context.
+    pub fn eval_ctx(&self, e: &Expr, env: &Env, ctx: Option<usize>) -> Result<Val, String> {
         match e {
             Expr::Unconnected => Err("cannot evaluate an unconnected port".into()),
             Expr::Num(s) => Ok(self.parse_num(s)),
@@ -1426,8 +1461,43 @@ impl Sim {
             Expr::Field(..) | Expr::Index(..) | Expr::Range(..) | Expr::Part(..) => {
                 match self.try_resolve(e, env) {
                     Some(l) => Ok(self.read_loc(&l)),
+                    // The select base may be a pure value (package constant,
+                    // literal, or expression result) rather than an lvalue:
+                    // evaluate the base and slice the value's bits.
                     None => match e {
-                        Expr::Field(inner, _) | Expr::Index(inner, _) => self.eval_expr(inner, env),
+                        Expr::Field(inner, _) => self.eval_ctx(inner, env, ctx),
+                        Expr::Index(inner, idx) => {
+                            let v = self.eval_expr(inner, env)?;
+                            let k = self.eval_expr(idx, env)?.to_int().max(0) as usize;
+                            if k < v.width() && v.width() > 1 {
+                                Ok(Val { bits: vec![v.bits[k]], signed: false })
+                            } else {
+                                Ok(v)
+                            }
+                        }
+                        Expr::Range(inner, a, b) => {
+                            let v = self.eval_expr(inner, env)?;
+                            let x = self.eval_expr(a, env)?.to_int();
+                            let y = self.eval_expr(b, env)?.to_int();
+                            let (hi, lo) = if x >= y { (x, y) } else { (y, x) };
+                            if lo < 0 || hi as usize >= v.width() {
+                                return Ok(Val::zero(32));
+                            }
+                            let bits = v.bits[lo as usize..=hi as usize].to_vec();
+                            Ok(Val { bits, signed: false })
+                        }
+                        Expr::Part(inner, base, w) => {
+                            let v = self.eval_expr(inner, env)?;
+                            let b = self.eval_expr(base, env)?.to_int().max(0) as usize;
+                            let ww = self.eval_expr(w, env)?.to_int().max(1) as usize;
+                            if b + ww > v.width() {
+                                return Ok(Val::zero(ww));
+                            }
+                            let bits = v.bits[b..b + ww].to_vec();
+                            Ok(Val { bits, signed: false })
+                        }
+                        // Unreachable: the outer arm only matches the four
+                        // select variants handled above.
                         _ => Ok(Val::zero(32)),
                     },
                 }
@@ -1460,7 +1530,11 @@ impl Sim {
                 })
             }
             Expr::Unary(op, a) => {
-                let v = self.eval_expr(a, env)?;
+                // Unary + and - propagate the assignment context to the
+                // operand (LRM 11.4.1); reductions and logical `!` are
+                // self-determined.
+                let propagate = matches!(op.as_ref(), "+" | "-");
+                let v = self.eval_ctx(a, env, if propagate { ctx } else { None })?;
                 let op: &str = op.as_ref();
                 Ok(match op {
                     "!" => bit_to_val(bit_reduce(v.bits.clone(), Bit::Zero, |a, b| a.or(b)).not()),
@@ -1508,11 +1582,11 @@ impl Sim {
                     _ => Val::zero(1),
                 })
             }
-            Expr::Bin(op, a, b) => self.eval_bin(op, a, b, env),
+            Expr::Bin(op, a, b) => self.eval_bin(op, a, b, env, ctx),
             Expr::Ternary(c, t, f) => {
                 let cv = self.eval_expr(c, env)?;
-                let tv = self.eval_expr(t, env)?;
-                let fv = self.eval_expr(f, env)?;
+                let tv = self.eval_ctx(t, env, ctx)?;
+                let fv = self.eval_ctx(f, env, ctx)?;
                 let w = tv.width().max(fv.width());
                 let ps = tv.signed && fv.signed;
                 let (ts, fs) = (tv.resize(w, ps), fv.resize(w, ps));
@@ -1585,10 +1659,28 @@ impl Sim {
         }
     }
 
-    fn eval_bin(&self, op: &str, a: &Expr, b: &Expr, env: &Env) -> Result<Val, String> {
+    fn eval_bin(
+        &self,
+        op: &str,
+        a: &Expr,
+        b: &Expr,
+        env: &Env,
+        ctx: Option<usize>,
+    ) -> Result<Val, String> {
+        // LRM 11.4.1: comparisons and logical operators are self-determined;
+        // arithmetic/bitwise/shift operands take the assignment context width
+        // so a narrow intermediate cannot silently discard bits the
+        // assignment would keep (e.g. 8-bit signed `$signed(a)-$signed(b)`
+        // assigned to a 16-bit wire).
+        let self_determined = matches!(
+            op,
+            "==" | "!=" | "===" | "!==" | "<" | "<=" | ">" | ">=" | "&&" | "||"
+        );
+        let octx = if self_determined { None } else { ctx };
+        let ctx_w = ctx.unwrap_or(0);
         if op == "&&" {
-            let x = self.eval_expr(a, env)?;
-            let y = self.eval_expr(b, env)?;
+            let x = self.eval_ctx(a, env, None)?;
+            let y = self.eval_ctx(b, env, None)?;
             return Ok(Val::from_i128(
                 if x.as_u64() != 0 && y.as_u64() != 0 {
                     1
@@ -1599,8 +1691,8 @@ impl Sim {
             ));
         }
         if op == "||" {
-            let x = self.eval_expr(a, env)?;
-            let y = self.eval_expr(b, env)?;
+            let x = self.eval_ctx(a, env, None)?;
+            let y = self.eval_ctx(b, env, None)?;
             return Ok(Val::from_i128(
                 if x.as_u64() != 0 || y.as_u64() != 0 {
                     1
@@ -1610,10 +1702,14 @@ impl Sim {
                 1,
             ));
         }
-        let x = self.eval_expr(a, env)?;
-        let y = self.eval_expr(b, env)?;
+        let x = self.eval_ctx(a, env, octx)?;
+        let y = self.eval_ctx(b, env, octx)?;
         let signed = x.signed && y.signed;
-        let w = x.width().max(y.width());
+        let w = if self_determined {
+            x.width().max(y.width())
+        } else {
+            x.width().max(y.width()).max(ctx_w)
+        };
         let xs = x.resize(w, x.signed);
         let ys = y.resize(w, y.signed);
         let ux = xs.as_u64();
@@ -1663,38 +1759,40 @@ impl Sim {
             "+" if ux_unknown || uy_unknown => Val { bits: vec![Bit::X; w], signed },
             "-" if ux_unknown || uy_unknown => Val { bits: vec![Bit::X; w], signed },
             "*" if ux_unknown || uy_unknown => {
-                let mw = (x.width() + y.width()).max(w).min(127);
+                let mw = (x.width() + y.width()).max(w).max(ctx_w).min(127);
                 Val { bits: vec![Bit::X; mw], signed }
             }
-            "+" => Val::from_i128(sx.wrapping_add(sy), w),
-            "-" => Val::from_i128(sx.wrapping_sub(sy), w),
+            "+" => Val::from_i128(sx.wrapping_add(sy), w).with_signed(signed),
+            "-" => Val::from_i128(sx.wrapping_sub(sy), w).with_signed(signed),
             // LRM 11.4.1: self-determined product width is the *sum* of the
-            // operand widths (sign-preserving for signed operands).
+            // operand widths (sign-preserving for signed operands), raised to
+            // the assignment context when that is wider.
             "*" => {
-                let mw = (x.width() + y.width()).max(w).min(127);
-                Val::from_i128(sx.wrapping_mul(sy), mw)
+                let mw = (x.width() + y.width()).max(w).max(ctx_w).min(127);
+                Val::from_i128(sx.wrapping_mul(sy), mw).with_signed(signed)
             }
             "/" => {
                 if uy == 0 || ux_unknown || uy_unknown {
                     Val { bits: vec![Bit::X; w], signed }
                 } else if signed {
-                    Val::from_i128(sx.wrapping_div(sy), w)
+                    Val::from_i128(sx.wrapping_div(sy), w).with_signed(true)
                 } else {
-                    Val::from_i128((ux / uy) as i128, w)
+                    Val::from_i128((ux / uy) as i128, w).with_signed(false)
                 }
             }
             "%" => {
                 if uy == 0 || ux_unknown || uy_unknown {
                     Val { bits: vec![Bit::X; w], signed }
                 } else if signed {
-                    Val::from_i128(sx.wrapping_rem(sy), w)
+                    Val::from_i128(sx.wrapping_rem(sy), w).with_signed(true)
                 } else {
-                    Val::from_i128((ux % uy) as i128, w)
+                    Val::from_i128((ux % uy) as i128, w).with_signed(false)
                 }
             }
-            "&" => bit_op(|a, b| a.and(b)),
-            "|" => bit_op(|a, b| a.or(b)),
-            "^" => bit_op(|a, b| a.xor(b)),
+            // Bitwise ops take the operands' common signedness (LRM 11.4.1).
+            "&" => bit_op(|a, b| a.and(b)).with_signed(signed),
+            "|" => bit_op(|a, b| a.or(b)).with_signed(signed),
+            "^" => bit_op(|a, b| a.xor(b)).with_signed(signed),
             "<<" => {
                 let sh = uy as usize;
                 let mut bits = vec![Bit::Zero; w];
@@ -1872,6 +1970,7 @@ impl Sim {
                 init,
                 cond,
                 step,
+                step_is_assign,
                 body,
             } => {
                 if let Some(i) = init {
@@ -1894,6 +1993,12 @@ impl Sim {
                                 env.locals
                                     .insert(n.clone(), if *op == "++" { cur + 1 } else { cur - 1 });
                             }
+                        }
+                        // Explicit `i = <expr>` step: the RHS (which may
+                        // read the current i) is the next value directly.
+                        _ if *step_is_assign => {
+                            let v = self.eval_expr(step, env).unwrap_or(Val::zero(32));
+                            env.locals.insert(var.clone(), v.to_int());
                         }
                         _ => {
                             let v = self.eval_expr(step, env).unwrap_or(Val::zero(32));
@@ -2304,8 +2409,12 @@ impl Sim {
                 let assigns = std::mem::take(&mut self.scopes[s].assigns);
                 let env = self.mk_env(s);
                 for (l, r) in &assigns {
-                    let v = self.eval_expr(r, &env).unwrap_or(Val::zero(1));
-                    if let Some(lo) = self.try_resolve(l, &env) {
+                    // Assignment context width (LRM 11.4.1.2): the LHS drives
+                    // operand extension for context-determined RHS operators.
+                    let lo = self.try_resolve(l, &env);
+                    let ctx_w = lo.as_ref().map(|lc| lc.w);
+                    let v = self.eval_ctx(r, &env, ctx_w).unwrap_or(Val::zero(1));
+                    if let Some(lo) = lo {
                         all_updates.push((lo, v));
                     }
                 }
@@ -3394,6 +3503,97 @@ mod tests {
         );
     }
 
+    /// Regression: `x[base -: width]` spans bits base downto base-width+1
+    /// (LRM 11.5.1). The parser folds the descending form into the ascending
+    /// one; an earlier version treated `base` as the low bound, reading a
+    /// different bit span entirely.
+    #[test]
+    fn descending_part_select_spans_downward() {
+        let mut s = sim_for(
+            "module main (input [15:0] v, output wire [7:0] o);\n\
+             assign o = v[11 -: 8];\n\
+             endmodule",
+        );
+        s.reset();
+        let (v, o) = (sig_id(&s, "v"), sig_id(&s, "o"));
+        s.set_val(&Loc { sig: v, path: vec![], lo: 0, w: 16 }, Val::from_i128(0xBEEF, 16));
+        s.full_cycle();
+        assert_eq!(rd(&s, o), 0xEE, "bits [11:4] of 0xBEEF");
+    }
+
+    /// Regression: a range/part select applied to a pure value (package
+    /// constant) used to resolve as zero because the select base was not an
+    /// lvalue signal.
+    #[test]
+    fn selects_on_value_bases_slice_the_value() {
+        let mut s = sim_for(
+            "package p;\n\
+             localparam logic [7:0] MASK = 8'h0C;\n\
+             endpackage\n\
+             module main (output wire [2:0] a, output wire [3:0] b, output wire [1:0] c);\n\
+             import p::*;\n\
+             assign a = MASK[2:0];\n\
+             assign b = MASK[7:4];\n\
+             assign c = MASK[2 +: 2];\n\
+             endmodule",
+        );
+        s.reset();
+        s.full_cycle();
+        assert_eq!(rd(&s, sig_id(&s, "a")), 4, "0x0C[2:0] == 3'b100");
+        assert_eq!(rd(&s, sig_id(&s, "b")), 0, "0x0C[7:4] == 4'b0000");
+        assert_eq!(rd(&s, sig_id(&s, "c")), 3, "0x0C[3:2] == 2'b11");
+    }
+
+    /// Regression: intermediates must keep their operands' signedness. A
+    /// subtraction of two unsigned regs was always flagged signed, so the
+    /// 3-bit pattern 100 sign-extended when widened for a comparison and
+    /// `(a - b) == 8'd4` evaluated false for a=4, b=0 (FIFO full-flag class).
+    #[test]
+    fn unsigned_arithmetic_intermediates_zero_extend_when_widened() {
+        let mut s = sim_for(
+            "module main (input [2:0] a, input [2:0] b, output wire eq, output wire lt);\n\
+             assign eq = ((a - b) == 8'd4);\n\
+             assign lt = ((a - b) < 8'd4);\n\
+             endmodule",
+        );
+        s.reset();
+        let (a, b, eq, lt) = (sig_id(&s, "a"), sig_id(&s, "b"), sig_id(&s, "eq"), sig_id(&s, "lt"));
+        let set = |s: &mut Sim, sig: usize, v: i128| {
+            s.set_val(&Loc { sig, path: vec![], lo: 0, w: 3 }, Val::from_i128(v, 3).with_signed(false))
+        };
+        set(&mut s, a, 4);
+        set(&mut s, b, 0); // wraps to 4 in 3-bit modular arithmetic
+        s.full_cycle();
+        assert_eq!(rd(&s, eq), 1, "(4-0) mod 8 == 4 unsigned");
+        assert_eq!(rd(&s, lt), 0);
+        set(&mut s, a, 5);
+        set(&mut s, b, 2); // 5-2 = 3
+        s.full_cycle();
+        assert_eq!(rd(&s, eq), 0);
+        assert_eq!(rd(&s, lt), 1);
+    }
+
+    /// Regression: a procedural `for` loop whose step is an explicit
+    /// assignment (`i = i + 1`, not `i++`) used to fail parsing
+    /// ("expected ')' near =").
+    #[test]
+    fn procedural_for_loop_with_assignment_step() {
+        let mut s = sim_for(
+            "module main (input clk, output reg [7:0] acc);\n\
+             integer j;\n\
+             always @(posedge clk) begin\n\
+                 j = 0;\n\
+                 for (int i = 0; i < 4; i = i + 1) j = j + 1;\n\
+                 acc <= j;\n\
+             end\n\
+             endmodule",
+        );
+        s.reset();
+        s.full_cycle();
+        s.full_cycle();
+        assert_eq!(rd(&s, sig_id(&s, "acc")), 4, "loop body ran exactly 4 times");
+    }
+
     fn rd(s: &Sim, sig: usize) -> i128 {
         let v = s.read_loc(&Loc {
             sig,
@@ -3497,6 +3697,34 @@ mod tests {
         );
         assert_eq!(rd(&s, sig_id(&s, "a")), -72);
         assert_eq!(rd(&s, sig_id(&s, "b")), 0xffb8);
+    }
+
+    /// Regression: unpacked arrays declared with index-range bounds
+    /// (`[0:DEPTH-1]`, either direction) must elaborate the element count
+    /// |msb-lsb|+1, not the raw first bound (which silently produced zero
+    /// elements for `[0:N]` and broke every indexed read and write).
+    #[test]
+    fn unpacked_range_bounds_elaborate_element_count() {
+        let mut s = sim_for(
+            "module main (input clk, input [1:0] wa, input [7:0] d, input we, output [7:0] o);\n\
+             reg [7:0] mem [0:3];\n\
+             always @(posedge clk) if (we) mem[wa] <= d;\n\
+             assign o = mem[wa];\n\
+             endmodule",
+        );
+        let mem = sig_id(&s, "mem");
+        assert_eq!(s.sigs[mem].children.len(), 4, "range [0:3] must create four elements");
+        s.reset();
+        let (wa, d, we, o) = (sig_id(&s, "wa"), sig_id(&s, "d"), sig_id(&s, "we"), sig_id(&s, "o"));
+        let set = |s: &mut Sim, sig: usize, v: i128, w: usize| {
+            s.set_val(&Loc { sig, path: vec![], lo: 0, w }, Val::from_i128(v, w))
+        };
+        set(&mut s, we, 1, 1);
+        set(&mut s, wa, 1, 2);
+        set(&mut s, d, 0x2a, 8);
+        s.step_half();
+        s.step_half();
+        assert_eq!(rd(&s, o), 0x2a);
     }
 
     /// Regression: a 4-lane packed read port on a synchronous memory must

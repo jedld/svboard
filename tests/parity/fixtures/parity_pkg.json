@@ -1,0 +1,29 @@
+{
+  "schema": "svboard-parity/1",
+  "id": "parity_pkg",
+  "top": "parity_pkg_top",
+  "files": ["tests/parity/duts/parity_pkg.sv"],
+  "clocked": true,
+  "tier": "extended",
+  "tags": ["package", "scoped-names", "enum", "typedef", "import", "case-labels", "localparam"],
+  "profile": ["two-state", "single-clock", "sync-reset-zero-init"],
+  "note": "Vector 0 (before the first rising edge) is excluded: the enum state register reads X in Icarus until the synchronous reset edge commits; svboard zero-inits. Sequence exercises IDLE->RUN (scoped enum label), RUN->DONE, DONE->default-case->goal (scoped enum input), and a scoped-constant expression (mask_sh = MASK[2:0] ^ WIDTH[3:0], constant 00001) plus the match flag gated by the MASK low-nibble AND.",
+  "inputs": [
+    {"name": "rst", "width": 1},
+    {"name": "goal", "width": 2},
+    {"name": "key", "width": 4}
+  ],
+  "outputs": [
+    {"name": "state", "width": 2},
+    {"name": "mask_sh", "width": 5},
+    {"name": "match", "width": 1}
+  ],
+  "vectors": [
+    {"drive": ["1", "0", "0"], "observe": [false, false, false]},
+    {"drive": ["0", "0", "1"]},
+    {"drive": ["0", "0", "15"]},
+    {"drive": ["0", "1", "0"]},
+    {"drive": ["0", "0", "0"]}
+  ],
+  "timeout_cycles": 16
+}
