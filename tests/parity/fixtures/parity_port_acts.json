@@ -1,0 +1,159 @@
+{
+  "schema": "svboard-parity/1",
+  "id": "parity_port_acts",
+  "tier": "extended",
+  "clocked": true,
+  "description": "Instance port connections that are not plain signal names: an output port driving a part select of a parent vector, a narrower output into another part select, an output into a one-bit reg, an output into an element of a parent memory array (constant index), an output into a packed-struct field, an output into a part select of a struct field, and an output left unconnected. Input side: a part select of a parent vector as an actual.",
+  "top": "parity_port_acts",
+  "files": [
+    "tests/parity/duts/parity_port_acts.sv"
+  ],
+  "inputs": [
+    {
+      "name": "rst",
+      "width": 1
+    },
+    {
+      "name": "d",
+      "width": 4
+    },
+    {
+      "name": "ix",
+      "width": 2
+    }
+  ],
+  "outputs": [
+    {
+      "name": "bus",
+      "width": 8
+    },
+    {
+      "name": "q1_obs",
+      "width": 1
+    },
+    {
+      "name": "memobs",
+      "width": 4
+    },
+    {
+      "name": "f_hi",
+      "width": 4
+    },
+    {
+      "name": "f1_obs",
+      "width": 1
+    },
+    {
+      "name": "d2_obs",
+      "width": 4
+    }
+  ],
+  "vectors": [
+    {
+      "drive": [
+        "1'h1",
+        "4'h0",
+        "2'h0"
+      ],
+      "observe": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+      ]
+    },
+    {
+      "drive": [
+        "1'h0",
+        "4'hc",
+        "2'h2"
+      ],
+      "observe": [
+        false,
+        false,
+        false,
+        false,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "1'h0",
+        "4'h5",
+        "2'h0"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "1'h0",
+        "4'hf",
+        "2'h3"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "1'h0",
+        "4'h0",
+        "2'h1"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "1'h0",
+        "4'ha",
+        "2'h2"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    }
+  ],
+  "profile": [
+    "two-state",
+    "single-clock",
+    "sync-reset"
+  ],
+  "tags": [
+    "port-actual",
+    "part-select-actual",
+    "struct-field-actual",
+    "memory-element-actual",
+    "unconnected-port",
+    "instance"
+  ],
+  "note": "The first driving vector is not observed on bus, q1_obs, memobs and f_hi: the instance's output registers carry no value until the first clock edge completes (Icarus reports x, svboard zero-initializes storage - the storage-model deviation this suite records rather than hides), and that x reaches those observations through the very port connections under test. d2_obs and f1_obs stay required there because they come from combinational paths. Every later sample is a required observation.",
+  "timeout_cycles": 10,
+  "allow_unknown": []
+}

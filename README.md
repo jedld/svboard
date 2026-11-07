@@ -715,7 +715,7 @@ make ci                  # the whole required sequence, exactly as CI runs it
 ```
 
 `.github/workflows/ci.yml` runs that same sequence on every push and pull
-Current counts: 310 unit tests, 7 fast + 13 extended differential fixtures, six
+Current counts: 310 unit tests, 7 fast + 14 extended differential fixtures, six
 capstone fixtures (baseline, wait states, reset during execution, the 276-word long
 program, RV32M, RV32M with wait states) and the firmware image oracle.
 

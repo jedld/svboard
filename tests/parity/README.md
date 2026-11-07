@@ -52,7 +52,9 @@ accepts it but no differential evidence; **unsupported** = recorded gap.
 | Elaboration | named/positional ports, hierarchy, parameter overrides | tested | `parity_elab` |
 | Elaboration | port actual that is an expression, part select included (`.z(b[1:0])`) | **tested** - driven continuously; a one-time write froze it at elaboration's value | `parity_type_gaps` |
 | Elaboration | port tied to a constant expression (`.x(4'hC)`) surviving `reset()` | **tested** - elaboration wrote it, reset zeroed it, nothing put it back | `parity_type_gaps` submodule, plus a unit test |
-| Elaboration | output port connected to an expression actual | **unsupported** - cannot be driven; svboard warns and leaves the connection unmade instead of inventing a value | recorded, do not rely on |
+| Elaboration | output port driving a part select, a plain bit, an array element (constant index), a struct field, or a part select of a struct field | **tested** | `parity_port_acts` |
+| Elaboration | output port left unconnected (`.q()`) | tested | `parity_port_acts` |
+| Elaboration | output port connected to something not assignable (arithmetic, a call) | Verilog itself forbids it; svboard warns and leaves it unmade instead of inventing a value | matches Icarus |
 | Elaboration | parameter defaults incl. derived (`N = M*2`) | tested | `parity_elab`, `parity_pipe` |
 | Elaboration | generate for/if, genvar, block labels | tested | `parity_elab`, `parity_pipe`, `parity_pkg` |
 | Elaboration | packages, `::` scoped names, `import pkg::*` | tested | `parity_fsm`, `parity_pkg` |
@@ -151,6 +153,33 @@ The fixture now passes on all four shapes, so `expected_fail` was removed: the h
 reports an unexpected pass as a hard failure, which is what forced the fixture to be
 updated rather than quietly left behind. `--tier extended` is 13 fixtures, no expected
 failures.
+
+## Rules the reference compiler enforces, learned while writing `parity_port_acts`
+
+Each of these cost me a fixture revision, and all four are the *language or Icarus*
+being strict rather than svboard being wrong, so they belong here for the next person
+writing a DUT:
+
+* `cell` is a reserved word (the gate-level delay specification), so `output [3:0] cell`
+  is a syntax error at the port list, reported far from the cause.
+* An output-port actual that selects an element of an array needs a **constant** index:
+  `.qm(mem[ix])` with a variable `ix` is rejected - "a reference to a wire or reg is not
+  allowed in a constant expression ... output port expression must support continuous
+  assignment".
+* Because an output actual must be net-addressable, an array written through a port
+  becomes a net array; a procedural `initial begin mem[0] = ...; end` write to it is then
+  rejected ("unable to assign words of unresolved wire array"), so give the untouched
+  elements values with continuous assignments.
+* Icarus refuses a non-blocking assignment to a **part select of a struct field** for an
+  inline anonymous struct variable (`st.lo[1:0] <= ...`), and reports it as an unresolved
+  member select. Assign the whole field instead.
+
+That fixture came out **passing**, which is information too: svboard already drove part
+selects, bit actuals, memory elements, struct fields and struct-field part selects
+correctly. It did make me re-check a matrix row I had written the previous day, which
+claimed an "output port connected to an expression" was unsupported without qualifying
+that only a *non-assignable* actual is illegal - the row is corrected above, and the
+engine's warning now states the rule instead of just the refusal.
 
 ## Seeded random differential fixtures
 

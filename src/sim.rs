@@ -1182,7 +1182,7 @@ impl Sim {
                                 // evaluate to at elaboration.
                                 if dir == "output" || dir == "inout" {
                                     self.warn(format!(
-                                        "{}.{}: port '{}' is an output connected to an expression; svboard cannot drive an expression actual, so the connection is left unmade",
+                                        "{}.{}: port '{}' is an output connected to something not assignable; a Verilog output port must connect to a signal, a bit or part select, a struct field, or an array element with a constant index - svboard leaves the connection unmade rather than inventing a value",
                                         self.scopes[sid].path, name, pn
                                     ));
                                     continue;
