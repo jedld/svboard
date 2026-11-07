@@ -2868,6 +2868,13 @@ impl App {
                 self.revealed = self.active_tab.clone();
             }
             let q = self.tree_filter.trim().to_lowercase();
+            let here = short_path(&cur, &root);
+            // Right-clicking empty space in the tree is where "make something
+            // here" comes from. The blank rect is allocated inside the scroll
+            // area *after* the rows, so it covers only the space left below
+            // them and a right-click that lands on a row still belongs to that
+            // row's own menu.
+            let mut blank: Option<egui::Response> = None;
             egui::ScrollArea::both()
                 .id_salt("explorer-tree")
                 .auto_shrink([false, false])
@@ -2875,7 +2882,36 @@ impl App {
                     if !self.tree_dir(ui, &root, &q, 0) {
                         ui.label(egui::RichText::new("nothing to show").small().weak());
                     }
+                    blank = Some(ui.interact(
+                        ui.available_rect_before_wrap(),
+                        egui::Id::new("explorer-blank"),
+                        egui::Sense::click(),
+                    ));
                 });
+            if let Some(blank) = blank {
+                blank.context_menu(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("in {here}"))
+                            .small()
+                            .weak(),
+                    );
+                    if ui.button("New File…").clicked() {
+                        self.start_entry(Entry::NewFile, "");
+                        ui.close();
+                    }
+                    if ui.button("New Folder…").clicked() {
+                        self.start_entry(Entry::NewFolder, "");
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Open Containing Folder").clicked() {
+                        if let Err(e) = reveal_in_file_manager(&cur) {
+                            self.status = format!("cannot open file manager: {e}");
+                        }
+                        ui.close();
+                    }
+                });
+            }
         } else {
             ui.label("No folder open.\nUse “Open folder…” or “Open file…”, or drop a file/folder onto the window.");
         }
@@ -8247,5 +8283,137 @@ mod gate_detail_tests {
         assert!(app.gate_detail.is_some());
         assert!(app.take_slot().is_some());
         assert!(app.gate_detail.is_none());
+    }
+
+    // --- Explorer: right-click on empty space ------------------------------
+
+    #[test]
+    fn a_right_click_on_blank_explorer_offers_to_create_here_a_row_does_not() {
+        let dir = std::env::temp_dir().join(format!("svexplorer_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("dut.v"), "module dut; endmodule\n").unwrap();
+        let mut app = App::blank();
+        app.set_root(dir.clone());
+        let ctx = Context::default();
+        let mut run = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 520.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                app.file_browser(ui, &ctx);
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let words = |out: &egui::FullOutput| -> Vec<String> {
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let spots = |out: &egui::FullOutput| -> Vec<(String, Pos2, f32, f32)> {
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => {
+                        Some((t.galley.text().to_string(), t.pos, t.galley.rect.width(), t.galley.rect.height()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let right_click = |p: Pos2| -> Vec<egui::Event> {
+            let m = egui::Modifiers::default();
+            vec![
+                egui::Event::PointerMoved(p),
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: m,
+                },
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: m,
+                },
+            ]
+        };
+
+        let first = run(vec![]);
+        let row = spots(&first)
+            .into_iter()
+            .find(|(t, ..)| t == "dut.v")
+            .map(|(_, pos, w, h)| pos + Vec2::new(w * 0.5, h * 0.5))
+            .expect("the tree lists dut.v");
+        // well below the last row, but inside the tree area: nothing there
+        let deepest = spots(&first)
+            .iter()
+            .map(|(_, p, _, h)| p.y + h)
+            .fold(row.y, f32::max);
+        let blank = Pos2::new(row.x, (deepest + 60.0).min(500.0));
+
+        run(right_click(row));
+        let txt = words(&run(vec![]));
+        assert!(
+            txt.iter().any(|s| s == "Copy Relative Path"),
+            "a row keeps its own menu: {txt:?}"
+        );
+        assert!(
+            !txt.iter().any(|s| s == "New Folder…"),
+            "the blank menu must not open under a row: {txt:?}"
+        );
+
+        run(right_click(blank));
+        let txt = words(&run(vec![]));
+        for want in ["New File…", "New Folder…", "Open Containing Folder"] {
+            assert!(
+                txt.iter().any(|s| s == want),
+                "{want} missing from the blank menu: {txt:?}"
+            );
+        }
+        assert!(
+            !txt.iter().any(|s| s == "Copy Relative Path"),
+            "empty space is not a row: {txt:?}"
+        );
+
+        // the menu does what it says: clicking New Folder starts the create flow
+        let menu = run(vec![]);
+        let item = spots(&menu)
+            .into_iter()
+            .find(|(t, ..)| t == "New Folder…")
+            .map(|(_, pos, w, h)| pos + Vec2::new(w * 0.5, h * 0.5))
+            .expect("the blank menu offers New Folder");
+        let left = |p: Pos2| {
+            let m = egui::Modifiers::default();
+            vec![
+                egui::Event::PointerMoved(p),
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: m,
+                },
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: m,
+                },
+            ]
+        };
+        run(left(item));
+        run(vec![]);
+        assert!(
+            matches!(app.entry, Some(Entry::NewFolder)),
+            "New Folder in the menu opens the create prompt"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

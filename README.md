@@ -314,6 +314,9 @@ no gutter. Markers refresh when you reopen a tab or save the file.
   editor. `.sv`/`.v` files start from a module skeleton, `.py` files from a testbench template for the
   loaded design. Existing files are never overwritten.
 - Right-click any file or folder for **Rename…** / **Delete**.
+- Right-click the empty space in the tree for **New File…**, **New Folder…** and **Open Containing
+  Folder**; the menu names the folder it would create in, and a right-click that lands on a row keeps
+  that row's own menu.
 - The editor highlights SystemVerilog/Verilog (keywords, types, `` `directives``, `$system tasks`,
   sized literals) and Python (keywords, builtins, decorators, f-strings, triple quotes), and supports
   auto-indent, auto-closing brackets/quotes, and the shortcuts below. Ctrl+S saves.

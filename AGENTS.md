@@ -235,6 +235,14 @@ automatically.
   `ui.allocate_rect` happens *after* the canvas painter allocation — egui
   resolves overlapping widgets top-down by allocation order, so this is what
   lets a press on the minimap move the view instead of panning the board.
+- The Explorer tree has the same ordering rule going the other way: the
+  right-click-on-empty-space menu (`New File…` / `New Folder…` / `Open
+  Containing Folder`) is a `ui.interact` of `available_rect_before_wrap()` done
+  **inside** the tree's `ScrollArea`, *after* the rows, so it covers only the
+  blank space below them and a right-click on a row still opens that row's
+  menu. Allocating it before the `ScrollArea` (as an outer-Ui sibling) makes the
+  scroll viewport swallow the click and the menu never opens — the headless
+  harness does not reproduce that, so it needs the real window to notice.
 
 ## Editor panes (split view)
 
