@@ -163,6 +163,21 @@ pub fn tokenize_spans(src: &str) -> Vec<Spanned> {
                 };
                 if matches!(radix_char, 'b' | 'B' | 'o' | 'O' | 'h' | 'H' | 'd' | 'D') {
                     i += if sgn { 3 } else { 2 };
+                    // IEEE 1364 allows whitespace between the base specifier
+                    // and the digit run (`3'h 0000_0000`, `{4'b 0001, 32'b 0}`).
+                    // Only swallow it when a real digit/unknown follows, so a
+                    // stray `4'b` never merges with an unrelated next token.
+                    let mut probe = i;
+                    while probe < b.len() && (b[probe] == ' ' || b[probe] == '\t') {
+                        probe += 1;
+                    }
+                    if probe < b.len()
+                        && probe > i
+                        && (b[probe].is_ascii_hexdigit()
+                            || matches!(b[probe], 'x' | 'X' | 'z' | 'Z' | '?'))
+                    {
+                        i = probe;
+                    }
                     while i < b.len()
                         && (b[i].is_ascii_alphanumeric() || b[i] == '_' || b[i] == '?')
                     {
@@ -172,8 +187,15 @@ pub fn tokenize_spans(src: &str) -> Vec<Spanned> {
                     // digits followed by ' -> could be cast marker; leave ' for punct
                 }
             }
+            // The only whitespace inside this slice is the separator that was
+            // deliberately swallowed above; the literal text keeps none of it.
+            let text: String = if b[s..i].iter().any(|c| matches!(c, ' ' | '\t')) {
+                b[s..i].iter().filter(|c| !matches!(c, ' ' | '\t')).collect()
+            } else {
+                b[s..i].iter().collect()
+            };
             out.push(Spanned {
-                tok: Tok::Num(b[s..i].iter().collect()),
+                tok: Tok::Num(text),
                 start: s,
                 end: i,
             });
@@ -205,17 +227,33 @@ pub fn tokenize_spans(src: &str) -> Vec<Spanned> {
                     });
                     continue;
                 }
-                if matches!(nb, 'h' | 'H' | 'b' | 'B' | 'd' | 'D') {
+                if matches!(nb, 'h' | 'H' | 'b' | 'B' | 'd' | 'D' | 'o' | 'O') {
                     let start = i;
                     let mut s = String::new();
                     s.push('\'');
                     s.push(nb.to_ascii_lowercase());
-                    i += 1;
+                    // Step past both the apostrophe and the base letter: the
+                    // digit loop below must not re-read the base as a digit.
+                    i += 2;
+                    // unsized literals may also separate the base from the
+                    // digits (`'h ffff`, `'b ??`); `'bx` is the plain form.
+                    let mut probe = i;
+                    while probe < b.len() && (b[probe] == ' ' || b[probe] == '\t') {
+                        probe += 1;
+                    }
+                    if probe > i
+                        && probe < b.len()
+                        && (b[probe].is_ascii_hexdigit()
+                            || matches!(b[probe], 'x' | 'X' | 'z' | 'Z' | '?'))
+                    {
+                        i = probe;
+                    }
                     while i < b.len()
                         && (b[i].is_ascii_alphanumeric()
                             || b[i] == '_'
                             || b[i] == 'x'
-                            || b[i] == 'z')
+                            || b[i] == 'z'
+                            || b[i] == '?')
                     {
                         s.push(if b[i] == '_' { ' ' } else { b[i] });
                         i += 1;
@@ -256,4 +294,51 @@ pub fn tokenize_spans(src: &str) -> Vec<Spanned> {
         i += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn toks(src: &str) -> Vec<Tok> {
+        tokenize(src)
+    }
+
+    #[test]
+    fn unsized_based_literals_keep_their_digits() {
+        // The base letter is part of the literal, not a digit: `'hFF` must not
+        // lex as `'hh` followed by `FF`.
+        assert_eq!(toks("x = 'hFF;"), vec![Tok::Word("x".into()), Tok::P("="), Tok::Num("'hFF".into()), Tok::P(";")]);
+        assert_eq!(toks("x = 'b01xz;"), vec![Tok::Word("x".into()), Tok::P("="), Tok::Num("'b01xz".into()), Tok::P(";")]);
+        assert_eq!(toks("x = 'd42;"), vec![Tok::Word("x".into()), Tok::P("="), Tok::Num("'d42".into()), Tok::P(";")]);
+    }
+
+    #[test]
+    fn whitespace_between_base_and_digits_is_one_literal() {
+        // IEEE 1364 allows `32'h 0000_0000` and `{4'b 0001, 32'b 0}`.
+        assert_eq!(
+            toks("x = 32'h 0000_0000;").len(),
+            4,
+            "a spaced sized literal must stay a single token"
+        );
+        assert_eq!(toks("x = 'h ff;")[2], Tok::Num("'hff".into()));
+        let t = toks("x = 4'b 0001;");
+        assert_eq!(t[2], Tok::Num("4'b0001".into()), "{t:?}");
+    }
+
+    #[test]
+    fn a_stray_base_does_not_swallow_the_next_token() {
+        // `4'b` with nothing after it stays two tokens; only a real digit run
+        // is joined across the space.
+        let t = toks("x = 4'b ;");
+        assert_eq!(t[2], Tok::Num("4'b".into()));
+        assert_eq!(t[3], Tok::P(";"));
+    }
+
+    #[test]
+    fn signed_and_unsized_forms_survive() {
+        assert_eq!(toks("x = 8'shFF;")[2], Tok::Num("8'shFF".into()));
+        assert_eq!(toks("x = '0;")[2], Tok::Num("'0".into()));
+        assert_eq!(toks("x = 'x;")[2], Tok::Num("'x".into()));
+    }
 }

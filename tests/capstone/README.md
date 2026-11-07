@@ -1,0 +1,203 @@
+# Capstone: pinned PicoRV32, differential parity plus an architectural oracle
+
+This directory holds the project's capstone test: third-party RTL of known
+provenance, an independently authored SoC harness, a deterministic program
+image, and an independent ISA oracle.  It exists to answer one question with
+evidence: **does svboard run real, unmodified Verilog identically to Icarus
+Verilog, and does the design then behave to architectural specification?**
+
+## Three separate results — never merged
+
+| layer | what is compared | tool | reported as |
+|---|---|---|---|
+| RTL parity | Icarus `vvp` traces vs svboard traces, sample for sample | `iverilog` + `vvp` vs `svboard` | `rtl-parity=PASS/FAIL` |
+| architectural oracle | the ordered bus-commit stream and RAM window vs an ISS run of the same image | `riscv_iss.py` | `oracle=PASS/FAIL` |
+| image/oracle self-check | the program image and the ISS decoder against external software (clang, capstone) | `verify_image.py` | `image-oracle PASS/SKIP` |
+
+RTL parity is *only* Icarus versus svboard.  The ISS never participates in it,
+and an oracle PASS is never reported as RTL parity (or the reverse): a fixture
+prints both statuses on one line and each has its own detail block.
+
+## Layout
+
+```
+tests/capstone/
+  picorv32/            pinned upstream RTL + COPYING + PROVENANCE.md  (do not edit)
+  picorv32.f           file list used for the plain compile check
+  harness/
+    cpu_top.v          authored SoC harness: memory model, trace port, halt port
+    mkfirmware.py      deterministic two-pass RV32I assembler (authored here)
+    firmware.hex       program image, one 32-bit word per line
+    cpu_firmware.svh   the same image as `mem[i] = 32'h…;` text (no $readmemh)
+    firmware.listing.txt  source listing with per-word encodings
+    riscv_iss.py       independent RV32I architectural oracle (ISS)
+    verify_image.py    clang/capstone checks of the image and of the ISS decoder
+  fixtures/
+    cpu_rv32i.json     the capstone manifest (schema `svboard-capstone/1`)
+```
+
+## Provenance and licence
+
+`picorv32/PROVENANCE.md` records the pinned revision
+(`ef203c2b0a3fb793280f5114941416c425c5b461`), the sha256 of the vendored
+`picorv32.v`, and the ISC licence (`picorv32/COPYING`).  The RTL is vendored
+byte-for-byte: **`picorv32.v` is never edited.**  When a simulation gap blocks
+the capstone, either the svboard engine is fixed generically or the gap is
+recorded in the manifest as an expected failure — patching upstream RTL is not
+an option.  `svboard --capstone --list` prints the manifest, the referenced
+source files (each marked present/MISSING), the declared unknown exclusions and
+the provenance records it found, so provenance drift is visible in one command.
+
+## Determinism: both engines must see the same thing
+
+Same RTL files, same parameters, same program image, same stimulus, same
+clocking pattern, same observation points, same widths, same phases.  The
+core configuration is pinned explicitly in the harness instantiation, so
+neither engine can pick up a different module default:
+
+```verilog
+picorv32 #(
+    .ENABLE_COUNTERS(0),  .ENABLE_COUNTERS64(0),   .ENABLE_REGS_16_31(1),
+    .ENABLE_REGS_DUALPORT(1), .LATCHED_MEM_RDATA(0), .TWO_STAGE_SHIFT(1),
+    .BARREL_SHIFTER(0),   .TWO_CYCLE_COMPARE(0),   .TWO_CYCLE_ALU(0),
+    .COMPRESSED_ISA(0),   .CATCH_MISALIGN(0),      .CATCH_ILLINSN(0),
+    .ENABLE_PCPI(0),      .ENABLE_MUL(0),          .ENABLE_FAST_MUL(0),
+    .ENABLE_DIV(0),       .ENABLE_IRQ(0),          .ENABLE_IRQ_QREGS(0),
+    .ENABLE_IRQ_TIMER(0), .ENABLE_TRACE(0),        .REGS_INIT_ZERO(1),
+    .MASKED_IRQ(32'h0000_0000), .LATCHED_IRQ(32'h0000_0000),
+    .PROGADDR_RESET(32'h0000_0000), .PROGADDR_IRQ(32'h0000_0010),
+    .STACKADDR(32'h0000_0400)
+) core (...);
+```
+
+The harness loads the firmware as literal Verilog text
+(`cpu_firmware.svh`, included by `cpu_top.v`) rather than `$readmemh`, and the
+generated testbench is Verilog-2001-strict-safe so a strict-mode Icarus run
+sees the same source.
+
+Clock pattern, per cycle, identical in both engines:
+
+1. drive inputs while the clock is low;
+2. sample every observation point **pre** (before the rising edge);
+3. apply the rising edge and let non-blocking assignments settle;
+4. sample every observation point **post**;
+5. apply the falling edge.
+
+Observations start at `observe_from_cycle` (3 for this fixture).  Reset and
+initialization are deliberately *not* observations: Icarus regs read X before
+the first committed edge while svboard zero-initializes, so "before reset" is
+not a comparable state.  The excluded region is stated in the manifest and
+printed with the result; it is not hidden.
+
+## Unknown values are declared, never tolerated
+
+Unknowns fail by default.  A signal may only be excused by a structured
+declaration in the fixture:
+
+```json
+{ "signal": "mem_wdata", "until_cycle": 4, "note": "why this is allowed" }
+```
+
+`until_cycle` is optional; without it the exclusion spans the whole run.  Both
+engines are audited with the same rules, so neither side passes by producing
+fewer unknowns.  Excluded samples are removed from both traces *after* the
+audit, are counted per engine and signal, and the counts are printed with the
+result — e.g. `Icarus: 740 of 1226 sample(s) of c_alu_out_q had no logic value
+(cycles 3..=615) … 486 sample(s) … are still compared`.  An unknown outside a
+declaration's window, or on a signal with no declaration, is a hard failure.
+
+## The commit contract (what the oracle checks)
+
+The harness defines a commit as a *completed* write transaction on the bus, not
+an internal strobe:
+
+```verilog
+o_store <= mem_valid & mem_ready & ~mem_instr & (mem_wstrb != 0);
+```
+
+Every commit records address, data and byte strobes in order.  The ISS models
+the same bus convention: sub-word stores are reported at the word-aligned
+address with the enabled byte-lane strobe and the byte placed in its own lane.
+Comparison masks data to the enabled lanes, because PicoRV32 replicates a
+sub-word value across the word while the oracle places it in its lane — the
+masked-off lanes carry no information and must not create a false mismatch.
+
+## Running it
+
+```bash
+make capstone        # SVBOARD_CAPSTONE_REQUIRED=1, tier extended, + image checks
+make capstone-list   # manifest, file presence, unknown exclusions, provenance
+./target/release/svboard --capstone --tier extended
+./target/release/svboard --capstone --tier all --image-oracle
+```
+
+With `SVBOARD_CAPSTONE_REQUIRED=1` (set by the make target) a *skip* — a
+missing tool, an unbuildable bench — is a hard failure instead of a free pass.
+On failure the run writes both normalized traces and a replay file under
+`target/capstone-failures/<fixture>/`, so a divergence can be diffed without
+re-running either engine.
+
+## Current status
+
+`cpu_rv32i` (tier `extended`, profile `two-state single-clock sync-reset
+verilog-2001-subset`, 38 observation points including pipeline-internal probes):
+
+```
+cpu_rv32i rtl-parity=PASS oracle=PASS cycles=616 observations=46620 commits=31
+  oracle | 31 commits match the ISS on both engines; RAM window matches; 112 steps, signature deef47df
+```
+
+Both engines run to the halt port in 616 cycles and agree on every compared
+sample; the ISS, run separately on the same image, produces the same 31-commit
+stream and the same RAM window.  27 unknown declarations apply, and the printed
+per-signal counts show exactly what was excluded and what was still compared.
+
+Reproduce the evidence trail (2026-11-07, Icarus 12.0, clang 18.1.3,
+Python capstone 5.0.7):
+
+```bash
+cargo test --release                                    # 262 passed, 0 failed, 25 ignored
+./target/release/svboard --parity --tier fast           # pass=7  fail=0 skip=0
+./target/release/svboard --parity --tier extended       # pass=9  fail=0 skip=0
+SVBOARD_CAPSTONE_REQUIRED=1 \
+  ./target/release/svboard --capstone --tier extended   # rtl-parity=PASS oracle=PASS
+python3 tests/capstone/harness/verify_image.py          # A/B/C all PASS
+```
+
+Out of scope for this fixture, and stated rather than glossed: interrupts and
+the `ENABLE_IRQ*`, `CATCH_*`, `COMPRESSED_ISA`, `ENABLE_MUL/DIV/PCPI`
+configurations (all tied off above), bus wait states longer than the harness
+memory model, reset asserted during execution, and programs longer than the
+95-word image.
+
+## Engine gaps this capstone found (all fixed in svboard, not in the RTL)
+
+Each fix has a minimized regression: a unit test in `src/sim.rs`
+(`semantics_regressions`) and, where it is engine-visible, a differential
+parity fixture (`tests/parity/fixtures/parity_lvalue.json`).
+
+- Based-literal lexing: `3'h 0000` (whitespace between base and digits),
+  unsized `'hFF`, signed forms.
+- `initial` blocks: executed once at time 0 (`Scope.initials` +
+  `run_initials()`); timed or event-controlled initial blocks are rejected at
+  parse time rather than silently approximated; `final` is ignored.
+- Whitespace inside a numeric literal token is filtered before parsing.
+- Conditional and ternary predicates test **every** bit: `idx ? mem[idx] : 0`
+  with a multi-bit `idx` previously looked only at bit 0.
+- Assignment extension follows the **source** signedness (IEEE 1364-2005
+  §10.1 self-determined context): `reg [31:0] imm; imm = $signed(insn[31:20]);`
+  must yield `32'hffff_ff00`, not `32'h0000_0f00`.
+- Lvalue concatenations (`{a[31:20], a[10:1], a[11]} = …`) were resolved to
+  nothing and the assignment was silently dropped; they now scatter MSB-first,
+  blocking and non-blocking.
+
+Known deviations that remain, recorded rather than papered over:
+
+- svboard zero-initializes regs/memory where Icarus leaves them X; the fixture
+  therefore starts observing after reset and declares the few pre-reset unknowns.
+- `step_half()` drives the top module's `clk` **port** (with a fallback to a
+  top-level signal named `clk`); a DUT whose clock is an internal `reg` is not
+  clocked by the engine's own stepper, so the clocked harness exposes `clk` as
+  a port.
+- PicoRV32 writes `1'bx` on decode paths it does not implement; those samples
+  are excluded by declaration and counted, per the policy above.

@@ -2,6 +2,7 @@
 mod about;
 mod ast;
 mod board;
+mod capstone;
 mod config;
 mod dialogs;
 mod editor;
@@ -21,6 +22,7 @@ mod preproc;
 mod pytb;
 mod session;
 mod source_resolve;
+mod stats;
 mod parity_harness;
 #[cfg(test)]
 mod example_parity;
@@ -7484,6 +7486,17 @@ fn main() -> eframe::Result {
         }
         println!("cycles={}", a.sim.cycles);
         std::process::exit(0);
+    }
+    if args.len() > 1 && args[1] == "--capstone" {
+        // pinned-CPU differential capstone (see capstone.rs and
+        // tests/capstone/README.md): RTL parity and the architectural oracle
+        // are reported as separate results.
+        std::process::exit(capstone::cap_cli(&args));
+    }
+    if args.len() > 1 && args[1] == "--stats" {
+        // headless measurement of elaboration, simulation and board rendering
+        // (see stats.rs): size and speed of both the engine and the schematic.
+        std::process::exit(stats::cli(&args));
     }
     if args.len() > 1 && args[1] == "--parity" {
         // headless Icarus-differential parity suite (see parity_harness.rs);

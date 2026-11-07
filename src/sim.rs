@@ -49,6 +49,21 @@ impl Val {
     pub fn has_unknown(&self) -> bool {
         self.bits.iter().any(|b| matches!(b, Bit::X | Bit::Z))
     }
+
+    /// The predicate (boolean) value of an expression result, as LRM 5.1.10
+    /// defines it: a vector is true if *any* bit is 1, false if every bit is
+    /// 0, and unresolvable when it carries X/Z with no 1 to dominate. Reading
+    /// only bit 0 of a multi-bit condition is a different function entirely:
+    /// it makes `idx ? a : b` disagree with `if (idx)` for every even index.
+    fn predicate(&self) -> Option<bool> {
+        if self.bits.iter().any(|b| *b == Bit::One) {
+            Some(true)
+        } else if self.bits.iter().all(|b| *b == Bit::Zero) {
+            Some(false)
+        } else {
+            None
+        }
+    }
     pub fn as_u64(&self) -> u64 {
         let mut r: u64 = 0;
         for (i, b) in self.bits.iter().enumerate().take(64) {
@@ -211,6 +226,9 @@ pub struct Scope {
     pub assigns: Vec<(Expr, Expr)>,
     pub ffs: Vec<Always>,
     pub combs: Vec<Always>,
+    /// Module-level `initial` statements, executed once at time 0 by
+    /// `reset()` in elaboration order (see run_initials).
+    pub initials: Vec<Stmt>,
     pub conns: Vec<PortConn>,
     pub ports: Vec<(String, usize, String)>, // name, sig, dir
 }
@@ -328,8 +346,10 @@ impl Sim {
                 continue;
             }
             // Resolved net: fold this driver into the shared group.
-            let signed = self.sigs[root].signed;
-            let rv = v.resize(l.w.max(1), v.signed && signed);
+            // A driver narrower than the net is extended by its *own*
+            // signedness (IEEE 1364-2005 10.1 self-determined assignment
+            // context); the net's declared signedness does not reinterpret it.
+            let rv = v.resize(l.w.max(1), v.signed);
             for k in 0..rv.width() {
                 if off + k < self.sigs[root].bits.len() {
                     let cur = self.sigs[root].bits[off + k];
@@ -461,6 +481,7 @@ impl Sim {
             assigns: Vec::new(),
             ffs: Vec::new(),
             combs: Vec::new(),
+            initials: Vec::new(),
             conns: Vec::new(),
             ports: Vec::new(),
         });
@@ -868,6 +889,7 @@ impl Sim {
                 }
                 GenItem::Assign(l, r) => self.scopes[sid].assigns.push((l.clone(), r.clone())),
                 GenItem::Task(_, _) => {}
+                GenItem::Initial(body) => self.scopes[sid].initials.push(body.clone()),
                 GenItem::SimulationWarning(message) => {
                     let message = if message == "procedural delays are ignored in cycle-based simulation"
                         && self.scopes[sid].timescale.is_some()
@@ -1180,6 +1202,24 @@ impl Sim {
         }
     }
 
+    /// Flatten an lvalue concatenation, MSB-first. Returns None unless the
+    /// expression is a concatenation (possibly nested) whose every piece is a
+    /// resolvable lvalue; a plain lvalue is *not* a concatenation and keeps the
+    /// ordinary single-location assignment path.
+    fn lvalue_pieces(&self, e: &Expr, env: &Env) -> Option<Vec<Loc>> {
+        let Expr::Concat(items) = e else {
+            return None;
+        };
+        let mut out = Vec::new();
+        for item in items {
+            match item {
+                Expr::Concat(_) => out.extend(self.lvalue_pieces(item, env)?),
+                _ => out.push(self.try_resolve(item, env)?),
+            }
+        }
+        Some(out)
+    }
+
     pub fn try_resolve(&self, e: &Expr, env: &Env) -> Option<Loc> {
         match e {
             Expr::Id(n) => {
@@ -1398,8 +1438,13 @@ impl Sim {
             }
             return true;
         }
-        let fill_signed = v.signed && self.sigs[leaf].signed;
-        let rv = v.resize(l.w.max(1), fill_signed);
+        // IEEE 1364-2005 10.1: the right-hand side of an assignment is
+        // evaluated in a self-determined context, so widening it to the
+        // destination copies the *source* sign bit when the source is signed.
+        // `reg [31:0] imm; imm = $signed(insn[31:20]);` must yield
+        // 32'hffff_ff00, not 32'h0000_0f00: the unsigned destination does not
+        // reinterpret a signed source.
+        let rv = v.resize(l.w.max(1), v.signed);
         let off = self.bit_off(leaf, &l.path);
         let base = off + l.lo;
         let bits = self.sigs[leaf].bits.clone();
@@ -1425,6 +1470,24 @@ impl Sim {
     /// Self-determined forms (casts, concatenations, comparisons, `*`)
     /// ignore the outer context.
     pub fn eval_ctx(&self, e: &Expr, env: &Env, ctx: Option<usize>) -> Result<Val, String> {
+        self.eval_typed(e, env, ctx, None)
+    }
+
+    /// `sty` is the propagated operand *type* (signedness) of a
+    /// context-determined position (IEEE 1364-2005 11.6.3, Table 11-2).  It is
+    /// not merely a display attribute: converting an operand to the context's
+    /// type reaches into the operand, and for a shift it changes the bit that
+    /// fills the vacated positions.  `sa >>> k` inside `(sa >>> k) + 1'b0`
+    /// shifts logically, because the surrounding `+` makes the operand
+    /// unsigned, while the same shift assigned directly to a wire keeps the
+    /// left operand's signed type and shifts arithmetically.
+    fn eval_typed(
+        &self,
+        e: &Expr,
+        env: &Env,
+        ctx: Option<usize>,
+        sty: Option<bool>,
+    ) -> Result<Val, String> {
         match e {
             Expr::Unconnected => Err("cannot evaluate an unconnected port".into()),
             Expr::Num(s) => Ok(self.parse_num(s)),
@@ -1533,14 +1596,31 @@ impl Sim {
                 // Unary + and - propagate the assignment context to the
                 // operand (LRM 11.4.1); reductions and logical `!` are
                 // self-determined.
-                let propagate = matches!(op.as_ref(), "+" | "-");
-                let v = self.eval_ctx(a, env, if propagate { ctx } else { None })?;
+                // LRM 11.4.1: unary `~`, `+` and `-` are context-determined —
+                // the operand takes the context width (extended by its own
+                // signedness) and the context type, so `(-ua)` assigned to an
+                // 8-bit wire is 8'hff for ua=1, not 4'hf widened to 8'h01.
+                // Reductions and `!` are self-determined.
+                let propagate = matches!(op.as_ref(), "+" | "-" | "~");
+                let mut v = self.eval_typed(
+                    a,
+                    env,
+                    if propagate { ctx } else { None },
+                    if propagate { sty } else { None },
+                )?;
+                if let (true, Some(cw)) = (propagate, ctx) {
+                    if cw > v.width() {
+                        v = v.resize(cw, v.signed);
+                    }
+                }
                 let op: &str = op.as_ref();
                 Ok(match op {
                     "!" => bit_to_val(bit_reduce(v.bits.clone(), Bit::Zero, |a, b| a.or(b)).not()),
+                    // `~` keeps its operand's type (Table 11-2): `~sa` for a
+                    // signed sa is signed, so it sign-fills a wider destination.
                     "~" => Val {
                         bits: v.bits.iter().map(|b| b.not()).collect(),
-                        signed: false,
+                        signed: v.signed,
                     },
                     "&" => bit_to_val(bit_reduce(v.bits.clone(), Bit::One, |a, b| a.and(b))),
                     "|" => bit_to_val(bit_reduce(v.bits.clone(), Bit::Zero, |a, b| a.or(b))),
@@ -1575,30 +1655,42 @@ impl Sim {
                                 }
                             }
                         }
-                        iv.signed = true;
+                        // Unary minus keeps its operand's type (Table 11-2):
+                        // `-ua` of an unsigned ua is unsigned, `-sa` signed.
+                        iv.signed = v.signed;
                         let _ = w;
                         iv
                     }
                     _ => Val::zero(1),
                 })
             }
-            Expr::Bin(op, a, b) => self.eval_bin(op, a, b, env, ctx),
+            Expr::Bin(op, a, b) => self.eval_bin(op, a, b, env, ctx, sty),
             Expr::Ternary(c, t, f) => {
                 let cv = self.eval_expr(c, env)?;
-                let tv = self.eval_ctx(t, env, ctx)?;
-                let fv = self.eval_ctx(f, env, ctx)?;
-                let w = tv.width().max(fv.width());
-                let ps = tv.signed && fv.signed;
+                let t0 = self.eval_typed(t, env, ctx, sty)?;
+                let f0 = self.eval_typed(f, env, ctx, sty)?;
+                let w = t0.width().max(f0.width());
+                // The two branches take one combined type (unsigned if either
+                // branch is unsigned) and each branch is then re-read as an
+                // operand of that type, exactly as for a binary operator.
+                let own = t0.signed && f0.signed;
+                let ps = sty.unwrap_or(own);
+                let tv = if ps != t0.signed {
+                    self.eval_typed(t, env, ctx, Some(ps))?
+                } else {
+                    t0
+                };
+                let fv = if ps != f0.signed {
+                    self.eval_typed(f, env, ctx, Some(ps))?
+                } else {
+                    f0
+                };
                 let (ts, fs) = (tv.resize(w, ps), fv.resize(w, ps));
                 // Bitwise merge with a four-state condition (LRM 11.4.11):
                 // Z acts as X; equal branches still select the shared value.
-                let cb = match cv.bits.first().copied().unwrap_or(Bit::Zero) {
-                    Bit::Zero => Bit::Zero,
-                    Bit::One => Bit::One,
-                    _ => Bit::X,
-                };
-                if cb == Bit::Zero || cb == Bit::One {
-                    return Ok(if cb == Bit::One { ts } else { fs });
+                // The predicate is the whole vector, not one bit of it.
+                if let Some(pick) = cv.predicate() {
+                    return Ok(if pick { ts } else { fs });
                 }
                 Ok(Val {
                     bits: ts.bits.iter().zip(fs.bits.iter())
@@ -1621,6 +1713,12 @@ impl Sim {
                     Val::from_i128(v.to_int() - 1, 32)
                 })
             }
+            // `$signed(e)` / `$unsigned(e)`: e is evaluated self-determined and
+            // the finished bits are re-interpreted (IEEE 1364-2005 11.4.10).
+            // Icarus sometimes lets the cast's signedness reach into the
+            // argument's operators instead; that residual difference is
+            // recorded in tests/parity/README.md and pinned by the
+            // expected-fail fixture `parity_cast_ctx`.
             Expr::Call(f, args) => {
                 let av: Vec<Val> = args
                     .iter()
@@ -1666,6 +1764,7 @@ impl Sim {
         b: &Expr,
         env: &Env,
         ctx: Option<usize>,
+        sty: Option<bool>,
     ) -> Result<Val, String> {
         // LRM 11.4.1: comparisons and logical operators are self-determined;
         // arithmetic/bitwise/shift operands take the assignment context width
@@ -1681,37 +1780,106 @@ impl Sim {
         if op == "&&" {
             let x = self.eval_ctx(a, env, None)?;
             let y = self.eval_ctx(b, env, None)?;
-            return Ok(Val::from_i128(
-                if x.as_u64() != 0 && y.as_u64() != 0 {
-                    1
-                } else {
-                    0
-                },
-                1,
-            ));
+            // LRM 11.4.8: a logical operator yields 1'b0/1'b1/1'bx, always
+            // *unsigned*; a signed flag here would make it sign-extend into a
+            // wider destination and turn 1'b1 into 8'hff.
+            return Ok(bit_to_val(if x.predicate() == Some(false) || y.predicate() == Some(false) {
+                Bit::Zero
+            } else if x.predicate() == Some(true) && y.predicate() == Some(true) {
+                Bit::One
+            } else {
+                Bit::X
+            }));
         }
         if op == "||" {
             let x = self.eval_ctx(a, env, None)?;
             let y = self.eval_ctx(b, env, None)?;
-            return Ok(Val::from_i128(
-                if x.as_u64() != 0 || y.as_u64() != 0 {
-                    1
-                } else {
-                    0
-                },
-                1,
-            ));
+            return Ok(bit_to_val(if x.predicate() == Some(true) || y.predicate() == Some(true) {
+                Bit::One
+            } else if x.predicate() == Some(false) && y.predicate() == Some(false) {
+                Bit::Zero
+            } else {
+                Bit::X
+            }));
         }
-        let x = self.eval_ctx(a, env, octx)?;
-        let y = self.eval_ctx(b, env, octx)?;
-        let signed = x.signed && y.signed;
-        let w = if self_determined {
+        let shift = matches!(op, "<<" | ">>" | ">>>" | "<<<");
+        let x0 = self.eval_typed(a, env, octx, None)?;
+        // LRM 11.4.10: the shift amount is self-determined and always treated
+        // as unsigned — `$signed(2'b10)` shifts by 2, not by a sign-extended 14.
+        let y0 = self.eval_typed(b, env, if shift { None } else { octx }, None)?;
+        // IEEE 1800 Table 11-2 / 11.4.10: a shift takes the *type of its left
+        // operand*; an ordinary operator is unsigned when either operand is
+        // unsigned.  The type decides two different things: how the shifted
+        // value is extended to the operation width, and (for `>>>`) whether the
+        // vacated bits get the sign bit.  `>>` and `<<` are logic shifts and
+        // always fill zero; `>>>` fills with the sign of the extended value.
+        let own = if shift {
+            x0.signed
+        } else {
+            x0.signed && y0.signed
+        };
+        let signed = sty.unwrap_or(own);
+        // Two passes: the first discovers the operands' own types, the second
+        // re-evaluates any operand whose type differs from the combined type
+        // this operator has established, i.e. converts it (IEEE 1364-2005
+        // 11.6.3).  The conversion is not cosmetic — it reaches into the
+        // operand and changes how a nested shift fills its vacated bits, which
+        // is what Icarus does: `(sa >>> k) + 1'b0` shifts logically because the
+        // `+` makes the operand unsigned, while the same shift assigned
+        // straight to a wire keeps its signed type and shifts arithmetically.
+        // A shift count never participates in the type combination (11.4.10).
+        // Comparison operands share a size as well as a type (IEEE 1364-2005
+        // 11.6.3, Table 11-2): the two operands are converted to a common size,
+        // which is the *larger operand's* size — not the enclosing assignment's.
+        // That reaches inside the operands: `(4'h1 - 4'h2) == 5'b11111` compares
+        // a 5-bit subtraction (5'b11111) and is true, while the same
+        // subtraction alone in a 4-bit context is 4'b1111.  Case equality
+        // (`===`, `!==`) converts size too, only not four-state values.
+        // A shift count participates in neither (11.4.10).
+        let osize = if self_determined {
+            Some(x0.width().max(y0.width()))
+        } else {
+            octx
+        };
+        let x = if signed != x0.signed || x0.width() < osize.unwrap_or(0) {
+            self.eval_typed(a, env, osize, Some(signed))?
+        } else {
+            x0
+        };
+        let y = if !shift && (signed != y0.signed || y0.width() < osize.unwrap_or(0)) {
+            self.eval_typed(b, env, osize, Some(signed))?
+        } else {
+            y0
+        };
+        let w = if shift {
+            // LRM 11.4.10: a shift takes the size of its *left* operand (and
+            // the assignment context); the shift amount never widens the
+            // result.  Widening to the amount's width instead — e.g. giving a
+            // 2-bit signed `>>>` result 4 bits because the amount is 4 bits —
+            // sign-extends the result and corrupts the next shift that uses it
+            // as an amount.
+            x.width().max(ctx_w)
+        } else if self_determined {
             x.width().max(y.width())
         } else {
             x.width().max(y.width()).max(ctx_w)
         };
-        let xs = x.resize(w, x.signed);
-        let ys = y.resize(w, y.signed);
+        // IEEE 1364-2005 11.6.3: the two operands take one *combined* type —
+        // unsigned when either operand is unsigned — and the extension to the
+        // common width follows that combined type, not each operand's own
+        // signedness.  A narrow signed operand compared against a wider
+        // unsigned one is therefore zero-extended (`9 >= $signed(2'b10)` is
+        // true because 2'b10 becomes 4'b0010, not 4'b1110).  A shift keeps the
+        // left operand's type and leaves its amount unsigned.
+        // Extension width/shape: operands of an ordinary operator take the
+        // combined type; a shift extends its left operand by the type the shift
+        // itself has (the left operand's own, unless an enclosing operator
+        // converted the shift to unsigned), and the shift count is never
+        // converted at all.
+        let xext = signed;
+        let yext = if shift { false } else { signed };
+        let xs = x.resize(w, xext).with_signed(xext);
+        let ys = y.resize(w, yext).with_signed(yext);
         let ux = xs.as_u64();
         let uy = ys.as_u64();
         let sx = if xs.signed { xs.as_i128() } else { ux as i128 };
@@ -1794,7 +1962,11 @@ impl Sim {
             "|" => bit_op(|a, b| a.or(b)).with_signed(signed),
             "^" => bit_op(|a, b| a.xor(b)).with_signed(signed),
             "<<" => {
-                let sh = uy as usize;
+                // The amount is self-determined and unsigned (LRM 11.4.10):
+                // take it from the operand's own bits, not from a copy resized
+                // to the result, and clamp — any amount at or beyond the width
+                // shifts everything out.
+                let sh = (y.as_u64().min(w as u64)) as usize;
                 let mut bits = vec![Bit::Zero; w];
                 for i in 0..w {
                     if i >= sh && i - sh < xs.width() {
@@ -1804,8 +1976,13 @@ impl Sim {
                 Val { bits, signed }
             }
             ">>" | ">>>" => {
-                let sh = uy as usize;
-                let fill = if op == ">>>" || signed {
+                let sh = (y.as_u64().min(w as u64)) as usize;
+                // `>>` is a logic shift: it never fills with the sign bit, even
+                // for a signed left operand (`s = 4'hf; s >> 1` is 4'b0111).
+                // `>>>` is the arithmetic form and fills with the sign of the
+                // shifted value, which also makes it a logical shift for an
+                // unsigned operand — `4'h9 >>> 2'b01` is 4'b0100, not 4'b1100.
+                let fill = if op == ">>>" && signed {
                     xs.bits.last().copied().unwrap_or(Bit::Zero)
                 } else {
                     Bit::Zero
@@ -1823,7 +2000,9 @@ impl Sim {
     }
 
     fn parse_num(&self, s: &str) -> Val {
-        let s = s.replace('_', "");
+        // Underscores are digit separators; whitespace may separate the base
+        // specifier from the digits (`3'h 0000`, `{4'b 0001, 32'b 0}`).
+        let s: String = s.chars().filter(|c| *c != '_' && !c.is_whitespace()).collect();
         if let Some(rest) = s.strip_prefix('\'') {
             let (radix, digits) = match rest.chars().next() {
                 Some('h') => (16u32, &rest[1..]),
@@ -2053,11 +2232,61 @@ impl Sim {
                         return;
                     }
                 }
-                let v = self.eval_expr(r, env).unwrap_or(Val::zero(32));
+                // An lvalue concatenation scatters one value across several
+                // bit ranges (`{imm[31:20], imm[10:1], imm[11]} = ...`, the
+                // immediate-field idiom). IEEE 1364-2005 10.1: the right-hand
+                // side takes the size of the concatenation and is treated as
+                // unsigned, and the pieces fill the value from the MSB down.
+                if let Some(pieces) = self.lvalue_pieces(l, env) {
+                    let total: usize = pieces.iter().map(|p| p.w).sum();
+                    if total == 0 {
+                        return;
+                    }
+                    // The concatenation establishes the size context for the
+                    // right-hand side, exactly like a scalar target:
+                    // `{scat[1:0], scat[3:2]} = -(a || b)` negates a 1-bit value
+                    // in a 4-bit context, giving 4'b1111 rather than 4'b0001.
+                    let v = self
+                        .eval_ctx(r, env, Some(total.max(1)))
+                        .unwrap_or(Val::zero(32))
+                        .resize(total, false);
+                    let mut pos = total;
+                    let mut writes: Vec<(Loc, Val)> = Vec::with_capacity(pieces.len());
+                    for pc in &pieces {
+                        pos -= pc.w;
+                        writes.push((
+                            pc.clone(),
+                            Val {
+                                bits: v.bits[pos..pos + pc.w].to_vec(),
+                                signed: false,
+                            },
+                        ));
+                    }
+                    match pend {
+                        Some(p) if !*blocking => p.extend(writes),
+                        _ => {
+                            for (l, val) in writes {
+                                self.write_loc(&l, val);
+                            }
+                        }
+                    }
+                    return;
+                }
+                // IEEE 1364-2005 10.1 / 11.4.1.2: an assignment — procedural or
+                // continuous — evaluates its right-hand side in the *size*
+                // context of the target.  `decoded_imm <= insn[31:12] << 12;`
+                // shifts a 20-bit value into a 32-bit register, so the shifted
+                // operand is extended to 32 bits first and the result is
+                // 0x4000_0000 rather than a 20-bit truncation to zero.  The
+                // value's own signedness still decides how it lands in the
+                // destination (see `write_loc`).
                 let lo = match self.try_resolve(l, env) {
                     Some(lc) => lc,
                     None => return,
                 };
+                let v = self
+                    .eval_ctx(r, env, Some(lo.w.max(1)))
+                    .unwrap_or(Val::zero(32));
                 if let Some(p) = pend {
                     if *blocking {
                         self.write_loc(&lo, v);
@@ -2685,7 +2914,34 @@ impl Sim {
         self.event_levels.clear();
         self.delayed_updates.clear();
         self.suspended_processes.clear();
+        self.run_initials();
         self.settle();
+    }
+
+    /// Execute every elaborated `initial` block once, in elaboration order
+    /// (parent scope before its children, declaration order inside a scope).
+    ///
+    /// This engine is cycle-based and two-state-with-X, so an initial block
+    /// is an *initialization* construct: its blocking assignments are applied
+    /// at time 0, before the first clock edge. Statements that would suspend
+    /// (`#delay`, `@`, `wait`) are rejected at parse time rather than being
+    /// approximated, and a block that writes the same variable twice is
+    /// resolved by source order, exactly as sequential blocking assignment
+    /// semantics require.
+    pub fn run_initials(&mut self) {
+        let nsc = self.scopes.len();
+        for s in 0..nsc {
+            let blocks = std::mem::take(&mut self.scopes[s].initials);
+            if blocks.is_empty() {
+                self.scopes[s].initials = blocks;
+                continue;
+            }
+            for st in &blocks {
+                let mut env = self.mk_env(s);
+                self.exec(&mut env, st, None);
+            }
+            self.scopes[s].initials = blocks;
+        }
     }
 
     pub fn set_bit(&mut self, l: &Loc, val: bool) {
@@ -3865,3 +4121,235 @@ mod tests {
         assert_eq!(p("GROUPS"), 1, "localparam chain must see overrides");
     }
 }
+
+#[cfg(test)]
+mod semantics_regressions {
+    //! Engine regressions for the language semantics that the pinned-core
+    //! capstone exposed.  Every expectation below was first confirmed against
+    //! Icarus Verilog 12.0; `tests/parity/fixtures/parity_lvalue.json` is the
+    //! two-engine differential version of the same three defects.
+    use super::*;
+
+    fn build_top(name: &str, src: &str) -> Sim {
+        let mut pp = crate::preproc::Preproc::new();
+        let processed = pp.run(src, std::path::Path::new("/tmp"));
+        let mut p = crate::parser::Parser::new(crate::lexer::tokenize(&processed), "t.v");
+        let d = p.parse_design();
+        assert!(p.errors.is_empty(), "parse errors: {:?}", p.errors);
+        let mut sim = Sim::new(d);
+        sim.build(name);
+        sim.reset();
+        sim
+    }
+
+    /// Bit pattern written MSB-first, which is how Verilog prints a value.
+    fn bits(sim: &Sim, name: &str) -> String {
+        let id = *sim.scopes[sim.top]
+            .signals
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} not found at the top scope"));
+        sim.read(&Loc { sig: id, path: vec![], lo: 0, w: sim.sigs[id].w })
+            .bits
+            .iter()
+            .rev()
+            .map(|b| b.as_char())
+            .collect()
+    }
+
+    fn hex(sim: &Sim, name: &str) -> String {
+        bits(sim, name)
+            .as_bytes()
+            .chunks(4)
+            .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 2).unwrap())
+            .map(|v| format!("{v:x}"))
+            .collect()
+    }
+
+    // ---- initial blocks are time-zero initialization ----------------------
+
+    #[test]
+    fn initial_blocks_initialize_state_at_time_zero() {
+        let sim = build_top(
+            "t",
+            "module t; reg [3:0] a, b, c; reg signed [7:0] d; integer i; \
+             reg [3:0] m [0:3]; wire [3:0] m0, m3; \
+             assign m0 = m[0]; assign m3 = m[3]; \
+             initial begin a = 4'd9; b = 4'hF; c = 4'b0101; d = -8'sd5; \
+             for (i = 0; i < 4; i = i + 1) m[i] = i + 1; end endmodule",
+        );
+        assert_eq!(bits(&sim, "a"), "1001"); // 4'd9
+        assert_eq!(bits(&sim, "b"), "1111");
+        assert_eq!(bits(&sim, "c"), "0101");
+        assert_eq!(bits(&sim, "d"), "11111011"); // -8'sd5 keeps its sign
+        assert_eq!(bits(&sim, "m0"), "0001"); // the for-loop initialized m
+        assert_eq!(bits(&sim, "m3"), "0100");
+    }
+
+    // ---- a multi-bit condition is true when ANY bit is set ---------------
+
+    #[test]
+    fn ternary_predicate_uses_every_bit_of_the_condition() {
+        // Testing only bit 0 would report 0 for the even indices 2 (and for
+        // any multi-bit value whose LSB is clear).
+        for (idx, want) in [(0u32, "1110"), (1, "0001"), (2, "0010"), (3, "0011")] {
+            let src = format!(
+                "module t; reg [1:0] idx; reg [3:0] mem [0:3]; wire [3:0] sel; \
+                 assign sel = idx ? mem[idx] : 4'b1110; \
+                 initial begin idx = 2'd{idx}; mem[0] = 4'h0; mem[1] = 4'h1; \
+                 mem[2] = 4'h2; mem[3] = 4'h3; end endmodule"
+            );
+            let sim = build_top("t", &src);
+            assert_eq!(bits(&sim, "sel"), want, "idx={idx}");
+        }
+    }
+
+    // ---- assignment extends by the SOURCE sign ---------------------------
+
+    #[test]
+    fn assignment_extension_follows_the_source_signedness() {
+        // Icarus 12.0 prints a=fffffffb b=00000fff c=ffffff00 d=00000800
+        //                    e=00000fff f=ffffff00
+        let sim = build_top(
+            "t",
+            "module t; reg [31:0] a, b, c, d; reg signed [31:0] e; \
+             reg signed [11:0] s; reg [11:0] u; wire [31:0] f; \
+             assign f = $signed(12'hf00); \
+             initial begin s = -12'sd5; u = 12'hfff; a = s; b = u; \
+             c = $signed(12'hf00); d = {1'b1, 11'h000}; e = u; end endmodule",
+        );
+        for (n, want) in [
+            ("a", "fffffffb"),
+            ("b", "00000fff"),
+            ("c", "ffffff00"),
+            ("d", "00000800"),
+            ("e", "00000fff"),
+            ("f", "ffffff00"),
+        ] {
+            assert_eq!(hex(&sim, n), want, "{n}");
+        }
+    }
+
+    // ---- lvalue concatenations scatter MSB-first -------------------------
+
+    #[test]
+    fn lvalue_concatenation_scatters_one_value_across_bit_ranges() {
+        // Icarus 12.0 prints dj=0000000c and r2=60 for this shape.
+        let sim = build_top(
+            "t",
+            "module t; reg [31:0] dj, src; reg [7:0] r2; \
+             initial begin dj = 0; r2 = 0; src = 32'h00c0_006f; \
+             { dj[31:20], dj[10:1], dj[11], dj[19:12], dj[0] } = \
+                 $signed({src[31:12], 1'b0}); \
+             { r2[1:0], r2[3:2] } = 8'h00; \
+             { r2[7:6], { r2[4], r2[5] } } = 8'hA5; end endmodule",
+        );
+        assert_eq!(hex(&sim, "dj"), "0000000c");
+        assert_eq!(bits(&sim, "r2"), "01100000"); // 8'h60
+    }
+
+    #[test]
+    fn lvalue_concatenation_scatter_works_non_blocking() {
+        let mut sim = build_top(
+            "t",
+            "module t(clk); input clk; reg [31:0] dj, src; \
+             initial begin dj = 0; src = 32'h00c0_006f; end \
+             always @(posedge clk) { dj[31:20], dj[10:1], dj[11], dj[19:12], dj[0] } \
+                 <= $signed({src[31:12], 1'b0}); endmodule",
+        );
+        assert!(sim.step_half(), "the first half-step must be a rising edge");
+        assert_eq!(hex(&sim, "dj"), "0000000c");
+    }
+
+    // ---- unknowns stay unknown ------------------------------------------
+
+    #[test]
+    fn copying_an_uninitialized_reg_does_not_become_zero() {
+        let sim = build_top(
+            "t",
+            "module t; reg [3:0] a; reg [3:0] b; wire [3:0] c; assign c = a; \
+             initial begin a = 4'h3; b = 4'h5; a = b; end endmodule",
+        );
+        // svboard zero-initializes state (Icarus leaves regs at X until they
+        // are written); the *assignment* itself must still be performed.
+        assert_eq!(bits(&sim, "a"), "0101");
+        assert_eq!(bits(&sim, "c"), "0101");
+    }
+
+    // ---- shift fill, shift width and the treatment of the count ----------
+    //
+    // Every expectation is Icarus 12.0's answer for the same source; the
+    // differential version of these shapes is
+    // `tests/parity/fixtures/parity_expr_ctx.json`.
+
+    #[test]
+    fn shift_fill_width_and_count_follow_the_shifted_value() {
+        let sim = build_top(
+            "t",
+            "module t; reg signed [3:0] s; reg [3:0] u; reg [1:0] c2; \
+             wire [7:0] a = (s >> 4'h1); \
+             wire [7:0] b = (s >>> 4'h1); \
+             wire [7:0] c = (8'hff >>> $signed(c2)); \
+             wire [7:0] d = (8'hff >>> ($signed(c2) >>> 4'h1)); \
+             wire [7:0] e = (s >>> 4'h9); \
+             wire [7:0] f = (u << 4'h1); \
+             wire [7:0] o = ($signed(c2) >>> 4'h1); \
+             initial begin s = 4'hF; u = 4'hF; c2 = 2'b10; end endmodule",
+        );
+        assert_eq!(hex(&sim, "a"), "7f"); // `>>` is a logic shift, sign or no sign
+        assert_eq!(hex(&sim, "b"), "ff"); // `>>>` sign-fills a signed value
+        assert_eq!(hex(&sim, "c"), "3f"); // a `$signed` count is still unsigned
+        assert_eq!(hex(&sim, "d"), "1f"); // the count keeps its own 2-bit width
+        assert_eq!(hex(&sim, "e"), "ff"); // a count past the width fills the sign
+        assert_eq!(hex(&sim, "f"), "1e"); // a left shift fills zero
+        assert_eq!(hex(&sim, "o"), "ff"); // -1 as a 2-bit signed value
+    }
+
+    #[test]
+    fn operands_take_the_type_and_size_of_their_operator() {
+        let sim = build_top(
+            "t",
+            "module t; reg signed [3:0] s; reg [3:0] u; reg [3:0] k; \
+             wire [7:0] g = ((s >> 4'h1) + 1'b0); \
+             wire [7:0] h = (~u); \
+             wire [7:0] i = (-u); \
+             wire [7:0] j = (~s); \
+             wire [7:0] n = (1'b1 || 4'h0); \
+             wire [7:0] p = ((4'h1 - 4'h8) == 5'b01001); \
+             wire [7:0] q = ((4'h1 - 4'h8) == 4'h9); \
+             wire [7:0] r = ($signed(4'h8) > 1'b1); \
+             reg [3:0] v; \
+             initial begin s = 4'hF; u = 4'hF; k = 4'h1; v = 4'h0; \
+                 { v[1:0], v[3:2] } = (-(1'b1 || 1'b1)); end endmodule",
+        );
+        assert_eq!(hex(&sim, "g"), "07"); // the `+` converts the nested shift
+        assert_eq!(hex(&sim, "h"), "f0"); // `~` takes the context width
+        assert_eq!(hex(&sim, "i"), "f1"); // unary minus takes the context width
+        assert_eq!(hex(&sim, "j"), "00"); // `~` keeps its operand's signedness
+        assert_eq!(hex(&sim, "n"), "01"); // a logical result is 1-bit unsigned
+        assert_eq!(hex(&sim, "p"), "00"); // the subtraction takes the 5-bit size
+        assert_eq!(hex(&sim, "q"), "01"); // ... and matches at 4 bits, not at 5
+        assert_eq!(hex(&sim, "r"), "01"); // a mixed comparison is unsigned
+        assert_eq!(hex(&sim, "v"), "f"); // the concatenation sizes its right side
+    }
+
+    #[test]
+    fn a_unary_operator_keeps_its_operand_type_for_the_next_operator() {
+        let sim = build_top(
+            "t",
+            "module t; reg signed [3:0] s; reg [3:0] u; \
+             wire [7:0] qa = ((-u) >>> 4'h1); \
+             wire [7:0] qb = ((-u) >> 4'h1); \
+             wire [7:0] jm = ((~s) + $signed(4'h1)); \
+             wire [7:0] jn = ((~s) >>> 4'h1); \
+             initial begin s = 4'h0; u = 4'hF; end endmodule",
+        );
+        // `(-u)` of an unsigned u is unsigned, so `>>>` shifts logically (7f-ish
+        // 78), not arithmetically (f8); `(~s)` of a signed s is signed, so the
+        // following `+` is a signed addition and `>>>` shifts arithmetically.
+        assert_eq!(hex(&sim, "qa"), "78");
+        assert_eq!(hex(&sim, "qb"), "78");
+        assert_eq!(hex(&sim, "jm"), "00");
+        assert_eq!(hex(&sim, "jn"), "ff");
+    }
+}
+

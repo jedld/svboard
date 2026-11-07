@@ -237,7 +237,9 @@ Synthesizable-ish subset (typical RTL designs **and** the bundled public example
 - `assign`, `always_ff @(posedge clk …)`, `always_comb`, `always_latch`.
 - Statements: blocking `=` / non-blocking `<=` (correctly distinguished);
   compound assignments; `if`/`else`, `case`/`casez`/`casex`, `begin`/`end`,
-  `for`/`while`; `always @*` and `always @(...)`. Supported procedural
+  `for`/`while`; `always @*` and `always @(...)`. An **lvalue concatenation**
+  (`{a[7:4], a[2:0], a[3]} = …`) scatters one value across bit ranges, MSB
+  first, for both assignment operators. Supported procedural
   statement and intra-assignment `#delay` controls are retained in the AST;
   most are ignored during simulation with a warning, except for the limited
   delayed nonblocking assignments described above.
@@ -247,9 +249,19 @@ Synthesizable-ish subset (typical RTL designs **and** the bundled public example
 - Packed + unpacked multidim arrays and packed structs, resolved to flat bit
   vectors with field maps.
 
-Not modeled (ignored with a note): `initial`/`final` blocks, DPI/tasks bodies,
-`$readmemh` file I/O, timing delays. Scratchpad `mem` arrays are elaborated as
-plain storage so their contents can be inspected and set in the Inspector.
+Modelled but limited: module-level **`initial` blocks run once at time 0**
+(elaboration/reset), including `for` loops over memory; a timed or
+event-controlled `initial` is rejected at parse time rather than approximated.
+`final` blocks are ignored. Not modelled (ignored with a note): DPI/tasks
+bodies, `$readmemh` file I/O, timing delays. Scratchpad `mem` arrays are
+elaborated as plain storage so their contents can be inspected and set in the
+Inspector.
+
+Assignment extension follows the source's signedness (IEEE 1364-2005 §10.1):
+`reg [31:0] v = $signed(w[31:20]);` sign-extends even though `v` is unsigned,
+and an unsigned source into a signed destination zero-extends. A multi-bit
+value used as a condition (`if (v)`, `v ? a : b`) is true when **any** bit is
+set.
 
 ## Simulator model
 - Two-phase per half-cycle: combinational settle, then registered
@@ -639,4 +651,55 @@ cargo clippy --all-targets      # lints
 cargo fmt                       # formatting (gates.rs / export.rs are rustfmt-clean)
 ```
 
+### Differential parity against Icarus Verilog
+
+The simulation semantics are tested differentially: the same authored RTL and
+the same stimulus run in Icarus (`iverilog` + `vvp`) and in svboard, and the
+normalized traces are compared sample for sample.
+
+```
+make parity              # fast tier (requires Icarus; a skip is a hard failure)
+make parity-extended     # fast + elaboration/package/composition tiers
+make parity-list         # fixture inventory
+make parity-random       # seeded random expression search (SEED=, N=, VECTORS=)
+make capstone            # pinned PicoRV32: RTL parity + architectural oracle
+make capstone-list       # manifest, source presence, unknown exclusions, provenance
+```
+
+Fixtures live in `tests/parity/duts` + `tests/parity/fixtures` (schema
+`svboard-parity/1`); the capstone — pinned unmodified PicoRV32 (ISC, see
+`tests/capstone/picorv32/PROVENANCE.md`), an authored SoC harness, a
+deterministic RV32I program image and an independent ISS oracle — lives in
+`tests/capstone`. Both suites print the two results separately: RTL parity is
+only Icarus vs svboard, and the ISS result is never merged into it. Unknown
+values fail unless a fixture declares an exclusion, and every excluded sample is
+counted and reported. See `tests/parity/README.md` (feature matrix and defect
+classes) and `tests/capstone/README.md` (run contract, provenance, deviations).
+
 Also: `python/svboard.py` (the SDK, embedded in the binary) and `examples/python/` (samples).
+
+### Measuring elaboration and simulation
+
+`make stats FILE=<file.f|.sv…> CYCLES=n` (or `svboard --stats …`) prints the
+cost of one design, without the GUI:
+
+```
+model       scopes, signals, signal bits
+elaboration parse + bind + build time and peak RSS
+simulation  cycles, elapsed, cycles/second
+schematic   node and wire counts, whether the view is summarized, build time
+drawable    draw operations and draw time (what the GUI would render)
+```
+
+The schematic and drawable rows are the elaborated-circuit cost the GUI pays
+when it boards a design, so they are measured on the same path the GUI uses. The
+capstone design gives, on this machine:
+
+```
+svboard --stats tests/capstone/cpu_top.f --top picorv32_ez_top --scope core --cycles 616
+```
+
+For a same-design comparison against another simulator, give it the identical
+file list and the identical number of clock cycles, and compare wall time and
+peak RSS (Linux: `/usr/bin/time -v`, macOS: `time -l`); the `--stats` model
+rows say what each tool had to elaborate to get there.

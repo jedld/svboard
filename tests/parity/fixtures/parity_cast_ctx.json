@@ -1,0 +1,157 @@
+{
+  "schema": "svboard-parity/1",
+  "id": "parity_cast_ctx",
+  "top": "parity_cast_ctx",
+  "files": [
+    "tests/parity/duts/parity_cast_ctx.sv"
+  ],
+  "clocked": false,
+  "tier": "extended",
+  "tags": [
+    "signed-cast-context",
+    "$signed",
+    "$unsigned",
+    "self-determined-argument"
+  ],
+  "profile": [
+    "two-state",
+    "combinational"
+  ],
+  "expected_fail": "$signed(e)/$unsigned(e) argument context: svboard evaluates the argument self-determined and re-labels the bits, while Icarus lets the cast's signedness reach the operators inside the argument (see output a: Icarus 11111101, svboard 00001101). Fixing it means modeling the cast as a type context, which the seeded random sweep showed changes more shapes than it fixes; recorded rather than hidden.",
+  "note": "Expected-fail differential fixture: it documents a known deviation. The suite treats its failure as expected and an unexpected pass as a hard failure, so the deviation cannot be silently forgotten.",
+  "inputs": [
+    {
+      "name": "u",
+      "width": 4
+    },
+    {
+      "name": "v",
+      "width": 4
+    },
+    {
+      "name": "one",
+      "width": 1
+    }
+  ],
+  "outputs": [
+    {
+      "name": "a",
+      "width": 8
+    },
+    {
+      "name": "b",
+      "width": 8
+    },
+    {
+      "name": "c",
+      "width": 8
+    },
+    {
+      "name": "d",
+      "width": 8
+    },
+    {
+      "name": "e",
+      "width": 8
+    },
+    {
+      "name": "f",
+      "width": 8
+    },
+    {
+      "name": "g",
+      "width": 8
+    },
+    {
+      "name": "h",
+      "width": 8
+    },
+    {
+      "name": "i",
+      "width": 8
+    },
+    {
+      "name": "j",
+      "width": 8
+    }
+  ],
+  "vectors": [
+    {
+      "drive": [
+        "15",
+        "3",
+        "1"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "12",
+        "12",
+        "1"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "2",
+        "2",
+        "0"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "1",
+        "1",
+        "1"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    }
+  ],
+  "timeout_cycles": 10
+}

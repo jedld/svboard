@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Independent RV32I architectural oracle (ISS) for the capstone program.
+
+Written from the RISC-V Unprivileged ISA specification's RV32I semantics
+(field names and immediate layouts are cited per instruction below), with no
+third-party code copied in. This model never looks at the RTL: it is used to
+check the *architectural* behaviour of the PicoRV32 SoC in
+tests/capstone/harness/cpu_top.v, independently of any HDL simulator, and its
+decoder is machine-checked against an external decoder by verify_image.py.
+
+Implements exactly the RV32I base integer ISA. Anything outside that subset
+reports a trap instead of guessing; the capstone configuration has no
+extensions and no trap handler, so a trap means the test is invalid.
+
+Usage:
+  python3 riscv_iss.py [firmware.hex] [--trace] [--quiet]
+                       [--ram-window WORDINDEX:COUNT]
+Prints, in this order:
+  the ordered bus-commit stream (every store: addr, data, byte strobes),
+  a TRAP line if the program left RV32I,
+  a HALTED line with the step count,
+  the RAM data-window words,
+  the final architectural register file.
+Exit status: 0 normal halt, 2 trap, 3 no halt within the step budget.
+"""
+import sys
+
+DATA_MASK = 0xFFFFFFFF
+X0_MASK = 0                    # x0 is hard-wired zero (Vol II §2.3)
+RAM_BASE, RAM_SIZE = 0x00000000, 4096
+TRACE_PORT = 0x4000_0000
+HALT_PORT = 0x8000_0000
+
+
+def sx(v, bits):
+    """Two's-complement sign extension of the low `bits` bits of v."""
+    m = 1 << (bits - 1)
+    v &= (1 << bits) - 1
+    return v - (1 << bits) if v & m else v
+
+
+def decode(insn):
+    """Decode one 32-bit word into a dict of spec field names.
+
+    Field layouts follow RISC-V Volume I Table 2.1..2.6 (RV32I):
+      opcode[6:0] rd[11:7] funct3[14:12] rs1[19:15] rs2[24:20] funct7[31:25]
+      I-imm = insn[31:20]           (sign extended)
+      S-imm = insn[31:25] insn[11:7]
+      B-imm = insn[31] insn[30:25] insn[12] insn[11:8] insn[7]  (<<1)
+      U-imm = insn[31:12]
+      J-imm = insn[31] insn[30:21] insn[20] insn[19:12] (<<1)
+    Returns None when the word is not a legal RV32I instruction.
+    """
+    insn &= DATA_MASK
+    op, rd, f3, rs1, rs2 = (insn & 0x7F), (insn >> 7) & 0x1F, (insn >> 12) & 7, \
+        (insn >> 15) & 0x1F, (insn >> 20) & 0x1F
+    f7 = (insn >> 25) & 0x7F
+    sh = (insn >> 20) & 0x1F
+    d = {"insn": insn, "op": op, "rd": rd, "f3": f3, "rs1": rs1, "rs2": rs2,
+         "f7": f7, "sh": sh}
+    imm_i = sx(insn >> 20, 12)
+    imm_s = sx(((insn >> 25) << 5) | ((insn >> 7) & 0x1F), 12)
+    imm_b = sx((((insn >> 31) & 1) << 12) | (((insn >> 7) & 1) << 11)
+               | (((insn >> 25) & 0x3F) << 5) | (((insn >> 8) & 0xF) << 1), 13)
+    imm_u = insn & 0xFFFFF000
+    imm_j = sx((((insn >> 31) & 1) << 20) | (((insn >> 12) & 0xFF) << 12)
+               | (((insn >> 20) & 1) << 11) | (((insn >> 21) & 0x3FF) << 1), 21)
+    d.update(imm_i=imm_i, imm_s=imm_s, imm_b=imm_b, imm_u=imm_u, imm_j=imm_j)
+
+    if op == 0x37:                                   # LUI
+        d["mnemonic"] = "lui"
+    elif op == 0x17:                                 # AUIPC
+        d["mnemonic"] = "auipc"
+    elif op == 0x6F:                                 # JAL
+        if rd == 0:
+            d["mnemonic"] = "j"
+        else:
+            d["mnemonic"] = "jal"
+    elif op == 0x67:                                 # JALR
+        if f3 != 0:
+            return None
+        d["mnemonic"] = "jalr"
+    elif op == 0x63:                                 # branches
+        if f3 in (2, 3):                             # reserved
+            return None
+        if imm_b == 0:
+            return None                              # *zimm must be non-zero
+        d["mnemonic"] = {0: "beq", 1: "bne", 4: "blt", 5: "bge",
+                         6: "bltu", 7: "bgeu"}[f3]
+    elif op == 0x03:                                 # loads
+        if f3 == 3 or f3 == 6 or f3 == 7:
+            return None
+        d["mnemonic"] = {0: "lb", 1: "lh", 2: "lw", 4: "lbu", 5: "lhu"}[f3]
+    elif op == 0x23:                                 # stores
+        if f3 > 2:
+            return None
+        d["mnemonic"] = {0: "sb", 1: "sh", 2: "sw"}[f3]
+    elif op == 0x33:                                 # ALU reg-reg
+        if f7 == 0x00:
+            d["mnemonic"] = {0: "add", 1: "sll", 2: "slt", 3: "sltu", 4: "xor",
+                             5: "srl", 6: "or", 7: "and"}[f3]
+        elif f7 == 0x20:
+            if f3 not in (0, 5):
+                return None
+            d["mnemonic"] = {0: "sub", 5: "sra"}[f3]
+        else:
+            return None                              # M/SV extension bits set
+    elif op == 0x13:                                 # ALU immediate
+        if f3 == 1:                                  # SLLI: funct7 must be 0
+            if f7 != 0x00:
+                return None
+            d["mnemonic"] = "slli"
+        elif f3 == 5:                                # SRLI / SRAI
+            if f7 not in (0x00, 0x20):
+                return None
+            d["mnemonic"] = "srai" if f7 == 0x20 else "srli"
+        elif f3 in (0, 2, 3, 4, 6, 7):
+            d["mnemonic"] = {0: "addi", 2: "slti", 3: "sltiu", 4: "xori",
+                             6: "ori", 7: "andi"}[f3]
+        else:
+            return None
+    elif op == 0x73 and f3 == 0 and rd == 0 and rs1 == 0 and imm_i == 1:
+        d["mnemonic"] = "ecall"                      # legal encoding, no trap handler
+    elif op in (0x73, 0x0F, 0x2F, 0x7F, 0x3F, 0x1F, 0x53, 0x5B, 0x57):
+        return None                                  # non-RV32I / reserved
+    else:
+        return None
+    return d
+
+
+class Iss:
+    """Cycle-independent RV32I machine with the capstone memory map baked in."""
+
+    def __init__(self, image, ram_base=RAM_BASE, ram_size=RAM_SIZE):
+        self.mem = {}                        # byte address -> byte
+        for widx, word in enumerate(image):
+            for b in range(4):
+                self.mem[widx * 4 + b] = (word >> (8 * b)) & 0xFF
+        self.x = [0] * 32
+        self.pc = 0
+        self.commits = []                    # (addr, wdata, wstrb), program order
+        self.retires = []                    # (pc, insn) in program order
+        self.halted = False
+        self.trapped = None
+        self.cycles = 0
+
+    # ------------------------------------------------------------- memory
+    def load8(self, a):
+        return self.mem.get(a, 0)
+
+    def load(self, a, size, signed):
+        a &= DATA_MASK
+        if a >= RAM_SIZE:                    # ports and unclaimed space read 0
+            return 0
+        v = 0
+        for b in range(size):
+            v |= self.load8(a + b) << (8 * b)
+        return sx(v, size * 8) if signed else v & ((1 << (8 * size)) - 1)
+
+    def store(self, a, v, size):
+        a &= DATA_MASK
+        if a == HALT_PORT:
+            self.commits.append(self.bus_txn(a, v, size))
+            self.halted = True
+            return
+        if TRACE_PORT <= a < TRACE_PORT + RAM_SIZE:
+            self.commits.append(self.bus_txn(a, v, size))
+            return
+        if a < RAM_SIZE:
+            for b in range(size):
+                self.mem[a + b] = (v >> (8 * b)) & 0xFF
+        self.commits.append(self.bus_txn(a, v, size))
+
+    @staticmethod
+    def bus_txn(a, v, size):
+        """A commit as the bus sees it, which is what the RTL harness records.
+
+        The pinned core's native interface drives a word-aligned address and
+        puts the byte lanes on the write strobe (mem_la_addr is
+        {reg_op1[31:2], 2'b00} with mem_la_wstrb = 4'b0001 << reg_op1[1:0]), so
+        an architectural sub-word store becomes an aligned-address transaction
+        with one or two lanes enabled. The value is reported with each written
+        byte in its own lane; the comparison masks both sides to the enabled
+        lanes, so this model and an implementation that replicates the byte
+        across the word (as this core does) agree on what was written without
+        either one dictating the other's data layout.
+        """
+        lane = a & 3
+        sel = (1 << (8 * size)) - 1
+        return (a & ~3, ((v & sel) << (8 * lane)) & DATA_MASK, Iss.lanes(a, size))
+
+    @staticmethod
+    def lanes(a, size):
+        """Byte-enable lanes selected by the address, as a bus master drives
+        them: strobe bit i covers byte (a & ~3) + i. An unaligned access
+        therefore shifts the lane mask, exactly like the RTL harness."""
+        return ((1 << size) - 1) << (a & 3)
+
+    # -------------------------------------------------------------- execute
+    def step(self):
+        insn = self.load(self.pc, 4, False)
+        d = decode(insn)
+        if d is None:
+            self.trapped = f"non-RV32I instruction {insn:08x} at pc {self.pc:08x}"
+            return
+        op, rd, f3 = d["op"], d["rd"], d["f3"]
+        f7, sh = d["f7"], d["sh"]
+        a, b = self.x[d["rs1"]], self.x[d["rs2"]]
+        a_s, b_s = sx(a, 32), sx(b, 32)
+        pc = self.pc
+        nxt = (pc + 4) & DATA_MASK
+        res = None
+        if op == 0x37:                                       # LUI
+            res = d["imm_u"]
+        elif op == 0x17:                                     # AUIPC
+            res = (pc + d["imm_u"]) & DATA_MASK
+        elif op == 0x6F:                                     # JAL
+            res = nxt
+            nxt = (pc + d["imm_j"]) & DATA_MASK
+        elif op == 0x67:                                     # JALR
+            res = nxt
+            nxt = ((a + d["imm_i"]) & DATA_MASK) & ~1
+        elif op == 0x63:                                     # branches
+            taken = {0: a == b, 1: a != b, 4: a_s < b_s, 5: a_s >= b_s,
+                     6: a < b, 7: a >= b}[f3]
+            if taken:
+                nxt = (pc + d["imm_b"]) & DATA_MASK
+        elif op == 0x03:                                     # loads
+            size = {0: 1, 1: 2, 2: 4, 4: 1, 5: 2}[f3]
+            # sign extension applies to LB (f3=0) and LH (f3=1); LW (f3=2) is
+            # already full width; LBU/LHU (f3=4/5) zero-extend.
+            res = self.load(a + d["imm_i"], size, f3 in (0, 1)) & DATA_MASK
+        elif op == 0x23:                                     # stores
+            self.store(a + d["imm_s"], b, {0: 1, 1: 2, 2: 4}[f3])
+        elif op == 0x33:                                     # ALU reg-reg
+            sh = b & 31                                      # RV32I: low 5 bits
+            if f7 == 0x00:
+                res = {0: a + b, 1: a << sh, 2: 1 if a_s < b_s else 0,
+                       3: 1 if a < b else 0, 4: a ^ b, 5: a >> sh,
+                       6: a | b, 7: a & b}[f3]
+            else:                                            # sub / sra
+                res = a - b if f3 == 0 else (a_s >> sh)
+            res &= DATA_MASK
+        elif op == 0x13:                                     # ALU immediate
+            sh = d["sh"]                                     # shamt field
+            imm = d["imm_i"]
+            if f3 == 0:
+                res = a + imm
+            elif f3 == 1:
+                res = a << sh
+            elif f3 == 2:
+                res = 1 if a_s < imm else 0
+            elif f3 == 3:
+                res = 1 if a < (imm & DATA_MASK) else 0
+            elif f3 == 4:
+                res = a ^ imm
+            elif f3 == 5:
+                res = (a_s >> sh) if (d["f7"] & 0x20) else (a >> sh)
+            elif f3 == 6:
+                res = a | imm
+            else:
+                res = a & imm
+            res &= DATA_MASK
+        elif op == 0x73:                                     # ecall
+            self.trapped = f"ecall at pc {pc:08x} (no trap handler)"
+            return
+        if rd:
+            self.x[rd] = res & DATA_MASK if res is not None else 0
+        self.x[0] = 0
+        self.pc = nxt
+        self.retires.append((pc, insn))
+
+    def run(self, max_steps=200000):
+        while not self.halted and self.trapped is None and self.cycles < max_steps:
+            self.step()
+            self.cycles += 1
+        return self.halted and self.trapped is None
+
+    # ------------------------------------------------------------ results
+    def signature(self):
+        """Deterministic final-state signature (FNV-1a over the RAM image)."""
+        h = 0x811C9DC5
+        for a in range(RAM_SIZE):
+            h = ((h ^ self.mem.get(a, 0)) * 0x01000193) & DATA_MASK
+        return h
+
+    def report(self, dump_lo_word=0x200, dump_count=64):
+        """dump_* select the RAM window in WORD indices (byte addr = 4*word)."""
+        out = [f"COMMIT {a:08x} {v:08x} {s:x}" for a, v, s in self.commits]
+        if self.trapped:
+            out.append(f"TRAP {self.trapped}")
+        out.append(f"HALTED {int(self.halted)} steps={self.cycles} signature={self.signature():08x}")
+        for k in range(dump_lo_word, dump_lo_word + dump_count):
+            a = k * 4
+            w = self.mem.get(a, 0) | (self.mem.get(a + 1, 0) << 8) | \
+                (self.mem.get(a + 2, 0) << 16) | (self.mem.get(a + 3, 0) << 24)
+            out.append(f"RAM {a:04x} {w:08x}")
+        for i in range(1, 32):
+            out.append(f"X{i:02d} {self.x[i]:08x}")
+        return out
+
+
+def load_hex(path):
+    image = []
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                image.append(int(line, 16))
+    return image
+
+
+def main():
+    args = sys.argv[1:]
+    quiet = "--quiet" in args
+    trace = "--trace" in args
+    window = (0x200, 64)          # word indices: RAM 0x800..0x8FF by default
+    for a in args:
+        if a.startswith("--ram-window"):
+            spec = a.split("=", 1)[1] if "=" in a else None
+            if spec is None:
+                print("--ram-window wants WORDINDEX:COUNT", file=sys.stderr)
+                return 4
+            first, count = spec.split(":")
+            window = (int(first, 0), int(count, 0))
+    hexpath = next((a for a in args if not a.startswith("--")), "firmware.hex")
+    iss = Iss(load_hex(hexpath))
+    ok = iss.run()
+    if not quiet:
+        print("\n".join(iss.report(*window)))
+    if trace:
+        from capstone import Cs, CS_ARCH_RISCV, CS_MODE_RISCV32
+        md = Cs(CS_ARCH_RISCV, CS_MODE_RISCV32)
+        for pc, insn in iss.retires:
+            ins = next(md.disasm(insn.to_bytes(4, "little"), pc), None)
+            print(f"RETIRE {pc:04x} {insn:08x} {ins.mnemonic if ins else '???'}")
+    if iss.trapped:
+        print(f"ISS trap: {iss.trapped}", file=sys.stderr)
+        return 2
+    if not ok:
+        print("ISS did not halt within the step budget", file=sys.stderr)
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

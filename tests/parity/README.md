@@ -62,12 +62,49 @@ accepts it but no differential evidence; **unsupported** = recorded gap.
 | Storage | unpacked arrays sized (`[N]`) and range-bounded (`[0:N-1]`) | tested | `parity_mp_mem`; range-bounds class was a defect |
 | Storage | multiport memory, packed read ports, RW collision | tested | `parity_mp_mem` |
 | Storage | combinational (lookahead) read of sync memory | tested | `parity_pipe` |
+| Storage | reg/memory initialization state before the first clocked edge | **deviation** | svboard zero-initializes, Icarus leaves X; fixtures start observing after reset and the capstone declares the few pre-reset unknowns with counted exclusions |
 | Sequential | counters, FSMs, registered accumulators, valid chains | tested | `parity_fsm`, `parity_pipe` |
 | Sequential | FIFO: occupancy flags, push-while-full gating, same-cycle pointer update | tested | `parity_pipe` |
 | Statements | procedural `for` with `i++`, `i--`, and `i = i + 1` steps | tested | step-assignment class was a defect |
 | Statements | `case`/`default`, if/else, `always @*` latching | tested | several fixtures |
+| Statements | lvalue concatenation scatter, blocking and nonblocking, nested | tested | `parity_lvalue`; defect class: the LHS concat resolved to nothing and the whole write was silently dropped |
+| Statements | module-level `initial` at time 0, incl. `for` over an unpacked array | tested | engine runs them once at reset (`run_initials`); the capstone harness relies on this; timed/event-controlled `initial` is rejected at parse time and `final` is ignored |
+| Assignment | extension follows the **source** signedness (`reg [31:0] v = $signed(w[31:20]);`) | tested | `parity_lvalue`; LRM 10.1 self-determined RHS — an unsigned destination must not reinterpret a signed source |
+| Expressions | multi-bit value as a boolean condition (`if (v)`, `v ? a : b`) | tested | `parity_lvalue`; defect class: only bit 0 was tested, so even indices read as false |
+| Expressions | shift fill: `>>` logic, `>>>` arithmetic, both on signed and unsigned values | tested | `parity_expr_ctx`; defect class: `>>` sign-filled for signed operands and `>>>` was treated as always arithmetic, so `s >> 1` disagreed by 16 bits |
+| Expressions | shift size: result is the shifted value plus context, never the count | tested | `parity_expr_ctx`; defect class: a 4-bit count widened a 2-bit `>>>` result, and that widened −1 then shifted by 15 instead of 3 |
+| Expressions | shift count is self-determined and unsigned (`8'hff >>> $signed(2'b10)` shifts by 2) | tested | `parity_expr_ctx` |
+| Expressions | the type an operator sets propagates *into* nested shifts (`x + (s >> 1)` converts `s >> 1`) | tested | `parity_expr_ctx`; defect class: the second operand was never converted, leaving the shift's sign fill in place |
+| Expressions | comparison operands share one size and one type (`(4'h1 - 4'h8) == 5'…`) | tested | `parity_expr_ctx`; defect class: the narrower operand kept its 4-bit size, so the subtraction wrapped in the wrong width |
+| Expressions | unary `~`, `+`, `-` are context-determined and keep the operand's type | tested | `parity_expr_ctx`; defect class: the context was dropped, so `~u4` filled an 8-bit destination with zeros instead of ones |
+| Expressions | `&&` / `\|\|` produce a 1-bit **unsigned** result | tested | `parity_expr_ctx`; defect class: a signed 1-bit true sign-extended to `0xff` when assigned |
+| Assignment | the size an lvalue concatenation gives its right-hand side | tested | `parity_expr_ctx`; defect class: `… = -(en \|\| one)` was evaluated at 1 bit instead of 4 |
+| Assignment | the size an lvalue concatenation gives its right-hand side | tested | `parity_expr_ctx`; defect class: `… = -(en \|\| one)` was evaluated at 1 bit instead of 4 |
+| Expressions | `$signed(e)` / `$unsigned(e)` argument context | **deviation, pinned** | `parity_cast_ctx` (expected_fail). svboard evaluates the argument self-determined and re-labels the finished bits (IEEE 1364-2005 11.4.10); Icarus also lets the cast's signedness reach the operators inside the argument, changing intermediate sizes and operand extension (`$signed(4'hF * 4'h3)`: Icarus `fd`, svboard `0d`). Modeling the cast as a type context was tried and reverted: across 240 seeded random fixtures it changed more shapes than it fixed (231 → 207 passing). This deviation is the cause of the three remaining random-sweep failures |
 | Four-state | X/Z propagation through operators | unverified | engine is two-state; fixtures never emit required X |
 | Diagnostics | parser-error parity (expected diagnostics lists) | tested | fixture manifests carry `parser_errors` |
+
+## Seeded random differential fixtures
+
+`--parity --random N [--seed S] [--vectors V]` generates N expression/FSM
+fixtures, runs both engines, and reports the usual summary.  Generated sources
+live in `target/random/` (not checked in) and reproduce exactly:
+
+```bash
+./target/release/svboard --parity --random 24 --seed 100 --vectors 6
+```
+
+A failure leaves its RTL in the normal `target/parity-failures/<id>/` directory
+plus the generation command to replay it.  These fixtures are a search tool, not
+a claim of coverage: whatever they expose is minimized and added to
+`fixtures/` as a checked-in regression (that is how `parity_expr_ctx` came to
+exist) and pinned by a Rust unit test in the owning module.
+
+Current state, `--random 24 --vectors 6` over seeds 100…1000 (step 100, 240
+fixtures): **231 pass, 9 fail** — three seeds (100, 600, 800) with three
+fixtures each, and every one of them contains a `$signed(...)`/`$unsigned(...)`
+cast in the diverging expression, i.e. they all trace back to the recorded
+cast-context deviation above rather than to nine separate bugs.
 
 ## Adding or triaging a regression
 
@@ -81,3 +118,6 @@ accepts it but no differential evidence; **unsupported** = recorded gap.
    differential fixture.
 4. Expected failures use `expected_fail` with a reason; an unexpected pass
    flips them to a hard failure.
+5. To check that a checked-in fixture is actually *discriminating*, revert the
+   engine fix it pins and confirm the fixture (or a unit test) fails.  The
+   `parity_expr_ctx` rows above were triaged that way, one revert at a time.

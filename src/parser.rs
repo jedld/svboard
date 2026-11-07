@@ -139,6 +139,26 @@ fn parse_timescale(directive: &str) -> Result<TimeScale, String> {
     scale.ok_or_else(|| format!("invalid `timescale directive: {directive}"))
 }
 
+/// True when a statement suspends or takes simulation time (`#delay`,
+/// intra-assignment delay, event control). Such statements cannot run in the
+/// time-0 initialization pass, so they are reported instead of approximated.
+fn stmt_needs_time(st: &Stmt) -> bool {
+    match st {
+        Stmt::Delay(_, _) => true,
+        Stmt::DelayedAssign(_, _, _, d) => !matches!(d, Expr::Num(t) if t == "0"),
+        Stmt::Seq(v) | Stmt::Block(_, v) => v.iter().any(stmt_needs_time),
+        Stmt::If(_, t, e) => {
+            stmt_needs_time(t) || e.as_ref().is_some_and(|e| stmt_needs_time(e))
+        }
+        Stmt::Case { items, default, .. } => {
+            items.iter().any(|(_, s)| stmt_needs_time(s))
+                || default.as_ref().is_some_and(|d| stmt_needs_time(d))
+        }
+        Stmt::For { body, .. } => stmt_needs_time(body),
+        _ => false,
+    }
+}
+
 impl<'a> Parser<'a> {
     fn note_delay(&mut self) {
         let warning = "procedural delays are ignored in cycle-based simulation";
@@ -218,6 +238,31 @@ impl<'a> Parser<'a> {
     fn is_p(&self, p: &str) -> bool {
         matches!(self.peek(), Some(Tok::P(s)) if *s == p)
     }
+    fn skip_attrs(&mut self) {
+        // Verilog-2001 attribute instances, e.g. `(* parallel_case *)`:
+        // pure synthesis pragmas with no simulation semantics. Drop them
+        // instead of degrading into a bogus expression statement /
+        // "unsupported task call" diagnostic.
+        while self.is_p("(") && matches!(self.peek_at(1), Some(Tok::P("*"))) {
+            let mut depth = 1usize;
+            self.pos += 1; // the '(' of '(*'
+            while let Some(t) = self.peek() {
+                match t {
+                    Tok::P("(") => depth += 1,
+                    Tok::P(")") => {
+                        depth -= 1;
+                        if depth == 0 {
+                            self.pos += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                self.pos += 1;
+            }
+        }
+    }
+
     fn skip_to(&mut self, ends: &[&str]) {
         // skip tokens until one of the word/punct ends (not consumed); stop at EOF
         while let Some(t) = self.peek() {
@@ -636,21 +681,35 @@ impl<'a> Parser<'a> {
             };
             return Some(GenItem::IfGen { cond, t, e });
         }
-        if self.is_kw("initial") || self.is_kw("final") {
-            self.errors.push(format!(
-                "ignored '{}' block",
-                if self.is_kw("initial") {
-                    "initial"
-                } else {
-                    "final"
-                }
-            ));
+        if self.is_kw("final") {
+            self.errors.push("ignored 'final' block".to_string());
             self.pos += 1;
-            if self.is_p("#") {
-                self.pos += 1;
-            }
             self.parse_stmt(); // consume whole block, discard
             return None;
+        }
+        if self.is_kw("initial") {
+            // An initial block is initialization in this engine: it runs once
+            // at time 0 (Sim::run_initials). A delayed or event-controlled
+            // initial block needs stratified event scheduling, which the
+            // cycle-based engine does not have: it stays a recorded gap.
+            self.pos += 1;
+            let mut delayed = false;
+            if self.is_p("#") {
+                self.pos += 1;
+                if self.peek().map(|t| matches!(t, Tok::Num(_) | Tok::Word(_))) == Some(true) {
+                    self.pos += 1;
+                }
+                delayed = true;
+            }
+            let stmt = self.parse_stmt();
+            if delayed || stmt_needs_time(&stmt) {
+                self.errors.push(
+                    "timed or event-controlled initial block is unsupported (initial blocks run at time 0)"
+                        .to_string(),
+                );
+                return None;
+            }
+            return Some(GenItem::Initial(stmt));
         }
         if self.is_kw("import") || self.is_kw("default_nettype") || self.is_kw("var") {
             self.pos += 1;
@@ -1263,6 +1322,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_stmt(&mut self) -> Stmt {
+        self.skip_attrs();
         if self.is_p(";") {
             self.pos += 1;
             return Stmt::Empty;
@@ -1780,6 +1840,29 @@ mod tests {
         let mut p = Parser::new(tokenize(src), "t.sv");
         let d = p.parse_design();
         d.modules.into_iter().next().expect("one module")
+    }
+
+    #[test]
+    fn attribute_instances_are_parsed_and_dropped() {
+        // `(* ... *)` pragmas are synthesis directives: they must parse
+        // cleanly and never become expression statements or "unsupported
+        // task call" errors (picorv32 uses these before case statements).
+        let mut p = Parser::new(
+            tokenize("module m(input clk);\n\
+                      reg [1:0] s;\n\
+                      reg [3:0] y;\n\
+                      always @* begin\n\
+                        (* parallel_case, full_case *)\n\
+                        case (s)\n\
+                          2'b00: y = 4'd1;\n\
+                          default: y = 4'd0;\n\
+                        endcase\n\
+                      end\n\
+                      endmodule"),
+            "attrs.sv",
+        );
+        p.parse_design();
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
     }
 
     #[test]

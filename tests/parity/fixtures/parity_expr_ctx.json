@@ -1,0 +1,565 @@
+{
+  "schema": "svboard-parity/1",
+  "id": "parity_expr_ctx",
+  "top": "parity_expr_ctx",
+  "files": [
+    "tests/parity/duts/parity_expr_ctx.sv"
+  ],
+  "clocked": true,
+  "tier": "extended",
+  "tags": [
+    "shift-fill",
+    "shift-width",
+    "shift-count",
+    "signedness",
+    "type-propagation",
+    "comparison-operands",
+    "unary-context",
+    "logical-unsigned",
+    "lvalue-concatenation"
+  ],
+  "profile": [
+    "two-state",
+    "single-clock",
+    "sync-reset"
+  ],
+  "note": "Vector 0 is the sample before the first rising edge and is not observed: Icarus registers start at X while svboard zero-initializes; every later sample is required. The expected values are Icarus's. This fixture is the minimized regression for the shift fill/width/count rules (>> is a logic shift even for a signed operand, >>> is the arithmetic form, the count never widens the result and is unsigned), the type conversion that reaches into a nested shift, comparison operands sharing one size, context-determined unary operators, 1-bit unsigned logical results, and the size context an lvalue concatenation gives its right-hand side.",
+  "inputs": [
+    {
+      "name": "rst",
+      "width": 1
+    },
+    {
+      "name": "en",
+      "width": 1
+    },
+    {
+      "name": "one",
+      "width": 1
+    },
+    {
+      "name": "sel",
+      "width": 1
+    },
+    {
+      "name": "u4",
+      "width": 4
+    },
+    {
+      "name": "k4",
+      "width": 4
+    },
+    {
+      "name": "k8",
+      "width": 8
+    },
+    {
+      "name": "sel2",
+      "width": 2
+    }
+  ],
+  "outputs": [
+    {
+      "name": "y_shl",
+      "width": 8
+    },
+    {
+      "name": "y_sha",
+      "width": 8
+    },
+    {
+      "name": "y_shw",
+      "width": 8
+    },
+    {
+      "name": "y_shamt",
+      "width": 8
+    },
+    {
+      "name": "y_nest",
+      "width": 8
+    },
+    {
+      "name": "y_conv",
+      "width": 8
+    },
+    {
+      "name": "y_cnv2",
+      "width": 8
+    },
+    {
+      "name": "y_keep",
+      "width": 8
+    },
+    {
+      "name": "y_sgn",
+      "width": 8
+    },
+    {
+      "name": "y_cmpsz",
+      "width": 8
+    },
+    {
+      "name": "y_cmpty",
+      "width": 8
+    },
+    {
+      "name": "y_uctx",
+      "width": 8
+    },
+    {
+      "name": "y_uneg",
+      "width": 8
+    },
+    {
+      "name": "y_lg",
+      "width": 8
+    },
+    {
+      "name": "y_not",
+      "width": 8
+    },
+    {
+      "name": "y_negs",
+      "width": 8
+    },
+    {
+      "name": "scat",
+      "width": 4
+    },
+    {
+      "name": "q_reg",
+      "width": 8
+    },
+    {
+      "name": "y_negsh",
+      "width": 8
+    },
+    {
+      "name": "y_notadd",
+      "width": 8
+    },
+    {
+      "name": "y_notsh",
+      "width": 8
+    },
+    {
+      "name": "y_land",
+      "width": 8
+    },
+    {
+      "name": "y_negmul",
+      "width": 8
+    }
+  ],
+  "vectors": [
+    {
+      "drive": [
+        "1",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0"
+      ],
+      "observe": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+      ]
+    },
+    {
+      "drive": [
+        "0",
+        "1",
+        "1",
+        "1",
+        "15",
+        "1",
+        "1",
+        "2"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "0",
+        "0",
+        "1",
+        "0",
+        "8",
+        "5",
+        "37",
+        "3"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "0",
+        "1",
+        "0",
+        "1",
+        "1",
+        "0",
+        "0",
+        "1"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "0",
+        "0",
+        "0",
+        "1",
+        "7",
+        "4",
+        "128",
+        "0"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "0",
+        "1",
+        "1",
+        "0",
+        "0",
+        "2",
+        "15",
+        "2"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "0",
+        "1",
+        "0",
+        "1",
+        "12",
+        "3",
+        "200",
+        "3"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "0",
+        "1",
+        "1",
+        "1",
+        "8",
+        "9",
+        "1",
+        "1"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "0",
+        "0",
+        "1",
+        "0",
+        "9",
+        "7",
+        "3",
+        "2"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "0",
+        "1",
+        "1",
+        "1",
+        "0",
+        "1",
+        "3",
+        "2"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "0",
+        "0",
+        "1",
+        "0",
+        "15",
+        "1",
+        "9",
+        "3"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    }
+  ],
+  "timeout_cycles": 24
+}

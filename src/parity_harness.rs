@@ -48,7 +48,12 @@ use std::{
 pub const SCHEMA: &str = "svboard-parity/1";
 pub const FIXTURE_DIR: &str = "tests/parity/fixtures";
 pub const SCHEDULED_DIR: &str = "tests/parity/scheduled";
-const TIERS: [&str; 3] = ["fast", "extended", "scheduled"];
+/// Fixture tiers.  `random` is the tier of *generated* differential fixtures:
+/// they are not discovered from the checked-in fixture tree (they live under
+/// `target/random/` with their seed in the name), and no ordinary tier filter
+/// accepts them, so a generated run is always explicit and always prints the
+/// seeds it used.
+const TIERS: [&str; 4] = ["fast", "extended", "scheduled", "random"];
 
 // ---------------------------------------------------------------- values
 
@@ -333,7 +338,9 @@ pub fn load_fixture(path: &Path) -> Result<Fixture, String> {
     }
     let tier = doc.get("tier").and_then(Value::as_str).unwrap_or("fast").to_string();
     if !TIERS.contains(&tier.as_str()) {
-        return Err(format!("{id}: unknown tier {tier:?} (expected fast|extended|scheduled)"));
+        return Err(format!(
+            "{id}: unknown tier {tier:?} (expected fast|extended|scheduled|random)"
+        ));
     }
     let params = match doc.get("params") {
         None => vec![],
@@ -705,10 +712,10 @@ pub fn run_svboard(f: &Fixture) -> Result<(Vec<Obs>, Vec<String>), String> {
 
 // ---------------------------------------------------------------- icarus
 
-struct Scratch(PathBuf);
+pub struct Scratch(pub PathBuf);
 
 impl Scratch {
-    fn new(tag: &str) -> Scratch {
+    pub fn new(tag: &str) -> Scratch {
         let path = std::env::temp_dir().join(format!("svboard-parity-{}-{}", tag, std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("temp dir");
@@ -871,7 +878,7 @@ pub fn run_icarus(f: &Fixture, scratch: &Path) -> Result<Vec<Obs>, String> {
     })
 }
 
-fn write_best_effort(path: &Path, content: &str) {
+pub fn write_best_effort(path: &Path, content: &str) {
     let _ = fs::File::create(path).and_then(|mut f| f.write_all(content.as_bytes()));
 }
 
@@ -1029,6 +1036,320 @@ fn keep_artifacts(f: &Fixture, scratch: &Scratch) -> PathBuf {
     dir
 }
 
+// ------------------------------------------------- seeded random fixtures
+
+/// Deterministic, dependency-free random source: SplitMix64.  Same seed, same
+/// fixture, on every platform and every run — which is the whole point of a
+/// generated differential test: a failure is reproducible by re-passing the
+/// seed, not by capturing luck.
+#[derive(Clone, Copy, Debug)]
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_add(0x9E37_79B9_7F4A_7C15))
+    }
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    pub fn below(&mut self, n: u64) -> u64 {
+        if n == 0 {
+            0
+        } else {
+            self.next_u64() % n
+        }
+    }
+    pub fn chance(&mut self, percent: u64) -> bool {
+        self.below(100) < percent
+    }
+    pub fn pick<'a>(&mut self, opts: &[&'a str]) -> &'a str {
+        opts[self.below(opts.len() as u64) as usize]
+    }
+    pub fn value(&mut self, width: usize) -> u64 {
+        if width >= 64 {
+            self.next_u64()
+        } else {
+            self.next_u64() & ((1u64 << width) - 1)
+        }
+    }
+}
+
+/// Where generated fixtures and their manifests live.  They are *not* part of
+/// the checked-in fixture tree: a generated case is evidence tied to a seed,
+/// and the seed is printed, so nothing needs to be committed to replay it.
+pub const RANDOM_DIR: &str = "target/random";
+
+#[derive(Debug, Clone)]
+pub struct Generated {
+    pub seed: u64,
+    pub id: String,
+    pub source_path: PathBuf,
+    pub manifest_path: PathBuf,
+    pub source: String,
+}
+
+/// One random expression.  `w` is the signal width the result is assigned
+/// into; the expression's own width is whatever Verilog computes, which is
+/// exactly the point — truncation, extension and signedness of intermediates
+/// are the classes that historically diverged.
+fn rand_expr(rng: &mut Rng, depth: u32, w: usize) -> String {
+    let leaf = |rng: &mut Rng| -> String {
+        match rng.below(9) {
+            0 => "a".to_string(),
+            1 => "b".to_string(),
+            2 => "sh".to_string(),
+            3 => "sel".to_string(),
+            4 => "widx".to_string(),
+            5 => "en".to_string(),
+            6 => "one".to_string(),
+            7 => format!("{w}'h{:x}", rng.value(w)),
+            _ => format!("4'h{:x}", rng.value(4)),
+        }
+    };
+    if depth == 0 {
+        let t = leaf(rng);
+        return if rng.chance(25) {
+            format!("{}({t})", rng.pick(&["$signed", "$unsigned"]))
+        } else {
+            t
+        };
+    }
+    let inner = |rng: &mut Rng| rand_expr(rng, depth - 1, w);
+    match rng.below(12) {
+        0 => {
+            // mixed-width arithmetic: the result width is the max of the
+            // operand widths, then the assignment truncates it
+            format!("({} {} {})", inner(rng), rng.pick(&["+", "-", "*", "+", "-"]), inner(rng))
+        }
+        1 => format!("({} {} {})", inner(rng), rng.pick(&["&", "|", "^", "&", "|"]), inner(rng)),
+        2 => {
+            // variable and over-wide shift amounts are allowed
+            format!(
+                "({} {} {})",
+                inner(rng),
+                rng.pick(&["<<", ">>", ">>>", "<<"]),
+                inner(rng)
+            )
+        }
+        3 => format!("({} {} {})", inner(rng), rng.pick(&["<", ">", "<=", ">=", "==", "!="]), inner(rng)),
+        4 => format!("({} ? {} : {})", inner(rng), inner(rng), inner(rng)),
+        5 => format!("({}{} )", rng.pick(&["~", "!", "-", "|", "&", "^"]), inner(rng)),
+        6 => format!("({} && {})", inner(rng), inner(rng)),
+        7 => format!("({} || {})", inner(rng), inner(rng)),
+        8 => {
+            // concatenation of sized pieces: a different width again
+            let hi = w.saturating_sub(1);
+            let lo = rng.below(hi as u64) as usize;
+            format!("{{ a[{hi}:{lo}], b[{lo}:0] }}")
+        }
+        9 => {
+            // part select inside a wider expression, bounds always legal
+            let len = 1 + rng.below(w as u64 / 2 + 1) as usize;
+            let lo = rng.below((w - len + 1) as u64) as usize;
+            // A part select has to sit on a declared variable: Verilog-2001
+            // does not allow selecting bits of a function-call result, so
+            // `$signed(a)[7:4]` is not legal text for either engine.
+            format!("{}[{}:{}]", rng.pick(&["a", "b"]), lo + len - 1, lo)
+        }
+        10 => format!("mem[{}]", rng.pick(&["widx", "sel", "widx"])),
+        _ => {
+            // signed and unsigned operands mixed in one expression
+            format!(
+                "($signed({}) {} $unsigned({}))",
+                inner(rng),
+                rng.pick(&["+", "-", "^", "|", ">>", ">>>"]),
+                inner(rng)
+            )
+        }
+    }
+}
+
+/// Generate one seeded fixture.  The RTL shape is drawn from the same families
+/// that exposed real engine defects — mixed signedness arithmetic, wide and
+/// truncated results, variable shifts, concatenations and part selects,
+/// multi-bit predicates, indexed memory writes, and lvalue-concatenation
+/// scatter — and every output is a required observation on every cycle after
+/// reset, with no unknown-value allowances at all.
+pub fn generate_random(root: &Path, seed: u64, vectors: usize) -> Result<(Generated, Fixture), String> {
+    if vectors < 3 {
+        return Err("random fixtures need at least three vectors (reset, then two observed)".into());
+    }
+    let mut rng = Rng::new(seed);
+    let id = format!("rnd_{seed}");
+    let w = [4usize, 8, 12, 16][rng.below(4) as usize];
+    let sh = 4usize;
+
+    // Partitions of `scat` covering every bit exactly once, in scrambled order
+    // (never in source-bit order): the lvalue-concatenation family.
+    let partitions: &[&[&str]] = match w {
+        4 => &[
+            &["scat[1:0]", "scat[3:2]"],
+            &["scat[0]", "scat[2:1]", "scat[3]"],
+        ],
+        8 => &[
+            &["scat[3:0]", "scat[7:4]"],
+            &["scat[1:0]", "scat[5:2]", "scat[7:6]"],
+        ],
+        12 => &[
+            &["scat[5:0]", "scat[11:6]"],
+            &["scat[3:0]", "scat[9:4]", "scat[11:10]"],
+        ],
+        _ => &[
+            &["scat[7:0]", "scat[15:8]"],
+            &["scat[3:0]", "scat[11:4]", "scat[15:12]"],
+        ],
+    };
+    let scat_pieces = partitions[rng.below(partitions.len() as u64) as usize];
+    let scat_lhs = format!("{{ {} }}", scat_pieces.join(", "));
+
+    // Style choices are made before the source is emitted: the port
+    // declarations have to match the statements that drive them.
+    let mq_registered = rng.chance(50);
+    let mem_write = rng.chance(70);
+    let y_comb = rand_expr(&mut rng, 3, w);
+    let y_mix = rand_expr(&mut rng, 3, w);
+    let q_reg_d = rand_expr(&mut rng, 3, w);
+    let q_en_d = rand_expr(&mut rng, 3, w);
+    let scat_d = rand_expr(&mut rng, 2, w);
+    let mem_d = rand_expr(&mut rng, 2, w);
+    let mem_read_index = rng.pick(&["sel[1:0]", "widx", "sel[1:0]"]);
+
+    let mut src = String::new();
+    src.push_str(&format!(
+        "// Generated by `svboard --parity --random`: seed {seed}, width {w}. Do not edit,\n\
+         // do not commit: regenerate with the same seed to reproduce this exact file.\n\
+         module {id}(clk, rst, en, a, b, sh, sel, widx, one, y_comb, y_mix, q_reg, q_en, mq, scat);\n\
+         \x20 input clk, rst, en, one;\n\
+         \x20 input [{w_minus1}:0] a, b;\n\
+         \x20 input [{sh_minus1}:0] sh;\n\
+         \x20 input [1:0] sel, widx;\n\
+         \x20 output [{w_minus1}:0] y_comb;\n\
+         \x20 output [{w_minus1}:0] y_mix;\n\
+         \x20 output reg [{w_minus1}:0] q_reg, q_en;\n\
+         \x20 output {mq_decl};\n\
+         \x20 output reg [{w_minus1}:0] scat;\n\
+         \x20 reg [3:0] mem [0:3];\n\n",
+        w_minus1 = w - 1,
+        sh_minus1 = sh - 1,
+        mq_decl = if mq_registered {
+            format!("reg [3:0] mq")
+        } else {
+            "[3:0] mq".to_string()
+        },
+    ));
+    src.push_str(&format!("  assign y_comb = ({y_comb});\n  assign y_mix = ({y_mix});\n"));
+    if !mq_registered {
+        src.push_str(&format!("  assign mq = mem[{mem_read_index}];\n"));
+    }
+    src.push_str("  always @(posedge clk) begin\n    if (rst) begin\n");
+    src.push_str(&format!("      q_reg <= {w}'h0;\n      q_en <= {w}'h0;\n      scat <= {w}'h0;\n"));
+    src.push_str("      mem[0] <= 4'h3; mem[1] <= 4'h6; mem[2] <= 4'hC; mem[3] <= 4'h9;\n");
+    if mq_registered {
+        src.push_str("      mq <= 4'h0;\n");
+    }
+    src.push_str("    end else begin\n");
+    src.push_str(&format!("      q_reg <= ({q_reg_d});\n      if (one) q_en <= ({q_en_d});\n"));
+    src.push_str(&format!("      {scat_lhs} <= ({scat_d});\n"));
+    if mem_write {
+        src.push_str(&format!("      if (en) mem[widx] <= ({mem_d});\n"));
+    }
+    if mq_registered {
+        src.push_str(&format!("      mq <= mem[{mem_read_index}];\n"));
+    }
+    src.push_str("    end\n  end\nendmodule\n");
+
+    // Deterministic stimulus: vector 0 holds reset (not observed, because
+    // pre-reset state is exactly where the two engines legitimately differ),
+    // every later cycle drives fresh operand values and observes everything.
+    let inputs = vec![
+        ("rst", 1),
+        ("en", 1),
+        ("a", w),
+        ("b", w),
+        ("sh", sh),
+        ("sel", 2),
+        ("widx", 2),
+        ("one", 1),
+    ];
+    let outputs = vec![
+        ("y_comb", w),
+        ("y_mix", w),
+        ("q_reg", w),
+        ("q_en", w),
+        ("mq", 4),
+        ("scat", w),
+    ];
+    let mut vec_json = Vec::new();
+    for i in 0..vectors {
+        let reset = i == 0;
+        let mut drive = Vec::new();
+        let mut stimulus = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(i as u64));
+        for (name, width) in &inputs {
+            let v = if *name == "rst" {
+                if reset { 1 } else { 0 }
+            } else if *name == "one" {
+                1
+            } else if *name == "en" {
+                stimulus.below(2)
+            } else if *name == "widx" || *name == "sel" {
+                stimulus.below(4)
+            } else {
+                stimulus.value(*width)
+            };
+            drive.push(format!("{width}'h{v:x}"));
+        }
+        let observe: Vec<bool> = if reset {
+            vec![false; outputs.len()]
+        } else {
+            vec![true; outputs.len()]
+        };
+        vec_json.push(serde_json::json!({ "drive": drive, "observe": observe }));
+    }
+
+    let dir = root.join(RANDOM_DIR);
+    fs::create_dir_all(&dir).map_err(|e| format!("{RANDOM_DIR}: {e}"))?;
+    let source_path = dir.join(format!("{id}.sv"));
+    let manifest_path = dir.join(format!("{id}.json"));
+    let manifest = serde_json::json!({
+        "schema": SCHEMA,
+        "id": id,
+        "top": id,
+        "files": [format!("{RANDOM_DIR}/{id}.sv")],
+        "clocked": true,
+        "tier": "random",
+        "seed": seed,
+        "tags": ["generated", "random", "signed", "width", "concat", "part-select", "memory", "lvalue-concat"],
+        "profile": ["two-state", "single-clock", "sync-reset", "verilog-2001-subset"],
+        "inputs": inputs.iter().map(|(n, wd)| serde_json::json!({"name": n, "width": wd})).collect::<Vec<_>>(),
+        "outputs": outputs.iter().map(|(n, wd)| serde_json::json!({"name": n, "width": wd})).collect::<Vec<_>>(),
+        "vectors": vec_json,
+        "timeout_cycles": vectors + 4,
+    });
+    fs::write(&source_path, &src).map_err(|e| format!("{}: {e}", source_path.display()))?;
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    // Loading it back through the ordinary loader is part of the check: the
+    // generated case must satisfy the same contract as a hand-written one.
+    let fixture = load_fixture(&manifest_path)?;
+    Ok((
+        Generated {
+            seed,
+            id,
+            source_path,
+            manifest_path,
+            source: src,
+        },
+        fixture,
+    ))
+}
+
 // ---------------------------------------------------------------- cli
 
 /// Headless `--parity` entry point shared by local runs and CI.
@@ -1036,12 +1357,36 @@ pub fn cli(args: &[String]) -> i32 {
     let mut tier = "fast";
     let mut list = false;
     let mut explicit: Vec<PathBuf> = vec![];
+    let mut random: Option<usize> = None;
+    let mut seed: u64 = 20_261_107;
+    let mut vectors = 12usize;
     let mut i = 2;
     let mut load_error = false;
     while i < args.len() {
         match args[i].as_str() {
             "--tier" => {
                 tier = args.get(i + 1).map(String::as_str).unwrap_or("fast");
+                i += 2;
+            }
+            "--random" => {
+                random = Some(
+                    args.get(i + 1)
+                        .and_then(|s| s.parse().ok())
+                        .filter(|n: &usize| *n > 0)
+                        .unwrap_or(8),
+                );
+                i += 2;
+            }
+            "--seed" => {
+                seed = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(seed);
+                i += 2;
+            }
+            "--vectors" => {
+                vectors = args
+                    .get(i + 1)
+                    .and_then(|s| s.parse().ok())
+                    .filter(|n: &usize| *n >= 3)
+                    .unwrap_or(vectors);
                 i += 2;
             }
             "--list" => {
@@ -1055,7 +1400,26 @@ pub fn cli(args: &[String]) -> i32 {
         }
     }
     let root = crate_root();
-    let fixtures: Vec<Fixture> = if explicit.is_empty() {
+    // Seeded generation: the seed is printed with the run and carried in the
+    // fixture id, so a failure replays with one flag (`--random 1 --seed N`)
+    // or by pointing the runner at the retained manifest.
+    let mut generated: Vec<Generated> = Vec::new();
+    let fixtures: Vec<Fixture> = if let Some(n) = random {
+        let mut out = Vec::new();
+        for k in 0..n as u64 {
+            match generate_random(&root, seed + k, vectors) {
+                Ok((g, f)) => {
+                    generated.push(g);
+                    out.push(f);
+                }
+                Err(e) => {
+                    eprintln!("ERROR random seed {}: {e}", seed + k);
+                    load_error = true;
+                }
+            }
+        }
+        out
+    } else if explicit.is_empty() {
         discover(&root, tier)
     } else {
         let mut out = Vec::new();
@@ -1084,7 +1448,21 @@ pub fn cli(args: &[String]) -> i32 {
         }
         return if load_error { 1 } else { 0 };
     }
-    println!("parity: {} fixture(s), tier filter {tier:?}", fixtures.len());
+    if let Some(n) = random {
+        println!(
+            "parity: {} generated fixture(s), base seed {seed} ({}..{}), {} vectors each",
+            fixtures.len(),
+            seed,
+            seed + n.saturating_sub(1) as u64,
+            vectors
+        );
+        println!(
+            "  generated sources and manifests: {} (replay a failure with --parity <manifest> or --random 1 --seed <seed>)",
+            RANDOM_DIR
+        );
+    } else {
+        println!("parity: {} fixture(s), tier filter {tier:?}", fixtures.len());
+    }
     println!("tools: {} | {} | svboard {}", tool_version("iverilog"), tool_version("vvp"), about::BUILD.revision());
     let mut counts = [0u32; 5]; // pass fail skip xfail xpass
     let mut failed = load_error;
@@ -1097,6 +1475,15 @@ pub fn cli(args: &[String]) -> i32 {
             }
             if r.status == Status::Fail {
                 if let Some(a) = &r.artifact {
+                    if let Some(g) = generated.iter().find(|g| g.id == f.id) {
+                        let _ = fs::copy(&g.source_path, a.join(format!("{}.sv", g.id)));
+                        println!(
+                            "  | generated seed {}: {}",
+                            g.seed,
+                            a.join(format!("{}.sv", g.id)).display()
+                        );
+                        println!("  | reproduce: cargo run --release -- --parity --random 1 --seed {}", g.seed);
+                    }
                     println!("  | replay: {}", a.join("REPLAY.txt").display());
                 }
             }

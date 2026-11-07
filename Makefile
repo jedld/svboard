@@ -9,7 +9,10 @@
 #   make parity     # required Icarus-differential parity suite (fast tier)
 #   make parity-extended  # parity suite, extended tier (composed designs)
 #   make parity-list      # list discovered fixtures and their tiers
-#   make install    # copy the binary into ~/.local/bin (override: PREFIX=…)
+#   make capstone   # pinned-CPU capstone: RTL parity + architectural oracle
+#   make capstone-list    # list capstone fixtures
+#   make parity-random    # seeded random differential fixtures (SEED=, N=, VECTORS=)
+#   make stats FILE=… CYCLES=…  # elaboration/simulation/schematic/memory numbers#   make install    # copy the binary into ~/.local/bin (override: PREFIX=…)
 #   make desktop    # install an app-menu entry (GNOME/KDE) pointing at run.sh
 #   make uninstall  # remove installed binary + desktop entry
 #   make clean
@@ -24,7 +27,7 @@ ICONDIR := $(PREFIX)/share/icons/hicolor/scalable/apps
 HERE := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 BIN  := $(HERE)/target/release/svboard
 
-.PHONY: all build run debug check test parity parity-extended parity-list install desktop uninstall clean
+.PHONY: all build run debug check test parity parity-extended parity-list capstone capstone-list install desktop uninstall clean
 
 all: build
 
@@ -56,6 +59,30 @@ parity-extended: build
 
 parity-list: build
 	$(BIN) --parity --list --tier extended
+
+# Seeded random differential fixtures.  This is a search tool, not a coverage
+# claim: it looks for expression shapes the two engines disagree about.  The
+# generated RTL lives in target/random/ and reproduces from the seed alone
+# (make parity-random SEED=100 N=24 VECTORS=6); whatever it finds gets
+# minimized into tests/parity/fixtures/ and pinned by a unit test.
+parity-random: build
+	$(BIN) --parity --random $(or $(N),24) --seed $(or $(SEED),100) \
+	    --vectors $(or $(VECTORS),6)
+
+# Model, elaboration, simulation, schematic and memory measurements for one
+# design: make stats FILE=tests/capstone/cpu_top.f CYCLES=200
+stats: build
+	$(BIN) --stats $(FILE) --cycles $(or $(CYCLES),200)
+
+# CPU capstone (Milestone 4): pinned PicoRV32 RTL runs identically in both
+# engines (rtl-parity) and is checked against the independently authored RV32I
+# ISS (oracle) and, with --image-oracle, against external software tools for
+# the program image and the ISS decoder. Results are reported separately.
+capstone: build
+	SVBOARD_CAPSTONE_REQUIRED=1 $(BIN) --capstone --tier extended --image-oracle
+
+capstone-list: build
+	$(BIN) --capstone --list --tier all
 
 install: build
 	@mkdir -p "$(BINDIR)"

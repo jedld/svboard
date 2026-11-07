@@ -118,6 +118,9 @@ pub enum GenItem {
     Assign(Expr, Expr),
     Always(Always),
     Task(String, Stmt),
+    /// Module-level `initial` block: initialization statements executed once
+    /// at time 0 (see `Sim::run_initials`).
+    Initial(Stmt),
     SimulationWarning(String),
     Inst {
         module: String,

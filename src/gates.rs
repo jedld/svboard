@@ -179,11 +179,24 @@ pub struct Net {
     detail_nodes: Option<Vec<Node>>,
 }
 
+impl Net {
+    /// True when the drawn board is a per-output summary rather than every
+    /// gate, i.e. when the full detail is available on click-through.
+    pub fn is_summarized(&self) -> bool {
+        self.detail_nodes.is_some()
+    }
+}
+
 /// Everything the builder needs to know about one module instance.
 #[derive(Clone, Debug, Default)]
 pub struct Source {
     pub assigns: Vec<(Expr, Expr)>,
     pub always: Vec<Always>,
+    /// Module-level `initial` statements.  The engine runs them once at time 0,
+    /// so the schematic draws them as time-zero drivers of the signals they
+    /// write — otherwise a design that boots its memory or registers from an
+    /// `initial` block would show a board with no trace of that logic at all.
+    pub initials: Vec<Stmt>,
     /// Parameters and constants: drawn as constants instead of input pins.
     pub consts: HashSet<String>,
     pub widths: HashMap<String, usize>,
@@ -204,6 +217,7 @@ impl Source {
                 .map(|(l, r)| (l, bind_index(&r, &sc.params)))
                 .collect(),
             always,
+            initials: sc.initials.clone(),
             params: sc.params.clone(),
             consts: sc.params.keys().chain(sc.consts.keys()).cloned().collect(),
             widths: sc
@@ -301,7 +315,7 @@ pub fn from_scope(sim: &Sim, sid: usize) -> Option<Net> {
 }
 
 pub fn build(src: &Source) -> Option<Net> {
-    if src.assigns.is_empty() && src.always.is_empty() {
+    if src.assigns.is_empty() && src.always.is_empty() && src.initials.is_empty() {
         return None;
     }
     let mut b = Builder {
@@ -309,6 +323,8 @@ pub fn build(src: &Source) -> Option<Net> {
         nodes: Vec::new(),
         terms: HashMap::new(),
         defs: HashMap::new(),
+        w: Writes::default(),
+        at_zero: false,
     };
     for (lhs, rhs) in &src.assigns {
         let v = b.expr(rhs, &Env0::default());
@@ -322,6 +338,9 @@ pub fn build(src: &Source) -> Option<Net> {
         } else {
             b.comb(a);
         }
+    }
+    for s in &src.initials {
+        b.initial(s);
     }
     let nodes = b.finish();
     if nodes.is_empty() {
@@ -480,11 +499,42 @@ impl Env0 {
     }
 }
 
+/// Writes that a per-process `Env0` name -> value map cannot represent: an
+/// lvalue concatenation drives several ranges of the same signal, and an
+/// indexed assignment drives one element of a memory through an address.
+/// Both are recorded here and emitted by the process handler, which knows
+/// whether it is combinational or clocked.
+#[derive(Default)]
+struct Writes {
+    /// (base signal, piece label such as `[7:4]`, value node) in source order.
+    concat: Vec<(String, String, usize)>,
+    /// (base memory, index text, address node, value node).
+    store: Vec<(String, String, usize, usize)>,
+}
+
 struct Builder<'a> {
     src: &'a Source,
     nodes: Vec<Node>,
     terms: HashMap<String, usize>,
     defs: HashMap<String, usize>,
+    w: Writes,
+    /// True while an `initial` block is being drawn: its writes happen once at
+    /// time 0, which is not the same thing as a combinational or clocked write,
+    /// and the schematic must not blur the two.
+    at_zero: bool,
+}
+
+/// The `[m:l]`, `[i]` or `.f` suffix an lvalue piece selects; empty when the
+/// piece is a whole name.
+fn piece_suffix(e: &Expr) -> String {
+    match e {
+        Expr::Id(_) => String::new(),
+        Expr::Index(a, i) => format!("{}[{}]", piece_suffix(a), expr_str(i)),
+        Expr::Range(a, m, l) => format!("{}[{}:{}]", piece_suffix(a), expr_str(m), expr_str(l)),
+        Expr::Part(a, b, w) => format!("{}[{}+:{}]", piece_suffix(a), expr_str(b), expr_str(w)),
+        Expr::Field(a, f) => format!("{}.{f}", piece_suffix(a)),
+        _ => expr_str(e),
+    }
 }
 
 /// Root identifier of an l-value such as `a[3:0]` or `s.f`.
@@ -623,7 +673,11 @@ impl Builder<'_> {
                 }
             }
             Expr::Ternary(c, t, f) => {
-                let ins = vec![self.expr(f, env), self.expr(t, env), self.expr(c, env)];
+                let f0 = self.expr(f, env);
+                let t0 = self.expr(t, env);
+                let c0 = self.expr(c, env);
+                let s = self.pred(c0);
+                let ins = vec![f0, t0, s];
                 let mut n = Node::new(Kind::Mux, "", ins);
                 n.pin_labels = vec!["0".into(), "1".into(), "S".into()];
                 self.add(n, Some(e))
@@ -758,10 +812,65 @@ impl Builder<'_> {
         }
     }
 
+    /// Flatten a (possibly nested) lvalue concatenation left to right, which is
+    /// the order the engine scatters the value in.
+    fn piece_list<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match e {
+            Expr::Concat(v) => v.iter().for_each(|x| Self::piece_list(x, out)),
+            _ => out.push(e),
+        }
+    }
+
+    /// The engine treats every bit of a multi-bit condition as significant
+    /// (true when any bit is set), so a wide condition is drawn with the same
+    /// reduction it simulates instead of as if it were a 1-bit select.
+    fn pred(&mut self, sel: usize) -> usize {
+        if self.nodes[sel].bits > 1 {
+            let mut n = Node::new(Kind::Or, "|", vec![sel]);
+            n.bits = 1;
+            self.add(n, None)
+        } else {
+            sel
+        }
+    }
+
     fn stmt(&mut self, s: &Stmt, env: &mut Env0) {
         match s {
             Stmt::Seq(v) | Stmt::Block(_, v) => v.iter().for_each(|x| self.stmt(x, env)),
             Stmt::Assign(lhs, rhs, _) | Stmt::DelayedAssign(lhs, rhs, _, _) => {
+                // Lvalue concatenation: one value scattered over several bit
+                // ranges, e.g. `{imm[31:20], imm[10:1], imm[11]} = …`.
+                if matches!(lhs, Expr::Concat(_)) {
+                    let mut ps: Vec<&Expr> = Vec::new();
+                    Self::piece_list(lhs, &mut ps);
+                    let v = self.expr(rhs, env);
+                    for p in ps {
+                        if let Some(b) = base_name(p) {
+                            self.w.concat.push((b, piece_suffix(p), v));
+                        }
+                    }
+                    return;
+                }
+                // A single range or part select drives only that slice: show
+                // the slice, rather than implying the whole signal was driven.
+                if matches!(lhs, Expr::Range(..) | Expr::Part(..) | Expr::Field(..)) {
+                    if let Some(b) = base_name(lhs) {
+                        let v = self.expr(rhs, env);
+                        self.w.concat.push((b, piece_suffix(lhs), v));
+                    }
+                    return;
+                }
+                // Indexed write to a memory: keep the address visible.
+                if let Expr::Index(base, idx) = lhs {
+                    if let Some(b) = base_name(base) {
+                        let a = self.expr(idx, env);
+                        let v = self.expr(rhs, env);
+                        self.w
+                            .store
+                            .push((b, format!("[{}]", expr_str(idx)), a, v));
+                    }
+                    return;
+                }
                 if let Some(n) = base_name(lhs) {
                     let v = self.expr(rhs, env);
                     env.set(&n, v);
@@ -769,7 +878,8 @@ impl Builder<'_> {
             }
             Stmt::Delay(_, body) => self.stmt(body, env),
             Stmt::If(c, t, e) => {
-                let sel = self.expr(c, env);
+                let c0 = self.expr(c, env);
+                let sel = self.pred(c0);
                 let mut te = env.clone();
                 self.stmt(t, &mut te);
                 let mut ee = env.clone();
@@ -783,7 +893,8 @@ impl Builder<'_> {
                 items,
                 default,
             } => {
-                let sel = self.expr(expr, env);
+                let e0 = self.expr(expr, env);
+                let sel = self.pred(e0);
                 let mut branches = Vec::new();
                 for (labels, body) in items {
                     let mut be = env.clone();
@@ -866,15 +977,88 @@ impl Builder<'_> {
     }
 
     fn comb(&mut self, a: &Always) {
+        self.w = Writes::default();
+        self.at_zero = false;
         let mut env = Env0::default();
         self.stmt(&a.body, &mut env);
         for name in env.order.clone() {
             let v = env.vals[&name];
             self.output(&name, &name, v, true);
         }
+        self.flush_comb();
+    }
+
+    /// Emit the writes an `Env0` name map cannot carry — concatenation pieces
+    /// and indexed memory writes — as combinational drivers.
+    fn flush_comb(&mut self) {
+        let at_zero = self.at_zero;
+        let suffix = if at_zero { "@0" } else { "" };
+        for (base, label, v) in std::mem::take(&mut self.w.concat) {
+            let t = self.add(Node::new(Kind::Tap, short(&label, 12), vec![v]), None);
+            self.output(&base, &format!("{base}{label}{suffix}"), t, false);
+        }
+        for (base, idx, a, v) in std::mem::take(&mut self.w.store) {
+            // A time-zero memory load is a constant boot image, not a latch
+            // that keeps assigning: label it as the load it is.
+            let label = if at_zero { "load" } else { idx.as_str() };
+            let mut n = Node::new(Kind::Block, short(label, 10), vec![v, a]);
+            n.pin_labels = if at_zero {
+                vec!["@0".into(), "A".into()]
+            } else {
+                vec!["D".into(), "A".into()]
+            };
+            let st = self.add(n, None);
+            self.output(&base, &format!("{base}{idx}{suffix}"), st, false);
+        }
+    }
+
+    /// The same writes inside a clocked process: each one is a register with
+    /// the clock on its second pin, and a memory store also carries its
+    /// address pin, so the board shows which address the store is gated by
+    /// instead of implying the whole memory is written from one value.
+    fn flush_ff(&mut self, clk: usize) {
+        for (base, label, v) in std::mem::take(&mut self.w.concat) {
+            let mut ff = Node::new(Kind::Dff, short(&label, 10), vec![v, clk]);
+            ff.pin_labels = vec!["D".into(), String::new()];
+            ff.sig = Some(base.clone());
+            ff.bits = self.src.widths.get(&base).copied().unwrap_or(1);
+            let q = self.add(ff, None);
+            self.output(&base, &format!("{base}{label}"), q, false);
+        }
+        for (base, idx, a, v) in std::mem::take(&mut self.w.store) {
+            let mut ff = Node::new(Kind::Dff, short(&idx, 10), vec![v, clk, a]);
+            ff.pin_labels = vec!["D".into(), String::new(), "A".into()];
+            ff.sig = Some(base.clone());
+            ff.bits = self.src.widths.get(&base).copied().unwrap_or(1);
+            let q = self.add(ff, None);
+            self.output(&base, &format!("{base}{idx}"), q, false);
+        }
+    }
+
+    /// A module-level `initial` block runs once at time 0 (that is exactly when
+    /// the engine executes it), so it is drawn as a time-zero driver labelled
+    /// `name@0` — never as if it were combinational or clocked logic.
+    fn initial(&mut self, s: &Stmt) {
+        self.w = Writes::default();
+        self.at_zero = true;
+        let mut env = Env0::default();
+        self.stmt(s, &mut env);
+        for name in env.order.clone() {
+            let v = env.vals[&name];
+            let mut b = Node::new(Kind::Block, "init", vec![v]);
+            b.pin_labels = vec!["@0".into()];
+            let d = self.add(b, None);
+            let mut o = Node::new(Kind::Output, short(&format!("{name}@0"), 22), vec![d]);
+            o.bits = self.src.widths.get(&name).copied().unwrap_or(1);
+            o.sig = Some(name.clone());
+            self.add(o, None);
+        }
+        self.flush_comb();
     }
 
     fn flip_flop(&mut self, a: &Always) {
+        self.w = Writes::default();
+        self.at_zero = false;
         let clk_name = a
             .events
             .first()
@@ -914,6 +1098,7 @@ impl Builder<'_> {
                 ff.pin_labels = vec!["D".into(), String::new(), "R".into(), "RV".into()];
                 self.dff_out(&name, ff);
             }
+            self.flush_ff(clk);
             return;
         }
         let mut env = Env0::default();
@@ -923,6 +1108,7 @@ impl Builder<'_> {
             ff.pin_labels = vec!["D".into(), String::new()];
             self.dff_out(&name, ff);
         }
+        self.flush_ff(clk);
     }
 
     fn dff_out(&mut self, name: &str, mut ff: Node) {
@@ -1626,6 +1812,7 @@ mod tests {
             match it {
                 GenItem::Assign(l, r) => s.assigns.push((l, r)),
                 GenItem::Always(a) => s.always.push(a),
+                GenItem::Initial(st) => s.initials.push(st),
                 GenItem::Decl { name, ty, .. } => {
                     let w = if ty.dims.is_empty() { 1 } else { 8 };
                     s.widths.insert(name, w);
@@ -2132,5 +2319,102 @@ mod tests {
             })
         });
         assert!(lo.0.iter().all(|&c| c == th.dim));
+    }
+}
+
+#[cfg(test)]
+mod board_render_tests {
+    //! The board/schematic view has to keep up with the language the simulator
+    //! executes: anything the engine can run must appear in the drawing, or the
+    //! schematic the user reads is not the design that runs.  These go through
+    //! the real elaboration path (`from_scope`) rather than a hand-built
+    //! Source, so parsing, elaboration and rendering are covered together.
+    use super::*;
+    use crate::{lexer, sim::Sim};
+
+    fn sim_of(files: &[&str], top: &str, inc: &str) -> Sim {
+        let mut src = String::new();
+        for f in files {
+            src.push_str(
+                &std::fs::read_to_string(f)
+                    .unwrap_or_else(|e| panic!("{f}: {e}")),
+            );
+            src.push('\n');
+        }
+        let mut pp = crate::preproc::Preproc::new();
+        let processed = pp.run(&src, std::path::Path::new(inc));
+        let mut p = crate::parser::Parser::new(lexer::tokenize(&processed), "board.sv");
+        let d = p.parse_design();
+        assert!(p.errors.is_empty(), "parse errors: {:?}", p.errors);
+        let mut sim = Sim::new(d);
+        sim.build(top);
+        sim
+    }
+
+    #[test]
+    fn a_memory_booted_by_an_initial_block_is_visible_on_the_board() {
+        // The capstone harness loads its program image from an `initial` block.
+        let sim = sim_of(&["tests/capstone/harness/cpu_top.v"], "picorv32_ez_top", "tests/capstone/harness");
+        let net = from_scope(&sim, sim.top).expect("the capstone harness renders");
+        let booted: Vec<&Node> = net
+            .nodes
+            .iter()
+            .filter(|n| n.kind == Kind::Output && n.label.ends_with("@0"))
+            .collect();
+        assert!(
+            !booted.is_empty(),
+            "the harness initializes state in an initial block; the schematic shows none of it"
+        );
+        assert!(net.w > 0.0 && net.h > 0.0, "laid out board has an extent");
+        // Summarized boards keep their full detail for the click-through view.
+        if net.nodes.len() > MAX_NODES {
+            assert!(net.detail_nodes.is_some(), "summary keeps its detail");
+        }
+    }
+
+    #[test]
+    fn the_parity_lvalue_fixture_boards_render_every_write() {
+        let sim = sim_of(&["tests/parity/duts/parity_lvalue.sv"], "parity_lvalue", ".");
+        let net = from_scope(&sim, sim.top).expect("fixture renders");
+        let label = |k: Kind| -> Vec<String> {
+            net.nodes
+                .iter()
+                .filter(|n| n.kind == k)
+                .map(|n| n.label.clone())
+                .collect()
+        };
+        let outs = label(Kind::Output);
+        // The concatenation scatter shows each written range, not a bare name
+        // and not a dropped statement.
+        assert!(outs.iter().any(|l| l == "scat[7:4]"), "outputs: {outs:?}");
+        assert!(outs.iter().any(|l| l == "scat[2:0]"), "outputs: {outs:?}");
+        assert!(
+            outs.iter().any(|l| l == "scat_q[2:0]" || l.starts_with("scat_q[")),
+            "clocked scatter outputs: {outs:?}"
+        );
+        // The indexed store keeps its address on a pin.
+        let store = net
+            .nodes
+            .iter()
+            .find(|n| n.kind == Kind::Dff && n.pin_labels.last().map(String::as_str) == Some("A"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "an indexed memory write is drawn with an address pin; dffs: {:?}",
+                    net.nodes
+                        .iter()
+                        .filter(|n| n.kind == Kind::Dff)
+                        .map(|n| (n.label.clone(), n.pin_labels.clone()))
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(store.pin_labels.last().map(String::as_str), Some("A"));
+        assert_eq!(store.ins.len(), 3, "D, clock and address pins");
+        // The multi-bit predicate is drawn as the reduction the engine applies.
+        assert!(
+            net.nodes
+                .iter()
+                .any(|n| n.kind == Kind::Or && n.label == "|" && n.ins.len() == 1),
+            "a wide condition feeding a mux must show its reduction"
+        );
     }
 }
