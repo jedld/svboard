@@ -11,14 +11,15 @@
     "signed-cast-context",
     "$signed",
     "$unsigned",
-    "self-determined-argument"
+    "self-determined-argument",
+    "multiply-width",
+    "unary-context"
   ],
   "profile": [
     "two-state",
     "combinational"
   ],
-  "expected_fail": "$signed(e)/$unsigned(e) argument context: svboard evaluates the argument self-determined and re-labels the bits, while Icarus lets the cast's signedness reach the operators inside the argument (see output a: Icarus 11111101, svboard 00001101). Fixing it means modeling the cast as a type context, which the seeded random sweep showed changes more shapes than it fixes; recorded rather than hidden.",
-  "note": "Expected-fail differential fixture: it documents a known deviation. The suite treats its failure as expected and an unexpected pass as a hard failure, so the deviation cannot be silently forgotten.",
+  "note": "Pins three expression rules that were each wrong in svboard, all confirmed against Icarus 12.0: (1) a `$signed(e)`/`$unsigned(e)` cast evaluates its argument self-determined and re-labels the finished bits (IEEE 1364-2005 11.4.10) - the enclosing assignment width does not leak into the argument; (2) a multiplication has the operation width, not the sum of the operand widths, so `$unsigned(4'hF * 4'h3)` is 8'h0D while `wire [7:0] w = 4'hF * 4'h3` is 8'h2D; (3) a context-determined unary operator is evaluated at its enclosing operator's size, so inside `(-one) * 4'hF` the negation happens at 4 bits (4'hF), not on a truncated 1-bit value.",
   "inputs": [
     {
       "name": "u",

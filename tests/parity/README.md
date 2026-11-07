@@ -80,7 +80,10 @@ accepts it but no differential evidence; **unsupported** = recorded gap.
 | Expressions | `&&` / `\|\|` produce a 1-bit **unsigned** result | tested | `parity_expr_ctx`; defect class: a signed 1-bit true sign-extended to `0xff` when assigned |
 | Assignment | the size an lvalue concatenation gives its right-hand side | tested | `parity_expr_ctx`; defect class: `… = -(en \|\| one)` was evaluated at 1 bit instead of 4 |
 | Assignment | the size an lvalue concatenation gives its right-hand side | tested | `parity_expr_ctx`; defect class: `… = -(en \|\| one)` was evaluated at 1 bit instead of 4 |
-| Expressions | `$signed(e)` / `$unsigned(e)` argument context | **deviation, pinned** | `parity_cast_ctx` (expected_fail). svboard evaluates the argument self-determined and re-labels the finished bits (IEEE 1364-2005 11.4.10); Icarus also lets the cast's signedness reach the operators inside the argument, changing intermediate sizes and operand extension (`$signed(4'hF * 4'h3)`: Icarus `fd`, svboard `0d`). Modeling the cast as a type context was tried and reverted: across 240 seeded random fixtures it changed more shapes than it fixed (231 → 207 passing). This deviation is the cause of the three remaining random-sweep failures |
+| Expressions | `$signed(e)` / `$unsigned(e)` argument is self-determined; the cast re-labels the bits | tested | `parity_cast_ctx`; LRM 11.4.10 — the enclosing assignment width must not leak into the argument, so `$unsigned(4'hF * 4'h3)` is `0x0d`, not `0x2d` |
+| Expressions | product width = the operation width, never the sum of the operand widths | tested | `parity_expr`, `parity_cast_ctx`; defect class: `*` widened its result to `x.width()+y.width()`, keeping bits Icarus truncates |
+| Expressions | a context-determined unary operand is negated at its operator's size (`(-one) * 4'hF`) | tested | `parity_cast_ctx`; defect class: an operand narrower than the operation was never converted, so a 1-bit negation was truncated to 1 bit and then extended |
+| Expressions | a mixed-type binary operator reaching through a unary minus into a `$signed()` cast | **deviation, pinned** | `parity_signed_unary` (expected_fail): Icarus lets the unsigned context pass through `-$signed(1'b1)` and subtracts `-1`; svboard converts the finished operand (`+1`). The same cast at the top of a right-hand side, and a signed operand without the unary, agree — the fixture pins that boundary too. Modelling the reach-through was measured to break more seeded-random shapes than it fixes, so the difference is recorded, not hidden |
 | Four-state | X/Z propagation through operators | unverified | engine is two-state; fixtures never emit required X |
 | Diagnostics | parser-error parity (expected diagnostics lists) | tested | fixture manifests carry `parser_errors` |
 
@@ -101,10 +104,13 @@ a claim of coverage: whatever they expose is minimized and added to
 exist) and pinned by a Rust unit test in the owning module.
 
 Current state, `--random 24 --vectors 6` over seeds 100…1000 (step 100, 240
-fixtures): **231 pass, 9 fail** — three seeds (100, 600, 800) with three
-fixtures each, and every one of them contains a `$signed(...)`/`$unsigned(...)`
-cast in the diverging expression, i.e. they all trace back to the recorded
-cast-context deviation above rather than to nine separate bugs.
+fixtures): **239 pass, 1 fail** (seed 600).  That one mismatch is the recorded
+mixed-type/unary/cast deviation above, whose minimized form is the
+`parity_signed_unary` expected-fail fixture.  Earlier counts of this sweep are
+history, not current results: the same seeds gave 231/240 before the
+product-width and operand-conversion fixes landed, and 207/240 while an
+incorrect "a cast propagates its type downward" experiment was in place — which
+is how that experiment was rejected.
 
 ## Adding or triaging a regression
 
@@ -117,7 +123,12 @@ cast-context deviation above rather than to nine separate bugs.
    failure and add a Rust unit regression in the owning module alongside a
    differential fixture.
 4. Expected failures use `expected_fail` with a reason; an unexpected pass
-   flips them to a hard failure.
+   flips them to a hard failure.  A failing or expected-failing fixture keeps
+   its inputs *and* both normalized traces
+   (`target/parity-failures/<id>/icarus-trace.txt`, `svboard-trace.txt`), so the
+   full set of divergent samples — not just the first — is reviewable without
+   re-running either engine.  That trace diff is how the `$signed`/`$unsigned`
+   shapes were minimized to one deviation instead of nine guessed bugs.
 5. To check that a checked-in fixture is actually *discriminating*, revert the
    engine fix it pins and confirm the fixture (or a unit test) fails.  The
    `parity_expr_ctx` rows above were triaged that way, one revert at a time.

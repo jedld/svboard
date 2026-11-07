@@ -1836,18 +1836,31 @@ impl Sim {
         // subtraction alone in a 4-bit context is 4'b1111.  Case equality
         // (`===`, `!==`) converts size too, only not four-state values.
         // A shift count participates in neither (11.4.10).
-        let osize = if self_determined {
-            Some(x0.width().max(y0.width()))
+        // The size an operand is converted to is the operation's own size:
+        // the larger operand plus the enclosing context (a shift takes its
+        // left operand's size and the context, never the count's).  Comparisons
+        // and other self-determined operators still share only the operands.
+        //
+        // This is not only about the final width — a *context-determined*
+        // operand such as `-one` re-evaluates at that size, which is where its
+        // negation happens: inside a self-determined `(-one) * u` with 4-bit u,
+        // `-one` is -1 taken at 4 bits (4'hf), not -1 truncated to 1 bit and
+        // then zero-extended.  Icarus evaluates it that way; truncating first
+        // turned `(-one) * 4'hf` into 4'hf instead of 4'h1.
+        let osize = if shift {
+            x0.width().max(ctx_w)
+        } else if self_determined {
+            x0.width().max(y0.width())
         } else {
-            octx
+            x0.width().max(y0.width()).max(ctx_w)
         };
-        let x = if signed != x0.signed || x0.width() < osize.unwrap_or(0) {
-            self.eval_typed(a, env, osize, Some(signed))?
+        let x = if signed != x0.signed || x0.width() != osize {
+            self.eval_typed(a, env, Some(osize), Some(signed))?
         } else {
             x0
         };
-        let y = if !shift && (signed != y0.signed || y0.width() < osize.unwrap_or(0)) {
-            self.eval_typed(b, env, osize, Some(signed))?
+        let y = if !shift && (signed != y0.signed || y0.width() != osize) {
+            self.eval_typed(b, env, Some(osize), Some(signed))?
         } else {
             y0
         };
@@ -1926,19 +1939,19 @@ impl Sim {
             // the two-state engine treats division by zero (documented limits).
             "+" if ux_unknown || uy_unknown => Val { bits: vec![Bit::X; w], signed },
             "-" if ux_unknown || uy_unknown => Val { bits: vec![Bit::X; w], signed },
-            "*" if ux_unknown || uy_unknown => {
-                let mw = (x.width() + y.width()).max(w).max(ctx_w).min(127);
-                Val { bits: vec![Bit::X; mw], signed }
-            }
+            "*" if ux_unknown || uy_unknown => Val { bits: vec![Bit::X; w], signed },
             "+" => Val::from_i128(sx.wrapping_add(sy), w).with_signed(signed),
             "-" => Val::from_i128(sx.wrapping_sub(sy), w).with_signed(signed),
-            // LRM 11.4.1: self-determined product width is the *sum* of the
-            // operand widths (sign-preserving for signed operands), raised to
-            // the assignment context when that is wider.
-            "*" => {
-                let mw = (x.width() + y.width()).max(w).max(ctx_w).min(127);
-                Val::from_i128(sx.wrapping_mul(sy), mw).with_signed(signed)
-            }
+            // IEEE 1364-2005 11.4.1/11.6.3: the *operands* of a multiplication
+            // are extended to the operation width (which is the enclosing
+            // context, or the larger operand in a self-determined one); the
+            // product itself has that same width and truncates to it.  There is
+            // no sum-of-widths rule: `4'hF * 4'h3` alone is 4'hD, and only the
+            // wider context of `wire [7:0] w = 4'hF * 4'h3;` makes it 8'h2D.
+            // Keeping the extra bits here was what made `$unsigned(4'hF * 4'h3)`
+            // read as 8'h2D where Icarus says 8'h0D — the cast legitimately cuts
+            // the context, so the product has to truncate with it.
+            "*" => Val::from_i128(sx.wrapping_mul(sy), w).with_signed(signed),
             "/" => {
                 if uy == 0 || ux_unknown || uy_unknown {
                     Val { bits: vec![Bit::X; w], signed }
@@ -4330,6 +4343,46 @@ mod semantics_regressions {
         assert_eq!(hex(&sim, "q"), "01"); // ... and matches at 4 bits, not at 5
         assert_eq!(hex(&sim, "r"), "01"); // a mixed comparison is unsigned
         assert_eq!(hex(&sim, "v"), "f"); // the concatenation sizes its right side
+    }
+
+    // ---- a cast cuts the size context; a product truncates to it ----------
+    //
+    // `tests/parity/fixtures/parity_cast_ctx.json` is the differential version.
+
+    #[test]
+    fn a_product_has_the_operation_width_not_the_sum_of_operand_widths() {
+        // Icarus 12.0 prints w=2d c=0d s=fd: the multiplication of two 4-bit
+        // values has four bits, and only the wider assignment context makes it
+        // 8'h2d.  A cast is self-determined, so it cuts that context and the
+        // product truncates with it; the cast then only re-labels the bits.
+        let sim = build_top(
+            "t",
+            "module t(output [7:0] w, output [7:0] c, output [7:0] s); \
+             assign w = (4'hF * 4'h3); \
+             assign c = ($unsigned(4'hF * 4'h3)); \
+             assign s = ($signed(4'hF * 4'h3)); endmodule",
+        );
+        assert_eq!(hex(&sim, "w"), "2d");
+        assert_eq!(hex(&sim, "c"), "0d");
+        assert_eq!(hex(&sim, "s"), "fd");
+    }
+
+    #[test]
+    fn a_context_determined_unary_operand_is_negated_at_the_operators_size() {
+        // Icarus 12.0 prints e=1 g=1 for one=1'b1, u=4'hF: inside
+        // `(-one) * u` the negation happens at the operation's 4 bits, giving
+        // 4'hf, and 4'hf * 4'hf truncates to 4'h1.  Negating at the operand's
+        // own single bit and then extending gives 4'hf instead.
+        let sim = build_top(
+            "t",
+            "module t(output [3:0] e, output [3:0] g); \
+             reg one; reg [3:0] u; \
+             assign e = ($unsigned((-one) * u)); \
+             assign g = ($signed((-one) * u)); \
+             initial begin one = 1'b1; u = 4'hF; end endmodule",
+        );
+        assert_eq!(hex(&sim, "e"), "1");
+        assert_eq!(hex(&sim, "g"), "1");
     }
 
     #[test]

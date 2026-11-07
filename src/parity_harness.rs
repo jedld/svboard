@@ -966,13 +966,24 @@ pub fn run_fixture(f: &Fixture) -> Report {
         (Ok(a), Ok(b)) => (a, b.0),
         (Err(e), Ok(_)) | (Ok(_), Err(e)) | (Err(e), Err(_)) => {
             let status = if f.expected_fail.is_some() { Status::ExpectedFail } else { Status::Fail };
-            let art = if status == Status::Fail { Some(keep_artifacts(f, &scratch)) } else { None };
+            let art = if status == Status::Fail {
+                Some(keep_artifacts(f, &scratch, None))
+            } else {
+                None
+            };
             return report(status, Some(e), 0, art);
         }
     };
     let unknown_notes = match check_unknowns(f, &icarus_trace) {
         Ok(notes) => notes,
-        Err(e) => return report(Status::Fail, Some(e), icarus_trace.len(), Some(keep_artifacts(f, &scratch))),
+        Err(e) => {
+            return report(
+                Status::Fail,
+                Some(e),
+                icarus_trace.len(),
+                Some(keep_artifacts(f, &scratch, Some((&icarus_trace, &svb_trace)))),
+            )
+        }
     };
     let mut r = match compare_traces(&icarus_trace, &svb_trace) {
         Ok(()) => {
@@ -988,10 +999,11 @@ pub fn run_fixture(f: &Fixture) -> Report {
             }
         }
         Err(e) => {
+            let art = Some(keep_artifacts(f, &scratch, Some((&icarus_trace, &svb_trace))));
             if f.expected_fail.is_some() {
-                report(Status::ExpectedFail, Some(e), icarus_trace.len(), None)
+                report(Status::ExpectedFail, Some(e), icarus_trace.len(), art)
             } else {
-                report(Status::Fail, Some(e), icarus_trace.len(), Some(keep_artifacts(f, &scratch)))
+                report(Status::Fail, Some(e), icarus_trace.len(), art)
             }
         }
     };
@@ -999,9 +1011,16 @@ pub fn run_fixture(f: &Fixture) -> Report {
     r
 }
 
-/// On failure, retain the exact inputs needed to replay: manifest,
-/// generated bench, Icarus logs, and the reproduction command.
-fn keep_artifacts(f: &Fixture, scratch: &Scratch) -> PathBuf {
+/// On failure, retain the exact inputs needed to replay: manifest, generated
+/// bench, Icarus logs, both normalized traces and the reproduction command.
+/// The traces are what make a mismatch reviewable without re-running either
+/// engine, and they are kept for expected-fail fixtures too, so a documented
+/// deviation keeps its evidence next to its reason.
+fn keep_artifacts(
+    f: &Fixture,
+    scratch: &Scratch,
+    traces: Option<(&[Obs], &[Obs])>,
+) -> PathBuf {
     let dir = failure_dir(&f.id);
     let _ = fs::create_dir_all(&dir);
     for name in ["bench.sv", "icarus-compile.log", "icarus-run.log"] {
@@ -1026,13 +1045,23 @@ fn keep_artifacts(f: &Fixture, scratch: &Scratch) -> PathBuf {
          cd {root} && iverilog -g2012 -s parity_tb -o /tmp/parity-replay.vvp target/parity-failures/{id}/bench.sv {source_args}\n\
          cd {root} && vvp /tmp/parity-replay.vvp\n\
          # 2) svboard engine on the same manifest:\n\
-         cd {root} && cargo run --release -- --parity {fixture_rel}\n",
+         cd {root} && cargo run --release -- --parity {fixture_rel}\n         # 3) the two normalized traces, if both engines ran, are alongside\n         #    this file (icarus-trace.txt, svboard-trace.txt).\n",
         f.id,
         about::BUILD.revision(),
         root = root.display(),
         id = f.id,
     );
     write_best_effort(&dir.join("REPLAY.txt"), &replay);
+    if let Some((icarus, svboard)) = traces {
+        write_best_effort(
+            &dir.join("icarus-trace.txt"),
+            &icarus.iter().map(format_obs).collect::<Vec<_>>().join("\n"),
+        );
+        write_best_effort(
+            &dir.join("svboard-trace.txt"),
+            &svboard.iter().map(format_obs).collect::<Vec<_>>().join("\n"),
+        );
+    }
     dir
 }
 

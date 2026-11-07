@@ -1,9 +1,12 @@
-// Known-deviation fixture (expected_fail): the context a `$signed()` /
-// `$unsigned()` cast gives its argument.  svboard evaluates the argument
-// self-determined and re-interprets the finished bits (IEEE 1364-2005
-// 11.4.10); Icarus also lets a signedness context reach the operators inside
-// the argument in some shapes, which changes the intermediate size and the
-// extension of the operands.  Every expected value below is Icarus's.
+// Pins the context a `$signed()` / `$unsigned()` cast gives its argument:
+// IEEE 1364-2005 11.4.10 evaluates the argument self-determined and then
+// re-labels the finished bits, so the enclosing assignment width must not leak
+// into the cast.  Getting that right exposed two further rules that svboard had
+// wrong: a product has the operation width (never the sum of the operand
+// widths), and a context-determined unary operand is evaluated at its
+// enclosing operator's size, not truncated to its own.  Getting them wrong
+// together is what looked like "Icarus propagates a cast's type downward".
+// Every expected value below is Icarus 12.0's.
 module parity_cast_ctx(
   input [3:0] u, v,
   input one,

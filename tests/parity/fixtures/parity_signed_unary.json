@@ -1,0 +1,64 @@
+{
+  "schema": "svboard-parity/1",
+  "id": "parity_signed_unary",
+  "top": "parity_signed_unary",
+  "files": [
+    "tests/parity/duts/parity_signed_unary.sv"
+  ],
+  "clocked": false,
+  "tier": "extended",
+  "tags": [
+    "signed-cast",
+    "unary-minus",
+    "mixed-type-conversion",
+    "operand-context"
+  ],
+  "profile": [
+    "two-state",
+    "combinational",
+    "unsigned-ports"
+  ],
+  "expected_fail": "mixed-type operand conversion: when one operand of a binary operator is unsigned, svboard converts the finished value of a `-$signed(x)` operand (giving +1 for 1'b1) while Icarus lets the unsigned context reach through the unary minus into the cast, so it subtracts -1 instead. Modeling that reach-through changes more seeded-random shapes than it fixes, so the difference is recorded here with its exact boundary: the same cast at the top of a right-hand side (q2), and a non-unary signed operand (q3), agree with Icarus today.",
+  "note": "Expected-fail differential fixture: documents a known deviation. An unexpected pass is a hard failure, so the deviation cannot be silently forgotten or quietly widened.",
+  "inputs": [],
+  "outputs": [
+    {
+      "name": "q1",
+      "width": 16
+    },
+    {
+      "name": "q2",
+      "width": 16
+    },
+    {
+      "name": "q3",
+      "width": 16
+    },
+    {
+      "name": "q4",
+      "width": 16
+    },
+    {
+      "name": "q5",
+      "width": 16
+    },
+    {
+      "name": "q6",
+      "width": 16
+    }
+  ],
+  "vectors": [
+    {
+      "drive": [],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    }
+  ],
+  "timeout_cycles": 4
+}
