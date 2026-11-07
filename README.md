@@ -675,16 +675,23 @@ request (unit tests, both parity tiers, the capstone and its image oracle, the
 measurement rows, and upload of the failure artifacts), and
 `.github/workflows/random-parity.yml` runs a scheduled seeded expression sweep on
 seeds it has never used before — exploratory, so it reports rather than gates.
-Both have been observed green on GitHub Actions (runs 42362935386, 42363729195
-and 42365593578 on `main`, job "unit tests + Icarus differential parity + CPU
-capstone"); `gh run list` reproduces that check.
+Both have been observed on GitHub Actions (job "unit tests + Icarus differential
+parity + CPU capstone"): green for runs 42362935386, 42363729195, 42365593578 and
+42370313428 on `main`, and red for 42368151174 - not a tool difference but a
+generated artifact I had not committed (`tests/capstone/firmware/capstone-2/`),
+which the image oracle's check D named precisely.  The firmware directory is now
+explicitly un-ignored so a variant cannot be left out again.  `gh run list`
+reproduces that check.
 
 Alongside the authored fixtures, `make parity-random` generates expression
-designs from a seed and runs both engines on them — 840 of them currently match
+designs from a seed and runs both engines on them — 1152 of them currently match
 Icarus sample-for-sample, and every rule they exposed is minimized back into
 `tests/parity/fixtures/` as a checked-in regression (see
 `tests/parity/README.md` for the feature matrix, the defect classes, and the
-triage-by-revert procedure).
+triage-by-revert procedure).  The generator has its own regressions: it once
+emitted designs in which one name was declared twice and one register was driven
+by two processes, which would have made any differential result meaningless, so
+the emitted text is checked structurally over many seeds.
 
 Fixtures live in `tests/parity/duts` + `tests/parity/fixtures` (schema
 `svboard-parity/1`); the capstone — pinned unmodified PicoRV32 (ISC, see

@@ -216,6 +216,14 @@ On failure the run writes both normalized traces and a replay file under
 `target/capstone-failures/<fixture>/`, so a divergence can be diffed without
 re-running either engine.
 
+The gate has been observed red on GitHub Actions (run 42368151174) for a reason
+local runs could not see: the 276-word firmware image was never committed,
+because `.gitignore` ignores `*.hex`, and only the fresh CI checkout lacked it.
+Check D of `verify_image.py` named the missing file exactly.  Generated artifacts
+a fixture depends on are therefore committed and verified against their source
+(the `tests/capstone/firmware/` tree is explicitly un-ignored), and a gate that
+runs on a clean checkout is worth having for precisely this class of mistake.
+
 ## Current status
 
 `cpu_rv32i` (tier `extended`, profile `two-state single-clock sync-reset
