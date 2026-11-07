@@ -888,6 +888,11 @@ pub fn write_best_effort(path: &Path, content: &str) {
 pub enum Status {
     Pass,
     Fail,
+    /// A required layer that does not apply to this fixture.  Distinct from
+    /// `Skip` (which means "could not run", and is an error in a required job):
+    /// `NotApplicable` must be declared by the fixture with a reason, and is
+    /// printed so it can never be mistaken for a pass or hidden as an absence.
+    NotApplicable,
     Skip,
     ExpectedFail,
     UnexpectedPass,
@@ -911,6 +916,7 @@ impl Report {
             Status::Pass => "PASS",
             Status::Fail => "FAIL",
             Status::Skip => "SKIP",
+            Status::NotApplicable => "n/a",
             Status::ExpectedFail => "XFAIL",
             Status::UnexpectedPass => "XPASS",
         };
@@ -1527,6 +1533,13 @@ pub fn cli(args: &[String]) -> i32 {
                 failed = true;
             }
             Status::Skip => counts[2] += 1,
+            // A differential parity fixture has no layer that "does not apply":
+            // both engines either run or the suite is skipped.  Reaching this
+            // arm would be a harness bug, so it is red, not quiet.
+            Status::NotApplicable => {
+                counts[1] += 1;
+                failed = true;
+            }
             Status::ExpectedFail => counts[3] += 1,
             Status::UnexpectedPass => {
                 counts[4] += 1;

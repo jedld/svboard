@@ -89,6 +89,23 @@ the first committed edge while svboard zero-initializes, so "before reset" is
 not a comparable state.  The excluded region is stated in the manifest and
 printed with the result; it is not hidden.
 
+Reset during the run is part of the stimulus contract too.  A fixture may
+declare extra pulses on the reset port:
+
+```json
+"reset_pulses": [{"start_cycle": 120, "cycles": 2}, {"start_cycle": 400, "cycles": 4}]
+```
+
+Cycle numbers index the same counter that indexes observations, so a pulse lands
+on exactly the same run cycle in both engines.  There is one definition of the
+answer - `CapFixture::reset_active()` for the Rust stepper and
+`reset_condition_verilog()` for the generated bench, both derived from the same
+field - which is what the unit test
+`reset_pulses_are_validated_and_drive_both_engines_from_one_definition` pins.
+The loader rejects zero-length, overlapping, past-timeout and
+inside-the-initial-reset pulses, because a malformed pulse would look exactly
+like a real one in a trace diff.
+
 The wait pattern is a function of the *transaction count*, never of wall-clock
 time or of how fast a simulator runs, which is why the two engines see the same
 schedule; `--capstone` prints the parameter set on the run line (`config |`) and
@@ -104,7 +121,21 @@ declaration in the fixture:
 { "signal": "mem_wdata", "until_cycle": 4, "note": "why this is allowed" }
 ```
 
-`until_cycle` is optional; without it the exclusion spans the whole run.  Both
+`from_cycle` and `until_cycle` bound the window (inclusive); without them the
+window spans the whole run.  A signal may be named more than once, and a sample
+is excused if any window for that signal covers its cycle.  A sample outside
+every window, or on a signal with no declaration, fails:
+
+```json
+{ "signal": "c_decoded_imm", "from_cycle": 159, "until_cycle": 189,
+  "note": "the window re-opens after the reset pulse at cycle 120" }
+```
+
+A window never drops a sample that both engines resolve - it can only excuse a
+sample that has no logic value on one side or the other - so narrowing windows
+costs nothing in comparison strength and gains the ability to notice a *new*
+unknown.  The windows for the mid-run-reset fixture were not guessed: they are
+generated from the normalized traces of the failing run (see *Tooling*).  Both
 engines are audited with the same rules, so neither side passes by producing
 fewer unknowns.  Excluded samples are removed from both traces *after* the
 audit, are counted per engine and signal, and the counts are printed with the
@@ -119,6 +150,40 @@ cycle of each signal (read from the audit output, not guessed), so an unknown
 appearing later in the run — or an unknown that a change in the engine starts
 producing — fails instead of quietly disappearing.  Tightening the bounds did not
 change either fixture's verdict, which is the check that the bound is honest.
+
+## When an architectural layer does not apply
+
+A capstone fixture runs two layers, and a fixture is allowed to state that the
+second one genuinely does not apply - by declaring why, never by leaving the
+oracle out:
+
+```json
+"oracle_skip": "The ISS models one uninterrupted architectural run from reset to halt ..."
+```
+
+That prints `oracle=n/a` with the reason and reports how many commits the engines
+still produced; it is not counted as a pass, and `oracle` plus `oracle_skip`
+together is a validation error.  A *skip* (a tool that could not run) remains a
+hard failure in a required job - `n/a` is the only way to be red-free without
+being vague.
+
+## Tooling
+
+```bash
+# regenerate the allow_unknown windows of a fixture from the traces of its last
+# failing run (target/capstone-failures/<id>/{icarus,svboard}-trace.txt)
+python3 tests/capstone/harness/tune_unknowns.py \
+  tests/capstone/fixtures/cpu_rv32i_rst.json --report
+python3 tests/capstone/harness/tune_unknowns.py \
+  tests/capstone/fixtures/cpu_rv32i_rst.json --write
+```
+
+The tool prints the region table (which signal is unknown over which cycle
+ranges, merged across gaps of at most `--merge-gap` cycles, default 8) and can
+write the fixture.  Run it after changing *stimulus*, not after changing the
+engine: an engine change should shrink or clear unknown regions, so a fixture
+that suddenly needs wider windows after an engine edit deserves a look rather
+than a rewrite.
 
 ## The commit contract (what the oracle checks)
 
@@ -185,6 +250,27 @@ A memory model that duplicated or dropped a request across a wait would change
 the commit stream or the signature, and both engines would still have to agree
 sample-for-sample.
 
+`cpu_rv32i_rst` takes the same core and image and pulls `rst` again during
+execution - 2 cycles from run cycle 120 and 4 cycles from run cycle 400 - which
+catches the core mid-transaction and mid-dependency:
+
+```
+cpu_rv32i_rst rtl-parity=PASS oracle=n/a cycles=1017 observations=77096 commits=56
+  oracle | not applicable: The ISS models one uninterrupted architectural run ...
+```
+
+Both engines see the abort, the recovery and the replay of the rest of the
+program identically across all 77,096 samples, and the core still reaches the
+halt port (1017 cycles, 56 committed stores because the tail of the program runs
+twice).  The architectural layer is declared *not applicable* here, with the
+reason printed - see *When an architectural layer does not apply*.
+
+The unknown audit for that fixture has 46 windows rather than 24, because a
+reset re-initializes pipeline registers and the unknown regions reopen: e.g.
+`c_decoded_imm` is unknown in cycles 3..=7, then 40..=70, 159..=189 (after the
+first pulse), 441..=471 (after the second) and in the replayed loop tail.  Every
+window is read from the traces of the failing run, not guessed.
+
 Reproduce the evidence trail (2026-11-07, Icarus 12.0, clang 18.1.3,
 Python capstone 5.0.7):
 
@@ -199,9 +285,9 @@ python3 tests/capstone/harness/verify_image.py          # A/B/C all PASS
 
 Out of scope for these fixtures, and stated rather than glossed: interrupts and
 the `ENABLE_IRQ*`, `CATCH_*`, `COMPRESSED_ISA`, `ENABLE_MUL/DIV/PCPI`
-configurations (all tied off above), reset asserted during execution, and
-programs longer than the 95-word image.  (Bus wait states are no longer
-out of scope — that is what `cpu_rv32i_ws` covers.)
+configurations (all tied off above), and programs longer than the 95-word image.
+Bus wait states and reset during execution are no longer out of scope — that is
+what `cpu_rv32i_ws` and `cpu_rv32i_rst` cover.
 
 ## Engine gaps this capstone found (all fixed in svboard, not in the RTL)
 

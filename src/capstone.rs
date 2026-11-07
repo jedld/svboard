@@ -99,11 +99,19 @@ pub struct CapFixture {
     /// The excluded region is reported, never hidden.
     pub observe_from_cycle: usize,
     pub timeout_cycles: usize,
+    /// Extra reset pulses asserted during the run: (start cycle, length).  The
+    /// cycle numbers index the same counter that indexes observations, so both
+    /// engines see the pulse on exactly the same run cycles.
+    pub reset_pulses: Vec<(usize, usize)>,
     pub halt_signal: String,
     pub inputs: Vec<(String, usize)>,
     pub observations: Vec<Observation>,
     pub memsig: Option<MemSig>,
     pub oracle: Option<Oracle>,
+    /// Set instead of `oracle` when the architectural layer genuinely does not
+    /// apply (e.g. a mid-run reset, which a single uninterrupted ISS run cannot
+    /// model).  The reason is printed, so an absent oracle is never a silent gap.
+    pub oracle_skip: Option<String>,
     pub tier: String,
     pub tags: Vec<String>,
     pub profile: Vec<String>,
@@ -119,11 +127,67 @@ pub struct CapFixture {
 #[derive(Debug, Clone)]
 pub struct UnknownExclusion {
     pub signal: String,
+    /// Lower bound of the exclusion window, inclusive.  Without it the window
+    /// opens at the first observed cycle.  A mid-run reset re-initializes
+    /// pipeline registers to X in a four-state simulator, so the unknown region
+    /// is no longer a single prefix: several narrow windows beat one wide one,
+    /// because everything between the windows is still compared.
+    pub from_cycle: Option<usize>,
     pub until_cycle: Option<usize>,
     pub note: String,
 }
 
+/// Does this declaration cover the sample at `cycle`?  Several declarations may
+/// name the same signal; a sample is excused if any one of them covers it.
+fn exclusion_covers(ex: &UnknownExclusion, cycle: u64) -> bool {
+    ex.from_cycle.map_or(true, |c| cycle >= c as u64)
+        && ex.until_cycle.map_or(true, |c| cycle <= c as u64)
+}
+
+/// Human-readable summary of the windows declared for a signal, used in the
+/// audit errors so a reviewer can see which window the offending sample fell
+/// between.
+fn declared_windows(f: &CapFixture, signal: &str) -> String {
+    let windows: Vec<String> = f
+        .allow_unknown
+        .iter()
+        .filter(|e| e.signal == signal)
+        .map(|e| match (e.from_cycle, e.until_cycle) {
+            (Some(a), Some(b)) => format!("{a}..={b}"),
+            (Some(a), None) => format!("{a}..end"),
+            (None, Some(b)) => format!("start..={b}"),
+            (None, None) => "whole run".to_string(),
+        })
+        .collect();
+    if windows.is_empty() {
+        "no declaration".to_string()
+    } else {
+        windows.join(", ")
+    }
+}
+
 impl CapFixture {
+    /// Is the reset port asserted on this run cycle?  The initial reset and any
+    /// declared mid-run pulses are part of the stimulus both engines must see
+    /// identically, so both the Rust stepper and the generated Verilog bench ask
+    /// this one question.
+    pub fn reset_active(&self, cycle: usize) -> bool {
+        cycle < self.reset_cycles
+            || self
+                .reset_pulses
+                .iter()
+                .any(|(start, len)| cycle >= *start && cycle < start + len)
+    }
+
+    /// The same condition as Verilog, for the generated testbench.
+    fn reset_condition_verilog(&self, var: &str) -> String {
+        let mut parts = vec![format!("({var} < {})", self.reset_cycles)];
+        for (start, len) in &self.reset_pulses {
+            parts.push(format!("(({var} >= {start}) && ({var} < {}))", start + len));
+        }
+        parts.join(" || ")
+    }
+
     pub fn period_ns(&self) -> f64 {
         self.high_ns + self.low_ns
     }
@@ -212,6 +276,73 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
         return Err(format!("{id}: reset_cycles must be at least 1"));
     }
     let timeout_cycles = doc.get("timeout_cycles").and_then(Value::as_u64).unwrap_or(0) as usize;
+    // Reset pulses during the run: (start, length).  Validated to be ordered,
+    // disjoint, inside the run window, and clear of the initial reset.
+    let mut reset_pulses: Vec<(usize, usize)> = Vec::new();
+    match doc.get("reset_pulses") {
+        None => {}
+        Some(Value::Array(list)) => {
+            for p in list {
+                let (start, len) = if let Some(o) = p.as_object() {
+                    (
+                        o.get("start_cycle").and_then(Value::as_u64).unwrap_or(0) as usize,
+                        o.get("cycles").and_then(Value::as_u64).unwrap_or(0) as usize,
+                    )
+                } else if let Some(a) = p.as_array() {
+                    (
+                        a.first().and_then(Value::as_u64).unwrap_or(0) as usize,
+                        a.get(1).and_then(Value::as_u64).unwrap_or(0) as usize,
+                    )
+                } else {
+                    return Err(format!(
+                        "{id}: reset_pulses entries must be objects or [start, length]"
+                    ));
+                };
+                if len == 0 {
+                    return Err(format!(
+                        "{id}: reset_pulses entry at cycle {start} has a zero length"
+                    ));
+                }
+                if start < reset_cycles {
+                    return Err(format!(
+                        "{id}: reset_pulses entry at cycle {start} falls inside the initial reset ({reset_cycles} cycles)"
+                    ));
+                }
+                if start + len > timeout_cycles {
+                    return Err(format!(
+                        "{id}: reset_pulses entry at cycle {start} runs past timeout_cycles ({timeout_cycles})"
+                    ));
+                }
+                reset_pulses.push((start, len));
+            }
+            reset_pulses.sort();
+            for w in reset_pulses.windows(2) {
+                if w[0].0 + w[0].1 > w[1].0 {
+                    return Err(format!(
+                        "{id}: reset_pulses at cycles {} and {} overlap",
+                        w[0].0, w[1].0
+                    ));
+                }
+            }
+        }
+        Some(_) => return Err(format!("{id}: reset_pulses must be an array")),
+    }
+
+    let oracle_skip = match doc.get("oracle_skip") {
+        None => None,
+        Some(Value::String(t)) if !t.trim().is_empty() => Some(t.trim().to_string()),
+        Some(Value::String(_)) => {
+            return Err(format!("{id}: oracle_skip needs a non-empty reason"))
+        }
+        Some(_) => return Err(format!("{id}: oracle_skip must be a string")),
+    };
+
+    // Declaring both an oracle and a non-applicable oracle is ambiguous: the
+    // reader cannot tell which layer was meant to run.
+    if oracle_skip.is_some() && doc.get("oracle").is_some() {
+        return Err(format!("{id}: a fixture may declare either oracle or oracle_skip, not both"));
+    }
+
     if timeout_cycles <= reset_cycles {
         return Err(format!("{id}: timeout_cycles must exceed reset_cycles"));
     }
@@ -338,6 +469,17 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
                         None => None,
                         Some(v) => Some(v.as_u64().ok_or_else(|| format!("{id}: allow_unknown.until_cycle must be a number"))? as usize),
                     };
+                    let from_cycle = match item.get("from_cycle") {
+                        None => None,
+                        Some(v) => Some(v.as_u64().ok_or_else(|| format!("{id}: allow_unknown.from_cycle must be a number"))? as usize),
+                    };
+                    if let (Some(a), Some(b)) = (from_cycle, until_cycle) {
+                        if a > b {
+                            return Err(format!(
+                                "{id}: allow_unknown {signal:?} window {a}..={b} is empty (from_cycle after until_cycle)"
+                            ));
+                        }
+                    }
                     let note = item
                         .get("note")
                         .and_then(Value::as_str)
@@ -346,7 +488,7 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
                     if !observations.iter().any(|o| o.name == signal) {
                         return Err(format!("{id}: allow_unknown {signal:?} is not an observed signal"));
                     }
-                    out.push(UnknownExclusion { signal, until_cycle, note });
+                    out.push(UnknownExclusion { signal, from_cycle, until_cycle, note });
                 }
                 out
             }
@@ -381,6 +523,8 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
         observations,
         memsig,
         oracle,
+        oracle_skip,
+        reset_pulses,
         tier,
         tags: str_list(&doc, "tags", vec![])?,
         profile: str_list(&doc, "profile", vec![])?,
@@ -447,6 +591,8 @@ fn blank_fixture() -> CapFixture {
         observations: vec![],
         memsig: None,
         oracle: None,
+        oracle_skip: None,
+        reset_pulses: vec![],
         tier: "extended".into(),
         tags: vec![],
         profile: vec![],
@@ -626,7 +772,7 @@ pub fn run_cap_svboard(f: &CapFixture) -> Result<(Vec<Obs>, bool), String> {
     let mut halted_at = None;
     for cycle in 0..f.timeout_cycles {
         for (loc, (name, _)) in in_locs.iter().zip(&f.inputs) {
-            let hi = cycle < f.reset_cycles && *name == f.reset_port;
+            let hi = *name == f.reset_port && f.reset_active(cycle);
             sim.set_val(loc, Val { bits: vec![if hi { Bit::One } else { Bit::Zero }], signed: false });
         }
         let observed = cycle >= f.observe_from_cycle;
@@ -744,7 +890,8 @@ pub fn gen_cap_bench(f: &CapFixture) -> String {
     tb.push_str(&format!("  initial begin\n    for (c = 0; c < {}; c = c + 1) begin\n", f.timeout_cycles));
     for (name, width) in &f.inputs {
         let active = if name == &f.reset_port { format!("{width}'d1") } else { format!("{width}'d0") };
-        tb.push_str(&format!("      {name} = (c < {}) ? {active} : {width}'d0;\n", f.reset_cycles));
+        let cond = f.reset_condition_verilog("c");
+        tb.push_str(&format!("      {name} = {cond} ? {active} : {width}'d0;\n"));
     }
     tb.push_str(&format!("      #{};\n", f.low_ns - 0.001));
     // The clock edge is unconditional: the observation window must never
@@ -907,6 +1054,9 @@ pub struct OracleReport {
 
 /// Run the independently authored ISS on the same program image.
 pub fn run_oracle(f: &CapFixture) -> Result<OracleReport, String> {
+    if let Some(reason) = &f.oracle_skip {
+        return Err(format!("oracle not applicable: {reason}"));
+    }
     let Some(oracle) = &f.oracle else {
         return Err("no architectural oracle declared in the fixture".into());
     };
@@ -1088,6 +1238,7 @@ fn status_word(s: Status) -> &'static str {
         Status::Pass => "PASS",
         Status::Fail => "FAIL",
         Status::Skip => "SKIP",
+        Status::NotApplicable => "n/a",
         Status::ExpectedFail => "XFAIL",
         Status::UnexpectedPass => "XPASS",
     }
@@ -1217,7 +1368,18 @@ pub fn run_cap_fixture(f: &CapFixture) -> CapReport {
             rep.parity_detail = Some(e);
         }
     }
-    // Architectural layer, reported separately from RTL parity.
+    // Architectural layer, reported separately from RTL parity.  A fixture that
+    // genuinely has no applicable oracle says so with a reason; that is printed
+    // as `n/a` and is not counted as a pass, a skip, or a failure.
+    if let Some(reason) = &f.oracle_skip {
+        rep.oracle = Status::NotApplicable;
+        rep.oracle_detail = Some(format!("not applicable: {reason}"));
+        // The engine commit streams still exist, so report how many there were
+        // rather than leaving the count at zero and looking like nothing ran.
+        if let Ok(c) = commits_from_trace(f, &ica) {
+            rep.commits = c.len();
+        }
+    }
     match run_oracle(f) {
         Ok(o) => {
             rep.commits = o.commits.len();
@@ -1260,8 +1422,18 @@ pub fn run_cap_fixture(f: &CapFixture) -> CapReport {
             }
         }
         Err(e) => {
-            rep.oracle = if e.starts_with("ORACLE-MISSING") && !required { Status::Skip } else { Status::Fail };
-            rep.oracle_detail = Some(e);
+            if f.oracle_skip.is_some() {
+                // The marker returned by run_oracle for a declared
+                // not-applicable oracle; the reason was already recorded above,
+                // so nothing is overwritten and nothing is hidden.
+            } else {
+                rep.oracle = if e.starts_with("ORACLE-MISSING") && !required {
+                    Status::Skip
+                } else {
+                    Status::Fail
+                };
+                rep.oracle_detail = Some(e);
+            }
         }
     }
     if rep.parity == Status::Fail || rep.oracle == Status::Fail {
@@ -1283,10 +1455,9 @@ fn blank_unknowns(f: &CapFixture, a: &[Obs], b: &[Obs]) -> (Vec<Obs>, Vec<Obs>) 
         if !(o.bits.contains('x') || o.bits.contains('z')) {
             continue;
         }
-        if let Some(ex) = f.allow_unknown.iter().find(|e| e.signal == o.signal) {
-            if ex.until_cycle.map_or(true, |c| o.cycle <= c as u64) {
-                drop.insert(key(o));
-            }
+        if let Some(ex) = f.allow_unknown.iter().find(|e| e.signal == o.signal && exclusion_covers(e, o.cycle)) {
+            let _ = ex; // the covering entry is what justifies dropping the sample
+            drop.insert(key(o));
         }
     }
     let keep = |t: &[Obs]| {
@@ -1315,22 +1486,19 @@ fn audit_unknowns(f: &CapFixture, who: &str, trace: &[Obs]) -> (Vec<String>, Vec
         if !(o.bits.contains('x') || o.bits.contains('z')) {
             continue;
         }
-        let Some(ex) = f.allow_unknown.iter().find(|e| e.signal == o.signal) else {
+        // A sample is excused only by a declaration that names its signal *and*
+        // covers its cycle.  Anything else is an error, and the message says
+        // which windows were declared so the gap is visible.
+        let Some(ex) = f.allow_unknown.iter().find(|e| e.signal == o.signal && exclusion_covers(e, o.cycle)) else {
             errs.push(format!(
-                "{who}: unknown value in required observation: cycle {} {} {} = {}",
-                o.cycle, o.phase, o.signal, o.bits
+                "{who}: unknown value for {} at cycle {} is outside every declared window (declared: {}) = {}",
+                o.signal,
+                o.cycle,
+                declared_windows(f, &o.signal),
+                o.bits
             ));
             continue;
         };
-        if let Some(last) = ex.until_cycle {
-            if o.cycle > last as u64 {
-                errs.push(format!(
-                    "{who}: unknown value for {} at cycle {} (declared exclusion ends at cycle {last}) = {}",
-                    o.signal, o.cycle, o.bits
-                ));
-                continue;
-            }
-        }
         let key = (who.to_string(), o.signal.clone());
         match counts.iter_mut().find(|(k, ..)| *k == key) {
             Some((_, n, lo, hi, ex_note)) => {
@@ -1504,6 +1672,19 @@ pub fn cap_cli(args: &[String]) -> i32 {
                 }
                 println!("  source: {} [{}]", file, if ok { "present" } else { "MISSING" });
             }
+            if !f.reset_pulses.is_empty() {
+                println!(
+                    "  reset pulses: {}",
+                    f.reset_pulses
+                        .iter()
+                        .map(|(s, l)| format!("cycles {}..{} ({l} cycle(s))", s, s + l))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            if let Some(r) = &f.oracle_skip {
+                println!("  oracle: not applicable - {r}");
+            }
             if !f.params.is_empty() {
                 println!(
                     "  params: {}",
@@ -1611,7 +1792,10 @@ pub fn cap_cli(args: &[String]) -> i32 {
         if !r.unknown_notes.is_empty() {
             // The unknown-value audit trail: every sample that was excluded
             // because it had no logic value in one engine is counted here.
-            println!("  unknowns | {} exclusion(s) declared:", r.unknown_notes.len());
+            println!(
+                "  unknowns | {} signal(s) carried samples with no logic value, each covered by a declared window:",
+                r.unknown_notes.len()
+            );
             for n in &r.unknown_notes {
                 println!("  unknowns | {n}");
             }
@@ -1842,6 +2026,146 @@ mod tests {
             assert!(load(&bad).is_err(), "should reject: {bad}");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_pulses_are_validated_and_drive_both_engines_from_one_definition() {
+        let dir = std::env::temp_dir().join(format!("svboard-cap-pulses-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let base = r#"{"schema":"svboard-capstone/1","id":"m","top":"t","files":["a.v"],
+            "inputs":[{"name":"rst","width":1}],
+            "observations":[{"name":"o_done","width":1}],
+            "halt_signal":"o_done","reset_cycles":2,"timeout_cycles":50}"#;
+        let load = |text: &str| -> Result<CapFixture, String> {
+            let p = dir.join("m.json");
+            fs::write(&p, text).unwrap();
+            load_cap_fixture(&p)
+        };
+
+        let with = |tail: &str| base.replace("\"timeout_cycles\":50", &format!("\"timeout_cycles\":50,{tail}"));
+        let ok = load(&with(
+            r#""reset_pulses":[{"start_cycle":10,"cycles":2},{"start_cycle":30,"cycles":4}]"#,
+        ))
+        .expect("ordered, disjoint pulses should load");
+        assert_eq!(ok.reset_pulses, vec![(10, 2), (30, 4)]);
+        // One definition answers for both engines: the Rust stepper and the
+        // generated bench ask the same question, in the same cycle numbering
+        // that indexes the observations.
+        assert!(ok.reset_active(0) && ok.reset_active(1), "initial reset");
+        assert!(!ok.reset_active(2) && !ok.reset_active(9));
+        assert!(ok.reset_active(10) && ok.reset_active(11));
+        assert!(!ok.reset_active(12), "a pulse must end when its length says so");
+        assert!(ok.reset_active(30) && ok.reset_active(33));
+        assert!(!ok.reset_active(34));
+        assert_eq!(
+            ok.reset_condition_verilog("c"),
+            "(c < 2) || ((c >= 10) && (c < 12)) || ((c >= 30) && (c < 34))"
+        );
+        let tb = gen_cap_bench(&ok);
+        assert!(
+            tb.contains("rst = (c < 2) || ((c >= 10) && (c < 12)) || ((c >= 30) && (c < 34)) ? 1'd1 : 1'd0;"),
+            "the bench must drive reset from the same definition:\n{tb}"
+        );
+
+        for bad in [
+            with(r#""reset_pulses":[{"start_cycle":10,"cycles":0}]"#),
+            with(r#""reset_pulses":[{"start_cycle":10,"cycles":5},{"start_cycle":12,"cycles":2}]"#),
+            with(r#""reset_pulses":[{"start_cycle":1,"cycles":2}]"#),
+            with(r#""reset_pulses":[{"start_cycle":48,"cycles":5}]"#),
+            with(r#""reset_pulses":"10..12""#),
+        ] {
+            assert!(load(&bad).is_err(), "should reject: {bad}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fixture_with_no_applicable_oracle_says_so_with_a_reason() {
+        let dir = std::env::temp_dir().join(format!("svboard-cap-oracleskip-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let base = r#"{"schema":"svboard-capstone/1","id":"m","top":"t","files":["a.v"],
+            "inputs":[{"name":"rst","width":1}],
+            "observations":[{"name":"o_done","width":1}],
+            "halt_signal":"o_done","reset_cycles":2,"timeout_cycles":50}"#;
+        let load = |text: &str| -> Result<CapFixture, String> {
+            let p = dir.join("m.json");
+            fs::write(&p, text).unwrap();
+            load_cap_fixture(&p)
+        };
+        let with = |tail: &str| base.replace("\"timeout_cycles\":50", &format!("\"timeout_cycles\":50,{tail}"));
+
+        let f = load(&with(r#""oracle_skip":"the ISS models one uninterrupted run""#))
+            .expect("a declared non-applicable oracle should load");
+        assert_eq!(f.oracle_skip.as_deref(), Some("the ISS models one uninterrupted run"));
+        // The marker keeps run_cap_fixture from treating it as a missing oracle.
+        assert_eq!(
+            run_oracle(&f).unwrap_err(),
+            "oracle not applicable: the ISS models one uninterrupted run"
+        );
+
+        for bad in [
+            with(r#""oracle":{"script":"x.py","image":"y.hex"},"oracle_skip":"both at once""#),
+            with(r#""oracle_skip":""#),
+            with(r#""oracle_skip":42"#),
+        ] {
+            assert!(load(&bad).is_err(), "should reject: {bad}");
+        }
+        // A fixture that declares neither still says why the oracle is missing.
+        let plain = load(base).unwrap();
+        assert!(run_oracle(&plain).unwrap_err().contains("no architectural oracle declared"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_windows_excuse_only_their_own_cycles_and_never_a_resolved_sample() {
+        let mut f = fixture();
+        f.allow_unknown = vec![
+            UnknownExclusion {
+                signal: "o_wdata".into(),
+                from_cycle: Some(10),
+                until_cycle: Some(20),
+                note: "before the core drives the bus".into(),
+            },
+            UnknownExclusion {
+                signal: "o_wdata".into(),
+                from_cycle: Some(40),
+                until_cycle: Some(45),
+                note: "again after the mid-run reset pulse".into(),
+            },
+        ];
+        let resolved = hex32(7);
+        let unknown = "x".repeat(32);
+        let sample = |cycle: u64, bits: &str| obs(cycle, "post", "o_wdata", 32, bits);
+
+        let (notes, errs) = audit_unknowns(
+            &f,
+            "Icarus",
+            &[sample(12, &unknown), sample(30, &unknown), sample(42, &resolved)],
+        );
+        assert_eq!(errs.len(), 1, "only the sample between the windows is unexcused: {errs:?}");
+        assert!(
+            errs[0].contains("cycle 30") && errs[0].contains("10..=20, 40..=45"),
+            "the error must name the offending cycle and the windows that missed it: {}", &errs[0]
+        );
+        assert_eq!(notes.len(), 1, "one aggregate line for the covered window: {notes:?}");
+
+        let (ka, kb) = blank_unknowns(
+            &f,
+            &[sample(12, &unknown), sample(15, &resolved), sample(42, &resolved)],
+            &[sample(12, &resolved), sample(15, &resolved), sample(42, &resolved)],
+        );
+        assert_eq!(ka.len(), 2, "the unknown sample inside a window is dropped: {ka:?}");
+        // The paired sample at the same cycle is dropped from the other engine
+        // too - a comparison would otherwise be comparing a resolved value
+        // against nothing - but a sample both engines resolve is never dropped,
+        // even when its cycle sits inside a window.
+        assert_eq!(kb.len(), 2, "the paired unknown is dropped from the other side too: {kb:?}");
+        for t in [&ka, &kb] {
+            assert!(
+                t.iter().any(|o| o.cycle == 15) && t.iter().any(|o| o.cycle == 42),
+                "resolved samples inside a window survive: {t:?}"
+            );
+        }
     }
 
     #[test]
