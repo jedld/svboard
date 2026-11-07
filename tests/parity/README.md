@@ -89,6 +89,29 @@ accepts it but no differential evidence; **unsupported** = recorded gap.
 | Four-state | X/Z propagation through operators | unverified | engine is two-state; fixtures never emit required X |
 | Diagnostics | parser-error parity (expected diagnostics lists) | tested | fixture manifests carry `parser_errors` |
 
+## The type shapes that used to be dropped (`parity_type_gaps`, XFAIL)
+
+A `typedef struct packed { ... } byte_t;` written **outside any module or package** was
+dropped in silence: the name reached a module as a plain `logic`, so a multi-field
+struct read as `w.hi` became a one-bit part select — a wrong value with nothing
+wrong-looking about it. File-scope typedefs now live on `Design.typedefs`, are merged
+across the files of a compilation (last definition of a name wins, so a header pulled in
+by two files cannot leave two entries under one name), and resolve after module and
+package typedefs, which shadow them. Inline anonymous packed `struct` declarations parse
+as well: `parse_type` handles `struct` / `packed struct` / `enum` itself through
+`parse_struct_body` / `parse_enum_body` instead of every call site hand-rolling its own
+copy, and the type parsers no longer swallow the declarator's `;`. That `;` business
+matters more than it sounds: the file-scope typedef path was *missing* it and the
+inline-struct path was *eating* it, which is what made the statement following an inline
+anonymous struct look like a syntax error.
+
+Two things stay broken and are pinned rather than hidden, in one XFAIL fixture with the
+reason spelled out: an inline anonymous **enum** declaration still eats tokens past
+itself, so the instance after it is rejected; and with that declaration deleted both
+engines elaborate the file but diverge at observation 7 of 90, so the file-scope-typedef
+/ module-scope-shadowing values are not right either. Neither has been diagnosed
+further — the fixture exists so that a fix has to show itself.
+
 ## Seeded random differential fixtures
 
 `--parity --random N [--seed S] [--vectors V]` generates N expression/FSM
