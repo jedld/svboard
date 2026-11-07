@@ -663,6 +663,9 @@ make parity-extended     # fast + elaboration/package/composition tiers
 make parity-list         # fixture inventory
 make parity-random       # seeded random expression search (SEED=, N=, VECTORS=)
 make capstone            # pinned PicoRV32: RTL parity + architectural oracle
+                         # (4 fixtures: baseline, bus wait states, reset during
+                         #  execution, and a 276-word program with wider RV32I
+                         #  coverage — see tests/capstone/README.md)
 make capstone-list       # manifest, source presence, unknown exclusions, provenance
 make ci                  # the whole required sequence, exactly as CI runs it
 ```
@@ -672,6 +675,9 @@ request (unit tests, both parity tiers, the capstone and its image oracle, the
 measurement rows, and upload of the failure artifacts), and
 `.github/workflows/random-parity.yml` runs a scheduled seeded expression sweep on
 seeds it has never used before — exploratory, so it reports rather than gates.
+Both have been observed green on GitHub Actions (runs 42362935386, 42363729195
+and 42365593578 on `main`, job "unit tests + Icarus differential parity + CPU
+capstone"); `gh run list` reproduces that check.
 
 Alongside the authored fixtures, `make parity-random` generates expression
 designs from a seed and runs both engines on them — 840 of them currently match
