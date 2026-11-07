@@ -150,6 +150,22 @@
     {
       "name": "y_negmul",
       "width": 8
+    },
+    {
+      "name": "y_cmpiso",
+      "width": 8
+    },
+    {
+      "name": "y_cmpsh",
+      "width": 8
+    },
+    {
+      "name": "y_tern",
+      "width": 8
+    },
+    {
+      "name": "y_tern2",
+      "width": 8
     }
   ],
   "vectors": [
@@ -165,6 +181,10 @@
         "0"
       ],
       "observe": [
+        false,
+        false,
+        false,
+        false,
         false,
         false,
         false,
@@ -224,6 +244,10 @@
         true,
         true,
         true,
+        true,
+        true,
+        true,
+        true,
         true
       ]
     },
@@ -261,6 +285,10 @@
         true,
         true,
         true,
+        true,
+        true,
+        true,
+        true,
         true
       ]
     },
@@ -276,6 +304,10 @@
         "1"
       ],
       "observe": [
+        true,
+        true,
+        true,
+        true,
         true,
         true,
         true,
@@ -335,6 +367,10 @@
         true,
         true,
         true,
+        true,
+        true,
+        true,
+        true,
         true
       ]
     },
@@ -350,6 +386,10 @@
         "2"
       ],
       "observe": [
+        true,
+        true,
+        true,
+        true,
         true,
         true,
         true,
@@ -409,6 +449,10 @@
         true,
         true,
         true,
+        true,
+        true,
+        true,
+        true,
         true
       ]
     },
@@ -424,6 +468,10 @@
         "1"
       ],
       "observe": [
+        true,
+        true,
+        true,
+        true,
         true,
         true,
         true,
@@ -483,6 +531,10 @@
         true,
         true,
         true,
+        true,
+        true,
+        true,
+        true,
         true
       ]
     },
@@ -520,6 +572,10 @@
         true,
         true,
         true,
+        true,
+        true,
+        true,
+        true,
         true
       ]
     },
@@ -535,6 +591,133 @@
         "3"
       ],
       "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "0",
+        "1",
+        "1",
+        "1",
+        "0",
+        "0",
+        "3",
+        "1"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "0",
+        "0",
+        "1",
+        "0",
+        "2",
+        "9",
+        "17",
+        "2"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "0",
+        "1",
+        "1",
+        "0",
+        "15",
+        "7",
+        "9",
+        "3"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
         true,
         true,
         true,

@@ -666,6 +666,13 @@ make capstone            # pinned PicoRV32: RTL parity + architectural oracle
 make capstone-list       # manifest, source presence, unknown exclusions, provenance
 ```
 
+Alongside the authored fixtures, `make parity-random` generates expression
+designs from a seed and runs both engines on them — 840 of them currently match
+Icarus sample-for-sample, and every rule they exposed is minimized back into
+`tests/parity/fixtures/` as a checked-in regression (see
+`tests/parity/README.md` for the feature matrix, the defect classes, and the
+triage-by-revert procedure).
+
 Fixtures live in `tests/parity/duts` + `tests/parity/fixtures` (schema
 `svboard-parity/1`); the capstone — pinned unmodified PicoRV32 (ISC, see
 `tests/capstone/picorv32/PROVENANCE.md`), an authored SoC harness, a

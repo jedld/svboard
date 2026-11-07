@@ -18,8 +18,7 @@
     "combinational",
     "unsigned-ports"
   ],
-  "expected_fail": "mixed-type operand conversion: when one operand of a binary operator is unsigned, svboard converts the finished value of a `-$signed(x)` operand (giving +1 for 1'b1) while Icarus lets the unsigned context reach through the unary minus into the cast, so it subtracts -1 instead. Modeling that reach-through changes more seeded-random shapes than it fixes, so the difference is recorded here with its exact boundary: the same cast at the top of a right-hand side (q2), and a non-unary signed operand (q3), agree with Icarus today.",
-  "note": "Expected-fail differential fixture: documents a known deviation. An unexpected pass is a hard failure, so the deviation cannot be silently forgotten or quietly widened.",
+  "note": "Pins how a mixed-type binary operator converts a `-$signed(x)` operand: Icarus lets the operator's combined type reach through the context-determined unary minus into the cast's *result* (so it subtracts -1), while the cast never pushes a type into its own argument. q2 (the same cast on its own) and q3 (a signed operand without the unary) pin the boundary: there the cast keeps its own signedness. Measured: implementing only half of this rule moved the seeded random sweep from 239/240 to 228/240; implementing both halves gives 240/240.",
   "inputs": [],
   "outputs": [
     {
@@ -45,12 +44,17 @@
     {
       "name": "q6",
       "width": 16
+    },
+    {
+      "name": "q7",
+      "width": 16
     }
   ],
   "vectors": [
     {
       "drive": [],
       "observe": [
+        true,
         true,
         true,
         true,

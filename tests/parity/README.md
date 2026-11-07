@@ -83,7 +83,9 @@ accepts it but no differential evidence; **unsupported** = recorded gap.
 | Expressions | `$signed(e)` / `$unsigned(e)` argument is self-determined; the cast re-labels the bits | tested | `parity_cast_ctx`; LRM 11.4.10 — the enclosing assignment width must not leak into the argument, so `$unsigned(4'hF * 4'h3)` is `0x0d`, not `0x2d` |
 | Expressions | product width = the operation width, never the sum of the operand widths | tested | `parity_expr`, `parity_cast_ctx`; defect class: `*` widened its result to `x.width()+y.width()`, keeping bits Icarus truncates |
 | Expressions | a context-determined unary operand is negated at its operator's size (`(-one) * 4'hF`) | tested | `parity_cast_ctx`; defect class: an operand narrower than the operation was never converted, so a 1-bit negation was truncated to 1 bit and then extended |
-| Expressions | a mixed-type binary operator reaching through a unary minus into a `$signed()` cast | **deviation, pinned** | `parity_signed_unary` (expected_fail): Icarus lets the unsigned context pass through `-$signed(1'b1)` and subtracts `-1`; svboard converts the finished operand (`+1`). The same cast at the top of a right-hand side, and a signed operand without the unary, agree — the fixture pins that boundary too. Modelling the reach-through was measured to break more seeded-random shapes than it fixes, so the difference is recorded, not hidden |
+| Expressions | a cast's *result* follows the enclosing operator's combined type, but a cast never pushes a type into its own argument | tested | `parity_signed_unary`, `parity_expr_ctx`; both halves are needed: implementing only the first moved the random sweep 239/240 → 228/240. Defect class: `$signed(e)` re-labelled the bits and ignored the operator conversion, so `X - (-$signed(1'b1))` subtracted +1 where Icarus subtracts -1 |
+| Expressions | a self-determined operator (`>=`, `==`, `&&`, …) keeps its own type context when an enclosing operator converts its value | tested | `parity_expr_ctx`; defect class: the conversion reached *into* the comparison and re-typed its operands, so `X & ($signed(a) >= $signed(b))` compared unsigned |
+| Expressions | ternary branches share one size, and each branch's internals size to it (`cond ? (4'h7 & widx) : (one << widx)`) | tested | `parity_expr_ctx`; defect class: a branch shift took `one`'s 1 bit, truncated to 0, and was only widened afterwards |
 | Four-state | X/Z propagation through operators | unverified | engine is two-state; fixtures never emit required X |
 | Diagnostics | parser-error parity (expected diagnostics lists) | tested | fixture manifests carry `parser_errors` |
 
@@ -103,14 +105,18 @@ a claim of coverage: whatever they expose is minimized and added to
 `fixtures/` as a checked-in regression (that is how `parity_expr_ctx` came to
 exist) and pinned by a Rust unit test in the owning module.
 
-Current state, `--random 24 --vectors 6` over seeds 100…1000 (step 100, 240
-fixtures): **239 pass, 1 fail** (seed 600).  That one mismatch is the recorded
-mixed-type/unary/cast deviation above, whose minimized form is the
-`parity_signed_unary` expected-fail fixture.  Earlier counts of this sweep are
-history, not current results: the same seeds gave 231/240 before the
-product-width and operand-conversion fixes landed, and 207/240 while an
-incorrect "a cast propagates its type downward" experiment was in place — which
-is how that experiment was rejected.
+Current state of the seeded search: four batches of 240 fixtures
+(seeds 100…3000 step 100) plus an unseen-seed holdout (120 fixtures at seeds
+3100, 3250, 3400, 3555, 3707) — **840 generated expression designs, all matching
+Icarus 12.0**, and no open `expected_fail` fixture in the suite.  Earlier counts
+of the same seeds are history, not current results, and they are what rejected
+wrong models: 231/240 before the product-width and operand-conversion fixes;
+207/240 while an incorrect "a cast propagates its type into its argument" model
+was in place; 228/240 when only half of the cast rule landed.  The generator is
+a search tool: it keeps finding real defects (the ternary-branch-size rule and
+the self-determined-type cut were both found this way), and each one is
+minimized into `fixtures/` and pinned by a unit test before the sweep is
+considered clean again.
 
 ## Adding or triaging a regression
 

@@ -1675,13 +1675,21 @@ impl Sim {
                 // operand of that type, exactly as for a binary operator.
                 let own = t0.signed && f0.signed;
                 let ps = sty.unwrap_or(own);
-                let tv = if ps != t0.signed {
-                    self.eval_typed(t, env, ctx, Some(ps))?
+                // The branches share a size as well as a type: each one is
+                // evaluated in *that* size, so context-determined internals
+                // (a shift, a unary minus) size themselves against the wider
+                // branch instead of truncating first and being widened after.
+                // `cond ? ($signed(4'h7) & widx) : (one << widx)` is the case:
+                // with a self-determined enclosing context, `one << widx` has to
+                // be taken at 4 bits (giving 2), not at the 1 bit of `one`.
+                let bs = t0.width().max(f0.width()).max(ctx.unwrap_or(0));
+                let tv = if ps != t0.signed || t0.width() != bs {
+                    self.eval_typed(t, env, Some(bs), Some(ps))?
                 } else {
                     t0
                 };
-                let fv = if ps != f0.signed {
-                    self.eval_typed(f, env, ctx, Some(ps))?
+                let fv = if ps != f0.signed || f0.width() != bs {
+                    self.eval_typed(f, env, Some(bs), Some(ps))?
                 } else {
                     f0
                 };
@@ -1713,12 +1721,28 @@ impl Sim {
                     Val::from_i128(v.to_int() - 1, 32)
                 })
             }
-            // `$signed(e)` / `$unsigned(e)`: e is evaluated self-determined and
-            // the finished bits are re-interpreted (IEEE 1364-2005 11.4.10).
-            // Icarus sometimes lets the cast's signedness reach into the
-            // argument's operators instead; that residual difference is
-            // recorded in tests/parity/README.md and pinned by the
-            // expected-fail fixture `parity_cast_ctx`.
+            // `$signed(e)` / `$unsigned(e)`: e is evaluated self-determined —
+            // the cast cuts the size context, so `$unsigned(4'hF * 4'h3)`
+            // multiplies at 4 bits and truncates — and the finished bits are
+            // then re-interpreted (IEEE 1364-2005 11.4.10).  Two halves, both
+            // measured against Icarus and against the seeded random sweep:
+            // (a) the cast's own *result* follows the enclosing type context
+            //     when a binary operator establishes one — that is how Icarus
+            //     subtracts -1 for `X - (-$signed(1'b1))`, the conversion
+            //     reaching the unary minus and the cast's value; and
+            // (b) a cast never transmits a type *into* its argument, so
+            //     `$signed($unsigned(x) - $signed(y))` keeps its operand types
+            //     as written.
+            // An assignment right-hand side contributes a size but no type
+            // (10.1), so there the cast simply keeps its own.
+            Expr::Call(f, args)
+                if args.len() == 1 && (f.as_str() == "$signed" || f.as_str() == "$unsigned") =>
+            {
+                let own = f.as_str() == "$signed";
+                let signed = sty.unwrap_or(own);
+                let v = self.eval_typed(&args[0], env, None, None)?;
+                Ok(Val { bits: v.bits, signed })
+            }
             Expr::Call(f, args) => {
                 let av: Vec<Val> = args
                     .iter()
@@ -1776,6 +1800,12 @@ impl Sim {
             "==" | "!=" | "===" | "!==" | "<" | "<=" | ">" | ">=" | "&&" | "||"
         );
         let octx = if self_determined { None } else { ctx };
+        // A self-determined operator also ignores an enclosing *type* context:
+        // `X & ($signed(a) >= $signed(b))` converts the comparison's finished
+        // value to unsigned, it does not make the comparison itself unsigned.
+        // Without this cut, the conversion pass re-evaluated the subexpression
+        // with the outer type and flipped the comparison's operand signedness.
+        let sty = if self_determined { None } else { sty };
         let ctx_w = ctx.unwrap_or(0);
         if op == "&&" {
             let x = self.eval_ctx(a, env, None)?;
@@ -4383,6 +4413,82 @@ mod semantics_regressions {
         );
         assert_eq!(hex(&sim, "e"), "1");
         assert_eq!(hex(&sim, "g"), "1");
+    }
+
+    #[test]
+    fn a_cast_follows_the_enclosing_operator_type_but_not_its_own_argument() {
+        // Icarus 12.0 prints q1=a662 q2=0001 q3=a660 q4=0004.  The combined
+        // type of the subtraction reaches through the unary minus into the
+        // cast's result (q1: it subtracts -1, not +1), but on its own the same
+        // cast keeps its own signedness (q2), and an outer cast does not push a
+        // type into a nested one (q4: the inner $unsigned keeps a logic shift,
+        // so 4'h8 >>> 1 is 4'h4, not the arithmetic 4'hc).
+        let sim = build_top(
+            "t",
+            "module t(output [15:0] q1, output [15:0] q2, output [15:0] q3, \
+                     output [15:0] q4); \
+             assign q1 = ((16'ha661 | 2'b01) - (-$signed(1'b1))); \
+             assign q2 = (-$signed(1'b1)); \
+             assign q3 = ((16'ha661 | 2'b01) - $signed(1'b1)); \
+             assign q4 = ($signed($unsigned(4'h8) >>> 4'h1)); endmodule",
+        );
+        assert_eq!(hex(&sim, "q1"), "a662");
+        assert_eq!(hex(&sim, "q2"), "0001");
+        assert_eq!(hex(&sim, "q3"), "a660");
+        assert_eq!(hex(&sim, "q4"), "0004");
+    }
+
+    #[test]
+    fn a_self_determined_operator_keeps_its_own_type_context() {
+        // Icarus 12.0 prints p1=0 p2=0 p3=0 p4=f p5=10.  A comparison inside an
+        // unsigned `&` or `|` contributes a converted *value*; the comparison
+        // itself stays signed, so `$signed(1'b1) >= $signed(4'h0)` is -1 >= 0
+        // (false) even though the surrounding operator is unsigned.  Letting the
+        // outer type reach in made that comparison unsigned and p3 became 6.
+        let sim = build_top(
+            "t",
+            "module t(output [3:0] p1, output [3:0] p2, output [3:0] p3, \
+                     output [3:0] p4, output [7:0] p5); \
+             assign p1 = ((4'h2 - $unsigned(4'h9)) \
+                            & ($signed(1'b1) >= $signed(4'h2))); \
+             assign p2 = ((4'h2 - $unsigned(4'h9)) \
+                            & ($unsigned(1'b1) >= $signed(4'h2))); \
+             assign p3 = ((4'hF - $unsigned(4'h9)) \
+                            & ($signed(1'b1) >= $signed(4'h0))); \
+             assign p4 = (4'h3 | (($signed(4'hF) >= $signed(4'h1)) ^ 4'hF)); \
+             assign p5 = ((8'h10 >> ($signed(4'hF) > $signed(4'h1))) \
+                            + (($signed(2'b10) < 1'b1) ? 8'h01 : 8'h00)); endmodule",
+        );
+        assert_eq!(hex(&sim, "p1"), "0");
+        assert_eq!(hex(&sim, "p2"), "0");
+        assert_eq!(hex(&sim, "p3"), "0");
+        assert_eq!(hex(&sim, "p4"), "f");
+        assert_eq!(hex(&sim, "p5"), "10");
+    }
+
+    #[test]
+    fn ternary_branches_share_a_size_so_their_internals_size_too() {
+        // Icarus 12.0 prints m1=02 for b=0/en=1/one=1/widx=1 and m1=03 m2=03
+        // for b=7/widx=3: inside a self-determined context (`$signed(...)`), the
+        // branch `one << widx` is taken at the width the *branches* agree on (4
+        // bits, giving 2), not at the 1 bit of `one` (which truncates to 0 and
+        // then widens back to zero).
+        let src_a = "module t(output [7:0] m1); reg [7:0] b; reg en, one; \
+                     reg [1:0] widx; \
+                     initial begin b = 8'd0; en = 1'b1; one = 1'b1; widx = 2'd1; end \
+                     assign m1 = $signed(((b && en) ? ($signed(4'h7) & widx) \
+                                       : (one << widx))); endmodule";
+        assert_eq!(hex(&build_top("t", src_a), "m1"), "02");
+        let src_b = "module t(output [7:0] m1, output [7:0] m2); reg [7:0] b; \
+                     reg en, one; reg [1:0] widx; \
+                     initial begin b = 8'd7; en = 1'b1; one = 1'b1; widx = 2'd3; end \
+                     assign m1 = $signed(((b && en) ? ($signed(4'h7) & widx) \
+                                       : (one << widx))); \
+                     assign m2 = $signed(((b && en) ? ($signed(4'hF) & widx) \
+                                       : (one << widx))); endmodule";
+        let sim = build_top("t", src_b);
+        assert_eq!(hex(&sim, "m1"), "03");
+        assert_eq!(hex(&sim, "m2"), "03");
     }
 
     #[test]

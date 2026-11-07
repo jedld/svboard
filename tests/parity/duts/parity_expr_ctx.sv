@@ -28,7 +28,7 @@ module parity_expr_ctx(
     y_shl, y_sha, y_shw, y_shamt, y_nest,
     y_conv, y_cnv2, y_keep, y_sgn,
     y_cmpsz, y_cmpty, y_uctx, y_uneg, y_lg, y_land, y_not, y_negs,
-    y_negsh, y_notadd, y_notsh, y_negmul,
+    y_negsh, y_notadd, y_notsh, y_negmul, y_cmpiso, y_cmpsh, y_tern, y_tern2,
     scat, q_reg
 );
   input clk, rst, en, one;
@@ -43,6 +43,8 @@ module parity_expr_ctx(
   output [7:0] y_not, y_negs;
   output [7:0] y_land;
   output [7:0] y_negmul;
+  output [7:0] y_cmpiso, y_cmpsh;
+  output [7:0] y_tern, y_tern2;
   output [7:0] y_negsh, y_notadd, y_notsh;
   output reg [3:0] scat;
   output reg [7:0] q_reg;
@@ -91,6 +93,14 @@ module parity_expr_ctx(
   // A 1-bit unary minus inside a wider expression: the context reaches the
   // unary operator, and the multiplication then happens at the wider size.
   assign y_negmul = ((-one) * memr[sel]);
+  // A comparison inside an unsigned operator contributes a converted value,
+  // not a re-typed comparison: the operands of `>=` keep their own signedness.
+  assign y_cmpiso = ((u4 - $unsigned(4'h9)) & ($signed(one) >= $signed(u4)));
+  assign y_cmpsh = (8'h10 >> ($signed(k4) > $signed(u4)));
+  // Ternary branches share a size, so a shift in one branch is taken at the
+  // width the branches agree on even under a self-determined cast.
+  assign y_tern = ($signed(((k8 && en) ? ($signed(4'h7) & sel2) : (one << sel2))));
+  assign y_tern2 = ($signed((sel ? (u4 >>> sel2) : (one << sel2))));
 
   always @(posedge clk) begin
     if (rst) begin
