@@ -10,7 +10,7 @@
   ],
   "include_dirs": [
     "tests/capstone/picorv32",
-    "tests/capstone/harness"
+    "tests/capstone/firmware/capstone-1"
   ],
   "params": {},
   "clock": {
@@ -252,7 +252,7 @@
   "oracle": {
     "tool": "python3",
     "script": "tests/capstone/harness/riscv_iss.py",
-    "image": "tests/capstone/harness/firmware.hex"
+    "image": "tests/capstone/firmware/capstone-1/firmware.hex"
   },
   "tags": [
     "cpu",

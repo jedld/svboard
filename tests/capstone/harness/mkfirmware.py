@@ -10,6 +10,10 @@ emitting:
                           consume identical text)
   firmware.listing.txt    the source listing with per-word encodings
 
+Written into the variant's own directory (see VARIANTS below).  Pick one with
+`--variant NAME`; `verify_image.py` checks every variant's checked-in image
+against its source, so a stale image is a hard failure.
+
 The program exercises: lui/auipc, add/sub, and/or/xor, slt/sltu (+i),
 slli/srli/srai, word/half/byte stores and loads incl. sign extension,
 all six branches (signed vs unsigned), jal/jalr linking, a dependent
@@ -279,17 +283,400 @@ end:
 """
 
 
+# ------------------------------------------------------------------ program 2
+
+# "capstone-2": a longer program (about 330 words) for the same pinned core, the
+# same harness and the same memory map.  It adds the coverage stage 4 asks for:
+# register-form shifts with shamt masking, shift amounts at both edges, ALU at
+# the INT_MIN/INT_MAX boundaries where the result must wrap, byte/half/word
+# stores into every lane of a word and the read-back that proves the other lanes
+# were untouched, store-then-load of the same address, dependent ALU chains,
+# load-use at zero, one and two instructions of spacing, all six real branches
+# taken and not taken, a loop whose exit is decided by a value read from RAM,
+# two loops that write and then read the signature window, nested calls with
+# jal/jalr linking, a computed jalr with an odd offset (the ISA ignores bit 0 of
+# the target), and writes to x0 that must be discarded.
+PROGRAM_LONG = """
+_start:
+    lui x15, 0x40000          # trace port base
+    lui x14, 0x80000          # halt port base
+    lui x13, 0x1
+    srli x13, x13, 1          # data base (RAM) = 0x0000_0800
+    # --- boundary constants
+    lui x1, 0x80000
+    addi x1, x1, -1           # x1 = 0x7FFF_FFFF (INT_MAX). Note: `lui 0x7FFFF`
+                              # plus `addi 0x7FF` would NOT reach it - the
+                              # U-immediate is a 20-bit field and the I-immediate
+                              # is signed 12-bit, so 0x7FFF_F000 + 0x7FF is the
+                              # best that route can do.
+    lui x2, 0x80000           # x2 = 0x8000_0000 (INT_MIN; lui sign extends)
+    lui x3, 0xFFFFF
+    addi x3, x3, -1           # x3 = 0xFFFF_FFFF (-1)
+    sw x1, 0(x15)
+    sw x2, 0(x15)
+    sw x3, 0(x15)
+    # --- ALU at the boundaries: wrapping is required, traps are not
+    add x4, x1, x2
+    sw x4, 0(x15)             # 0xFFFF_FFFF
+    add x4, x1, x1
+    sw x4, 0(x15)             # 0xFFFF_FFFE (wraps)
+    sub x4, x2, x1
+    sw x4, 0(x15)             # 1 (the subtraction wraps past INT_MIN)
+    sub x4, x0, x1
+    sw x4, 0(x15)             # 0x8000_0001
+    sub x4, x1, x3
+    sw x4, 0(x15)             # 0x8000_0000
+    slt x4, x1, x2
+    slt x5, x2, x1
+    sltu x6, x1, x2
+    sltu x7, x2, x1
+    sw x4, 0(x15)             # 0
+    sw x5, 0(x15)             # 1
+    sw x6, 0(x15)             # 1
+    sw x7, 0(x15)             # 0
+    slti x4, x1, -1
+    sltiu x5, x1, -1
+    slti x6, x2, -1
+    sltiu x7, x2, -1
+    sw x4, 0(x15)             # 0
+    sw x5, 0(x15)             # 1
+    sw x6, 0(x15)             # 1: INT_MIN unsigned is below all-ones
+    sw x7, 0(x15)             # 1: same reason
+    xor x4, x1, x3
+    and x5, x2, x3
+    or x6, x1, x3
+    sw x4, 0(x15)             # 0x8000_0000
+    sw x5, 0(x15)             # 0x8000_0000
+    sw x6, 0(x15)             # 0xFFFF_FFFF
+    # --- register-form shifts: only the low five bits of rs2 are the amount
+    addi x7, x0, 0
+    addi x8, x0, 1
+    addi x9, x0, 31
+    addi x10, x0, 32          # an amount of 32 means "shift by nothing"
+    addi x11, x0, 33          # an amount of 33 means "shift by one"
+    lui x12, 0x80000
+    srli x12, x12, 26         # x12 = 31, produced by shifting rather than addi
+    sll x4, x1, x8
+    sw x4, 0(x15)             # 0xFFFF_FFFE
+    srl x4, x1, x9
+    sw x4, 0(x15)             # 1
+    sra x4, x1, x9
+    sw x4, 0(x15)             # 0
+    sra x4, x2, x8
+    sw x4, 0(x15)             # 0xC000_0000
+    sra x4, x2, x9
+    sw x4, 0(x15)             # 0xFFFF_FFFF
+    srl x4, x2, x9
+    sw x4, 0(x15)             # 1
+    sll x4, x3, x8
+    sw x4, 0(x15)             # 0xFFFF_FFFE
+    sll x4, x1, x10
+    sw x4, 0(x15)             # amount 32 -> unchanged
+    srl x4, x2, x11
+    sw x4, 0(x15)             # amount 33 -> 0x4000_0000
+    sra x4, x2, x12
+    sw x4, 0(x15)             # amount 31 -> all ones
+    srl x4, x3, x7
+    sw x4, 0(x15)             # amount 0 -> unchanged
+    # --- immediate shifts at both edges
+    slli x4, x1, 31
+    sw x4, 0(x15)             # 0x8000_0000
+    srli x4, x2, 31
+    sw x4, 0(x15)             # 1
+    srai x4, x2, 31
+    sw x4, 0(x15)             # 0xFFFF_FFFF
+    srai x4, x1, 31
+    sw x4, 0(x15)             # 0
+    slli x4, x3, 0
+    sw x4, 0(x15)
+    srai x4, x3, 0
+    sw x4, 0(x15)
+    srli x4, x3, 0
+    sw x4, 0(x15)
+    # --- loads and stores over every lane, with sign extension
+    sw x1, 0(x13)
+    sw x2, 4(x13)
+    sw x3, 8(x13)
+    lb x4, 0(x13)
+    sw x4, 0(x15)
+    lb x4, 3(x13)
+    sw x4, 0(x15)
+    lbu x4, 3(x13)
+    sw x4, 0(x15)
+    lbu x4, 0(x13)
+    sw x4, 0(x15)
+    lh x4, 0(x13)
+    sw x4, 0(x15)             # 0x5678
+    lh x4, 2(x13)
+    sw x4, 0(x15)             # 0x1234
+    lhu x4, 2(x13)
+    sw x4, 0(x15)
+    lh x4, 6(x13)
+    sw x4, 0(x15)             # upper half of x2: 0x8000 sign extends
+    lhu x4, 6(x13)
+    sw x4, 0(x15)             # 0x8000
+    lh x4, 10(x13)
+    sw x4, 0(x15)             # -1
+    lhu x4, 10(x13)
+    sw x4, 0(x15)             # 0xFFFF
+    # four byte stores, one per lane of a single word, then read the word back
+    addi x6, x13, 16
+    sb x2, 0(x6)              # lane 0 (x2's low byte is zero)
+    sb x1, 1(x6)              # lane 1 = 0x78
+    sb x3, 2(x6)              # lane 2 = 0xFF
+    sb x2, 3(x6)              # lane 3 = 0x00
+    lw x4, 0(x6)
+    sw x4, 0(x15)             # the un-strobed lanes must keep their old value
+    # a halfword store spanning lanes 2..3, then read the whole word back
+    addi x7, x13, 20
+    sh x3, 0(x7)              # 0xFFFF into the upper half
+    lw x4, 0(x7)
+    sw x4, 0(x15)             # the lower half must be untouched
+    lh x4, 0(x7)
+    sw x4, 0(x15)
+    lhu x4, 0(x7)
+    sw x4, 0(x15)
+    # store, then immediate load of the same address
+    addi x8, x13, 24
+    sw x1, 0(x8)
+    lw x4, 0(x8)
+    addi x4, x4, 1
+    sw x4, 0(x15)             # INT_MAX + 1 wraps to INT_MIN
+    # --- dependent chains: four ALU ops back to back
+    addi x20, x0, 1
+    add x20, x20, x20
+    add x20, x20, x20
+    add x20, x20, x20
+    add x20, x20, x20
+    sw x20, 0(x15)            # 16
+    # a load used by the very next instruction, then two more dependent results
+    lw x21, 0(x13)
+    add x22, x21, x20
+    xor x23, x22, x21
+    and x24, x23, x20
+    sw x22, 0(x15)
+    sw x23, 0(x15)
+    sw x24, 0(x15)
+    # a load used one instruction later
+    lw x25, 4(x13)
+    addi x26, x0, 3
+    add x27, x25, x26
+    sw x27, 0(x15)
+    # a load used two instructions later
+    lw x28, 8(x13)
+    addi x26, x0, 0
+    addi x26, x0, 7
+    add x29, x28, x26
+    sw x29, 0(x15)
+    # --- every real branch, taken and not taken, on the boundary constants
+    beq x1, x2, n1
+    addi x4, x0, 101
+    sw x4, 0(x15)
+    j y1
+n1:
+    addi x4, x0, 102
+    sw x4, 0(x15)
+y1:
+    bne x1, x3, n2
+    addi x4, x0, 103
+    sw x4, 0(x15)
+    j y2
+n2:
+    addi x4, x0, 104
+    sw x4, 0(x15)
+y2:
+    blt x2, x1, n3            # signed: INT_MIN < INT_MAX
+    addi x4, x0, 105
+    sw x4, 0(x15)
+    j y3
+n3:
+    addi x4, x0, 106
+    sw x4, 0(x15)
+y3:
+    bge x1, x2, n4            # signed: INT_MAX >= INT_MIN
+    addi x4, x0, 107
+    sw x4, 0(x15)
+    j y4
+n4:
+    addi x4, x0, 108
+    sw x4, 0(x15)
+y4:
+    bltu x1, x2, n5           # unsigned: 0x7FFFFFFF < 0x80000000
+    addi x4, x0, 109
+    sw x4, 0(x15)
+    j y5
+n5:
+    addi x4, x0, 110
+    sw x4, 0(x15)
+y5:
+    bgeu x2, x1, n6           # unsigned: 0x80000000 >= 0x7FFFFFFF
+    addi x4, x0, 111
+    sw x4, 0(x15)
+    j y6
+n6:
+    addi x4, x0, 112
+    sw x4, 0(x15)
+y6:
+    blt x3, x1, n7            # signed: -1 < INT_MAX
+    addi x4, x0, 113
+    sw x4, 0(x15)
+    j y7
+n7:
+    addi x4, x0, 114
+    sw x4, 0(x15)
+y7:
+    bge x1, x3, n8            # signed: INT_MAX >= -1
+    addi x4, x0, 115
+    sw x4, 0(x15)
+    j y8
+n8:
+    addi x4, x0, 116
+    sw x4, 0(x15)
+y8:
+    bltu x3, x1, n9           # unsigned: 0xFFFFFFFF < 0x7FFFFFFF is false
+    addi x4, x0, 117
+    sw x4, 0(x15)
+    j y9
+n9:
+    addi x4, x0, 118
+    sw x4, 0(x15)
+y9:
+    # --- loop 1: countdown, backward taken branch, writes the window
+    addi x5, x0, 0
+    addi x6, x13, 0
+    addi x7, x0, 24
+loop1:
+    add x5, x5, x7
+    sw x5, 0(x6)
+    addi x6, x6, 4
+    addi x7, x7, -1
+    bne x7, x0, loop1
+    sw x5, 0(x15)             # 300
+    # --- loop 2: unsigned exit test, reads the window back
+    addi x5, x0, 0
+    addi x6, x13, 0
+    addi x7, x0, 0
+    addi x8, x0, 24
+loop2:
+    lw x21, 0(x6)
+    srli x21, x21, 1
+    add x5, x5, x21
+    addi x6, x6, 4
+    addi x7, x7, 1
+    bltu x7, x8, loop2
+    sw x5, 0(x15)
+    # --- loop 3: the exit is decided by a value read back from RAM
+    addi x6, x13, 0
+    addi x5, x0, 0
+loop3:
+    lw x21, 0(x6)
+    andi x22, x21, 0x0F       # mask of a loaded value
+    beq x22, x0, end3         # the loop ends at the first stored value whose
+                              # low nibble is zero - the exit is decided by what
+                              # loop 1 left in RAM, not by a counter
+    add x5, x5, x22
+    addi x6, x6, 4
+    j loop3
+end3:
+    sw x5, 0(x15)             # sum of the nibbles up to that point (the ISS
+                              # oracle computes it independently)
+    # --- calls: forward jal, nested call, return through a saved link
+    auipc x9, 0
+    sw x9, 0(x15)             # auipc sees its own pc
+    jal x10, call1
+back1:
+    sw x10, 0(x15)            # the link the jal wrote
+    sw x11, 0(x15)            # what the nested call produced
+    jal x1, fn2
+    addi x4, x0, 200          # skipped by the call
+    j after2
+fn2:
+    addi x11, x0, 14
+    jalr x0, 0(x1)            # return through the saved link
+after2:
+    sw x11, 0(x15)            # 14
+    # computed jump with an odd offset: bit 0 of the target is ignored
+    auipc x9, 0
+    jalr x13, 9(x9)           # target = (x9+9) with bit 0 cleared, link = x9+4
+    addi x4, x0, 300          # the link points here
+    j after3
+    addi x4, x0, 301          # this is where the masked target lands
+after3:
+    sw x4, 0(x15)             # 301 proves the offset was masked
+    sw x13, 0(x15)            # and here is the link the jalr wrote
+    # --- writes to x0 must be discarded
+    addi x0, x0, 5
+    sll x0, x1, x2
+    and x0, x3, x3
+    slt x0, x1, x2
+    sw x0, 0(x15)             # 0
+    jal x0, tail1             # the link goes to x0 and must be dropped
+    addi x4, x0, 400          # skipped: the jump happened
+    j after4
+tail1:
+    addi x12, x0, 77
+    sw x0, 0(x15)             # still 0
+    sw x12, 0(x15)            # 77, which proves the jump landed
+    j after4
+after4:
+    sw x0, 0(x15)             # still 0
+    # --- halt: a store to the halt port ends the run
+    sw x0, 0(x14)
+end:
+    j end
+# the call bodies sit past the halt so nothing ever falls into them
+call1:
+    addi x11, x0, 0
+    jal x1, call2             # nested call, link saved in x1
+    add x11, x11, x12         # plus what the inner call produced
+    jalr x0, 0(x10)           # return to back1 with the outer link
+call2:
+    addi x12, x0, 42
+    jalr x0, 0(x1)
+"""
+
+
+# variant -> (program text, directory its generated image lives in).  The
+# directory is part of the variant, so a fixture that picks a variant cannot
+# accidentally point at another variant's image.
+# variant -> (program text, directory its generated image lives in).  The
+# directory is part of the variant, so a fixture that selects a variant cannot
+# accidentally pick up another variant's image.  The images deliberately do NOT
+# sit next to harness/cpu_top.v: an `include` is resolved relative to the
+# including file first, so a sibling image would win over the fixture's
+# include_dirs and the selection would silently be ignored.
+VARIANTS = {
+    "capstone-1": (PROGRAM, "../firmware/capstone-1"),
+    "capstone-2": (PROGRAM_LONG, "../firmware/capstone-2"),
+}
+
+
 def main():
-    words = assemble(PROGRAM)
+    import os
+    variant, outdir = "capstone-1", None
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        if args[i] == "--variant" and i + 1 < len(args):
+            variant, i = args[i + 1], i + 2
+        elif args[i] == "--outdir" and i + 1 < len(args):
+            outdir, i = args[i + 1], i + 2
+        else:
+            raise SystemExit(f"unrecognized argument {args[i]!r}")
+    if variant not in VARIANTS:
+        raise SystemExit(f"unknown variant {variant!r} (known: {', '.join(VARIANTS)})")
+    if outdir is None:
+        outdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), VARIANTS[variant][1])
+    words = assemble(VARIANTS[variant][0])
     hexlines = "\n".join(f"{w:08x}" for _, w, _ in words) + "\n"
     svh = "".join(f"    mem[{a >> 2}] = 32'h{w:08x}; // {t}\n" for a, w, t in words)
     listing = "".join(f"{a:04x}  {w:08x}  {t}\n" for a, w, t in words)
-    open("firmware.hex", "w").write(hexlines)
-    open("cpu_firmware.svh", "w").write(
+    os.makedirs(outdir, exist_ok=True)
+    open(os.path.join(outdir, "firmware.hex"), "w").write(hexlines)
+    open(os.path.join(outdir, "cpu_firmware.svh"), "w").write(
         "// GENERATED by mkfirmware.py — do not edit.\n" + svh)
-    open("firmware.listing.txt", "w").write(listing)
-    print(f"assembled {len(words)} words -> firmware.hex / cpu_firmware.svh")
-
+    open(os.path.join(outdir, "firmware.listing.txt"), "w").write(listing)
+    print(f"assembled {len(words)} words ({variant}) -> {outdir}/firmware.hex / cpu_firmware.svh")
 
 if __name__ == "__main__":
     main()

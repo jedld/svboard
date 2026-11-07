@@ -2277,9 +2277,10 @@ impl Sim {
                 }
                 // An lvalue concatenation scatters one value across several
                 // bit ranges (`{imm[31:20], imm[10:1], imm[11]} = ...`, the
-                // immediate-field idiom). IEEE 1364-2005 10.1: the right-hand
-                // side takes the size of the concatenation and is treated as
-                // unsigned, and the pieces fill the value from the MSB down.
+                // immediate-field idiom).  The concatenation establishes the
+                // size context for the right-hand side and the pieces fill the
+                // value from the MSB down; the value's own signedness decides
+                // how it reaches that size, exactly as for a scalar target.
                 if let Some(pieces) = self.lvalue_pieces(l, env) {
                     let total: usize = pieces.iter().map(|p| p.w).sum();
                     if total == 0 {
@@ -2289,10 +2290,19 @@ impl Sim {
                     // right-hand side, exactly like a scalar target:
                     // `{scat[1:0], scat[3:2]} = -(a || b)` negates a 1-bit value
                     // in a 4-bit context, giving 4'b1111 rather than 4'b0001.
+                    // The fill follows the source: the pinned core builds its
+                    // jump offsets with
+                    //     { dj[31:20], dj[10:1], dj[11], dj[19:12], dj[0] }
+                    //         <= $signed({insn[31:12], 1'b0});
+                    // - a 21-bit signed source scattered across all 32 bits.
+                    // Zero-filling instead of sign-filling turns a backward
+                    // jump into a forward one (a -20 offset became +0x1FFFEC and
+                    // the core ran off into memory), so the resize keeps the
+                    // source's signedness.
                     let v = self
                         .eval_ctx(r, env, Some(total.max(1)))
-                        .unwrap_or(Val::zero(32))
-                        .resize(total, false);
+                        .unwrap_or(Val::zero(32));
+                    let v = v.resize(total, v.signed);
                     let mut pos = total;
                     let mut writes: Vec<(Loc, Val)> = Vec::with_capacity(pieces.len());
                     for pc in &pieces {
@@ -4288,6 +4298,54 @@ mod semantics_regressions {
         );
         assert_eq!(hex(&sim, "dj"), "0000000c");
         assert_eq!(bits(&sim, "r2"), "01100000"); // 8'h60
+    }
+
+    #[test]
+    fn a_signed_lvalue_concatenation_scatter_sign_extends_the_source() {
+        // The shape a RISC-V soft core uses to build a jump offset: a permuted
+        // lvalue concatenation over all 32 bits, assigned from a 21-bit signed
+        // source.  Icarus 12.0 gives dj = 0xFFFF_FFEC for insn = 32'hfedf_f06f,
+        // i.e. the -20 offset this encoding denotes.  Zero-filling instead of
+        // sign-filling produced 0x001F_FDEC, and the pinned core then jumped
+        // 2 MiB forward into memory it was never meant to execute - a failure
+        // the short capstone program could not expose because every jump in it
+        // went forward.
+        let sim = build_top(
+            "t",
+            "module t; reg [31:0] dj, src; \
+             initial begin dj = 0; src = 32'hfedf_f06f; \
+             { dj[31:20], dj[10:1], dj[11], dj[19:12], dj[0] } = \
+                 $signed({src[31:12], 1'b0}); end endmodule",
+        );
+        assert_eq!(hex(&sim, "dj"), "ffffffec");
+    }
+
+    #[test]
+    fn a_signed_scatter_sign_extends_non_blocking_too() {
+        let mut sim = build_top(
+            "t",
+            "module t(clk); input clk; reg [31:0] dj, src; \
+             initial begin dj = 0; src = 32'hf6bf_fff3; end \
+             always @(posedge clk) { dj[31:20], dj[10:1], dj[11], dj[19:12], dj[0] } \
+                 <= $signed({src[31:12], 1'b0}); endmodule",
+        );
+        assert!(sim.step_half());
+        // Icarus 12.0: dj = 0xFFFF_FF6A for this word.
+        assert_eq!(hex(&sim, "dj"), "ffffff6a");
+    }
+
+    #[test]
+    fn an_unsigned_scatter_still_zero_extends() {
+        // The sign of the source decides the fill; an unsigned source of the
+        // same shape must not be sign-extended.
+        let sim = build_top(
+            "t",
+            "module t; reg [31:0] dj, src; \
+             initial begin dj = 32'hFFFF_0000; src = 32'h00c0_006f; \
+             { dj[31:20], dj[10:1], dj[11], dj[19:12], dj[0] } = \
+                 { src[31:12], 1'b0 }; end endmodule",
+        );
+        assert_eq!(hex(&sim, "dj"), "0000000c");
     }
 
     #[test]

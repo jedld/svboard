@@ -79,7 +79,7 @@ accepts it but no differential evidence; **unsupported** = recorded gap.
 | Expressions | unary `~`, `+`, `-` are context-determined and keep the operand's type | tested | `parity_expr_ctx`; defect class: the context was dropped, so `~u4` filled an 8-bit destination with zeros instead of ones |
 | Expressions | `&&` / `\|\|` produce a 1-bit **unsigned** result | tested | `parity_expr_ctx`; defect class: a signed 1-bit true sign-extended to `0xff` when assigned |
 | Assignment | the size an lvalue concatenation gives its right-hand side | tested | `parity_expr_ctx`; defect class: `… = -(en \|\| one)` was evaluated at 1 bit instead of 4 |
-| Assignment | the size an lvalue concatenation gives its right-hand side | tested | `parity_expr_ctx`; defect class: `… = -(en \|\| one)` was evaluated at 1 bit instead of 4 |
+| Assignment | the *signedness* an lvalue concatenation gives its right-hand side | tested | `parity_lvalue`; defect class: a permuted 32-bit scatter fed by a 21-bit signed source was zero-filled, turning a −20 jump offset into +2 097 132 — found by the capstone long-program fixture, invisible to the short one because every jump in it went forward |
 | Expressions | `$signed(e)` / `$unsigned(e)` argument is self-determined; the cast re-labels the bits | tested | `parity_cast_ctx`; LRM 11.4.10 — the enclosing assignment width must not leak into the argument, so `$unsigned(4'hF * 4'h3)` is `0x0d`, not `0x2d` |
 | Expressions | product width = the operation width, never the sum of the operand widths | tested | `parity_expr`, `parity_cast_ctx`; defect class: `*` widened its result to `x.width()+y.width()`, keeping bits Icarus truncates |
 | Expressions | a context-determined unary operand is negated at its operator's size (`(-one) * 4'hF`) | tested | `parity_cast_ctx`; defect class: an operand narrower than the operation was never converted, so a 1-bit negation was truncated to 1 bit and then extended |
@@ -138,3 +138,10 @@ considered clean again.
 5. To check that a checked-in fixture is actually *discriminating*, revert the
    engine fix it pins and confirm the fixture (or a unit test) fails.  The
    `parity_expr_ctx` rows above were triaged that way, one revert at a time.
+   Run the reverted fixture through `make parity`, not the binary directly:
+   `make` rebuilds, and a reverted engine tested against a stale binary proves
+   nothing.  (`cargo test --release` rebuilds the *test* profile, not the
+   release binary the parity harness execs, so a unit-test failure alone does
+   not tell you the fixture would have caught it.)  The signed-scatter defect
+   below was only proven discriminating on the second attempt, after the
+   rebuild.

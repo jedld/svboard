@@ -10,7 +10,7 @@
   ],
   "include_dirs": [
     "tests/capstone/picorv32",
-    "tests/capstone/harness"
+    "tests/capstone/firmware/capstone-1"
   ],
   "params": {},
   "clock": {

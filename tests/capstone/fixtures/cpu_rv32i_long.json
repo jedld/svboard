@@ -1,0 +1,1146 @@
+{
+  "schema": "svboard-capstone/1",
+  "id": "cpu_rv32i_long",
+  "tier": "extended",
+  "description": "The same pinned core and harness as cpu_rv32i, driven by a longer program (276 words, variant capstone-2): register-form shifts with shamt masking (amounts 0/1/31/32/33/63), immediate shifts at both edges, ALU at INT_MIN/INT_MAX where the result must wrap, byte/half/word stores into every lane of a word plus the read-back that proves the other lanes kept their value, store-then-load of one address, dependent ALU chains, load-use at zero, one and two instructions of spacing, all six real branches taken and not taken, two loops that write then read the signature window, a loop whose exit is decided by a value read from RAM, nested jal/jalr calls with saved links, a computed jalr with an odd offset (bit 0 of the target is ignored), and writes to x0 that must be discarded.",
+  "top": "picorv32_ez_top",
+  "files": [
+    "tests/capstone/picorv32/picorv32.v",
+    "tests/capstone/harness/cpu_top.v"
+  ],
+  "include_dirs": [
+    "tests/capstone/picorv32",
+    "tests/capstone/firmware/capstone-2"
+  ],
+  "params": {},
+  "clock": {
+    "high_ns": 5,
+    "low_ns": 5
+  },
+  "reset_cycles": 3,
+  "observe_from_cycle": 3,
+  "reset_port": "rst",
+  "timeout_cycles": 20000,
+  "halt_signal": "o_done",
+  "inputs": [
+    {
+      "name": "rst",
+      "width": 1
+    }
+  ],
+  "observations": [
+    {
+      "name": "o_store",
+      "width": 1
+    },
+    {
+      "name": "o_waddr",
+      "width": 32
+    },
+    {
+      "name": "o_wdata",
+      "width": 32
+    },
+    {
+      "name": "o_wstrb",
+      "width": 4
+    },
+    {
+      "name": "o_trace",
+      "width": 32
+    },
+    {
+      "name": "o_trace_stb",
+      "width": 1
+    },
+    {
+      "name": "o_done",
+      "width": 1
+    },
+    {
+      "name": "o_trap",
+      "width": 1
+    },
+    {
+      "name": "mem_valid",
+      "width": 1,
+      "path": "mem_valid",
+      "port": false
+    },
+    {
+      "name": "mem_instr",
+      "width": 1,
+      "path": "mem_instr",
+      "port": false
+    },
+    {
+      "name": "mem_ready",
+      "width": 1,
+      "path": "mem_ready",
+      "port": false
+    },
+    {
+      "name": "mem_addr",
+      "width": 32,
+      "path": "mem_addr",
+      "port": false
+    },
+    {
+      "name": "mem_wdata",
+      "width": 32,
+      "path": "mem_wdata",
+      "port": false
+    },
+    {
+      "name": "mem_wstrb",
+      "width": 4,
+      "path": "mem_wstrb",
+      "port": false
+    },
+    {
+      "name": "mem_rdata",
+      "width": 32,
+      "path": "mem_rdata",
+      "port": false
+    },
+    {
+      "name": "c_reg_pc",
+      "path": "core.reg_pc",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_next_pc",
+      "path": "core.reg_next_pc",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_cpu_state",
+      "path": "core.cpu_state",
+      "width": 8,
+      "port": false
+    },
+    {
+      "name": "c_decoded_imm",
+      "path": "core.decoded_imm",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_reg_op1",
+      "path": "core.reg_op1",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_reg_op2",
+      "path": "core.reg_op2",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_reg_out",
+      "path": "core.reg_out",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_insn",
+      "path": "core.mem_rdata_q",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_insn_latched",
+      "path": "core.mem_rdata_latched",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_is_alu_reg_imm",
+      "path": "core.is_alu_reg_imm",
+      "width": 1,
+      "port": false
+    },
+    {
+      "name": "c_cpuregs_write",
+      "path": "core.cpuregs_write",
+      "width": 1,
+      "port": false
+    },
+    {
+      "name": "c_cpuregs_wrdata",
+      "path": "core.cpuregs_wrdata",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_latched_rd",
+      "path": "core.latched_rd",
+      "width": 5,
+      "port": false
+    },
+    {
+      "name": "c_latched_store",
+      "path": "core.latched_store",
+      "width": 1,
+      "port": false
+    },
+    {
+      "name": "c_latched_stalu",
+      "path": "core.latched_stalu",
+      "width": 1,
+      "port": false
+    },
+    {
+      "name": "c_alu_out_q",
+      "path": "core.alu_out_q",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_reg_x1",
+      "path": "core.cpuregs[1]",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_reg_x2",
+      "path": "core.cpuregs[2]",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_rs1",
+      "path": "core.decoded_rs1",
+      "width": 5,
+      "port": false
+    },
+    {
+      "name": "c_rs2",
+      "path": "core.decoded_rs2",
+      "width": 5,
+      "port": false
+    },
+    {
+      "name": "c_rd",
+      "path": "core.decoded_rd",
+      "width": 5,
+      "port": false
+    },
+    {
+      "name": "c_cpuregs_rs1",
+      "path": "core.cpuregs_rs1",
+      "width": 32,
+      "port": false
+    },
+    {
+      "name": "c_insn_latch",
+      "path": "core.mem_rdata_latched",
+      "width": 32,
+      "port": false
+    }
+  ],
+  "memory_signature": {
+    "scope_path": "",
+    "signal": "mem",
+    "first_word": 512,
+    "last_word": 543,
+    "width": 32
+  },
+  "oracle": {
+    "tool": "python3",
+    "script": "tests/capstone/harness/riscv_iss.py",
+    "image": "tests/capstone/firmware/capstone-2/firmware.hex"
+  },
+  "tags": [
+    "cpu",
+    "picorv32",
+    "rv32i",
+    "capstone",
+    "long-program",
+    "wider-isa-coverage"
+  ],
+  "profile": [
+    "two-state",
+    "single-clock",
+    "sync-reset",
+    "verilog-2001-subset"
+  ],
+  "expected_warnings": [],
+  "parser_errors": [],
+  "allow_unknown": [
+    {
+      "signal": "c_alu_out_q",
+      "from_cycle": 3,
+      "until_cycle": 206,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_alu_out_q",
+      "from_cycle": 221,
+      "until_cycle": 898,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_alu_out_q",
+      "from_cycle": 909,
+      "until_cycle": 3193,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_cpuregs_rs1",
+      "from_cycle": 3,
+      "until_cycle": 6,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_cpuregs_wrdata",
+      "from_cycle": 3,
+      "until_cycle": 3193,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 3,
+      "until_cycle": 7,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 62,
+      "until_cycle": 136,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 205,
+      "until_cycle": 220,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 277,
+      "until_cycle": 435,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 866,
+      "until_cycle": 882,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 893,
+      "until_cycle": 908,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 940,
+      "until_cycle": 944,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 966,
+      "until_cycle": 970,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1153,
+      "until_cycle": 1157,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1179,
+      "until_cycle": 1183,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1205,
+      "until_cycle": 1209,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1231,
+      "until_cycle": 1235,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1257,
+      "until_cycle": 1261,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1283,
+      "until_cycle": 1287,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1309,
+      "until_cycle": 1313,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1335,
+      "until_cycle": 1339,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1361,
+      "until_cycle": 1365,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1387,
+      "until_cycle": 1391,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1413,
+      "until_cycle": 1417,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1439,
+      "until_cycle": 1443,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1465,
+      "until_cycle": 1469,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1491,
+      "until_cycle": 1495,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1517,
+      "until_cycle": 1521,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1543,
+      "until_cycle": 1547,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1569,
+      "until_cycle": 1573,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1595,
+      "until_cycle": 1599,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1621,
+      "until_cycle": 1625,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1647,
+      "until_cycle": 1651,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1673,
+      "until_cycle": 1677,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1699,
+      "until_cycle": 1703,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1725,
+      "until_cycle": 1729,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1751,
+      "until_cycle": 1755,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1809,
+      "until_cycle": 1813,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1840,
+      "until_cycle": 1844,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1871,
+      "until_cycle": 1875,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1902,
+      "until_cycle": 1906,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1933,
+      "until_cycle": 1937,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1964,
+      "until_cycle": 1968,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 1995,
+      "until_cycle": 1999,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2026,
+      "until_cycle": 2030,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2057,
+      "until_cycle": 2061,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2088,
+      "until_cycle": 2092,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2119,
+      "until_cycle": 2123,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2150,
+      "until_cycle": 2154,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2181,
+      "until_cycle": 2185,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2212,
+      "until_cycle": 2216,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2243,
+      "until_cycle": 2247,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2274,
+      "until_cycle": 2278,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2305,
+      "until_cycle": 2309,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2336,
+      "until_cycle": 2340,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2367,
+      "until_cycle": 2371,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2398,
+      "until_cycle": 2402,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2429,
+      "until_cycle": 2433,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2460,
+      "until_cycle": 2464,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2491,
+      "until_cycle": 2495,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2522,
+      "until_cycle": 2526,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2568,
+      "until_cycle": 2572,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2595,
+      "until_cycle": 2599,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2622,
+      "until_cycle": 2626,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2649,
+      "until_cycle": 2653,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2676,
+      "until_cycle": 2680,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2703,
+      "until_cycle": 2707,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2730,
+      "until_cycle": 2734,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2757,
+      "until_cycle": 2761,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2784,
+      "until_cycle": 2788,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2811,
+      "until_cycle": 2815,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2838,
+      "until_cycle": 2842,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2865,
+      "until_cycle": 2869,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2892,
+      "until_cycle": 2896,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2919,
+      "until_cycle": 2923,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2946,
+      "until_cycle": 2950,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 2973,
+      "until_cycle": 2977,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 3044,
+      "until_cycle": 3048,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_decoded_imm",
+      "from_cycle": 3136,
+      "until_cycle": 3148,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_insn",
+      "from_cycle": 3,
+      "until_cycle": 6,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_insn_latch",
+      "from_cycle": 3,
+      "until_cycle": 5,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_insn_latched",
+      "from_cycle": 3,
+      "until_cycle": 5,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_is_alu_reg_imm",
+      "from_cycle": 3,
+      "until_cycle": 6,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_latched_rd",
+      "from_cycle": 3,
+      "until_cycle": 7,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_rd",
+      "from_cycle": 3,
+      "until_cycle": 6,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_reg_op1",
+      "from_cycle": 3,
+      "until_cycle": 8,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 3,
+      "until_cycle": 8,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 20,
+      "until_cycle": 25,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 266,
+      "until_cycle": 278,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 443,
+      "until_cycle": 553,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 581,
+      "until_cycle": 728,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 767,
+      "until_cycle": 774,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 792,
+      "until_cycle": 827,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 845,
+      "until_cycle": 852,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 890,
+      "until_cycle": 897,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 930,
+      "until_cycle": 937,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 952,
+      "until_cycle": 959,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 1798,
+      "until_cycle": 1810,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 1829,
+      "until_cycle": 1841,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 1860,
+      "until_cycle": 1872,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 1891,
+      "until_cycle": 1903,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 1922,
+      "until_cycle": 1934,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 1953,
+      "until_cycle": 1965,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 1984,
+      "until_cycle": 1996,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2015,
+      "until_cycle": 2027,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2046,
+      "until_cycle": 2058,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2077,
+      "until_cycle": 2089,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2108,
+      "until_cycle": 2120,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2139,
+      "until_cycle": 2151,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2170,
+      "until_cycle": 2182,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2201,
+      "until_cycle": 2213,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2232,
+      "until_cycle": 2244,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2263,
+      "until_cycle": 2275,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2294,
+      "until_cycle": 2306,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2325,
+      "until_cycle": 2337,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2356,
+      "until_cycle": 2368,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2387,
+      "until_cycle": 2399,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2418,
+      "until_cycle": 2430,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2449,
+      "until_cycle": 2461,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2480,
+      "until_cycle": 2492,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2511,
+      "until_cycle": 2523,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2554,
+      "until_cycle": 2561,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2581,
+      "until_cycle": 2588,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2608,
+      "until_cycle": 2615,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2635,
+      "until_cycle": 2642,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2662,
+      "until_cycle": 2669,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2689,
+      "until_cycle": 2696,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2716,
+      "until_cycle": 2723,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2743,
+      "until_cycle": 2750,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2770,
+      "until_cycle": 2777,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2797,
+      "until_cycle": 2804,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2824,
+      "until_cycle": 2831,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2851,
+      "until_cycle": 2858,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2878,
+      "until_cycle": 2885,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2905,
+      "until_cycle": 2912,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2932,
+      "until_cycle": 2939,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2959,
+      "until_cycle": 2966,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_op2",
+      "from_cycle": 2986,
+      "until_cycle": 2993,
+      "note": "Pipeline-internal probe, not a port: picorv32 assigns X deliberately on decode paths it does not implement, and holds no logic value outside the cycles that use it. X samples are excluded and counted; resolved samples in the same cycles are still compared."
+    },
+    {
+      "signal": "c_reg_out",
+      "from_cycle": 3,
+      "until_cycle": 3193,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_rs1",
+      "from_cycle": 3,
+      "until_cycle": 6,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "c_rs2",
+      "from_cycle": 3,
+      "until_cycle": 6,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "mem_addr",
+      "from_cycle": 3,
+      "until_cycle": 4,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "mem_instr",
+      "from_cycle": 3,
+      "until_cycle": 4,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "mem_wdata",
+      "from_cycle": 3,
+      "until_cycle": 48,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    },
+    {
+      "signal": "mem_wstrb",
+      "from_cycle": 3,
+      "until_cycle": 4,
+      "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    }
+  ],
+  "expected_fail": null
+}

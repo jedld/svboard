@@ -26,6 +26,11 @@ Exit status: 0 normal halt, 2 trap, 3 no halt within the step budget.
 import sys
 
 DATA_MASK = 0xFFFFFFFF
+
+# Opcodes whose instruction format carries a destination register.  A store
+# (S-type) and a branch (B-type) reuse bits 11:7 for immediate bits, so an
+# opcode test - not `rd != 0` - is what decides whether write-back happens.
+WRITES_RD = frozenset((0x33, 0x13, 0x03, 0x67, 0x6F, 0x37, 0x17))
 X0_MASK = 0                    # x0 is hard-wired zero (Vol II §2.3)
 RAM_BASE, RAM_SIZE = 0x00000000, 4096
 TRACE_PORT = 0x4000_0000
@@ -264,8 +269,16 @@ class Iss:
         elif op == 0x73:                                     # ecall
             self.trapped = f"ecall at pc {pc:08x} (no trap handler)"
             return
-        if rd:
-            self.x[rd] = res & DATA_MASK if res is not None else 0
+        # Write back only for the opcodes that really have an rd destination.
+        # For an S-type store or a B-type branch, bits 11:7 are immediate bits,
+        # not a register: taking them as rd makes a store with e.g. offset 2
+        # (imm[4:1] = 1) scribble zero into x1.  The RV32I base subset that has
+        # a destination register is exactly these opclasses:
+        if rd and op in WRITES_RD:
+            if res is None:
+                self.trapped = f"internal: no result value for opcode {op:02x} at pc {pc:08x}"
+                return
+            self.x[rd] = res & DATA_MASK
         self.x[0] = 0
         self.pc = nxt
         self.retires.append((pc, insn))

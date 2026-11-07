@@ -250,6 +250,40 @@ A memory model that duplicated or dropped a request across a wait would change
 the commit stream or the signature, and both engines would still have to agree
 sample-for-sample.
 
+`cpu_rv32i_long` runs a *different program* — variant `capstone-2`, 276 words
+instead of 95 — through the same pinned core, the same harness and the same
+memory map:
+
+```
+cpu_rv32i_long rtl-parity=PASS oracle=PASS cycles=3194 observations=242548 commits=115
+  oracle | 115 commits match the ISS on both engines; RAM window matches; 593 steps, signature 15a86bf3
+```
+
+It adds the coverage the plan asked stage 4 for: register-form shifts with
+shamt masking (amounts 0, 1, 31, 32, 33 and 31-reached-by-shifting), immediate
+shifts at both edges, ALU at INT_MIN/INT_MAX where the result must wrap,
+byte/half/word stores into every lane of a word plus the read-back that proves
+the untouched lanes kept their value, store-then-load of one address, dependent
+ALU chains, load-use at zero, one and two instructions of spacing, all six real
+branches taken and not taken, two loops that write then read the signature
+window, a loop whose exit is decided by a value read back from RAM, nested
+`jal`/`jalr` calls with saved links, a computed `jalr` with an odd offset (bit 0
+of the target is ignored), and writes to `x0` that must be discarded.  That
+program is what exposed two defects neither shorter program could: see *Bugs
+this fixture found* below.
+
+Two programs, one assembler, one harness: `mkfirmware.py --variant capstone-2`
+writes `tests/capstone/firmware/capstone-2/{firmware.hex,cpu_firmware.svh,firmware.listing.txt}`,
+and a fixture selects a program with its `include_dirs` (plus
+`oracle.image`).  The generated images deliberately do **not** sit next to
+`harness/cpu_top.v`: an `include` is resolved relative to the including file
+first, so a sibling `cpu_firmware.svh` would silently win and the fixture's
+selection would be ignored — the first attempt at this fixture appeared to run
+the long program (the oracle reported its 115 commits) while both engines were
+quietly executing the short one.  `verify_image.py` now also runs a check D that
+fails if any checked-in generated image no longer matches the source it came
+from, which is how a stale second variant would otherwise be discovered late.
+
 `cpu_rv32i_rst` takes the same core and image and pulls `rst` again during
 execution - 2 cycles from run cycle 120 and 4 cycles from run cycle 400 - which
 catches the core mid-transaction and mid-dependency:
@@ -285,9 +319,38 @@ python3 tests/capstone/harness/verify_image.py          # A/B/C all PASS
 
 Out of scope for these fixtures, and stated rather than glossed: interrupts and
 the `ENABLE_IRQ*`, `CATCH_*`, `COMPRESSED_ISA`, `ENABLE_MUL/DIV/PCPI`
-configurations (all tied off above), and programs longer than the 95-word image.
-Bus wait states and reset during execution are no longer out of scope — that is
-what `cpu_rv32i_ws` and `cpu_rv32i_rst` cover.
+configurations (all tied off above).  Longer programs, bus wait states and reset
+during execution are no longer out of scope — that is what `cpu_rv32i_long`,
+`cpu_rv32i_ws` and `cpu_rv32i_rst` cover.  Still open: an architectural test
+suite beyond this hand-authored RV32I subset (riscv-tests and friends need an
+ELF/toolchain path this harness does not have), and configurations other than
+the one pinned set.
+
+## Bugs this longer fixture found
+
+Both were latent in the 95-word program, and *why* it hid them is the point.
+
+- **svboard: an lvalue-concatenation scatter zero-filled a signed source.**
+  The pinned core builds a jump offset with a permuted scatter across all 32
+  bits from a 21-bit signed source (`picorv32.v:880`).  svboard resized the
+  source to the concatenation width as *unsigned*, so a −20 offset became
+  +2 097 132 and the core jumped into memory it was never meant to execute —
+  12 missing stores, then divergence.  The short program never showed this
+  because **every jump in it went forward**, where zero-fill and sign-fill
+  agree.  Fixed by keeping the source's signedness
+  (`an_signed_lvalue_concatenation_scatter_sign_extends_the_source` and friends
+  in `sim::semantics_regressions`, plus new `parity_lvalue` outputs).
+- **The ISS oracle wrote back to a register on stores and branches.**  Bits
+  11:7 of an S-type or B-type word are immediate bits, not `rd`; the ISS wrote
+  `x[rd] = 0` whenever those bits happened to be non-zero, so a store at offset
+  2 or 3, or a branch with an offset whose low bits were non-zero, scribbled
+  zero into a live register.  The short program used store offsets that were
+  multiples of four and branch offsets that never landed on a live register, so
+  it passed anyway.  Fixed with an opcode test (`WRITES_RD`) plus a "no result
+  value" trap.  Found because the long program used byte stores at offsets 1, 2
+  and 3, and it is a reminder that an oracle is also code under test: the ISS's
+  *decoding* was machine-checked against clang, but its *write-back rule* was
+  not covered by anything.
 
 ## Engine gaps this capstone found (all fixed in svboard, not in the RTL)
 
