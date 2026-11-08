@@ -209,7 +209,7 @@ SVBOARD_TREE=1 cargo run --release -- --check examples/python/alu.sv   # print s
 | **Center tabs** | tabbed editor strip (double-click / ✕ to close) with a **⚡ Board / Source** toggle; Source view is a full code editor (see below), ▶ load compiles it. Lines the front end could not parse are squiggled, dotted in the gutter and ticked on the overview rail; the status bar counts them |
 | **2nd bar** | 🔍 fit · ＋/－ zoom · breadcrumb of the zoom scope chain (`top › u_core › g_pe_rows[0] › …`) |
 | **Canvas** | the circuit board: nested chips, routed wires, live per-port value badges. Hovering a gate symbol, module instance, or generate block shows a tooltip naming its kind (e.g. *D flip-flop — clocked storage*, with its live value); state symbols (FFs such as a counter's) pulse a subtle ring for a moment after they update. Wide-bus values print in full (`26'h04c4b20`, never elided) |
-| **Right panel** | Inspector (selected port/net value, set 0/1, text entry) + clickable signal list of the current scope + "add to waveforms" |
+| **Right panel** | Inspector (selected port/net value, set 0/1, text entry) + a filterable **signal browser** of any scope in the design (scope chooser, **double-click** a row to watch/unwatch, a wave button that watches everything the filter matches) |
 | **Bottom panel** | **waveform inspector** — watched signals as rows on a real time axis: 1-bit signals draw square waves, wider signals draw bus bands with a printed value, and `x`/`z` are drawn and printed as unknown/floating rather than as a level or a `0`. Records *value changes*, so zooming out costs no extra recording. Wheel zooms/scrolls, drag pans, markers and edge search read exact times. See [Waveform inspector](#waveform-inspector) |
 | **Board panel** | FPGA-board activity-bar icon (chip): board picker, one-click Build/Deploy, constraint + apio.ini scaffolding, and interactive on-board I/O widgets (see [FPGA board support](#fpga-board-support)) |
 
@@ -242,8 +242,12 @@ SVBOARD_TREE=1 cargo run --release -- --check examples/python/alu.sv   # print s
 
 ### Waveform inspector
 
-Signals reach the panel from the inspector (**+ Add to waveforms**) or from a
-Python testbench (`sig.watch()`, `sb.watch(...)`). Each watched signal is a
+Signals reach the panel from the inspector (**+ Add to waveforms**, or
+**double-click** a row in the signal list), from the signal list's wave button
+(watches *every* signal the filter matches, and the trash button next to it undoes
+that), from any scope in the design through the scope chooser — not just the one the
+canvas is zoomed into — or from a Python testbench (`sig.watch()`, `sb.watch(...)`).
+A watched row is marked with a wave icon in that list. Each watched signal is a
 **trace of value changes**, not a fixed stream of samples: the first event is the
 value at the moment it was added, then one entry per change. A bus that sits still
 for 10,000 cycles is one entry; a clock that toggles twice a cycle costs what its
@@ -275,9 +279,9 @@ per half clock cycle (see [Simulator model](#simulator-model)). A pulse that exi
 only between combinational settling and the next clock edge collapses to its
 end-of-cycle value. That is a sampling limit, not a storage limit.
 
-Not there yet: a hierarchy browser (add signals from the inspector), saved waveform
-views beyond the per-project watch-name list, VCD import/export, groups, colours,
-analog rendering, derived signals, and idle-gap compression.
+Not there yet: saved waveform views beyond the per-project watch-name list, VCD
+import/export, row groups/aliases/colours, reordering rows, analog rendering,
+derived signals, and idle-gap compression.
 
 ## Supported SystemVerilog subset
 Synthesizable-ish subset (typical RTL designs **and** the bundled public examples):

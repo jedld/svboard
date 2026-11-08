@@ -32,8 +32,9 @@ longest one keeps only 25 % of its own execution.
 
 ## 0b. Status (updated as phases land)
 
-`cargo test` is **352 passed, 25 ignored** (29 new waveform tests: 16 in
-`src/waves.rs`, 13 driving the panel in `src/main.rs`, +1 stats cost test).
+`cargo test` is **356 passed, 25 ignored** (33 new waveform tests: 16 in
+`src/waves.rs`, 17 driving the panel and the signal browser in `src/main.rs`, plus
+1 stats cost test).
 
 | Phase | State | What landed |
 |---|---|---|
@@ -41,7 +42,8 @@ longest one keeps only 25 % of its own execution.
 | 1 — value-faithful traces | done | `waves::Trace` (event list) replaces `Watch`; the duplicated sampling copies in `App::sample_all` and `SimSlot::sample` collapsed into `waves::record_all`; four-state `x`/`z` drawn and printed honestly; bus bands + value column; per-row base menu (auto/bin/oct/dec/signed/hex/ascii) + invert + copy full name + remove; hierarchical-tail label gutter. |
 | 2 — event history, real time, VCD | partly | Integer-fs time base, decade ruler ticks, change-driven capture, and the visible cap (`MAX_EV = 100_000` per trace, "N older changes dropped" in the header) all landed early, inside Phase 1. **Still open:** change-stamping at the engine seam (`store_bit` + a drained changed-set) and VCD export/`--vcd`. `--stats` gained the recording stage, so this phase's cost is now a measured line rather than a claim. |
 | 3 — navigate time | mostly | Wheel scroll, Ctrl+wheel zoom about the cursor, drag pan, vertical row scroll, row height, fit/follow/now, marker by right-click with snap to the nearest transition, marker toggle, find next/previous edge across all watches, value column at marker-or-right-edge, `Δ` readout next to the marker. Keys are scoped to *pointer over the panel* rather than to egui focus, which is why `Home` is the only bare key taken so far. **Still open:** baseline marker, named markers, "move to time…", skip-N-edges repeat count, and the panel becoming a real focus target. |
-| 4, 5, 6 | not started | Signal browser, saved views, VCD import, `.gtkw`, pattern search, statistics, analog modes, gap compression, derived signals, SVG/PNG of the wave view, SDK helpers. |
+| 4 — browser, saved views, import | partly | The **signal browser**: scope chooser over every scope in the design (the breadcrumb only reaches ancestors), the existing filter now shared by the list and the bulk actions, double-click a row to watch/unwatch, a wave button that watches everything the filter matches and a trash button that removes them, and watched rows marked in the list. Rows whose newest value is `x`/`z` get a tinted name. **Still open:** saved views beyond the watch-name list, VCD import, `.gtkw`, row groups/aliases/colours, drag-reorder. |
+| 5, 6 | not started | Pattern search, statistics, analog modes, gap compression, derived signals, SVG/PNG of the wave view, SDK helpers. |
 
 Measured after Phase 1 (`--stats` now reports a recording stage; both binaries
 run back to back in the same session, so the pair is comparable):

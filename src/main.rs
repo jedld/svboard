@@ -1280,6 +1280,92 @@ impl App {
         self.watches.push(tr);
     }
 
+    /// The signals the inspector's list would offer for `scope` under `filter`:
+    /// sorted by name, narrowed case-insensitively. Kept out of the widget so the
+    /// list and the bulk actions cannot disagree about what "shown" means, and so
+    /// a test can ask what a filter matches.
+    fn shown_signals(&self, scope: usize, filter: &str) -> Vec<(String, usize)> {
+        let mut rows: Vec<(String, usize)> = self.sim.scopes[scope]
+            .sig_order
+            .iter()
+            .map(|&sid| (self.sim.sigs[sid].name.clone(), sid))
+            .collect();
+        rows.sort();
+        let q = filter.trim().to_lowercase();
+        if q.is_empty() {
+            rows
+        } else {
+            rows.into_iter()
+                .filter(|(n, _)| n.to_lowercase().contains(&q))
+                .collect()
+        }
+    }
+
+    /// A signal can be a waveform row only if it is one packed value: an unpacked
+    /// array or a struct is several locations, and a row holds one.
+    fn watchable(&self, sid: usize) -> bool {
+        let s = &self.sim.sigs[sid];
+        s.w > 0 && s.children.is_empty()
+    }
+
+    fn is_watched(&self, sid: usize) -> bool {
+        self.watches
+            .iter()
+            .any(|w| w.loc.sig == sid && w.loc.path.is_empty())
+    }
+
+    fn unwatch_signal(&mut self, sid: usize) {
+        self.watches.retain(|w| !(w.loc.sig == sid && w.loc.path.is_empty()));
+    }
+
+    /// Watch every shown signal that is not already watched. The status reports
+    /// how many landed: a bulk action that silently skipped half its list would
+    /// look like a broken button rather than a filter that matched arrays.
+    fn add_many(&mut self, scope: usize, rows: &[(String, usize)]) {
+        let path = self.sim.scopes[scope].path.clone();
+        let mut added = 0;
+        for (n, sid) in rows {
+            if !self.watchable(*sid) || self.is_watched(*sid) {
+                continue;
+            }
+            let w = self.sim.sigs[*sid].w;
+            let loc = Loc {
+                sig: *sid,
+                path: vec![],
+                lo: 0,
+                w,
+            };
+            let v = self.sim.read(&loc);
+            let t = waves::t_fs(self.sim.time_ns);
+            self.watches
+                .push(waves::Trace::new(loc, format!("{path}.{n}"), &v, t));
+            added += 1;
+        }
+        self.status = if added == 0 {
+            format!(
+                "nothing new to watch: {} shown, already watched or not one packed value",
+                rows.len()
+            )
+        } else {
+            format!(
+                "watching {added} more; {} traces in the panel",
+                self.watches.len()
+            )
+        };
+    }
+
+    fn remove_many(&mut self, rows: &[(String, usize)]) {
+        let before = self.watches.len();
+        self.watches
+            .retain(|w| !rows.iter().any(|(_, sid)| w.loc.sig == *sid && w.loc.path.is_empty()));
+        let gone = before - self.watches.len();
+        self.status = if gone == 0 {
+            "none of the shown signals were watched".into()
+        } else {
+            format!("removed {gone} watch(es); {} traces left", self.watches.len())
+        };
+    }
+
     fn remove_watch(&mut self, i: usize) {
         if i < self.watches.len() {
             let name = self.watches[i].name.clone();
@@ -4100,27 +4186,36 @@ impl App {
             // box. For large scopes (e.g. a testbench top with thousands of
             // unpacked-array signals) the list is virtualized with show_rows so
             // only the visible slice is built and laid out per frame.
-            let mut rows: Vec<(String, usize)> = self.sim.scopes[sc]
-                .sig_order
-                .iter()
-                .map(|&sid| (self.sim.sigs[sid].name.clone(), sid))
-                .collect();
-            rows.sort();
-            let total = rows.len();
-
-            let q = self.sig_filter.trim().to_lowercase();
-            let vis: Vec<(String, usize)> = if q.is_empty() {
-                rows
-            } else {
-                rows.into_iter()
-                    .filter(|(n, _)| n.to_lowercase().contains(&q))
-                    .collect()
-            };
+            let vis = self.shown_signals(sc, &self.sig_filter);
+            let total = self.sim.scopes[sc].sig_order.len();
             let shown = vis.len();
 
-            // header + filter box + count
+            // header + scope chooser + count. The chooser matters because the
+            // board's breadcrumb only reaches ancestors: in a design like the
+            // pinned core the signals worth watching live *below* wherever the
+            // canvas happens to be zoomed.
             ui.horizontal(|ui| {
                 header(ui, &th, "SIGNALS IN SCOPE");
+                if self.sim.scopes.len() > 1 {
+                    let scopes: Vec<(usize, String)> = {
+                        let mut v: Vec<(usize, String)> = (0..self.sim.scopes.len())
+                            .map(|i| (i, self.sim.scopes[i].path.clone()))
+                            .collect();
+                        v.sort_by(|a, b| a.1.cmp(&b.1));
+                        v
+                    };
+                    let here = self.sim.scopes[sc].path.clone();
+                    egui::ComboBox::from_id_salt("scope-chooser")
+                        .selected_text(egui::RichText::new(here).small())
+                        .show_ui(ui, |ui| {
+                            for (i, path) in scopes {
+                                if ui.selectable_value(&mut self.focus, i, path).changed() {
+                                    // keep the breadcrumb honest about the dive
+                                    self.set_chain(self.focus);
+                                }
+                            }
+                        });
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new(format!("{shown}/{total}"))
@@ -4129,18 +4224,42 @@ impl App {
                     );
                 });
             });
-            if total > 40 || !q.is_empty() {
+            if total > 40 || !self.sig_filter.is_empty() {
                 let f = &mut self.sig_filter;
                 egui::TextEdit::singleline(f)
                     .hint_text("filter signals…")
                     .desired_width(ui.available_width())
                     .font(egui::FontId::proportional(12.0))
                     .show(ui);
-                if !q.is_empty()
+                if !self.sig_filter.is_empty()
                     && icon_button(ui, &th, Icon::Close, "clear filter", 18.0, None).clicked()
                 {
                     self.sig_filter.clear();
                 }
+                ui.horizontal(|ui| {
+                    if icon_button(
+                        ui,
+                        &th,
+                        Icon::Wave,
+                        "watch every shown signal (double-click a row to toggle one)",
+                        20.0,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        self.add_many(sc, &vis);
+                    }
+                    if icon_button(ui, &th, Icon::Trash, "stop watching every shown signal", 20.0, None)
+                        .clicked()
+                    {
+                        self.remove_many(&vis);
+                    }
+                    ui.label(
+                        egui::RichText::new("double-click a row = watch / unwatch")
+                            .small()
+                            .color(th.dim),
+                    );
+                });
             }
             if total == 0 {
                 ui.label(egui::RichText::new("no signals").small().color(th.dim));
@@ -4171,15 +4290,35 @@ impl App {
                             .selected
                             .as_ref()
                             .is_some_and(|l| l.sig == sid && l.path.is_empty());
+                        let watched = self.is_watched(sid);
                         let r = list_row_scroll(
                             ui,
                             &th,
-                            Icon::Hdl,
-                            Some(th.in_body),
+                            if watched { Icon::Wave } else { Icon::Hdl },
+                            if watched { Some(th.warn) } else { Some(th.in_body) },
                             &format!("{n} = {}", v.fmt_auto()),
                             view_w,
                             cur,
                         );
+                        if r.double_clicked() && self.loaded {
+                            if watched {
+                                self.unwatch_signal(sid);
+                                self.status = format!("stopped watching {scpath}.{n}");
+                            } else if self.watchable(sid) {
+                                self.add_watch(
+                                    Loc {
+                                        sig: sid,
+                                        path: vec![],
+                                        lo: 0,
+                                        w,
+                                    },
+                                    format!("{scpath}.{n}"),
+                                );
+                            } else {
+                                self.status =
+                                    format!("{scpath}.{n} is not one packed value; pick an element");
+                            }
+                        }
                         if r.clicked() {
                             self.selected = Some(Loc {
                                 sig: sid,
@@ -8693,17 +8832,29 @@ mod wave_panel_tests {
          always @(posedge clk) q <= q + 8'd1;\
          endmodule";
 
-    /// An `App` with the counter elaborated and no files behind it, the same
-    /// way the clock-stepping tests build one.
-    fn loaded() -> App {
-        let design = parser::Parser::new(lexer::tokenize(COUNTER), "counter.sv").parse_design();
+    const NESTED: &str = "module sub(input clk, input [3:0] d, output reg [3:0] q); \
+         always @(posedge clk) q <= d ^ 4'h1; \
+         endmodule \
+         module top(input clk, input [3:0] d); \
+         wire [3:0] internal; \
+         sub u_sub(.clk(clk), .d(d), .q(internal)); \
+         endmodule";
+
+    /// An `App` with a design elaborated and no files behind it, the same way
+    /// the clock-stepping tests build one.
+    fn app_for(src: &str, top: &str) -> App {
+        let design = parser::Parser::new(lexer::tokenize(src), "wave.sv").parse_design();
         let mut app = App::blank();
         app.sim = Sim::new(design);
-        app.sim.build("top");
+        app.sim.build(top);
         app.loaded = true;
-        app.cur_key = Some("counter".into());
+        app.cur_key = Some("wave".into());
         app.rate_mhz = 100.0; // a 10 ns clock period
         app
+    }
+
+    fn loaded() -> App {
+        app_for(COUNTER, "top")
     }
 
     fn loc_of(app: &App, name: &str) -> Loc {
@@ -8928,6 +9079,98 @@ mod wave_panel_tests {
         assert!(
             !w.iter().any(|t| t.contains("samples")),
             "the panel no longer describes itself in samples: {w:?}"
+        );
+    }
+
+    #[test]
+    fn the_filter_is_what_a_bulk_add_watches() {
+        let mut app = loaded();
+        let rows = app.shown_signals(app.sim.top, "q");
+        assert!(rows.iter().any(|(n, _)| n == "q"), "{rows:?}");
+        assert!(
+            !rows.iter().any(|(n, _)| n == "clk"),
+            "a filter narrows the list, it does not just reorder it: {rows:?}"
+        );
+        app.add_many(app.sim.top, &rows);
+        assert_eq!(app.watches.len(), rows.len(), "{}", app.status);
+        // bulk add is idempotent: pressing it twice does not double the rows
+        app.add_many(app.sim.top, &rows);
+        assert_eq!(app.watches.len(), rows.len());
+        assert!(app.status.contains("nothing new"), "{}", app.status);
+        app.remove_many(&rows);
+        assert!(app.watches.is_empty(), "{}", app.status);
+        assert!(app.status.contains("removed 1"), "{}", app.status);
+        // a second press says so instead of claiming another removal
+        app.remove_many(&rows);
+        assert!(app.status.contains("none of the shown"), "{}", app.status);
+    }
+
+    #[test]
+    fn watching_is_marked_in_the_list_and_toggles_by_name() {
+        let mut app = loaded();
+        let q = app
+            .shown_signals(app.sim.top, "q")
+            .into_iter()
+            .find(|(n, _)| n == "q")
+            .expect("q");
+        assert!(!app.is_watched(q.1));
+        app.add_watch(
+            Loc {
+                sig: q.1,
+                path: vec![],
+                lo: 0,
+                w: 8,
+            },
+            "top.q".into(),
+        );
+        assert!(app.is_watched(q.1));
+        app.unwatch_signal(q.1);
+        assert!(!app.is_watched(q.1));
+        assert!(app.watches.is_empty());
+    }
+
+    #[test]
+    fn signals_inside_an_instance_are_watchable_without_zooming_the_board() {
+        let mut app = app_for(NESTED, "top");
+        assert!(app.sim.scopes.len() > 1, "the child elaborated as a scope");
+        let child = (0..app.sim.scopes.len())
+            .find(|&i| app.sim.scopes[i].path == "top.u_sub")
+            .expect("top.u_sub scope");
+        // the chooser's job: reach a scope *below* where the canvas is zoomed
+        app.set_chain(child);
+        assert_eq!(app.focus, child);
+        assert_eq!(app.path_chain.last(), Some(&child));
+        let rows = app.shown_signals(child, "");
+        assert!(rows.iter().any(|(n, _)| n == "q"), "{rows:?}");
+        app.add_many(child, &rows);
+        assert!(
+            app.watches.iter().any(|w| w.name == "top.u_sub.q"),
+            "a row from the child scope carries the child's path: {:?}",
+            app.watches.iter().map(|w| w.name.clone()).collect::<Vec<_>>()
+        );
+        // and the top scope's own signals are unaffected by the dive
+        assert!(!app
+            .shown_signals(app.sim.top, "")
+            .iter()
+            .any(|(n, _)| n == "q"));
+    }
+
+    #[test]
+    fn an_unpacked_array_is_named_as_the_reason_a_signal_cannot_be_a_row() {
+        let mut app = app_for(
+            "module top(input clk); reg [7:0] mem [0:15]; reg [3:0] q; \
+             always @(posedge clk) q <= q + 4'h1; endmodule",
+            "top",
+        );
+        let rows = app.shown_signals(app.sim.top, "");
+        let mem = rows.iter().find(|(n, _)| n == "mem").expect("mem listed");
+        assert!(!app.watchable(mem.1), "an unpacked array is several locations");
+        app.add_many(app.sim.top, &rows);
+        assert!(
+            app.watches.iter().any(|w| w.name == "top.q")
+                && !app.watches.iter().any(|w| w.name == "top.mem"),
+            "the array is skipped and the reason is reported: {}",
+            app.status
         );
     }
 
