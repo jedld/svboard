@@ -2527,7 +2527,10 @@ impl App {
             show_board: self.show_board,
             show_extensions: self.show_extensions,
             board_id: self.board.as_ref().map(|b| b.id.clone()),
-            waveforms: self.watches.iter().map(|w| w.name.clone()).collect(),
+            // the rows to remember are the design's own: while a VCD is being
+            // read, `watches` holds that file's rows, and those are not signals
+            // of this design to restore later
+            waveforms: self.remembered_wave_views(),
             terminals: self
                 .term
                 .tabs
@@ -2593,10 +2596,42 @@ impl App {
         }
     }
 
+    /// The session's waveform entries: each remembered row's name plus the base
+    /// and invert it was displayed with. `Auto` is stored as nothing rather than
+    /// as the word "auto", so a session does not fossilise a default that the
+    /// panel would have chosen anyway.
+    fn remembered_wave_views(&self) -> Vec<session::WaveView> {
+        self.remembered_watches()
+            .iter()
+            .map(|w| session::WaveView {
+                name: w.name.clone(),
+                base: if w.fmt == waves::Fmt::Auto {
+                    None
+                } else {
+                    Some(w.fmt.label().to_string())
+                },
+                invert: w.invert,
+            })
+            .collect()
+    }
+
+    /// The rows a session should remember: the running design's watches, whether
+    /// or not the panel is currently displaying a file's rows instead.
+    fn remembered_watches(&self) -> &[waves::Trace] {
+        if self.wave_file.is_some() {
+            &self.wave_live
+        } else {
+            &self.watches
+        }
+    }
+
     /// Add waveform watches for named signals (`scope.path.name`) that still
-    /// exist in the current simulation.
-    fn restore_waveforms(&mut self, names: &[String]) {
-        for name in names {
+    /// exist in the current simulation, each with the base and invert it was
+    /// displayed with. A row the user set to hex or inverted came back as a
+    /// generic one before, which meant re-setting every view after every reload.
+    fn restore_waveforms(&mut self, saved: &[session::WaveView]) {
+        for view in saved {
+            let name = view.name.clone();
             // split "scopepath.sig" into scope + signal
             let (scope, sig) = match name.rsplit_once('.') {
                 Some((s, g)) => (s.to_string(), g.to_string()),
@@ -2619,6 +2654,15 @@ impl App {
                     w: self.sim.sigs[sid].w,
                 };
                 self.add_watch(loc, name.clone());
+                // the settings belong to the row add_watch just put in place
+                if let Some(w) = self.watches.iter_mut().find(|w| w.name == name) {
+                    w.fmt = view
+                        .base
+                        .as_deref()
+                        .map(waves::Fmt::from_label)
+                        .unwrap_or(waves::Fmt::Auto);
+                    w.invert = view.invert;
+                }
             }
         }
     }
@@ -9227,11 +9271,57 @@ mod wave_panel_tests {
     fn the_session_watch_list_comes_back_as_watches() {
         let mut app = loaded();
         app.add_watch(loc_of(&app, "q"), "top.q".into());
-        let names: Vec<String> = app.watches.iter().map(|w| w.name.clone()).collect();
+        let names = app.remembered_wave_views();
         app.watches.clear();
         app.restore_waveforms(&names);
         assert_eq!(app.watches.len(), 1);
         assert_eq!(app.watches[0].name, "top.q");
+    }
+
+    #[test]
+    fn a_reopened_view_keeps_its_base_and_invert_not_just_its_names() {
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "q"), "top.q".into());
+        app.watches[0].fmt = waves::Fmt::Signed;
+        app.watches[0].invert = true;
+        let saved = app.remembered_wave_views();
+        assert_eq!(
+            saved[0].base.as_deref(),
+            Some("signed"),
+            "a base the user chose is written down: {saved:?}"
+        );
+        app.watches.clear();
+        app.restore_waveforms(&saved);
+        assert_eq!(app.watches.len(), 1);
+        assert_eq!(
+            app.watches[0].fmt,
+            waves::Fmt::Signed,
+            "a row the user set to signed came back as a guess"
+        );
+        assert!(app.watches[0].invert, "and inverted");
+
+        // Auto is not written at all, and a session that knows only names - the
+        // shape older versions wrote - still gets its rows
+        let mut app2 = loaded();
+        app2.add_watch(loc_of(&app2, "q"), "top.q".into());
+        assert_eq!(app2.remembered_wave_views()[0].base, None);
+        app2.watches.clear();
+        app2.restore_waveforms(&[session::WaveView::from("top.q")]);
+        assert_eq!(app2.watches.len(), 1);
+        assert_eq!(app2.watches[0].fmt, waves::Fmt::Auto);
+    }
+
+    #[test]
+    fn reading_a_file_does_not_become_the_designs_watch_list() {
+        // the session remembers the design's rows; while a VCD is on screen the
+        // panel's rows are that file's, and a file's signal names would resolve
+        // against nothing next time
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "q"), "top.q".into());
+        app.load_waves_vcd(&read_vcd_path("session"));
+        let saved = app.remembered_wave_views();
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert_eq!(saved[0].name, "top.q");
     }
 
     #[test]

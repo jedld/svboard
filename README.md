@@ -287,6 +287,11 @@ and zooming out costs nothing extra to record.
 - **History is capped and says so.** Each trace keeps up to 100,000 changes; older
   ones are dropped and the header reports "*N* older changes dropped" — the panel
   never silently shows less than it recorded.
+- **A row's display settings are remembered.** The base picked in its menu (hex,
+  signed, ASCII, …) and its invert travel with the signal into the project session,
+  in the order they were added, so a reopened design comes back looking the way it
+  was left rather than as a wall of decimals. A session written by an older svboard,
+  which stored only the names, still loads.
 - **Export.** The panel's export button writes the **capture** — the values it drew,
   at the times it stamped them — as a VCD next to the design, and the status names
   the file. It is not a re-simulation, and the file begins where the recording
@@ -315,9 +320,9 @@ per half clock cycle (see [Simulator model](#simulator-model)). A pulse that exi
 only between combinational settling and the next clock edge collapses to its
 end-of-cycle value. That is a sampling limit, not a storage limit.
 
-Not there yet: saved waveform views beyond the per-project watch-name list, row
-groups/aliases/colours, reordering rows, analog rendering, derived signals, and
-idle-gap compression; `--read-vcd` and the panel reader cover VCDs, but not the
+Not there yet: more than one named view per design, row groups/aliases/colours,
+dragging rows into a new order, analog rendering, derived signals, and idle-gap
+compression; `--read-vcd` and the panel reader cover VCDs, but not the
 `.gtkw` save format, and FST/LXT2 are out of scope.
 The export is checked against Icarus: `svboards_vcd_reads_as_icaruss_vcd_of_the_same_run`
 dumps the same design from both engines and compares the value streams time for

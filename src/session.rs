@@ -38,12 +38,56 @@ pub struct Session {
     pub show_extensions: bool,
     /// Selected FPGA board id.
     pub board_id: Option<String>,
-    /// Waveform signals, by display name, restored against the top scope.
-    pub waveforms: Vec<String>,
+    /// Waveform signals, by display name, restored against the design they came
+    /// from, together with the display settings that made the row readable.
+    pub waveforms: Vec<WaveView>,
     /// Working directory of each terminal tab.
     pub terminals: Vec<String>,
     /// Last used simulation step rate (MHz).
     pub rate_mhz: Option<f64>,
+}
+
+/// One remembered waveform row: which signal, and how it was being displayed.
+///
+/// The name is what gets resolved against the freshly loaded design; the base and
+/// invert are the difference between "I set that row to hex two days ago" and
+/// "the panel came back with a wall of decimals". A session written before this
+/// existed stores just the name as a bare string, and still loads.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WaveView {
+    pub name: String,
+    /// The base as `waves::Fmt::label` spells it (`hex`, `signed`, …). `None`
+    /// means "whatever the panel picks".
+    pub base: Option<String>,
+    pub invert: bool,
+}
+
+impl From<&str> for WaveView {
+    fn from(name: &str) -> Self {
+        WaveView {
+            name: name.to_string(),
+            ..Default::default()
+        }
+    }
+}
+
+fn wave_views(v: Option<&Value>) -> Vec<WaveView> {
+    v.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| match x {
+                    // the old shape: just a name
+                    Value::String(name) => Some(WaveView::from(name.as_str())),
+                    Value::Object(o) => o.get("name").and_then(Value::as_str).map(|name| WaveView {
+                        name: name.to_string(),
+                        base: o.get("base").and_then(Value::as_str).map(String::from),
+                        invert: o.get("invert").and_then(Value::as_bool).unwrap_or(false),
+                    }),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn strs(v: Option<&Value>) -> Vec<String> {
@@ -84,7 +128,17 @@ impl Session {
                 "extensions": self.show_extensions,
             },
             "boardId": self.board_id,
-            "waveforms": self.waveforms,
+            "waveforms": self
+                .waveforms
+                .iter()
+                .map(|w| {
+                    serde_json::json!({
+                        "name": w.name,
+                        "base": w.base,
+                        "invert": w.invert,
+                    })
+                })
+                .collect::<Vec<_>>(),
             "terminals": self.terminals,
             "rateMhz": self.rate_mhz,
         });
@@ -108,7 +162,7 @@ impl Session {
             show_board: boolean(p.get("board"), false),
             show_extensions: boolean(p.get("extensions"), false),
             board_id: opt_str(v.get("boardId")),
-            waveforms: strs(v.get("waveforms")),
+            waveforms: wave_views(v.get("waveforms")),
             terminals: strs(v.get("terminals")),
             rate_mhz: v.get("rateMhz").and_then(Value::as_f64),
         })
@@ -267,5 +321,33 @@ mod tests {
         assert!(got.show_inspector); // panels default visible
         assert!(got.waveforms.is_empty());
         assert_eq!(got.active_file, None);
+    }
+
+    #[test]
+    fn wave_rows_keep_their_display_settings_across_a_session() {
+        let s = Session {
+            waveforms: vec![
+                WaveView::from("clk"),
+                WaveView {
+                    name: "u_sub.q".into(),
+                    base: Some("signed".into()),
+                    invert: true,
+                },
+            ],
+            ..Default::default()
+        };
+        let text = s.to_json();
+        assert!(text.contains("\"base\": \"signed\""), "{text}");
+        let got = Session::from_json(&text).expect("parses");
+        assert_eq!(got, s, "a row's base and invert survive the file");
+
+        // a session written before display settings existed stored bare names;
+        // that shape still loads, with the panel's own defaults
+        let old = r#"{"design":["t.sv"],"waveforms":["clk","u_sub.q"]}"#;
+        let got = Session::from_json(old).expect("an older session still loads");
+        assert_eq!(got.waveforms.len(), 2);
+        assert_eq!(got.waveforms[1].name, "u_sub.q");
+        assert_eq!(got.waveforms[1].base, None);
+        assert!(!got.waveforms[1].invert);
     }
 }

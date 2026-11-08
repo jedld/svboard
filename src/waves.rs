@@ -206,6 +206,21 @@ impl Fmt {
         }
     }
 
+    /// The inverse of [`Fmt::label`], for a base remembered in a session file.
+    /// An unrecognised spelling is `Auto` rather than an error: a session that
+    /// names a base this build does not have should still open.
+    pub fn from_label(s: &str) -> Fmt {
+        match s.to_ascii_lowercase().as_str() {
+            "bin" | "binary" => Fmt::Bin,
+            "oct" | "octal" => Fmt::Oct,
+            "dec" | "decimal" => Fmt::Dec,
+            "signed" => Fmt::Signed,
+            "hex" | "hexadecimal" => Fmt::Hex,
+            "ascii" => Fmt::Ascii,
+            _ => Fmt::Auto,
+        }
+    }
+
     /// Format `s` as if it were `w` bits wide. `invert` is applied to the bits
     /// first, so what is written is what is drawn — GTKWave's invert flag is a
     /// display property, and a value column that disagreed with the glyph
