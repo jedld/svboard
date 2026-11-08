@@ -250,6 +250,11 @@ struct SimSlot {
     selected: Option<Loc>,
     sel_name: String,
     watches: Vec<waves::Trace>,
+    /// The panel of this tab was reading this VCD rather than the tab's own
+    /// design; parked with the tab so a tab switch does not silently turn a
+    /// file view back into a live one, or leave a file label over other rows.
+    wave_file: Option<String>,
+    wave_live: Vec<waves::Trace>,
     node_val: std::collections::HashMap<(usize, usize), String>,
     node_blink: std::collections::HashMap<(usize, usize), Instant>,
     focus: usize,
@@ -513,7 +518,14 @@ struct App {
     selected: Option<Loc>,
     sel_name: String,
     watches: Vec<waves::Trace>,
-    /// The waveform panel's one window onto every trace: zoom, right edge,
+    /// When this is `Some`, the rows in `watches` were read out of that VCD and
+    /// the panel is not looking at the running design. The engine-backed rows
+    /// are kept in `wave_live` so going back keeps everything they had already
+    /// recorded. A row keeps its own type either way, which is the point: the
+    /// ruler, the marker, edge search and the value column treat a row from a
+    /// file exactly like a row the panel recorded itself.
+    wave_file: Option<String>,
+    wave_live: Vec<waves::Trace>,
     /// row height, scroll and marker. Kept on `App`, not on a `Watch`, because
     /// it belongs to the panel rather than to any signal.
     wview: waves::View,
@@ -683,6 +695,8 @@ impl App {
             selected: None,
             sel_name: String::new(),
             watches: Vec::new(),
+            wave_file: None,
+            wave_live: Vec::new(),
             wview: waves::View::default(),
             wave_hot: egui::Rect::NOTHING,
             wave_now_fs: 0,
@@ -1021,6 +1035,8 @@ impl App {
             selected: self.selected.take(),
             sel_name: std::mem::take(&mut self.sel_name),
             watches: std::mem::take(&mut self.watches),
+            wave_file: self.wave_file.take(),
+            wave_live: std::mem::take(&mut self.wave_live),
             node_val: std::mem::take(&mut self.node_val),
             node_blink: std::mem::take(&mut self.node_blink),
             focus: std::mem::replace(&mut self.focus, usize::MAX),
@@ -1043,6 +1059,8 @@ impl App {
         self.selected = s.selected;
         self.sel_name = s.sel_name;
         self.watches = s.watches;
+        self.wave_file = s.wave_file;
+        self.wave_live = s.wave_live;
         // a design that stepped while parked kept changing behind the canvas, so
         // its remembered flip-flop values are stale: re-priming the trackers
         // makes the ring flash on the *next* real change, not on a long-past one
@@ -1165,7 +1183,15 @@ impl App {
             top
         );
         self.loaded = true;
-        self.watches.clear();
+        // A design change throws away every engine-backed row: their Locs name
+        // signals that no longer exist. Rows read out of a VCD are not affected -
+        // a file does not care what is on the canvas - so those stay, and so does
+        // the file's name in the header, but the stashed rows of the old design
+        // go, because putting them back would be putting stale Locs back.
+        if self.wave_file.is_none() {
+            self.watches.clear();
+        }
+        self.wave_live.clear();
         // A fresh design gets a window sized in clock periods, not in the old
         // fixed 3 px per half-cycle sample: the same zoom now means the same
         // thing whatever the clock rate slider is doing to simulation time.
@@ -1266,6 +1292,9 @@ impl App {
     }
 
     fn add_watch(&mut self, loc: Loc, name: String) {
+        if self.refuse_while_reading_file("watch a signal") {
+            return;
+        }
         if self
             .watches
             .iter()
@@ -1323,6 +1352,9 @@ impl App {
     /// how many landed: a bulk action that silently skipped half its list would
     /// look like a broken button rather than a filter that matched arrays.
     fn add_many(&mut self, scope: usize, rows: &[(String, usize)]) {
+        if self.refuse_while_reading_file("watching signals") {
+            return;
+        }
         let path = self.sim.scopes[scope].path.clone();
         let mut added = 0;
         for (n, sid) in rows {
@@ -2383,6 +2415,7 @@ impl App {
             dialogs::Kind::Design => "waiting for design file…",
             dialogs::Kind::Folder => "waiting for project folder…",
             dialogs::Kind::Export => "waiting for export target…",
+            dialogs::Kind::Wave => "waiting for waveform file…",
         }
         .to_string();
     }
@@ -2414,6 +2447,7 @@ impl App {
                     Err(e) => format!("export failed: {e}"),
                 };
             }
+            (dialogs::Kind::Wave, Some(p)) => self.load_waves_vcd(&p),
             // cancelled (or failed): leave the workspace as it was
             _ => {}
         }
@@ -5991,6 +6025,34 @@ impl eframe::App for App {
                                 );
                             }
                         }
+                        if let Some(p) = self.wave_file.clone() {
+                            // say what is on screen: a panel showing someone
+                            // else's file must not look like a live capture
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "reading {}",
+                                    p.rsplit('/').next().unwrap_or(&p)
+                                ))
+                                .small()
+                                .color(th.warn),
+                            )
+                            .on_hover_text(
+                                "These rows were read out of a file. They zoom, mark, search and \n\
+                                 print like rows the panel recorded itself, but they are not \n\
+                                 wired to the running design: watching a signal, exporting, or \n\
+                                 re-reading the file from the design's rows waits until live.",
+                            );
+                            if ui
+                                .small_button("live")
+                                .on_hover_text(
+                                    "go back to the running design's rows (they are kept, with \n\
+                                     everything already recorded in them)",
+                                )
+                                .clicked()
+                            {
+                                self.waves_back_to_live();
+                            }
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if icon_button(ui, &th, Icon::Close, "Hide Waveforms", 22.0, None)
                                 .clicked()
@@ -6036,15 +6098,17 @@ impl eframe::App for App {
                                 )
                                 .clicked()
                             {
-                                let now = waves::t_fs(self.sim.time_ns);
+                                let now = self.wave_now_fs;
                                 self.wview.follow_now(now);
                             }
                             if ui
                                 .small_button("now")
-                                .on_hover_text("jump the window to the current simulation time")
+                                .on_hover_text(
+                                    "jump the window to the newest time the panel is showing",
+                                )
                                 .clicked()
                             {
-                                let now = waves::t_fs(self.sim.time_ns);
+                                let now = self.wave_now_fs;
                                 self.wview.jump_to(now);
                             }
                             if ui
@@ -6097,12 +6161,25 @@ impl eframe::App for App {
                             if icon_button(
                                 ui,
                                 &th,
-                                Icon::Export,
-                                "write these traces out as a VCD (next to the design)",
+                                Icon::FileOpen,
+                                "open a VCD into the panel (one this program wrote, or another tool's)",
                                 22.0,
-                                None,
+                                if self.reading_file() { Some(th.warn) } else { None },
                             )
                             .clicked()
+                            {
+                                self.open_waves_dialog();
+                            }
+                            if self.wave_file.is_none()
+                                && icon_button(
+                                    ui,
+                                    &th,
+                                    Icon::Export,
+                                    "write these traces out as a VCD (next to the design)",
+                                    22.0,
+                                    None,
+                                )
+                                .clicked()
                             {
                                 self.export_waves_vcd();
                             }
@@ -7815,11 +7892,107 @@ impl App {
 
     /// Write the panel's recording out as a VCD.
     ///
+    /// True while the panel's rows came from a VCD rather than from the running
+    /// design. Everything that would put an engine row on screen asks this.
+    fn reading_file(&self) -> bool {
+        self.wave_file.is_some()
+    }
+
+    /// While a file is on screen, an action that would add an engine row is
+    /// refused out loud. A row of the running design dropped into the middle of
+    /// a capture someone is reading is worse than a no-op: it reads as if the
+    /// file contained it.
+    fn refuse_while_reading_file(&mut self, what: &str) -> bool {
+        let Some(p) = self.wave_file.clone() else {
+            return false;
+        };
+        self.status = format!(
+            "the panel is reading {p}; click live first, so {what} is not done to a file's rows"
+        );
+        true
+    }
+
+    fn open_waves_dialog(&mut self) {
+        let root = self.project_root.clone();
+        self.start_dialog(dialogs::Kind::Wave, move || {
+            let mut dlg = rfd::FileDialog::new()
+                .set_title("Open waveform file")
+                .add_filter("VCD", &["vcd"])
+                .add_filter("All files", &["*"]);
+            if let Some(r) = &root {
+                dlg = dlg.set_directory(r);
+            }
+            dialogs::picked(dlg.pick_file())
+        });
+    }
+
+    /// Read a VCD into the panel. The engine rows are stashed rather than
+    /// dropped: `live` puts them back with everything already recorded intact,
+    /// which is the one thing a re-simulation could not give back.
+    fn load_waves_vcd(&mut self, p: &std::path::Path) {
+        let path = p.to_string_lossy().to_string();
+        let f = match vcd::read(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                self.status = format!("cannot read {path}: {e}");
+                return;
+            }
+        };
+        let (rows, ev, t0, t1) = (f.traces.len(), f.events(), f.t0_fs, f.t1_fs);
+        let notes = f.notes.clone();
+        if self.wave_file.is_none() {
+            self.wave_live = std::mem::take(&mut self.watches);
+        }
+        self.watches = f.traces;
+        self.wave_file = Some(path.clone());
+        self.wview.marker_fs = None;
+        let w = self.wave_plot_w.max(200.0);
+        self.wview.fit(&self.watches, w);
+        self.show_waves = true;
+        let note = if notes.is_empty() {
+            String::new()
+        } else {
+            format!("; {}", notes.join("; "))
+        };
+        self.status = format!(
+            "reading {path}: {} row(s), {} change(s), {} to {}{note}",
+            rows,
+            ev,
+            waves::fmt_t(t0),
+            waves::fmt_t(t1)
+        );
+    }
+
+    /// Put the engine rows back and stop reading a file. The file's rows are
+    /// dropped: reopening the file is one click, whereas the panel's own
+    /// recording cannot be recreated once it is gone.
+    fn waves_back_to_live(&mut self) {
+        if self.wave_file.is_none() {
+            return;
+        }
+        self.wave_file = None;
+        self.watches = std::mem::take(&mut self.wave_live);
+        self.wview.marker_fs = None;
+        let now = waves::t_fs(self.sim.time_ns);
+        self.wview.follow_now(now);
+        self.status = format!(
+            "back to the running design: {} row(s)",
+            self.watches.len()
+        );
+    }
+
     /// The file lands next to the design and the status says where, because the
     /// useful question after "exported" is "which file". It is the capture the
     /// panel drew, not a fresh run of the design, so it begins where the recording
     /// began.
     fn export_waves_vcd(&mut self) {
+        if self.reading_file() {
+            self.status = format!(
+                "these rows came from {} already; export writes what this run recorded",
+                self.wave_file.clone().unwrap_or_default()
+            );
+            return;
+        }
         if self.watches.is_empty() {
             self.status = "nothing to export: the panel has no traces".into();
             return;
@@ -8354,6 +8527,10 @@ fn main() -> eframe::Result {
         // headless measurement of elaboration, simulation and board rendering
         // (see stats.rs): size and speed of both the engine and the schematic.
         std::process::exit(stats::cli(&args));
+    }
+    if args.len() > 1 && args[1] == "--read-vcd" {
+        // headless summary of a VCD written anywhere (see vcd::read_cli)
+        std::process::exit(vcd::read_cli(&args));
     }
     if args.len() > 1 && args[1] == "--vcd" {
         // headless VCD export of an engine run (see vcd.rs): the interchange the
@@ -9299,6 +9476,183 @@ mod wave_panel_tests {
         let mut app = loaded();
         app.export_waves_vcd();
         assert!(app.status.contains("no traces"), "{}", app.status);
+    }
+
+    /// A file for the panel to read: a clock and a 4-bit row, in the design's
+    /// own unit, ending with `nib` at 12 and `clk` low.
+    const READ_VCD: &str = "$version svboard-test $end\n\
+$timescale 1 ns $end\n\
+$scope module tb $end\n\
+$var wire 1 ! clk $end\n\
+$var reg 4 \" nib $end\n\
+$upscope $end\n\
+$enddefinitions $end\n\
+#0\n\
+0!\n\
+b0000 \"\n\
+#5\n\
+1!\n\
+#10\n\
+0!\n\
+#15\n\
+1!\n\
+#20\n\
+0!\n\
+b1100 \"\n\
+#25\n\
+1!\n\
+#30\n\
+0!\n";
+
+    /// Write that file where a test may write, and hand back its path. The tag
+    /// keeps tests out of each other's way: they run in parallel, and one test
+    /// clearing its directory must not clear another's file out from under it.
+    fn read_vcd_path(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("svboard_waves_read_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("seen.vcd");
+        std::fs::write(&p, READ_VCD).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_vcd_takes_over_the_panel_and_the_live_rows_come_back_after_it() {
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "q"), "top.q".into());
+        for _ in 0..6 {
+            app.step_cycle();
+        }
+        let live_events: usize = app.watches.iter().map(|w| w.ev.len()).sum();
+        assert!(live_events > 0, "the live row has something to lose");
+
+        app.load_waves_vcd(&read_vcd_path("takeover"));
+        assert!(app.reading_file(), "{}", app.status);
+        assert_eq!(app.watches.len(), 2, "the file has two rows: {}", app.status);
+        assert!(
+            app.watches.iter().all(|w| w.is_file_trace()),
+            "a file row says it is not wired to the engine"
+        );
+        let (out, _) = painted(&mut app, 900.0, 200.0);
+        let w = words(&out);
+        assert!(
+            w.iter().any(|s| s.contains("nib")),
+            "the file's row names are on screen: {w:?}"
+        );
+
+        // stepping the design must not read an engine location for a file row:
+        // `sig == usize::MAX` is not a signal, and a panic here would be the
+        // panel crashing on someone else's file
+        let before: Vec<usize> = app.watches.iter().map(|w| w.ev.len()).collect();
+        for _ in 0..5 {
+            app.step_cycle();
+        }
+        assert_eq!(
+            before,
+            app.watches.iter().map(|w| w.ev.len()).collect::<Vec<_>>(),
+            "the design kept running, and the file's rows did not change"
+        );
+
+        app.waves_back_to_live();
+        assert!(!app.reading_file());
+        assert_eq!(app.watches.len(), 1, "the live row is back");
+        assert_eq!(
+            app.watches.iter().map(|w| w.ev.len()).sum::<usize>(),
+            live_events,
+            "with every change it had already recorded - that history cannot be re-simulated"
+        );
+    }
+
+    #[test]
+    fn a_row_from_a_file_prints_marks_and_searches_like_a_recorded_row() {
+        let mut app = loaded();
+        app.load_waves_vcd(&read_vcd_path("drawn"));
+        let (out, geo) = painted(&mut app, 900.0, 200.0);
+        app.wave_px_per_fs = geo.px_per_fs;
+        app.wave_plot_w = geo.plot.width();
+        let w = words(&out);
+        assert!(
+            w.iter().any(|s| s == "12"),
+            "the 4-bit row prints the number it holds at the newest time: {w:?}"
+        );
+        assert!(
+            w.iter().any(|s| s.ends_with(" ns")),
+            "the ruler is in the file's time unit: {w:?}"
+        );
+        assert!(
+            geo.t_right >= waves::t_fs(30.0),
+            "the window reaches the end of the file: {}",
+            waves::fmt_t(geo.t_right)
+        );
+        // edge search walks the file's transitions, not the design's
+        app.jump_edge(true);
+        assert_eq!(
+            app.wview.marker_fs,
+            Some(waves::t_fs(30.0)),
+            "{}",
+            app.status
+        );
+        app.jump_edge(true);
+        assert_eq!(app.wview.marker_fs, Some(waves::t_fs(25.0)), "{}", app.status);
+        assert!(
+            app.status.contains("25.000 ns"),
+            "the marker lands on a time of the file, not of the run: {}",
+            app.status
+        );
+        // and the value column answers at the marker: nib has been 12 since #20
+        assert!(w.iter().any(|s| s == "12"), "{w:?}");
+    }
+
+    #[test]
+    fn a_file_view_refuses_the_actions_that_would_edit_the_running_design() {
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "q"), "top.q".into());
+        for _ in 0..3 {
+            app.step_cycle();
+        }
+        let live_events: usize = app.watches.iter().map(|w| w.ev.len()).sum();
+        let dir = std::env::temp_dir().join(format!("svboard_waves_noexport_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        app.project_root = Some(dir.clone());
+
+        app.load_waves_vcd(&read_vcd_path("refused"));
+        let rows = app.shown_signals(app.sim.top, "");
+        app.add_watch(loc_of(&app, "en"), "top.en".into());
+        assert_eq!(app.watches.len(), 2, "watching was refused: {}", app.status);
+        assert!(app.status.contains("live"), "{}", app.status);
+        app.add_many(app.sim.top, &rows);
+        assert_eq!(app.watches.len(), 2, "bulk watching refused too: {}", app.status);
+        app.export_waves_vcd();
+        assert!(app.status.contains("came from"), "{}", app.status);
+        assert!(
+            !dir.join("wave.waves.vcd").exists(),
+            "no stub file behind a refused export"
+        );
+        // dismissal is not needed to keep the live rows: they are still there,
+        // and one click puts them back
+        app.waves_back_to_live();
+        assert_eq!(app.watches.iter().map(|w| w.ev.len()).sum::<usize>(), live_events);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loading_a_file_that_is_not_a_vcd_leaves_the_panel_alone() {
+        let dir = std::env::temp_dir().join(format!("svboard_waves_bad_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("not-a-vcd.vcd");
+        std::fs::write(&p, "// this is a verilog file, not a dump\nmodule m; endmodule\n").unwrap();
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "q"), "top.q".into());
+        app.step_cycle();
+        let events = app.watches[0].ev.len();
+        app.load_waves_vcd(&p);
+        assert!(app.status.contains("cannot read"), "{}", app.status);
+        assert!(!app.reading_file(), "the panel is still showing the run");
+        assert_eq!(app.watches.len(), 1);
+        assert_eq!(app.watches[0].ev.len(), events, "and its row is untouched");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

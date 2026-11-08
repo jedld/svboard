@@ -30,6 +30,9 @@ pub enum Kind {
     Folder,
     /// Choose where to write the exported SVG / PNG.
     Export,
+    /// Pick a waveform file to read (`.vcd`): a dump this program wrote, or one
+    /// another tool wrote.
+    Wave,
 }
 
 /// What a dialog came back with.

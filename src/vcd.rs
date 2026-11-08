@@ -166,12 +166,11 @@ pub fn write_traces<W: Write>(
     })
 }
 
-/// One declared signal: its scope, its name, its width and the ident that stands
-/// for it in the change stream.
+/// One declared signal: its name, its width and the ident that stands for it in
+/// the change stream. A var read out of a file carries the scope path inside its
+/// name, because a file declares paths rather than engine signals.
 #[derive(Clone, Debug)]
 pub struct Var {
-    pub scope: usize,
-    pub sid: usize,
     pub name: String,
     pub width: usize,
     pub ident: String,
@@ -255,8 +254,6 @@ impl<W: Write> Dump<W> {
             }
             self.index.insert((sid, sig), self.vars.len());
             self.vars.push(Var {
-                scope: sid,
-                sid: sig,
                 name: s.name.clone(),
                 width: s.w,
                 ident: id,
@@ -275,12 +272,6 @@ impl<W: Write> Dump<W> {
     }
 
     /// The ident of `(scope, signal)`, if it was declared.
-    pub fn ident_of(&self, scope: usize, sig: usize) -> Option<&str> {
-        self.index
-            .get(&(scope, sig))
-            .map(|&i| self.vars[i].ident.as_str())
-    }
-
     /// Move the clock of the stream. Times are integer multiples of the declared
     /// unit; a change that lands between two ticks is written at the earlier tick,
     /// which is what a viewer will show anyway.
@@ -315,10 +306,6 @@ impl<W: Write> Dump<W> {
     }
 
     /// Convenience for a `Val` read straight off the engine.
-    pub fn change_val(&mut self, t_fs: i64, scope: usize, sig: usize, v: &Val) -> io::Result<bool> {
-        self.change(t_fs, scope, sig, &bits(v))
-    }
-
     pub fn changes(&self) -> usize {
         self.changes
     }
@@ -326,23 +313,6 @@ impl<W: Write> Dump<W> {
     pub fn finish(&mut self) -> io::Result<()> {
         self.w.flush()
     }
-}
-
-/// Initial values, in the form a reader expects before any change: every declared
-/// signal at `t`, so a viewer shows a defined starting state instead of blank rows.
-pub fn initial<W: Write>(d: &mut Dump<W>, t_fs: i64, sim: &Sim) -> io::Result<()> {
-    let vars = d.vars().to_vec();
-    for v in vars {
-        let loc = crate::sim::Loc {
-            sig: v.sid,
-            path: vec![],
-            lo: 0,
-            w: v.width,
-        };
-        let val = sim.read(&loc);
-        d.change(t_fs, v.scope, v.sid, &bits(&val))?;
-    }
-    Ok(())
 }
 
 /// A change stream that writes only what moved.
@@ -499,6 +469,373 @@ fn qualify(sim: &Sim, hits: &[(usize, usize)], leaf: &str) -> Vec<String> {
     hits.iter()
         .map(|&(sc, _)| format!("{}.{}", sim.scopes[sc].path, leaf))
         .collect()
+}
+
+// -------------------------------------------------------------------- reading
+
+/// A file's worth of traces, read back out of a VCD.
+///
+/// The point of reading is that a waveform worth looking at does not always
+/// start in this program: `svbuild` runs `vvp` for Build/Run, a colleague sends a
+/// dump, or a longer run lived somewhere else. The result is carried in the same
+/// [`crate::waves::Trace`] the live panel uses, because a row from a file should
+/// zoom, mark, search and print exactly like a row the panel recorded itself.
+pub struct FileWaves {
+    pub path: String,
+    /// The file's declared time unit in femtoseconds; every event time is the
+    /// integer after `#` multiplied by it.
+    pub unit_fs: i64,
+    /// Signals in file order, with the scope path the file declared.
+    pub vars: Vec<Var>,
+    pub traces: Vec<crate::waves::Trace>,
+    pub t0_fs: i64,
+    pub t1_fs: i64,
+    /// Things the file did that were survivable but worth saying out loud: an
+    /// unparsable time, a change for an undeclared ident, a `$date` in a future
+    /// year. A reader that quietly drops half a file is the thing that makes
+    /// people distrust a waveform tool.
+    pub notes: Vec<String>,
+}
+
+impl FileWaves {
+    /// Total recorded events across every signal.
+    pub fn events(&self) -> usize {
+        self.traces.iter().map(|t| t.ev.len()).sum()
+    }
+}
+
+/// Parse a timescale token: `1 ns`, `100 ps`, `1 ns / 10 ps` (the precision half
+/// is what a writer scales to, so the *smaller* of the two is the unit the
+/// numbers are actually in).
+fn parse_timescale(text: &str) -> Option<i64> {
+    let t = text.trim().to_lowercase();
+    let mut best: Option<i64> = None;
+    for part in t.split('/') {
+        let part = part.trim();
+        let split = part.find(|c: char| !c.is_ascii_digit());
+        let (num, unit) = match split {
+            Some(i) => (&part[..i], part[i..].trim()),
+            None => continue,
+        };
+        let n: i64 = match num.parse() {
+            Ok(v) if v > 0 => v,
+            _ => continue,
+        };
+        let mult: i64 = match unit {
+            "s" => 1_000_000_000_000_000,
+            "ms" => 1_000_000_000_000,
+            "us" | "µs" => 1_000_000_000,
+            "ns" => 1_000_000,
+            "ps" => 1_000,
+            "fs" => 1,
+            _ => continue,
+        };
+        let fs = n.checked_mul(mult)?;
+        // the finer (smaller) granularity is what times are expressed in
+        best = Some(best.map(|b| b.min(fs)).unwrap_or(fs));
+    }
+    best
+}
+
+/// One `Bit` per VCD value character; anything unrecognised is unknown rather
+/// than silently low.
+fn vcd_bit(c: char) -> Bit {
+    match c {
+        '0' => Bit::Zero,
+        '1' => Bit::One,
+        'z' | 'Z' => Bit::Z,
+        _ => Bit::X,
+    }
+}
+
+/// Read a VCD from disk.
+pub fn read(path: &str) -> Result<FileWaves, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut f = read_str(&text)?;
+    f.path = path.to_string();
+    Ok(f)
+}
+
+/// Read a VCD from its text. A file that parses but says odd things reports them
+/// in `notes` rather than dropping rows without a word.
+pub fn read_str(text: &str) -> Result<FileWaves, String> {
+    let mut unit_fs: Option<i64> = None;
+    // `$timescale 1 ns / 10 ps` may continue over lines until `$end`
+    let mut pending_timescale: Option<String> = None;
+    let mut skip_block: Option<String> = None; // $date / $comment / $version
+    let mut stack: Vec<String> = Vec::new();
+    let mut vars: Vec<Var> = Vec::new();
+    // ident -> index into vars; idents are short printable tokens, so a string
+    // key is cheaper and simpler than assuming an index
+    let mut by_ident: HashMap<String, usize> = HashMap::new();
+    let mut events: Vec<Vec<(i64, String)>> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    let mut t_fs: i64 = 0;
+    let mut t0 = i64::MAX;
+    let mut t1 = i64::MIN;
+    let mut in_defs = false;
+
+    let mut lines = text.lines().peekable();
+    while let Some(raw) = lines.next() {
+        let line = raw.trim_end();
+        if let Some(tag) = skip_block.take() {
+            // $date / $comment / $version blocks end at $end, not at their own
+            // tag again: a reader that waits for the tag swallows the rest of
+            // the header, and with it every signal in the file.
+            if !line.contains("$end") {
+                skip_block = Some(tag);
+            }
+            continue;
+        }
+        if let Some(rest) = pending_timescale.as_ref() {
+            let joined = format!("{rest} {}", line.trim());
+            if let Some(end) = joined.find("$end") {
+                let spec = joined[..end].trim().to_string();
+                pending_timescale = None;
+                unit_fs = parse_timescale(&spec);
+                if unit_fs.is_none() {
+                    notes.push(format!("unparsable $timescale {spec:?}, assuming 1 ns"));
+                    unit_fs = Some(1_000_000);
+                }
+            } else {
+                pending_timescale = Some(joined);
+            }
+            continue;
+        }
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with('$') {
+            let tag = t.split_whitespace().next().unwrap_or("");
+            match tag {
+                "$enddefinitions" => in_defs = true,
+                "$timescale" => {
+                    let rest = t.trim_start_matches("$timescale");
+                    if rest.contains("$end") {
+                        let spec = rest.replace("$end", "").trim().to_string();
+                        unit_fs = parse_timescale(&spec);
+                        if unit_fs.is_none() {
+                            notes.push(format!("unparsable $timescale {spec:?}, assuming 1 ns"));
+                            unit_fs = Some(1_000_000);
+                        }
+                    } else {
+                        pending_timescale = Some(rest.trim().to_string());
+                    }
+                }
+                "$scope" => {
+                    // $scope module|task|begin|class NAME $end
+                    let f: Vec<&str> = t.split_whitespace().collect();
+                    let name = f.get(2).copied().unwrap_or("?").to_string();
+                    stack.push(name);
+                }
+                "$upscope" => {
+                    stack.pop();
+                }
+                "$var" => {
+                    // $var <kind> <width|real> <ident> <name> [range/dims…] $end
+                    let f: Vec<&str> = t.split_whitespace().collect();
+                    if f.len() < 5 {
+                        notes.push(format!("short $var line: {t}"));
+                        continue;
+                    }
+                    let kind = f[1];
+                    let width: usize = match f[2].parse() {
+                        Ok(w) => w,
+                        Err(_) => {
+                            // `real`, or a vector written as [7:0] in the width
+                            // slot by an older writer
+                            if f[2].starts_with('[') {
+                                if let Some((hi, lo)) = parse_range(&f[2]) {
+                                    hi - lo + 1
+                                } else {
+                                    notes.push(format!("unparsable width {:?}: {t}", f[2]));
+                                    continue;
+                                }
+                            } else {
+                                if kind != "real" {
+                                    notes.push(format!("unparsable width {:?}: {t}", f[2]));
+                                }
+                                1
+                            }
+                        }
+                    };
+                    let ident = f[3].to_string();
+                    let mut name = f[4].to_string();
+                    // an element of an unpacked array arrives as `mem [0]` after
+                    // the name: spell it the way the panel writes it
+                    for d in &f[5..] {
+                        if *d == "$end" {
+                            break;
+                        }
+                        // A writer puts two different things in this slot. A bit
+                        // range (`q [7:0]`) is the width the line already
+                        // declared, and repeating it would rename the row to
+                        // something the design does not call it; a single index
+                        // (`mem [0]`) is one element of an unpacked array, and
+                        // that index is the only way to say which.
+                        if d.starts_with('[') && !d.contains(':') {
+                            name.push_str(d);
+                        }
+                    }
+                    let scope = stack.join(".");
+                    by_ident.insert(ident.clone(), vars.len());
+                    vars.push(Var {
+                        // a file declares paths, not engine scope ids, so the
+                        // path is folded into the name the row carries
+                        name: if scope.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{scope}.{name}")
+                        },
+                        width,
+                        ident,
+                    });
+                    events.push(Vec::new());
+                }
+                "$date" | "$comment" | "$version" => {
+                    if !t.contains("$end") {
+                        skip_block = Some(tag.trim_start_matches('$').to_string());
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if !in_defs {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix('#') {
+            match rest.trim().parse::<i64>() {
+                Ok(v) => {
+                    let u = unit_fs.unwrap_or(1_000_000);
+                    t_fs = v * u;
+                    t0 = t0.min(t_fs);
+                    t1 = t1.max(t_fs);
+                }
+                Err(_) => notes.push(format!("unparsable time {t:?}")),
+            }
+            continue;
+        }
+        // a value change: scalar `0!`, vector `b1010 !`, real `r3.14 !`
+        let mut f = t.split_whitespace();
+        let (a, b) = (f.next().unwrap_or(""), f.next().unwrap_or(""));
+        let (val, ident) = if b.is_empty() && a.len() >= 2 {
+            (&a[..1], &a[1..])
+        } else {
+            (a, b)
+        };
+        let Some(&i) = by_ident.get(ident) else {
+            notes.push(format!("change for undeclared ident {ident:?} at {t:?}"));
+            continue;
+        };
+        let v = val.trim_start_matches('b');
+        let repeated = events[i].last().is_some_and(|(_, last)| last == v);
+        if !repeated {
+            events[i].push((t_fs, v.to_string()));
+        }
+    }
+
+    if vars.is_empty() {
+        return Err("no $var declarations (not a VCD?)".to_string());
+    }
+    let unit = unit_fs.unwrap_or(1_000_000);
+    let v_widths: Vec<usize> = vars.iter().map(|v| v.width).collect();
+    let traces: Vec<crate::waves::Trace> = vars
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            // A file trace has no engine location: `usize::MAX` says "this row is
+            // not connected to a running design", which is what keeps the
+            // recorder, the inspector and the exporter from reaching for one.
+            let loc = crate::sim::Loc {
+                sig: usize::MAX,
+                path: vec![],
+                lo: 0,
+                w: v.width,
+            };
+            let mut tr = crate::waves::Trace::blank(loc, v.name.clone(), v.width);
+            for (t, bits) in &events[i] {
+                let mut v: Vec<Bit> = bits.chars().rev().map(vcd_bit).collect();
+                // A vector token can be shorter than the declared width - a
+                // hand-written file, or a writer that only prints the bits it
+                // thinks matter. Every reader in the wild takes the token as the
+                // low-order bits with the rest zero, and doing anything else
+                // would change the number the file is describing.
+                if v.len() < v_widths[i] {
+                    v.resize(v_widths[i], Bit::Zero);
+                }
+                tr.record(
+                    *t,
+                    &Val {
+                        bits: v,
+                        signed: false,
+                    },
+                );
+            }
+            tr
+        })
+        .collect();
+    let _ = unit;
+    Ok(FileWaves {
+        path: String::new(),
+        unit_fs: unit,
+        vars,
+        traces,
+        t0_fs: if t0 == i64::MAX { 0 } else { t0 },
+        t1_fs: if t1 == i64::MIN { 0 } else { t1 },
+        notes,
+    })
+}
+
+/// `[7:0]` -> (7, 0)
+fn parse_range(text: &str) -> Option<(usize, usize)> {
+    let inner = text.trim().trim_start_matches('[').trim_end_matches(']');
+    let (a, b) = inner.split_once(':')?;
+    let (hi, lo) = (a.trim().parse::<usize>().ok()?, b.trim().parse::<usize>().ok()?);
+    Some(if hi >= lo { (hi, lo) } else { (lo, hi) })
+}
+
+/// Headless `--read-vcd file.vcd`: say what a file holds, so a VCD can be checked
+/// into CI or compared by eye without opening another tool.
+pub fn read_cli(args: &[String]) -> i32 {
+    let Some(path) = args.get(2) else {
+        eprintln!("usage: svboard --read-vcd <file.vcd>");
+        return 2;
+    };
+    match read(path) {
+        Ok(f) => {
+            println!(
+                "✔ {} · {} signals · unit {} · {} .. {} · {} changes",
+                f.path,
+                f.traces.len(),
+                fmt_timescale(f.unit_fs),
+                crate::waves::fmt_t(f.t0_fs),
+                crate::waves::fmt_t(f.t1_fs),
+                f.events()
+            );
+            for t in f.traces.iter().take(40) {
+                println!(
+                    "  {:<34} {:>3}b  {:>2} changes  now {}",
+                    t.name,
+                    t.w,
+                    t.ev.len(),
+                    t.current().map(|s| t.show(s)).unwrap_or_else(|| "-".into())
+                );
+            }
+            if f.traces.len() > 40 {
+                println!("  … {} more", f.traces.len() - 40);
+            }
+            for n in &f.notes {
+                println!("note: {n}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("✘ {e}");
+            1
+        }
+    }
 }
 
 // ------------------------------------------------------------------- headless
@@ -901,7 +1238,15 @@ mod tests {
         let mut buf: Vec<u8> = Vec::new();
         {
             let mut d = Dump::begin(&mut buf, &sim, 1_000_000, &|_, _| true).unwrap();
-            initial(&mut d, 0, &sim).unwrap();
+            let want: Vec<(usize, usize)> = sim.scopes[sim.top]
+                .sig_order
+                .iter()
+                .copied()
+                .map(|sid| (sim.top, sid))
+                .collect();
+            // the starting values go through the same `sample` the CLI uses, so
+            // this pins the path that ships rather than a wrapper nothing called
+            Deltas::new().sample(&sim, 0, &want, &mut d).unwrap();
             d.finish().unwrap();
         }
         let text = String::from_utf8(buf).unwrap();
@@ -1030,18 +1375,17 @@ mod tests {
     /// The same run, in both engines, read back out of the two files. This is the
     /// differential that makes the export real: a file only parses against the
     /// tool that wrote it until someone else's reader says the same thing.
-    #[test]
-    fn svboards_vcd_reads_as_icaruss_vcd_of_the_same_run() {
+    /// Compile the counter bench with Icarus and return the VCD it dumped, or
+    /// `None` when this machine has no Icarus to ask. Shared by the differential
+    /// and by the reader test, because both need a file this program did not
+    /// write.
+    fn icarus_dump(dir: &std::path::Path) -> Option<String> {
         use std::process::Command;
         if crate::parity_harness::tool("iverilog").is_none()
             || crate::parity_harness::tool("vvp").is_none()
         {
-            return; // runs without Icarus skip the differential
+            return None;
         }
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("vcd-diff");
-        std::fs::create_dir_all(&dir).unwrap();
         let dut = dir.join("cnt.sv");
         std::fs::write(
             &dut,
@@ -1081,7 +1425,20 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&r.stderr)
         );
-        let icarus = std::fs::read_to_string(&vvp_out).expect("icarus vcd");
+        std::fs::read_to_string(&vvp_out).ok()
+    }
+
+    #[test]
+    fn svboards_vcd_reads_as_icaruss_vcd_of_the_same_run() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("vcd-diff");
+        std::fs::create_dir_all(&dir).unwrap();
+        let icarus = match icarus_dump(&dir) {
+            Some(t) => t,
+            None => return, // runs without Icarus skip the differential
+        };
+        let dut = dir.join("cnt.sv");
 
         // svboard: the same design, the same number of clock cycles
         let mine = dir.join("svboard.vcd");
@@ -1153,6 +1510,180 @@ mod tests {
     }
 
     #[test]
+    fn the_reader_reads_a_file_another_tool_wrote() {
+        // reading only our own files would prove nothing: the point of the
+        // reader is the dump a colleague, or our own Build button, produced
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("vcd-read");
+        std::fs::create_dir_all(&dir).unwrap();
+        let icarus = match icarus_dump(&dir) {
+            Some(t) => t,
+            None => return, // runs without Icarus never see this
+        };
+        let path = dir.join("icarus.vcd");
+        std::fs::write(&path, &icarus).unwrap();
+        let f = read(path.to_str().unwrap()).expect("reads Icarus's file");
+        assert!(f.notes.is_empty(), "{:?}", f.notes);
+        let mut names: Vec<&str> = f.traces.iter().map(|t| t.name.as_str()).collect();
+        names.sort();
+        assert!(names.iter().any(|n| n.ends_with(".clk")), "{names:?}");
+        let q = f
+            .traces
+            .iter()
+            .find(|t| t.name.ends_with(".q"))
+            .expect("the counter is in the file");
+        assert_eq!(q.w, 8, "Icarus declares the width; the reader keeps it");
+        assert!(!q.ev.is_empty(), "and its changes");
+        // the row prints a value, not a level, from a file we did not write
+        let shown = q.show_at(f.t1_fs).unwrap_or_default();
+        assert!(
+            shown.starts_with("8'b") || shown.starts_with("8'h") || shown.chars().all(|c| c.is_ascii_digit()),
+            "{shown:?} should be a value"
+        );
+        assert!(f.unit_fs > 0 && f.t1_fs > f.t0_fs, "times are real");
+        // and reading it back in is stable: re-reading the same bytes gives the
+        // same capture, which is what a panel that keeps the rows depends on
+        let again = read_str(&icarus).unwrap();
+        assert_eq!(again.events(), f.events());
+        assert_eq!(again.t1_fs, f.t1_fs);
+    }
+
+    #[test]
+    fn a_dump_reads_back_as_the_same_capture() {
+        // writer and reader are two halves of one claim; if they disagree, the
+        // file the writer produces is not a file anyone can read back
+        let mut sim = sim_of(COUNTER, "cnt");
+        let text = dump_all(&mut sim, 3);
+        let f = read_str(&text).expect("reads back");
+        assert_eq!(f.unit_fs, 1_000_000);
+        assert_eq!(f.traces.len(), 2, "{:?}", f.vars.iter().map(|v| v.name.as_str()).collect::<Vec<_>>());
+        assert!(f.notes.is_empty(), "{:?}", f.notes);
+        // what the reader found has to be what the raw text says
+        let raw = read_vcd(&text);
+        for t in &f.traces {
+            let leaf = t.name.rsplit('.').next().unwrap().to_string();
+            let want = raw
+                .get(&leaf)
+                .unwrap_or_else(|| panic!("{} missing from the raw parse", t.name));
+            let got: Vec<(i64, String)> = t
+                .ev
+                .iter()
+                .map(|e| (e.t_fs, bits_of_snapshot(t.w, |i| e.v.bit(i))))
+                .collect();
+            let want: Vec<(i64, String)> = want
+                .iter()
+                .map(|(t, v)| (*t * f.unit_fs, v.clone()))
+                .collect();
+            assert_eq!(got, want, "{} did not survive the round trip", t.name);
+        }
+        assert_eq!(f.t0_fs, 0);
+        assert_eq!(f.t1_fs, crate::waves::t_fs(30.0));
+    }
+
+    #[test]
+    fn a_files_oddities_are_reported_instead_of_dropping_rows() {
+        // a file in the shape a real tool writes it: multi-line $date and
+        // $timescale, an inline bit range after the name, an element of an
+        // unpacked array, a $comment in the middle of the stream
+        let text = r#"$version
+	Icarus Verilog
+$end
+$date
+	Mon Jan  1 00:00:00 2024
+$end
+$timescale
+	1s / 1ns
+$end
+$scope module tb $end
+$var reg 1 ! clk $end
+$scope module dut $end
+$var reg 8 " q [7:0] $end
+$var reg 8 # mem [3] $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+b1010 "
+#10
+1!
+b1011 "
+$comment nothing to see $end
+#20
+b00000101 #
+"#;
+        let mut f = read_str(text).expect("parses");
+        assert_eq!(
+            f.unit_fs,
+            1_000_000,
+            "the finer of 1s / 1ns is the unit the numbers are in: {:?}",
+            f.unit_fs
+        );
+        let names: Vec<&str> = f.traces.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["tb.clk", "tb.dut.q", "tb.dut.mem[3]"], "{names:?}");
+        assert_eq!(f.traces[1].w, 8);
+        assert_eq!(f.t1_fs, crate::waves::t_fs(20.0));
+        assert_eq!(f.traces[2].ev.len(), 1, "an array element keeps its own row");
+        // A row read from a file carries a width and a value, so it prints a value
+        // under exactly the panel's own base rules - Auto is decimal for a row this
+        // wide - and asking for hex gets hex. It never degrades into the
+        // single-character high/low a 1-bit row gets.
+        assert_eq!(
+            f.traces[1].show_at(crate::waves::t_fs(10.0)).as_deref(),
+            Some("11"),
+            "Auto is decimal here, as it is for a watched row of the same width"
+        );
+        f.traces[1].fmt = crate::waves::Fmt::Hex;
+        assert_eq!(
+            f.traces[1].show_at(crate::waves::t_fs(10.0)).as_deref(),
+            Some("8'h0b"),
+            "a row from a file prints a value, not a level"
+        );
+        assert!(f.notes.is_empty(), "{:?}", f.notes);
+
+        // a malformed time is a note, not a silently lost row
+        let broken = text.replace("#20", "#twenty");
+        let f2 = read_str(&broken).expect("still parses");
+        assert!(
+            f2.notes.iter().any(|n| n.contains("unparsable time")),
+            "{:?}",
+            f2.notes
+        );
+        // a file with no signals is an error, not an empty success
+        assert!(read_str("$timescale 1 ns $end\n$enddefinitions $end\n").is_err());
+    }
+
+    #[test]
+    fn four_state_values_survive_a_read() {
+        let text = r#"$timescale 1 ns $end
+$scope module t $end
+$var wire 1 ! f $end
+$var wire 4 " n $end
+$upscope $end
+$enddefinitions $end
+#0
+z!
+b10zx "
+#5
+1!
+b0000 "
+"#;
+        let f = read_str(text).unwrap();
+        let fr = &f.traces[0];
+        assert_eq!(
+            fr.value_at(crate::waves::t_fs(0.0)).map(|s| fr.level(s)),
+            Some(crate::waves::Level::Float),
+            "a net left floating in the file is drawn as a float row, not a low one"
+        );
+        // and the row's last word, like any other row's
+        assert_eq!(fr.level_now(), Some(crate::waves::Level::High), "`1!` at #5");
+        let n = &f.traces[1];
+        assert_eq!(n.show_at(crate::waves::t_fs(0.0)).as_deref(), Some("4'b10zx"));
+        assert_eq!(n.level_now(), Some(crate::waves::Level::Low));
+    }
+
+    #[test]
     fn a_signal_that_is_not_declared_is_not_written() {
         let mut sim = sim_of(COUNTER, "cnt");
         let q = sim.scopes[sim.top]
@@ -1169,17 +1700,24 @@ mod tests {
         {
             let only_q = |_: usize, sid: usize| sid == q;
             let mut d = Dump::begin(&mut buf, &sim, 1_000_000, &only_q).unwrap();
-            assert!(d.ident_of(sim.top, q).is_some());
             assert_eq!(d.vars().len(), 1);
             // asking for an undeclared signal says no rather than corrupting the
             // stream with a name no reader knows
-            assert!(!d.change_val(0, sim.top, clk, &sim.read(&Loc { sig: clk, path: vec![], lo: 0, w: 1 })).unwrap());
-            assert!(d.change_val(0, sim.top, q, &sim.read(&Loc { sig: q, path: vec![], lo: 0, w: 8 })).unwrap());
+            let clk_v = bits(&sim.read(&Loc { sig: clk, path: vec![], lo: 0, w: 1 }));
+            assert!(!d.change(0, sim.top, clk, &clk_v).unwrap());
+            let q_v = bits(&sim.read(&Loc { sig: q, path: vec![], lo: 0, w: 8 }));
+            assert!(d.change(0, sim.top, q, &q_v).unwrap());
             d.finish().unwrap();
         }
         let text = String::from_utf8(buf).unwrap();
         assert_eq!(text.matches("$var").count(), 1, "{text}");
-        assert_eq!(stream(&text).len(), 1, "{text}");
+        let st = stream(&text);
+        assert_eq!(st.len(), 1, "{text}");
+        assert_eq!(
+            st[0].1,
+            var_ident(&text, "q"),
+            "the one change names the ident the header declared: {text}"
+        );
     }
 
 }

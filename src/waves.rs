@@ -416,6 +416,29 @@ impl Trace {
         t
     }
 
+    /// A trace with no starting value. A row read out of a file brings its own
+    /// events, and inventing a value for the time before the file's first one
+    /// would be a guess the reader has no basis for.
+    pub fn blank(loc: Loc, name: String, w: usize) -> Trace {
+        Trace {
+            loc,
+            name,
+            w,
+            signed: false,
+            fmt: Fmt::Auto,
+            invert: false,
+            ev: Vec::new(),
+            dropped: 0,
+        }
+    }
+
+    /// A row that is not wired to a running design - a file trace. The engine
+    /// cannot be read at `usize::MAX`, and every path that would try asks this
+    /// first.
+    pub fn is_file_trace(&self) -> bool {
+        self.loc.sig == usize::MAX
+    }
+
     /// Record `v` at `at_fs`; nothing is stored when nothing changed.
     pub fn record(&mut self, at_fs: i64, v: &Val) {
         if self.w != v.bits.len() {
@@ -452,6 +475,13 @@ impl Trace {
         } else {
             Some(&self.ev[i - 1].v)
         }
+    }
+
+    /// The formatted value at `at_fs`. The panel's value column uses this when
+    /// the view is parked on an older part of the run; a file summary uses it to
+    /// say what a row held at the end of the file.
+    pub fn show_at(&self, at_fs: i64) -> Option<String> {
+        self.value_at(at_fs).map(|s| self.show(s))
     }
 
     pub fn first_t(&self) -> Option<i64> {
@@ -552,9 +582,22 @@ pub fn record_all(sim: &Sim, traces: &mut [Trace], time_ns: f64) {
         return;
     }
     let t = t_fs(time_ns);
-    let vals: Vec<Val> = traces.iter().map(|w| sim.read(&w.loc)).collect();
+    // file rows are not wired to the engine, so they are stepped over rather
+    // than read (see `Trace::is_file_trace`)
+    let vals: Vec<Option<Val>> = traces
+        .iter()
+        .map(|w| {
+            if w.is_file_trace() {
+                None
+            } else {
+                Some(sim.read(&w.loc))
+            }
+        })
+        .collect();
     for (w, v) in traces.iter_mut().zip(vals) {
-        w.record(t, &v);
+        if let Some(v) = v {
+            w.record(t, &v);
+        }
     }
 }
 

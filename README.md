@@ -200,14 +200,19 @@ cargo run --release -- --check examples/examples.f
 SVBOARD_TREE=1 cargo run --release -- --check examples/python/alu.sv   # print scope tree
 cargo run --release -- --vcd tests/capstone/picorv32.f --cycles 200 -o trace.vcd
 cargo run --release -- --vcd examples/python/counter.sv --all --watch q,nrst --cycles 40
+cargo run --release -- --read-vcd trace.vcd          # what a dump holds, no GUI
 ```
 
 `--vcd` runs the design on the engine's own stepper and writes a **VCD** of it —
-the same interchange the built-in `iverilog`/`vvp` Build/Run buttons produce, so a
-capture can be opened in GTKWave for the things the panel does not do yet, or sent
-to someone else. `--all` dumps every scope, `--watch` names signals
-(`picorv32_core.mem_valid`, `u_sub.q`, or a bare `q`); a name that is ambiguous or
-spelled wrongly comes back with the spellings that work.
+the same interchange the built-in `iverilog`/`vvp` Build/Run buttons produce — and
+`make vcd FILE=… [CYCLES=n] [ALL=1] [WATCH=a,b] [OUT=f.vcd]` wraps it. `--all`
+dumps every scope, `--watch` names signals (`picorv32_core.mem_valid`, `u_sub.q`, or
+a bare `q`); a name that is ambiguous or spelled wrongly comes back with the
+spellings that work. `--read-vcd <file>` reads a dump — this program's or another
+tool's — and prints its signals, widths, time range and change counts, which
+answers "did that run do what I thought?" without opening a viewer at all. Both
+halves are pinned against Icarus: the writer is compared value-for-value with
+Icarus's dump of the same design, and the reader is tested on a file Icarus wrote.
 
 ## The UI
 
@@ -289,14 +294,31 @@ and zooming out costs nothing extra to record.
   signal is an element of an array (`mem[3]`) are named in the status as
   not-exportable rather than quietly omitted.
 
+- **Import.** The file-open button reads a VCD back into the same panel: a dump this
+  program wrote, the one `vvp` writes when Build/Run is used, or one someone else
+  sent. A row from a file keeps the width and four-state values the file declares,
+  prints in the base the panel offers, and zooms, marks and steps with **,**/**.**
+  like a row the panel recorded itself. While it is up the header says
+  `reading <file>`, and the design's own rows are set aside rather than discarded, so
+  `live` puts them back with every change they had already recorded — the one thing
+  a re-simulation could not give back. While a file is on screen the panel refuses to
+  watch a signal or export: a row of the running design dropped into the middle of
+  someone else's capture would read as though the file contained it. Times come from
+  the file's own `$timescale` (a header of `1s / 1ns` means the numbers are ns), and
+  the oddities real writers produce — a multi-line `$date`, a bit range after the
+  name, an unpacked-array element that becomes its own `mem[3]` row — are read
+  without complaint, with anything genuinely unparsable reported in the status
+  instead of a row quietly missing.
+
 One caveat worth stating: the panel records what the *stepper* samples, one snapshot
 per half clock cycle (see [Simulator model](#simulator-model)). A pulse that exists
 only between combinational settling and the next clock edge collapses to its
 end-of-cycle value. That is a sampling limit, not a storage limit.
 
-Not there yet: reading VCDs back into the panel (export is one-way for now), saved
-waveform views beyond the per-project watch-name list, row groups/aliases/colours,
-reordering rows, analog rendering, derived signals, and idle-gap compression.
+Not there yet: saved waveform views beyond the per-project watch-name list, row
+groups/aliases/colours, reordering rows, analog rendering, derived signals, and
+idle-gap compression; `--read-vcd` and the panel reader cover VCDs, but not the
+`.gtkw` save format, and FST/LXT2 are out of scope.
 The export is checked against Icarus: `svboards_vcd_reads_as_icaruss_vcd_of_the_same_run`
 dumps the same design from both engines and compares the value streams time for
 time, so the file is not merely self-consistent.
