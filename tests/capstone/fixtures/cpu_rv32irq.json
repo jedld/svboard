@@ -446,5 +446,22 @@
       "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
     }
   ],
+  "expect_commits": [
+    {
+      "data": "0x11",
+      "addr": "0x40000000",
+      "note": "stored before the interrupt was taken"
+    },
+    {
+      "data": "0x21",
+      "addr": "0x40000000",
+      "note": "stored only by the handler, so the interrupt entry ran"
+    },
+    {
+      "data": "0x11",
+      "addr": "0x40000000",
+      "note": "stored again after retirq, so execution resumed at the saved boundary"
+    }
+  ],
   "oracle_skip": "PicoRV32's interrupts are custom-0 instructions and an internal state machine, not the machine-mode CSRs any specification defines: no mstatus, mie, mip, mtvec, mepc, mcause or mret exists in the pinned RTL, and the entry vector, mask/pending semantics, queue registers and return mechanism are properties of this implementation.  An instruction-set simulator written from the RISC-V spec has nothing to model here, so teaching my oracle what PicoRV32 does would make it a second copy of the RTL rather than a witness.  The architectural layer is therefore not applicable; the RTL layer - Icarus against svboard, sample for sample, with the request level asserted on the same cycles in both engines - is checked in full."
 }

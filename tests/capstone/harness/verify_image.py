@@ -120,17 +120,20 @@ def check_program(cc, objcopy):
             asm.append(l)
             continue
         op = l.strip().split()[0]
-        if op in mkfirmware.CUSTOM7:
+        if op in mkfirmware.CUSTOM7 or op in mkfirmware.PCPI7:
             args = l.strip().split(None, 1)[1].split(",") if len(l.split(None, 1)) > 1 else []
-            asm.append("    .word 0x%08x" % mkfirmware.custom(op, [a.strip() for a in args]))
+            args = [a.strip() for a in args]
+            enc = (mkfirmware.pcpi(op, args) if op in mkfirmware.PCPI7
+                   else mkfirmware.custom(op, args))
+            asm.append("    .word 0x%08x" % enc)
             ncust += 1
         else:
             asm.append(l)
     march = mkfirmware.march_of(VARIANT)
     theirs = clang_encode(asm, cc, objcopy, march=march, raw=True)
     if theirs == mine:
-        extra = (f"; {ncust} custom-0 encoding(s) passed through as .word - no "
-                 f"external tool defines them" if ncust else "")
+        extra = (f"; {ncust} custom-0/custom-2 encoding(s) passed through as .word - "
+                 f"no external tool defines them" if ncust else "")
         print(f"PASS A: clang encodes our program byte for byte "
               f"({len(mine)} bytes, {len(instrs)} instructions{extra})")
         return True
@@ -350,6 +353,19 @@ def check_decoder(cc, objcopy):
 
 # --------------------------------------------------------------- check C
 
+def is_custom_word(w):
+    """A word in an opcode no published ISA assigns, and whose funct7 is one the
+    harness's own devices implement: custom-0 (the core's interrupt instructions) or
+    custom-2 (the co-processor instructions defined by the harness device).  Only
+    these may be gaps in an external decoder's output."""
+    op = w & 0x7F
+    if op == mkfirmware.CUSTOM0:
+        return (w >> 25) in set(mkfirmware.CUSTOM7.values())
+    if op == mkfirmware.CUSTOM2:
+        return (w >> 25) in set(mkfirmware.PCPI7.values())
+    return False
+
+
 def check_capstone(data, rvc=False):
     """Decode-completeness sanity check with an external decoder: every byte of the
     program (not the image padding) must decode, and with a compressed ISA the
@@ -370,7 +386,7 @@ def check_capstone(data, rvc=False):
     off = 0
     while off + 4 <= len(data):
         w = int.from_bytes(data[off:off + 4], "little")
-        if (w & 0x7F) == mkfirmware.CUSTOM0 and (w >> 25) in set(mkfirmware.CUSTOM7.values()):
+        if is_custom_word(w):
             custom.append((off, w))
             off += 4
         else:
@@ -379,7 +395,7 @@ def check_capstone(data, rvc=False):
     spans, start, i = [], 0, 0
     while i < len(data):
         w = int.from_bytes(data[i:i + 4], "little") if i + 4 <= len(data) else 0xFFFFFFFF
-        if (w & 0x7F) == mkfirmware.CUSTOM0 and (w >> 25) in set(mkfirmware.CUSTOM7.values()):
+        if is_custom_word(w):
             if i > start:
                 spans.append((start, i))
             start = i + 4
@@ -404,7 +420,7 @@ def check_capstone(data, rvc=False):
         return False
     print(f"PASS C: capstone decodes all {consumed} non-custom program bytes "
           f"({ninstr} instructions, {n16} of them 16-bit) plus {len(custom)} "
-          f"custom-0 word(s) no published decoder defines")
+          f"custom-0/custom-2 word(s) no published decoder defines")
     return True
 
 

@@ -305,6 +305,8 @@ def assemble(src, labels_out=None):
                 rest = " ".join(args[1:]).replace("(", " + ").replace(")", "").split("+")
                 w, sz = c_sw(args[0], N(rest[0]) if len(rest) > 1 else 0,
                              rest[1].strip(), l), 2
+            elif op in PCPI7:
+                w = pcpi(op, args)
             elif op in CUSTOM7:
                 w = custom(op, args)
             elif op == "c.j":
@@ -1143,6 +1145,31 @@ def custom(op, args):
     return (CUSTOM7[op] << 25) | (rs1 << 15) | (rd << 7) | CUSTOM0
 
 
+# The core's co-processor interface: custom-2 (opcode 0b0001100), which no published
+# ISA assigns either.  The core forwards the whole instruction (plus rs1/rs2) to the
+# device on the other side of the handshake, and the device in tests/capstone/harness/
+# cpu_top.v is the thing that defines what these mnemonics mean.  Encoding:
+# insn[31:25]=funct7, [24:20]=rs2, [19:15]=rs1, [11:7]=rd.
+CUSTOM2 = 0x0C
+PCPI7 = {
+    "pcpi.nope":     0,   # the device answers without writing back
+    "pcpi.xor":      1,
+    "pcpi.add":      2,
+    "pcpi.swap":     3,   # four bytes of rs1 in reverse order
+    "pcpi.passthru": 4,
+}
+
+
+def pcpi(op, args):
+    a = [reg(x) for x in args]
+    while len(a) < 3:
+        a.append(0)
+    rd, rs1, rs2 = a[0], a[1], a[2]
+    if max(rd, rs1, rs2) > 31:
+        raise SystemExit("%s: registers must be x0..x31" % op)
+    return (PCPI7[op] << 25) | (rs2 << 20) | (rs1 << 15) | (rd << 7) | CUSTOM2
+
+
 # capstone-7 exercises PicoRV32's interrupt entry/return path (ENABLE_IRQ=1).
 # `j main` skips over the interrupt vector, whose entry point is PROGADDR_IRQ
 # (0x10, left at its default by the fixture), so the handler sits at exactly that
@@ -1244,6 +1271,65 @@ end:
     j      end
 """
 
+# capstone-9 drives work through the PCPI handshake, to a device written in the
+# harness rather than in the pinned RTL (see picorv32_pcpi_demo there).  The program
+# is self-checking: for every device operation it computes the expected value with
+# ordinary RV32I instructions and branches, so a handshake or device bug commits a
+# different marker (0xa5) from the one that says every check agreed (0x5a).  That is
+# a claim about behaviour, made inside the program, even though no architectural
+# oracle exists for custom-2.
+#
+# `pcpi.nope` (funct7 = 0) is the no-write-back path: the device answers with
+# pcpi_ready and pcpi_wr clear, so rd has to keep the value it had beforehand.
+PROGRAM_PCPI = r"""
+_start:
+    lui    x15, 0x40000      # trace port
+    lui    x14, 0x80000      # halt port
+    addi   x6, x0, 0x2a      # operand a
+    addi   x7, x0, 0x17      # operand b
+
+    pcpi.xor x5, x6, x7      # device: rs1 ^ rs2
+    xor    x8, x6, x7        # the CPU's own expectation of the same thing
+    bne    x5, x8, wrong
+
+    pcpi.add x5, x6, x7      # device: rs1 + rs2
+    add    x8, x6, x7
+    bne    x5, x8, wrong
+
+    lui    x6, 0x1020
+    addi   x6, x6, 0x304     # x6 = 0x01020304  (lui scales by 12 bits: 0x1020 -> 0x01020000)
+    pcpi.swap x5, x6, x0     # device: four bytes of rs1 in reverse order
+    lui    x8, 0x4030
+    addi   x8, x8, 0x201     # x8 = 0x04030201
+    bne    x5, x8, wrong
+
+    addi   x7, x0, 0x3f
+    pcpi.passthru x5, x7, x0 # device: rs1 unchanged
+    bne    x5, x7, wrong
+
+    addi   x9, x0, 0x77
+    pcpi.nope x9, x6, x7     # no write-back: x9 must keep 0x77
+    addi   x11, x0, 0x77
+    bne    x9, x11, wrong
+
+    addi   x12, x0, 0x5a     # every check agreed
+    sw     x12, 0(x15)       # commit: 0x5a (anything else, especially 0xa5, is a bug)
+    sw     x5, 0(x15)        # commit: the last device result (observed)
+
+    # --- halt: a store to the halt port ends the run
+    sw     x0, 0(x14)
+end:
+    j      end
+# The failure block sits past the halt loop on purpose: the halt store does not
+# freeze the core, it only tells the harness to stop, so anything in line after it
+# could still execute.  A failing branch jumps here explicitly.
+wrong:
+    addi   x13, x0, 0xa5     # a check disagreed: the device, the handshake, or me
+    sw     x13, 0(x15)       # commit: 0xa5 - and the trace shows which check broke
+    sw     x0, 0(x14)
+    j      end
+"""
+
 VARIANTS = {
     "capstone-1": (PROGRAM, "../firmware/capstone-1"),
     "capstone-2": (PROGRAM_LONG, "../firmware/capstone-2"),
@@ -1260,6 +1346,7 @@ VARIANTS = {
     "capstone-6": (PROGRAM_RVC, "../firmware/capstone-6"),
     "capstone-7": (PROGRAM_IRQ, "../firmware/capstone-7"),
     "capstone-8": (PROGRAM_IRQQ, "../firmware/capstone-8"),
+    "capstone-9": (PROGRAM_PCPI, "../firmware/capstone-9"),
 }
 
 # The instruction set each variant needs, for the external assembler that

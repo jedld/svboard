@@ -12,11 +12,37 @@ Verilog, and does the design then behave to architectural specification?**
 |---|---|---|---|
 | RTL parity | Icarus `vvp` traces vs svboard traces, sample for sample | `iverilog` + `vvp` vs `svboard` | `rtl-parity=PASS/FAIL` |
 | architectural oracle | the ordered bus-commit stream and RAM window vs an ISS run of the same image | `riscv_iss.py` | `oracle=PASS/FAIL` |
+| program self-check | the commits the program itself decided it would make: expected markers, and failure markers that must never appear - checked in *each* engine separately | the fixture manifest (`expect_commits` / `forbid_commits`) | `selfcheck=PASS/FAIL`, or no column at all when undeclared |
 | image/oracle self-check | the program image and the ISS decoder against external software (clang, capstone) | `verify_image.py` | `image-oracle PASS/SKIP` |
 
 RTL parity is *only* Icarus versus svboard.  The ISS never participates in it,
 and an oracle PASS is never reported as RTL parity (or the reverse): a fixture
-prints both statuses on one line and each has its own detail block.
+prints its statuses on one line and each has its own detail block.
+
+The program self-check layer exists because there is a gap the other two do not
+cover.  Two engines can agree perfectly while the machine does the wrong thing,
+and for a fixture with no architectural oracle (custom-0 interrupts, custom-2
+co-processor work) there is nobody external to say otherwise.  So the program
+itself decides: it computes each answer a second way with ordinary RV32I
+instructions, branches, and commits a different word depending on which way the
+comparison went.  The fixture then states which words must appear, in order, and
+which must never appear.
+
+That separation is not decoration.  With the co-processor fixture below, a
+deliberate fault injected into the harness device (xor returning `a ^ b ^ 1`) left
+`rtl-parity=PASS` - both engines agreed perfectly, on a machine that was now
+computing the wrong answer - and the run failed only at the third layer:
+
+```
+cpu_pcpi rtl-parity=PASS oracle=n/a selfcheck=FAIL cycles=57 observations=5400 commits=2
+  self-check | Icarus: expected commit 0000005a at 40000000 never appeared after 0 earlier
+               commit(s); the program committed [000000a5 00000000]
+```
+
+An undeclared layer prints no column at all, which is deliberately different from
+`oracle=n/a`: a layer that does not apply is a statement, while a layer nobody
+declared is simply absent.  `--capstone --list` prints each fixture's commit
+assertions so the manifest can be audited without running anything.
 
 ## Layout
 
@@ -215,9 +241,9 @@ would be exactly the wrong place to save time - B and E once overall, and D alwa
 
 | check | what it pins | external witness |
 | --- | --- | --- |
-| A | clang assembles our source into the machine code we claim: byte-for-byte for fixed-width ISAs, instruction-stream equality for a compressed one.  custom-0 lines (see the interrupt section) go through as `.word`, so clang witnesses the layout around them, not the encodings - nothing outside the pinned core defines those | clang |
+| A | clang assembles our source into the machine code we claim: byte-for-byte for fixed-width ISAs, instruction-stream equality for a compressed one.  custom-0 and custom-2 lines (see the interrupt and co-processor sections) go through as `.word`, so clang witnesses the layout around them, not the encodings - nothing outside this repo defines those | clang |
 | B | the ISS decoder recovers the exact fields of 500 seeded legal RV32I encodings | clang |
-| C | every program byte decodes, with the 16-bit forms enabled only for a compressed march.  The only allowed gaps are words whose opcode *and* `funct7` match the custom-0 set the harness knows about; everything else must decode | capstone |
+| C | every program byte decodes, with the 16-bit forms enabled only for a compressed march.  The only allowed gaps are words whose opcode *and* `funct7` match the custom-0 or custom-2 sets this repo defines; everything else must decode | capstone |
 | D | every checked-in generated image, listing and `cpu_firmware.svh` equals what its source assembles to (all variants) | none needed |
 | E | every compressed encoding my assembler emits is named back with the same operands, expands to the specified 32-bit instruction, and the encodings that must be refused are refused | capstone |
 | F | a fixture that enables interrupts vectors to `PROGADDR_IRQ`, and that variant's program must place its `irq_entry` label at exactly that address | none needed (the assembler's own layout pass, already witnessed by A) |
@@ -680,6 +706,70 @@ is already running, and `getq`/`setq` with a slot number above 3 - with
 numbers wider than the four queue registers index outside the array, which is
 undefined in Verilog and therefore a thing to test only when four-state semantics are
 in scope.
+
+## The co-processor interface: a device the harness authors
+
+`cpu_pcpi` and `cpu_pcpi_wait` (program `capstone-9`) turn on `ENABLE_PCPI`, after
+which an instruction the core does not implement is handed across the pcpi
+handshake to a device that lives in **this harness** (`picorv32_pcpi_demo` in
+`cpu_top.v`) instead of being treated as illegal.  That makes it the one fixture
+whose non-trivial logic is code I wrote: the pinned core contributes the issue and
+handshake side (hold `pcpi_valid` up, stall on `pcpi_wait`, take `pcpi_rd` back with
+`pcpi_wr` when `pcpi_ready` rises), the harness contributes what gets computed.
+
+The instruction is custom-2, opcode `0b0001100`, which no published ISA assigns; the
+device decodes `insn[31:25]`:
+
+| funct7 | the device writes back |
+|---|---|
+| 1 | `rs1 ^ rs2` |
+| 2 | `rs1 + rs2` |
+| 3 | `rs1` with its four bytes in reverse order |
+| 4 | `rs1` unchanged |
+| 0 / anything else | nothing - `pcpi_ready` without `pcpi_wr`, so `rd` keeps its old value |
+
+There is no architectural oracle for any of it, and the reason is stated in the
+fixture: an ISS written from a specification has no such instruction, and an oracle
+written to match my own device would be a third copy of the same logic.  What stands
+in its place is the program's own comparison - each answer is recomputed with
+ordinary RV32I instructions and branched on - so the commit stream carries the
+verdict: `0x5a` means every check agreed, `0xa5` means one did not, and the failure
+block sits *past* the halt loop so nothing can fall into it by accident.
+
+Twelve extra probes cover the handshake itself (`pcpi_valid`, `pcpi_insn`,
+`pcpi_rs1/rs2`, `pcpi_wr`, `pcpi_rd`, `pcpi_wait`, `pcpi_ready`) plus the device's
+own state (`pcpi_device.busy`, `.insn_q`, `.a_q`, `.b_q`), which is what made the
+first bug visible:
+
+* **My program's constant was wrong, and its own check caught it.**  I wrote
+  `lui x6, 0x102` intending `0x01020304`; `lui` scales by 12 bits, so the register
+  held `0x00102304`.  The byte swap the device produced (`0x04231000`) was correct for
+  the value the program actually had, and the run committed `0xa5`.  The device was
+  right and the program was wrong - which is exactly what a self-checking program is
+  for.
+* **The device answered the same instruction twice.**  The core holds `pcpi_valid`
+  for a cycle *after* it has taken the answer, and the device restarted on that
+  overlap: one `pcpi_wr` pulse at the right time, then a second for the same
+  transaction.  A bare `!busy && pcpi_valid` is not a handshake; the fix is an
+  `answered` flag that only clears once `pcpi_valid` falls.
+
+`cpu_pcpi_wait` is the same program with `PCPI_DELAY=5` instead of 0: the device holds
+the core off for five cycles per transaction, so the cycle count changes (158 against
+133) while the program's decisions - and therefore its committed markers - do not.
+That pair is the pcpi version of the wait-state pair: a timing change that must not
+become a behavioural one.
+
+```
+cpu_pcpi      rtl-parity=PASS oracle=n/a selfcheck=PASS cycles=133 observations=13000 commits=3
+cpu_pcpi_wait rtl-parity=PASS oracle=n/a selfcheck=PASS cycles=158 observations=15500 commits=3
+  config | picorv32_ez_top params: ENABLE_PCPI=1, PCPI_DELAY=0 / PCPI_DELAY=5 (identical in both engines)
+```
+
+Still untested here: a device that deliberately holds `pcpi_wait` forever (the core's
+escape for that needs `CATCH_ILLINSN`, which this harness keeps clear, so the run would
+simply hit the timeout), a device that drives `pcpi_wr` without `pcpi_ready`, and
+`ENABLE_PCPI` combined with the internal multiply/divide units competing for the same
+write-back mux.
 
 ## Bugs this longer fixture found
 

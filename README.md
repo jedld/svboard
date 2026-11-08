@@ -715,16 +715,25 @@ make ci                  # the whole required sequence, exactly as CI runs it
 ```
 
 `.github/workflows/ci.yml` runs that same sequence on every push and pull
-Current counts: 312 unit tests, 7 fast + 14 extended differential fixtures, twelve
+Current counts: 314 unit tests, 7 fast + 14 extended differential fixtures, fourteen
 capstone fixtures (baseline, wait states, reset during execution, the 276-word long
 program, RV32M, RV32M with wait states, two counter configurations, a counter value
-driven onto the bus, a mostly-16-bit compressed-instruction program, and two
-interrupt programs - one plain, one with the core's queue registers and timer) and
-the firmware image oracle, whose six checks (A-F) run the fixed-width variants byte
-for byte against clang and the compressed one as an instruction stream, plus capstone
+driven onto the bus, a mostly-16-bit compressed-instruction program, two interrupt
+programs - one plain, one with the core's queue registers and timer - and two
+co-processor programs, again a plain pair and a delayed-response pair) and the
+firmware image oracle, whose six checks (A-F) run the fixed-width variants byte for
+byte against clang and the compressed one as an instruction stream, plus capstone
 decoding of every program byte, a matrix of compressed encodings, and a check that
 each of the two interrupt fixtures puts its handler at the vector the core will
 actually jump to.
+
+The capstone reports three layers per fixture and never merges them: RTL parity
+(Icarus against svboard, sample for sample), a program self-check (the commits the
+program decided it would make - expected markers in order, and failure markers that
+must never appear, checked in each engine), and the architectural oracle where one
+applies.  The second layer exists because agreement is not correctness: injecting a
+fault into the co-processor device left `rtl-parity=PASS` on both engines and failed
+only at the self-check.
 
 A capstone fixture can now drive a level on any declared input for a window of run
 cycles (`input_pulses`), which is what made the interrupt fixture possible: one

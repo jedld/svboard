@@ -32,6 +32,103 @@
 // default) is the original one-cycle memory, so the existing fixture is
 // unaffected.  The pattern depends only on the transaction count, never on
 // wall-clock time, so both engines see exactly the same schedule.
+// ---------------------------------------------------------------------------
+// A PCPI device on the *harness* side of the co-processor interface.  This
+// module is ours, not the pinned core's, which is what turns the fixture into an
+// SoC-integration test rather than a configuration toggle: the core issues an
+// instruction it does not implement (custom-2, opcode 0b0001100, which no
+// published ISA assigns), holds pcpi_valid up while the device works, stalls on
+// pcpi_wait, and takes the result back through pcpi_rd/pcpi_wr with pcpi_ready.
+//
+// The operation set below is defined by this file and by nothing else - there is
+// no specification to check it against, which is why the fixture that uses it
+// declares its architectural layer not applicable.  The operations are chosen so
+// the program can work out the expected value with ordinary RV32I instructions
+// and branch on it, so a device or handshake bug shows up as a wrong committed
+// marker rather than as a quiet mismatch:
+//
+//   funct7 = insn[31:25]
+//     1  rd := rs1 ^ rs2
+//     2  rd := rs1 + rs2
+//     3  rd := rs1 with its four bytes in reverse order
+//     4  rd := rs1 unchanged
+//     0 / anything else: no write-back at all - pcpi_ready without pcpi_wr, so rd
+//        keeps whatever it held before the instruction.
+//
+// Every path has to finish.  The core's pcpi timeout machinery is only live when
+// CATCH_ILLINSN is set and this harness keeps that clear, so a device that held
+// pcpi_valid off would simply hang the run.
+module picorv32_pcpi_demo #(
+    parameter DELAY_CYCLES = 0
+)(
+    input             clk,
+    input             rst,
+    input             pcpi_valid,
+    input      [31:0] pcpi_insn,
+    input      [31:0] pcpi_rs1,
+    input      [31:0] pcpi_rs2,
+    output reg        pcpi_wr,
+    output reg [31:0] pcpi_rd,
+    output reg        pcpi_wait,
+    output reg        pcpi_ready
+);
+    reg        busy;
+    reg        answered;   // the core holds pcpi_valid for a cycle after it has taken
+                          // the answer, so a bare `!busy && pcpi_valid` restarts the
+                          // same transaction - which the first run of this fixture
+                          // showed, as a second pcpi_wr pulse for one instruction
+    reg [31:0] cnt;
+    reg [31:0] insn_q, a_q, b_q;
+
+    always @(posedge clk) begin
+        pcpi_wr    <= 1'b0;
+        pcpi_ready <= 1'b0;
+        if (rst) begin
+            busy       <= 1'b0;
+            answered   <= 1'b0;
+            cnt        <= 32'd0;
+            insn_q     <= 32'd0;
+            a_q        <= 32'd0;
+            b_q        <= 32'd0;
+            pcpi_wr    <= 1'b0;
+            pcpi_rd    <= 32'd0;
+            pcpi_wait  <= 1'b0;
+            pcpi_ready <= 1'b0;
+        end else if (!busy && pcpi_valid && !answered) begin
+            // Latch the transaction: the core may move on from the operand
+            // registers while the device is still working on this one.
+            busy      <= 1'b1;
+            cnt       <= DELAY_CYCLES[31:0];
+            insn_q    <= pcpi_insn;
+            a_q       <= pcpi_rs1;
+            b_q       <= pcpi_rs2;
+            pcpi_wait <= 1'b1;
+        end else if (busy) begin
+            if (cnt != 32'd0) begin
+                cnt       <= cnt - 32'd1;
+                pcpi_wait <= 1'b1;
+            end else begin
+                busy       <= 1'b0;
+                answered   <= 1'b1;
+                pcpi_wait  <= 1'b0;
+                pcpi_ready <= 1'b1;
+                case (insn_q[31:25])
+                    7'd1:    begin pcpi_wr <= 1'b1; pcpi_rd <= a_q ^ b_q; end
+                    7'd2:    begin pcpi_wr <= 1'b1; pcpi_rd <= a_q + b_q; end
+                    7'd3:    begin pcpi_wr <= 1'b1; pcpi_rd <= { a_q[7:0], a_q[15:8],
+                                                                 a_q[23:16], a_q[31:24] }; end
+                    7'd4:    begin pcpi_wr <= 1'b1; pcpi_rd <= a_q; end
+                    default: begin pcpi_wr <= 1'b0; pcpi_rd <= 32'd0; end
+                endcase
+            end
+        end else begin
+            pcpi_wait <= 1'b0;
+            if (!pcpi_valid)
+                answered <= 1'b0;   // request over: accept the next one
+        end
+    end
+endmodule
+
 module picorv32_ez_top #(
     parameter WAIT_CYCLES = 0,
     parameter WAIT_EVERY  = 1,
@@ -57,6 +154,11 @@ module picorv32_ez_top #(
     // file (regfile_size grows by 4*ENABLE_IRQ*ENABLE_IRQ_QREGS).  MASKED_IRQ /
     // LATCHED_IRQ shape how the request inputs behave: with LATCHED_IRQ=0 a request
     // is level-sensitive, so a fixture has to hold it up until the core takes it.
+    // The external co-processor interface, plus how long the harness device holds
+    // the core off before answering.  Both are fixture data.
+    parameter ENABLE_PCPI    = 0,
+    parameter PCPI_DELAY     = 0,
+
     parameter ENABLE_IRQ       = 0,
     parameter ENABLE_IRQ_QREGS = 0,
     parameter ENABLE_IRQ_TIMER = 0,
@@ -114,10 +216,24 @@ module picorv32_ez_top #(
     wire        trace_valid;
     wire [35:0] trace_data;
 
-    // Unused core outputs are tied to named wires; never left dangling.
-    wire _unused_ok = &{1'b0, pcpi_valid, pcpi_insn, pcpi_rs1, pcpi_rs2,
-                        pcpi_wr, pcpi_rd, pcpi_wait, pcpi_ready, eoi,
-                        trace_valid, trace_data, 1'b0};
+    // Unused core outputs are tied to named wires; never left dangling.  The pcpi
+    // wires are no longer dead once the device above is attached.
+    wire _unused_ok = &{1'b0, eoi, trace_valid, trace_data, 1'b0};
+
+    picorv32_pcpi_demo #(
+        .DELAY_CYCLES(PCPI_DELAY)
+    ) pcpi_device (
+        .clk       (clk),
+        .rst       (rst),
+        .pcpi_valid(pcpi_valid),
+        .pcpi_insn (pcpi_insn),
+        .pcpi_rs1  (pcpi_rs1),
+        .pcpi_rs2  (pcpi_rs2),
+        .pcpi_wr   (pcpi_wr),
+        .pcpi_rd   (pcpi_rd),
+        .pcpi_wait (pcpi_wait),
+        .pcpi_ready(pcpi_ready)
+    );
 
     wire resetn = ~rst;
 
@@ -134,7 +250,7 @@ module picorv32_ez_top #(
         .COMPRESSED_ISA(COMPRESSED_ISA),   // was hardcoded 0; now fixture data
         .CATCH_MISALIGN      (0),
         .CATCH_ILLINSN       (0),
-        .ENABLE_PCPI         (0),
+        .ENABLE_PCPI         (ENABLE_PCPI),
         .ENABLE_MUL          (ENABLE_MUL),
         .ENABLE_FAST_MUL     (ENABLE_FAST_MUL),
         .ENABLE_DIV          (ENABLE_DIV),

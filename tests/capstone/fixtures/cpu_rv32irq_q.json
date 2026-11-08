@@ -1,8 +1,8 @@
 {
   "schema": "svboard-capstone/1",
   "id": "cpu_rv32irq_q",
-  "tier": "extended",
   "description": "capstone-8: the interrupt path with the queue registers and the core timer switched on (ENABLE_IRQ=1, ENABLE_IRQ_QREGS=1, ENABLE_IRQ_TIMER=1).  Three things are probed at once.  (1) The register file is widened by the parameter - regfile_size is 32 + 4*ENABLE_IRQ*ENABLE_IRQ_QREGS - and the fixture probes cpuregs[32..35], so each engine has to have elaborated the array to the size the parameter states rather than a hardcoded 32.  (2) getq/setq: the handler writes queue slot 2 and main reads it back, so a queue write that went missing or landed elsewhere shows up as a wrong committed value.  (3) Two independent request sources: the core timer raises request bit 0 when its countdown expires while the fixture holds bit 1 on irq_i, and the handler commits the pending mask the core recorded, which separates them.  Like cpu_rv32irq there is no architectural oracle for any of it.",
+  "tier": "extended",
   "top": "picorv32_ez_top",
   "files": [
     "tests/capstone/picorv32/picorv32.v",
@@ -498,6 +498,38 @@
       "from_cycle": 3,
       "until_cycle": 4,
       "note": "Icarus leaves this register undriven until the core drives it for real; svboard zero-initializes undriven state. The exclusion covers only the cycles listed, and every sample with a logic value is still compared."
+    }
+  ],
+  "expect_commits": [
+    {
+      "data": "0x11",
+      "addr": "0x40000000",
+      "note": "stored before the interrupt was taken"
+    },
+    {
+      "data": "0x21",
+      "addr": "0x40000000",
+      "note": "stored only by the handler, so the interrupt entry ran"
+    },
+    {
+      "data": "0x5c",
+      "addr": "0x40000000",
+      "note": "queue slot 0: the address of the boundary the core vectored from"
+    },
+    {
+      "data": "0x02",
+      "addr": "0x40000000",
+      "note": "queue slot 1: which request sources were pending (the held level, not yet the timer)"
+    },
+    {
+      "data": "0x11",
+      "addr": "0x40000000",
+      "note": "stored again after retirq, so execution resumed"
+    },
+    {
+      "data": "0x55",
+      "addr": "0x40000000",
+      "note": "queue slot 2 read back with getq: the setq write landed where the read looks"
     }
   ],
   "oracle_skip": "PicoRV32's interrupts are custom-0 instructions (opcode 0b0001011, funct7 in insn[31:25]) plus an internal state machine: getq/setq/retirq/maskirq/waitirq/timer, PROGADDR_IRQ as the vector, irq_pending/irq_mask/irq_state, and queue registers appended to the register file.  None of it is defined by any published specification - the machine-mode interface an ISS would implement (mstatus.MIE, mie/mip, mtvec, mepc, mcause, mret) does not exist anywhere in the pinned RTL - so writing an oracle that matched this core would mean writing a second copy of the RTL and checking the RTL against it.  The architectural layer is therefore not applicable; the RTL layer - Icarus against svboard, sample for sample, with the request level asserted on the same cycles in both engines - is checked in full, including the widened register file and the timer counter."

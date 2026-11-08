@@ -106,6 +106,10 @@ pub struct CapFixture {
     /// Levels driven onto declared inputs during the run (the reset port is not
     /// one of them: reset has its own, always-present mechanism).
     pub input_pulses: Vec<InputPulse>,
+    /// Commits the program asserts must appear, in order, in each engine's stream.
+    pub expect_commits: Vec<CommitAssert>,
+    /// Commits that must never appear (the program's failure markers).
+    pub forbid_commits: Vec<CommitAssert>,
     pub halt_signal: String,
     pub inputs: Vec<(String, usize)>,
     pub observations: Vec<Observation>,
@@ -122,6 +126,21 @@ pub struct CapFixture {
     pub parser_errors: Vec<String>,
     pub allow_unknown: Vec<UnknownExclusion>,
     pub expected_fail: Option<String>,
+}
+
+/// A commit the program itself decides, asserted against each engine's own commit
+/// stream.  This is a third layer, deliberately not merged with the other two: it
+/// is not an architectural oracle (nothing outside the program decided these
+/// values), and it is not RTL parity (parity would pass just as happily if both
+/// engines agreed on taking the *wrong* branch).  A self-checking program branches
+/// to a failure marker when its own comparison disagrees, so its commit stream
+/// carries its verdict, and this makes reading that verdict part of the gate rather
+/// than part of the analysis that happens afterwards.
+#[derive(Debug, Clone)]
+pub struct CommitAssert {
+    pub data: u64,
+    pub addr: Option<u64>,
+    pub note: Option<String>,
 }
 
 /// A level driven onto a declared top-level input for a window of run cycles.
@@ -472,6 +491,60 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
     if !observations.iter().any(|o| o.name == halt_signal) {
         return Err(format!("{id}: halt_signal {halt_signal:?} is not an observation"));
     }
+    let commit_asserts = |key: &str| -> Result<Vec<CommitAssert>, String> {
+        let empty = Value::Array(Vec::new());
+        let list = doc.get(key).unwrap_or(&empty);
+        if list.is_null() {
+            return Ok(Vec::new());
+        }
+        let arr = list
+            .as_array()
+            .ok_or_else(|| format!("{id}: {key} must be an array"))?;
+        let parse = |v: &Value| -> Option<u64> {
+            match v {
+                // A number is fine, but a hex string is the form that survives a
+                // diff review: the marker is something a person has to read.
+                Value::String(t) => {
+                    let t = t.replace('_', "");
+                    let t = t.trim();
+                    let digits = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+                    u64::from_str_radix(digits, 16).ok()
+                }
+                Value::Number(n) => n.as_u64(),
+                _ => None,
+            }
+        };
+        let mut out = Vec::new();
+        for e in arr {
+            let obj = e
+                .as_object()
+                .ok_or_else(|| format!("{id}: {key} entries must be objects"))?;
+            let data = parse(obj.get("data").unwrap_or(&Value::Null))
+                .ok_or_else(|| format!("{id}: {key} entry needs a hex `data` value"))?;
+            let addr = match obj.get("addr") {
+                Some(v) => Some(
+                    parse(v).ok_or_else(|| format!("{id}: {key} entry has an unparseable `addr`"))?,
+                ),
+                None => None,
+            };
+            out.push(CommitAssert {
+                data,
+                addr,
+                note: obj.get("note").and_then(Value::as_str).map(str::to_string),
+            });
+        }
+        Ok(out)
+    };
+    let expect_commits = commit_asserts("expect_commits")?;
+    let forbid_commits = commit_asserts("forbid_commits")?;
+    if (doc.get("expect_commits").is_some() || doc.get("forbid_commits").is_some())
+        && expect_commits.is_empty()
+        && forbid_commits.is_empty()
+    {
+        return Err(format!(
+            "{id}: expect_commits/forbid_commits were declared but carry no assertions; drop the keys or say what the program must commit"
+        ));
+    }
     let input_pulses = {
         // A level driven onto a declared input for a window of run cycles.  The
         // declared `inputs` list is what makes this meaningful: it is how both
@@ -649,6 +722,8 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
         timeout_cycles,
         halt_signal,
         input_pulses,
+        expect_commits,
+        forbid_commits,
         inputs,
         observations,
         memsig,
@@ -724,6 +799,8 @@ fn blank_fixture() -> CapFixture {
         oracle_skip: None,
         reset_pulses: vec![],
         input_pulses: vec![],
+        expect_commits: vec![],
+        forbid_commits: vec![],
         tier: "extended".into(),
         tags: vec![],
         profile: vec![],
@@ -1278,6 +1355,48 @@ pub fn run_oracle(f: &CapFixture) -> Result<OracleReport, String> {
     Ok(rep)
 }
 
+/// Program-level self-assertions against one engine's commit stream.  Expected
+/// commits must appear in order (not necessarily next to each other: the halt store
+/// and other commits sit between them), and a forbidden commit may not appear at
+/// all.  Applied to each engine separately, so both have to reach the program's
+/// stated verdict.
+fn check_commit_asserts(who: &str, f: &CapFixture, commits: &[Commit]) -> Result<(), String> {
+    let show = |c: &CommitAssert| match c.addr {
+        Some(a) => format!("{:08x} at {:08x}", c.data, a),
+        None => format!("{:08x}", c.data),
+    };
+    let mut at = 0usize;
+    for want in &f.expect_commits {
+        let found = commits[at..]
+            .iter()
+            .position(|c| c.data == want.data && want.addr.map_or(true, |a| c.addr == a));
+        let Some(off) = found else {
+            let seen: Vec<String> = commits
+                .iter()
+                .take(10)
+                .map(|c| format!("{:08x}", c.data))
+                .collect();
+            return Err(format!(
+                "{}: expected commit {} never appeared after {} earlier commit(s); the program committed [{}]",
+                who, show(want), at, seen.join(" ")
+            ));
+        };
+        at += off + 1;
+    }
+    for bad in &f.forbid_commits {
+        if let Some(c) = commits
+            .iter()
+            .find(|c| c.data == bad.data && bad.addr.map_or(true, |a| c.addr == a))
+        {
+            return Err(format!(
+                "{}: forbidden commit {} appeared (address {:08x}, data {:08x}) - the program took its failure branch",
+                who, show(bad), c.addr, c.data
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn compare_commits(who: &str, expected: &[Commit], actual: &[Commit]) -> Result<usize, String> {
     if expected.len() != actual.len() {
         return Err(format!(
@@ -1354,6 +1473,9 @@ pub struct CapReport {
     pub parity_detail: Option<String>,
     pub oracle: Status,
     pub oracle_detail: Option<String>,
+    /// Program-level self-assertions; None when the fixture declares none.
+    pub selfcheck: Option<Status>,
+    pub selfcheck_detail: Option<String>,
     pub observations: usize,
     pub cycles: u64,
     pub commits: usize,
@@ -1368,11 +1490,16 @@ pub struct CapReport {
 
 impl CapReport {
     fn line(&self) -> String {
+        let sc = match self.selfcheck {
+            Some(st) => format!(" selfcheck={}", status_word(st)),
+            None => String::new(),
+        };
         format!(
-            "{} rtl-parity={} oracle={} cycles={} observations={} commits={}",
+            "{} rtl-parity={} oracle={}{} cycles={} observations={} commits={}",
             self.id,
             status_word(self.parity),
             status_word(self.oracle),
+            sc,
             self.cycles,
             self.observations,
             self.commits
@@ -1403,6 +1530,8 @@ pub fn run_cap_fixture(f: &CapFixture) -> CapReport {
         parity_detail: None,
         oracle: Status::Skip,
         oracle_detail: None,
+        selfcheck: None,
+        selfcheck_detail: None,
         observations: 0,
         cycles: 0,
         commits: 0,
@@ -1513,6 +1642,33 @@ pub fn run_cap_fixture(f: &CapFixture) -> CapReport {
         Err(e) => {
             rep.parity = if f.expected_fail.is_some() { Status::ExpectedFail } else { Status::Fail };
             rep.parity_detail = Some(e);
+        }
+    }
+    // Program-level layer, separate from both of the others: a fixture can declare
+    // commits the program must (or must not) produce, and each engine has to reach
+    // that verdict on its own.  It runs whether or not an oracle does.
+    if !(f.expect_commits.is_empty() && f.forbid_commits.is_empty()) {
+        let outcome = (|| -> Result<String, String> {
+            let ci = commits_from_trace(f, &ica)?;
+            let cs = commits_from_trace(f, &svt)?;
+            check_commit_asserts("Icarus", f, &ci)?;
+            check_commit_asserts("svboard", f, &cs)?;
+            Ok(format!(
+                "{} expected and {} forbidden commit assertion(s) hold in both engines ({} commit(s) per engine)",
+                f.expect_commits.len(),
+                f.forbid_commits.len(),
+                ci.len()
+            ))
+        })();
+        match outcome {
+            Ok(info) => {
+                rep.selfcheck = Some(Status::Pass);
+                rep.selfcheck_detail = Some(info);
+            }
+            Err(e) => {
+                rep.selfcheck = Some(Status::Fail);
+                rep.selfcheck_detail = Some(e);
+            }
         }
     }
     // Architectural layer, reported separately from RTL parity.  A fixture that
@@ -1832,6 +1988,21 @@ pub fn cap_cli(args: &[String]) -> i32 {
             if let Some(r) = &f.oracle_skip {
                 println!("  oracle: not applicable - {r}");
             }
+            if !f.expect_commits.is_empty() || !f.forbid_commits.is_empty() {
+                println!(
+                    "  commit assertions: expect [{}] forbid [{}]",
+                    f.expect_commits
+                        .iter()
+                        .map(|c| format!("{:08x}", c.data))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    f.forbid_commits
+                        .iter()
+                        .map(|c| format!("{:08x}", c.data))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+            }
             if !f.params.is_empty() {
                 println!(
                     "  params: {}",
@@ -1947,7 +2118,16 @@ pub fn cap_cli(args: &[String]) -> i32 {
                 println!("  unknowns | {n}");
             }
         }
-        for (label, st, d) in [("rtl-parity", r.parity, &r.parity_detail), ("oracle", r.oracle, &r.oracle_detail)] {
+        let mut layers = vec![
+            ("rtl-parity", r.parity, &r.parity_detail),
+            ("oracle", r.oracle, &r.oracle_detail),
+        ];
+        if let Some(st) = r.selfcheck {
+            // Only a fixture that declared commit assertions gets this row: an
+            // undeclared layer is not the same as a layer that does not apply.
+            layers.push(("self-check", st, &r.selfcheck_detail));
+        }
+        for (label, st, d) in layers {
             if let Some(d) = d {
                 for line in d.lines() {
                     println!("  {label} | {line}");
@@ -2223,6 +2403,93 @@ mod tests {
         ] {
             assert!(load(&bad).is_err(), "should reject: {bad}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn ca(data: u64, addr: Option<u64>) -> CommitAssert {
+        CommitAssert {
+            data,
+            addr,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn commit_assertions_catch_value_order_address_and_forbidden_markers() {
+        let c = |addr: u64, data: u64| Commit {
+            addr,
+            data,
+            strb: 0xF,
+        };
+        // What the PCPI program commits: a before-wait marker, the program's own
+        // verdict, the last device result, then the halt store.
+        let stream = vec![
+            c(0x4000_0000, 0x11),
+            c(0x4000_0000, 0x5a),
+            c(0x4000_0000, 0x3f),
+            c(0x8000_0000, 0),
+        ];
+        let mut f = blank_fixture();
+        // In order, not necessarily next to each other: other commits sit between.
+        f.expect_commits = vec![ca(0x11, None), ca(0x5a, None), ca(0x3f, None)];
+        f.forbid_commits = vec![ca(0xa5, None)];
+        assert!(check_commit_asserts("engine", &f, &stream).is_ok());
+
+        // The order is the assertion: the verdict marker only means "the checks
+        // agreed" if it appears where the program says it should.
+        f.expect_commits = vec![ca(0x3f, None), ca(0x11, None)];
+        assert!(check_commit_asserts("engine", &f, &stream)
+            .unwrap_err()
+            .contains("never appeared"));
+
+        // An address turns a value match into a specific-commit match: data 0 does
+        // appear, but only at the halt port.
+        f.expect_commits = vec![ca(0, Some(0x4000_0000))];
+        assert!(check_commit_asserts("engine", &f, &stream).is_err());
+        f.expect_commits = vec![ca(0, Some(0x8000_0000))];
+        assert!(check_commit_asserts("engine", &f, &stream).is_ok());
+
+        // The failure marker must never be seen at all.
+        f.expect_commits = vec![];
+        f.forbid_commits = vec![ca(0x11, None)];
+        assert!(check_commit_asserts("engine", &f, &stream)
+            .unwrap_err()
+            .contains("forbidden commit"));
+    }
+
+    #[test]
+    fn commit_assertions_are_parsed_as_hex_and_an_empty_declaration_is_refused() {
+        let dir = std::env::temp_dir().join(format!("svboard-cap-assert-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let load = |tail: &str| -> Result<CapFixture, String> {
+            let text = format!(
+                r#"{{"schema":"svboard-capstone/1","id":"m","top":"t","files":["a.v"],
+                   "inputs":[{{"name":"rst","width":1}}],
+                   "observations":[{{"name":"o_done","width":1}}],
+                   "halt_signal":"o_done","reset_cycles":1,"timeout_cycles":50{}}}"#,
+                tail
+            );
+            let p = dir.join("m.json");
+            fs::write(&p, &text).unwrap();
+            load_cap_fixture(&p)
+        };
+        let f = load(r#","expect_commits":[{"data":"0x5a","addr":"0x4000_0000","note":"verdict"},{"data":"0x3f"}],"forbid_commits":[{"data":"0xa5"}]"#)
+            .expect("hex-string assertions should load");
+        assert_eq!(f.expect_commits.len(), 2);
+        assert_eq!(f.expect_commits[0].data, 0x5a);
+        assert_eq!(f.expect_commits[0].addr, Some(0x4000_0000));
+        assert_eq!(f.expect_commits[1].addr, None, "unqualified means any address");
+        assert_eq!(f.forbid_commits[0].data, 0xa5);
+        // Declaring the layer with nothing in it is a manifest mistake: it would
+        // otherwise read as if the fixture asserted something.
+        assert!(load(r#","expect_commits":[],"forbid_commits":[]"#).is_err());
+        assert!(load(r#","expect_commits":"0x5a""#).is_err());
+        assert!(load(r#","expect_commits":[{"addr":"0x1"}]"#).is_err());
+        assert!(load(r#","expect_commits":[{"data":"not hex"}]"#).is_err());
+        assert!(load(r#","forbid_commits":[{"data":"0xa5","addr":"nope"}]"#).is_err());
+        // And a fixture that declares neither keeps the old two-layer behaviour.
+        let plain = load("").expect("no assertions should load");
+        assert!(plain.expect_commits.is_empty() && plain.forbid_commits.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
