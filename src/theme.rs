@@ -232,6 +232,7 @@ pub enum Icon {
     Fit,
     ZoomIn,
     ZoomOut,
+    Search,
     Sliders,
     Save,
     Close,
@@ -246,6 +247,8 @@ pub enum Icon {
     Export,
     SplitCols,
     SplitRows,
+    /// editors on one side, the circuit render on the other
+    CodeBoard,
     Chip,
     Build,
     Upload,
@@ -435,6 +438,10 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, col: Color32, bg: Colo
                 egui::StrokeKind::Middle,
             );
         }
+        Icon::Search => {
+            p.circle_stroke(pt(-0.15, -0.15), s * 0.6, st);
+            line(pt(0.28, 0.28), pt(0.9, 0.9));
+        }
         Icon::ZoomIn | Icon::ZoomOut => {
             p.circle_stroke(pt(-0.15, -0.15), s * 0.6, st);
             line(pt(0.28, 0.28), pt(0.9, 0.9));
@@ -545,6 +552,32 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, col: Color32, bg: Colo
                 st,
                 egui::StrokeKind::Middle,
             );
+        }
+        Icon::CodeBoard => {
+            // code, drawn as lines of text; the board, drawn as a chip with pins
+            p.rect_stroke(
+                Rect::from_min_max(pt(-0.85, -0.6), pt(-0.1, 0.6)),
+                1.0,
+                st,
+                egui::StrokeKind::Middle,
+            );
+            for y in [-0.3f32, 0.0, 0.3] {
+                line(pt(-0.68, y), pt(-0.28, y));
+            }
+            p.rect_stroke(
+                Rect::from_min_max(pt(0.1, -0.6), pt(0.85, 0.6)),
+                1.0,
+                st,
+                egui::StrokeKind::Middle,
+            );
+            p.rect_stroke(
+                Rect::from_min_max(pt(0.32, -0.24), pt(0.63, 0.24)),
+                1.0,
+                st,
+                egui::StrokeKind::Middle,
+            );
+            line(pt(0.1, 0.0), pt(0.32, 0.0));
+            line(pt(0.63, 0.0), pt(0.85, 0.0));
         }
         Icon::SplitRows => {
             p.rect_stroke(
@@ -768,62 +801,10 @@ pub fn activity_button(
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Full-width list row (explorer entries).
-pub fn list_row(
-    ui: &mut Ui,
-    th: &Theme,
-    icon: Icon,
-    icon_col: Option<Color32>,
-    label: &str,
-    selected: bool,
-    dim: bool,
-) -> Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click());
-    if selected {
-        ui.painter().rect_filled(r, 2.0, th.select);
-    } else if resp.hovered() {
-        ui.painter().rect_filled(r, 2.0, th.hover);
-    }
-    paint_icon(
-        ui.painter(),
-        Rect::from_center_size(Pos2::new(r.min.x + 12.0, r.center().y), Vec2::splat(14.0)),
-        icon,
-        icon_col.unwrap_or(th.dim),
-        th.sidebar,
-    );
-    let col = if dim { th.dim } else { th.text };
-    // Single line, ellipsized; very long labels are cut up front so layout stays cheap.
-    const MAX_CHARS: usize = 400;
-    let truncated = label.chars().count() > MAX_CHARS;
-    let text: String = label.chars().take(MAX_CHARS).collect();
-    let mut job = egui::text::LayoutJob::simple_singleline(text, FontId::proportional(13.0), col);
-    job.wrap = egui::text::TextWrapping {
-        max_width: (r.width() - 28.0).max(0.0),
-        max_rows: 1,
-        break_anywhere: true,
-        overflow_character: Some('…'),
-    };
-    let galley = ui.painter().layout_job(job);
-    let clipped = truncated
-        || galley.rows.iter().any(|row| row.ends_with_newline)
-        || galley.size().x > r.width() - 28.0 - 0.5
-        || galley.elided;
-    ui.painter().with_clip_rect(r).galley(
-        Pos2::new(r.min.x + 25.0, r.center().y - galley.size().y / 2.0),
-        galley,
-        col,
-    );
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if clipped {
-        resp.on_hover_text(label)
-    } else {
-        resp
-    }
-}
-
-/// Like `list_row`, but never truncates: the row grows to fit its text so the
-/// enclosing horizontal `ScrollArea` can scroll it into view. `min_w` is the
-/// visible viewport width (rows are at least that wide so hover/select span it).
+/// A list row (Explorer entries, the signal list): full width for hover and
+/// selection, but it never truncates — the row grows to fit its text so the
+/// enclosing horizontal `ScrollArea` can scroll it into view. `min_w` is how wide
+/// a short row should be, so a row still reaches the visible edge.
 pub fn list_row_scroll(
     ui: &mut Ui,
     th: &Theme,

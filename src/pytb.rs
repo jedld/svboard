@@ -10,6 +10,7 @@ use crate::editor;
 use crate::logic4::Bit;
 use crate::sim::{Loc, Val};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
 use std::time::{Duration, Instant};
@@ -171,6 +172,62 @@ pub fn template(top: &str, ports: &[(String, String, usize)]) -> String {
     s
 }
 
+/// Which Python testbench belongs to a design, and where a missing one goes.
+///
+/// `dirs` are searched in order (the design's own folder first, then the project
+/// root): first the exact `names`, then any `.py` whose name mentions the top
+/// module, shortest name first — so an existing bench with a project's own
+/// spelling is found instead of being duplicated. With nothing to run, the
+/// answer is the path a template should be written to. Pure, so the choice is
+/// testable without a window.
+pub fn find_testbench(dirs: &[PathBuf], names: &[String], top: &str) -> Option<PathBuf> {
+    let live: Vec<&PathBuf> = dirs.iter().filter(|d| d.is_dir()).collect();
+    for d in &live {
+        for n in names {
+            let p = d.join(n);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    // a folder with one .py in it is using that as its bench; with several, the
+    // one naming the top module wins, and a tie goes to the shortest name
+    let mut named: Vec<PathBuf> = Vec::new();
+    for d in &live {
+        let Ok(rd) = std::fs::read_dir(d) else {
+            continue;
+        };
+        let mut pys: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "py"))
+            .collect();
+        pys.sort();
+        for p in pys {
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if stem.contains(&top.to_ascii_lowercase()) {
+                named.push(p.clone());
+            }
+        }
+    }
+    named.sort_by_key(|p| {
+        (
+            p.file_stem().map(|s| s.len()).unwrap_or(0),
+            p.file_name().map(|s| s.to_string_lossy().to_string()),
+        )
+    });
+    if let Some(p) = named.into_iter().next() {
+        return Some(p);
+    }
+    // nothing to run: the new bench belongs beside the design it drives
+    let d = live.first()?;
+    Some(d.join(format!("{top}_tb.py")))
+}
+
 impl App {
     pub fn export_sdk(&mut self, dir: &std::path::Path) {
         match std::fs::write(dir.join("svboard.py"), SDK) {
@@ -193,6 +250,73 @@ impl App {
         self.py.is_some()
     }
 
+    /// Run the Python testbench of the **loaded design** — the Explorer/Console
+    /// Run button runs whichever `.py` tab is open, which is not the same
+    /// question. If the design has no bench yet, one is written beside the
+    /// design from the template for its top module (`<top>_tb.py`), opened in
+    /// the editor, and run: the command always has something to run, and the
+    /// file it ran is visible.
+    pub fn run_design_testbench(&mut self) {
+        if !self.loaded {
+            self.status = "load a design before running a testbench".into();
+            return;
+        }
+        let top = self.sim.scopes[self.sim.top].name.clone();
+        // the design's own folder first, then the project root
+        let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(d) = self
+            .files
+            .first()
+            .and_then(|f| std::path::Path::new(f).parent())
+        {
+            dirs.push(d.to_path_buf());
+        }
+        if let Some(r) = self
+            .project_root
+            .clone()
+            .filter(|r| !dirs.iter().any(|d| d == r))
+        {
+            dirs.push(r);
+        }
+        let names = vec![
+            format!("{top}_tb.py"),
+            format!("{top}_testbench.py"),
+            format!("tb_{top}.py"),
+            format!("test_{top}.py"),
+        ];
+        let Some(path) = find_testbench(&dirs, &names, &top) else {
+            self.status = "open a design folder to hold the testbench".into();
+            return;
+        };
+        if !path.is_file() {
+            let Some(dir) = path.parent() else {
+                self.status = "cannot tell where to write the testbench".into();
+                return;
+            };
+            let Some(os) = path.file_name() else {
+                self.status = "cannot tell what to name the testbench".into();
+                return;
+            };
+            let name = os.to_string_lossy().to_string();
+            let ps = path.to_string_lossy().to_string();
+            match crate::files::create_file(dir, &name, &self.py_template()) {
+                Ok(_) => {
+                    self.open_file_tab(&ps);
+                    self.center_on_code();
+                    self.console_push(
+                        Kind::Info,
+                        format!("no testbench for {top} — wrote {name} from its template"),
+                    );
+                }
+                Err(e) => {
+                    self.status = format!("cannot create {name}: {e}");
+                    return;
+                }
+            }
+        }
+        self.run_script(&path.to_string_lossy());
+    }
+
     pub fn run_script(&mut self, path: &str) {
         self.stop_script();
         if !self.loaded {
@@ -208,7 +332,7 @@ impl App {
             self.save_file(path);
         }
         self.show_console = true;
-        self.view_source = false; // watch the circuit while the script runs
+        self.center_on_board(); // watch the circuit while the script runs
         let sdk = match sdk_dir() {
             Ok(d) => d,
             Err(e) => {
@@ -445,7 +569,9 @@ impl App {
                     let n: u64 = arg(0)?.parse().map_err(|_| "bad count".to_string())?;
                     let halves = if op == "step" {
                         n.checked_mul(2).ok_or("step count is too large")?
-                    } else { n };
+                    } else {
+                        n
+                    };
                     if halves > 0 {
                         self.sim.set_clock_rate_mhz(self.rate_mhz)?;
                         if self.sim.clk_sig == usize::MAX {
@@ -766,11 +892,65 @@ mod tests {
     use super::*;
     use crate::{lexer, parser, sim::Sim};
 
+    /// A design's bench: found by name if the project has one, and only written
+    /// beside the design when it does not.
+    #[test]
+    fn a_designs_testbench_is_found_before_one_is_written() {
+        let d = std::env::temp_dir().join(format!("svtb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let design_dir = d.join("rtl");
+        std::fs::create_dir_all(&design_dir).unwrap();
+        let dirs = vec![design_dir.clone(), d.clone()];
+        let names = vec!["counter_tb.py".to_string(), "tb_counter.py".to_string()];
+
+        // nothing to run: the new bench belongs beside the design, not in the root
+        assert_eq!(
+            find_testbench(&dirs, &names, "counter").unwrap(),
+            design_dir.join("counter_tb.py")
+        );
+
+        // an exact name in the design's own folder beats the project root's
+        std::fs::write(d.join("tb_counter.py"), "").unwrap();
+        assert_eq!(
+            find_testbench(&dirs, &names, "counter").unwrap(),
+            d.join("tb_counter.py")
+        );
+        std::fs::write(design_dir.join("counter_tb.py"), "").unwrap();
+        assert_eq!(
+            find_testbench(&dirs, &names, "counter").unwrap(),
+            design_dir.join("counter_tb.py")
+        );
+
+        // a bench spelled the project's own way is still found, and a tie between
+        // two that both mention the top goes to the shorter name
+        std::fs::remove_dir_all(&d).ok();
+        std::fs::create_dir_all(&design_dir).unwrap();
+        std::fs::write(design_dir.join("counter_test.py"), "").unwrap();
+        std::fs::write(design_dir.join("sim_counter_harness.py"), "").unwrap();
+        assert_eq!(
+            find_testbench(&dirs, &names, "counter").unwrap(),
+            design_dir.join("counter_test.py")
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn no_folder_means_no_testbench_to_choose() {
+        let gone = std::env::temp_dir().join(format!("svtb_gone_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&gone);
+        assert_eq!(
+            find_testbench(&[gone.clone()], &[format!("x_tb.py")], "x"),
+            None
+        );
+    }
+
     #[test]
     fn clock_time_python_requests_use_same_edge_accounting() {
         let design = parser::Parser::new(
-            lexer::tokenize("module top(input clk); endmodule"), "clock.sv"
-        ).parse_design();
+            lexer::tokenize("module top(input clk); endmodule"),
+            "clock.sv",
+        )
+        .parse_design();
         let mut app = App::blank();
         app.sim = Sim::new(design);
         app.sim.build("top");
@@ -778,20 +958,40 @@ mod tests {
         let (_tx, rx) = channel();
         let mut run = PyRun {
             child: Command::new("true").spawn().unwrap(),
-            stdin: None, rx, out_eof: false, err_eof: false, pending: None,
-            passed: 0, failed: 0, started: Instant::now(), script: String::new(),
+            stdin: None,
+            rx,
+            out_eof: false,
+            err_eof: false,
+            pending: None,
+            passed: 0,
+            failed: 0,
+            started: Instant::now(),
+            script: String::new(),
         };
         assert!(app.serve(&mut run, 1, "half", &["1"]).is_none());
         assert_eq!(run.pending, Some((1, 1)));
         app.half_step();
-        assert_eq!(app.serve(&mut run, 2, "time", &[]).unwrap().unwrap(), vec!["1", "5.000"]);
+        assert_eq!(
+            app.serve(&mut run, 2, "time", &[]).unwrap().unwrap(),
+            vec!["1", "5.000"]
+        );
         app.half_step();
-        assert_eq!(app.serve(&mut run, 3, "time", &[]).unwrap().unwrap(), vec!["1", "10.000"]);
-        assert!(app.serve(&mut run, 4, "step", &[&u64::MAX.to_string()]).unwrap().is_err());
+        assert_eq!(
+            app.serve(&mut run, 3, "time", &[]).unwrap().unwrap(),
+            vec!["1", "10.000"]
+        );
+        assert!(
+            app.serve(&mut run, 4, "step", &[&u64::MAX.to_string()])
+                .unwrap()
+                .is_err()
+        );
         app.rate_mhz = 0.0;
         assert!(app.serve(&mut run, 5, "step", &["1"]).unwrap().is_err());
         app.serve(&mut run, 6, "reset", &[]).unwrap().unwrap();
-        assert_eq!(app.serve(&mut run, 7, "time", &[]).unwrap().unwrap(), vec!["0", "0.000"]);
+        assert_eq!(
+            app.serve(&mut run, 7, "time", &[]).unwrap().unwrap(),
+            vec!["0", "0.000"]
+        );
         run.child.wait().unwrap();
     }
 
@@ -832,7 +1032,11 @@ mod tests {
         );
         // a stray closer, with nothing open
         let d = syntax("x = 1)\n");
-        assert!(d.iter().any(|x| x.msg.contains('\'') && x.msg.contains("nothing")), "{d:?}");
+        assert!(
+            d.iter()
+                .any(|x| x.msg.contains('\'') && x.msg.contains("nothing")),
+            "{d:?}"
+        );
         // a colon missing from a header whose arguments span lines: the header line
         let d = syntax("def f(a,\n  b)\n  pass\n");
         assert_eq!(d[0].line, 1, "{d:?}");
