@@ -28,7 +28,7 @@ ICONDIR := $(PREFIX)/share/icons/hicolor/scalable/apps
 HERE := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 BIN  := $(HERE)/target/release/svboard
 
-.PHONY: all build run debug check test parity parity-extended parity-list parity-random capstone capstone-list stats ci install desktop uninstall clean
+.PHONY: all build run debug check test parity parity-extended parity-list parity-random capstone capstone-list stats vcd ci install desktop uninstall clean
 
 all: build
 
@@ -85,6 +85,12 @@ ci: build
 # design: make stats FILE=tests/capstone/cpu_top.f CYCLES=200
 stats: build
 	$(BIN) --stats $(FILE) --cycles $(or $(CYCLES),200)
+
+# Write a VCD of a design run on the engine's own stepper (see vcd.rs):
+#   make vcd FILE=tests/capstone/picorv32.f CYCLES=200 [OUT=t.vcd] [TOP=] [ALL=1] [WATCH=a,b]
+vcd: build
+	$(BIN) --vcd $(FILE) -o $(or $(OUT),$(FILE).vcd) $(if $(TOP),--top $(TOP),) \
+	       --cycles $(or $(CYCLES),200) $(if $(ALL),--all,) $(if $(WATCH),--watch $(WATCH),)
 
 # CPU capstone (Milestone 4): pinned PicoRV32 RTL runs identically in both
 # engines (rtl-parity) and is checked against the independently authored RV32I

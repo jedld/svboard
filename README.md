@@ -198,7 +198,16 @@ Headless self-check (useful in CI / debugging; no GUI):
 ```sh
 cargo run --release -- --check examples/examples.f
 SVBOARD_TREE=1 cargo run --release -- --check examples/python/alu.sv   # print scope tree
+cargo run --release -- --vcd tests/capstone/picorv32.f --cycles 200 -o trace.vcd
+cargo run --release -- --vcd examples/python/counter.sv --all --watch q,nrst --cycles 40
 ```
+
+`--vcd` runs the design on the engine's own stepper and writes a **VCD** of it —
+the same interchange the built-in `iverilog`/`vvp` Build/Run buttons produce, so a
+capture can be opened in GTKWave for the things the panel does not do yet, or sent
+to someone else. `--all` dumps every scope, `--watch` names signals
+(`picorv32_core.mem_valid`, `u_sub.q`, or a bare `q`); a name that is ambiguous or
+spelled wrongly comes back with the spellings that work.
 
 ## The UI
 
@@ -273,15 +282,24 @@ and zooming out costs nothing extra to record.
 - **History is capped and says so.** Each trace keeps up to 100,000 changes; older
   ones are dropped and the header reports "*N* older changes dropped" — the panel
   never silently shows less than it recorded.
+- **Export.** The panel's export button writes the **capture** — the values it drew,
+  at the times it stamped them — as a VCD next to the design, and the status names
+  the file. It is not a re-simulation, and the file begins where the recording
+  began, so a viewer shows a row as undefined before its first event. Rows whose
+  signal is an element of an array (`mem[3]`) are named in the status as
+  not-exportable rather than quietly omitted.
 
 One caveat worth stating: the panel records what the *stepper* samples, one snapshot
 per half clock cycle (see [Simulator model](#simulator-model)). A pulse that exists
 only between combinational settling and the next clock edge collapses to its
 end-of-cycle value. That is a sampling limit, not a storage limit.
 
-Not there yet: saved waveform views beyond the per-project watch-name list, VCD
-import/export, row groups/aliases/colours, reordering rows, analog rendering,
-derived signals, and idle-gap compression.
+Not there yet: reading VCDs back into the panel (export is one-way for now), saved
+waveform views beyond the per-project watch-name list, row groups/aliases/colours,
+reordering rows, analog rendering, derived signals, and idle-gap compression.
+The export is checked against Icarus: `svboards_vcd_reads_as_icaruss_vcd_of_the_same_run`
+dumps the same design from both engines and compares the value streams time for
+time, so the file is not merely self-consistent.
 
 ## Supported SystemVerilog subset
 Synthesizable-ish subset (typical RTL designs **and** the bundled public examples):
@@ -860,9 +878,17 @@ cost of one design, without the GUI:
 model       scopes, signals, signal bits
 elaboration parse + bind + build time and peak RSS
 simulation  cycles, elapsed, cycles/second
+waveforms   traces, recorded changes, changes/cycle, newest event time, drops —
+            the waveform panel's recorder attached to the same stepper, as a
+            second pass so the simulation row keeps its meaning
 schematic   node and wire counts, whether the view is summarized, build time
 drawable    draw operations and draw time (what the GUI would render)
 ```
+
+The waveforms row is what bounds a user's history depth: on the pinned core, 39
+top-scope traces over 4000 cycles produce 4039 changes (2.0/cycle — the clock's own
+two edges dominate at that scope) with nothing dropped, and the recording pass costs
+nothing measurable on top of stepping (777 ms with recording, 784 ms without).
 
 The schematic and drawable rows are the elaborated-circuit cost the GUI pays
 when it boards a design, so they are measured on the same path the GUI uses. The

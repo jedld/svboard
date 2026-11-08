@@ -108,7 +108,7 @@ pub fn peak_rss_kb() -> Option<u64> {
 
 /// Expand a `.f` file list into source paths, resolved against the list's own
 /// directory; anything else is a single source file.
-fn expand(path: &str) -> Vec<String> {
+pub(crate) fn expand(path: &str) -> Vec<String> {
     let p = Path::new(path);
     if p.extension().and_then(|s| s.to_str()) != Some("f") {
         return vec![path.to_string()];
@@ -140,7 +140,7 @@ fn expand(path: &str) -> Vec<String> {
 /// Read and parse a set of sources into one design, resolving `` `include ``
 /// against each file's own directory (the same rule the capstone front end
 /// uses), so a multi-file design measures as one model.
-fn read_design(files: &[String]) -> Result<Design, String> {
+pub(crate) fn read_design(files: &[String]) -> Result<Design, String> {
     let mut design = Design { modules: vec![], packages: vec![], typedefs: vec![] };
     let mut pp = preproc::Preproc::new();
     for file in files {

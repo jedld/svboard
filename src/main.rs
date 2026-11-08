@@ -31,6 +31,7 @@ mod sim;
 mod svbuild;
 mod term;
 mod theme;
+mod vcd;
 mod waves;
 
 use eframe::egui;
@@ -6093,6 +6094,18 @@ impl eframe::App for App {
                             {
                                 self.toggle_marker();
                             }
+                            if icon_button(
+                                ui,
+                                &th,
+                                Icon::Export,
+                                "write these traces out as a VCD (next to the design)",
+                                22.0,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                self.export_waves_vcd();
+                            }
                             if icon_button(ui, &th, Icon::ZoomIn, "Zoom in (Ctrl+wheel)", 22.0, None)
                                 .clicked()
                             {
@@ -7800,6 +7813,63 @@ impl App {
         }
     }
 
+    /// Write the panel's recording out as a VCD.
+    ///
+    /// The file lands next to the design and the status says where, because the
+    /// useful question after "exported" is "which file". It is the capture the
+    /// panel drew, not a fresh run of the design, so it begins where the recording
+    /// began.
+    fn export_waves_vcd(&mut self) {
+        if self.watches.is_empty() {
+            self.status = "nothing to export: the panel has no traces".into();
+            return;
+        }
+        let root = self
+            .project_root
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let stem: String = self
+            .cur_key
+            .clone()
+            .unwrap_or_else(|| "waves".into())
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let path = root.join(format!("{stem}.waves.vcd"));
+        let file = match std::fs::File::create(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                self.status = format!("cannot write {}: {e}", path.display());
+                return;
+            }
+        };
+        match vcd::write_traces(std::io::BufWriter::new(file), &self.sim, &self.watches) {
+            Ok(r) => {
+                let skipped = if r.skipped.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; not exportable: {}",
+                        r.skipped.join(", ")
+                    )
+                };
+                self.status = format!(
+                    "wrote {} signal(s), {} change(s) to {}{skipped}",
+                    r.rows,
+                    r.changes,
+                    path.display()
+                );
+            }
+            Err(e) => self.status = format!("cannot write {}: {e}", path.display()),
+        }
+    }
+
     /// Move the marker to the next/previous change of *any* watched trace.
     ///
     /// Edge search runs over the whole watch list rather than one row: the
@@ -8284,6 +8354,11 @@ fn main() -> eframe::Result {
         // headless measurement of elaboration, simulation and board rendering
         // (see stats.rs): size and speed of both the engine and the schematic.
         std::process::exit(stats::cli(&args));
+    }
+    if args.len() > 1 && args[1] == "--vcd" {
+        // headless VCD export of an engine run (see vcd.rs): the interchange the
+        // built-in iverilog/vvp flow already produces and svboard could not write
+        std::process::exit(vcd::cli(&args));
     }
     if args.len() > 1 && args[1] == "--parity" {
         // headless Icarus-differential parity suite (see parity_harness.rs);
@@ -9172,6 +9247,58 @@ mod wave_panel_tests {
             "the array is skipped and the reason is reported: {}",
             app.status
         );
+    }
+
+    #[test]
+    fn the_panel_exports_the_capture_it_drew() {
+        let mut app = loaded();
+        let dir = std::env::temp_dir().join(format!("svboard_vcd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        app.project_root = Some(dir.clone());
+        app.add_watch(loc_of(&app, "q"), "top.q".into());
+        app.add_watch(loc_of(&app, "floating"), "top.floating".into());
+        for _ in 0..4 {
+            app.step_cycle();
+        }
+        let events: usize = app.watches.iter().map(|w| w.ev.len()).sum();
+        app.export_waves_vcd();
+        assert!(app.status.contains("wrote 2 signal(s)"), "{}", app.status);
+        let text = std::fs::read_to_string(dir.join("wave.waves.vcd"))
+            .unwrap_or_else(|e| panic!("{e} status={}", app.status));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(text.starts_with("$version svboard"), "{text}");
+        assert!(text.contains("$timescale 1 ns $end"), "{text}");
+        assert_eq!(
+            text.lines()
+                .filter(|l| !l.starts_with('$') && !l.starts_with('#') && !l.trim().is_empty())
+                .count(),
+            events,
+            "every recorded change is in the file, and nothing else is:\n{text}"
+        );
+        // the file is written in the design's time unit, so the last cycle's stamp
+        // is the simulation time, not an index
+        assert!(
+            text.contains(&format!("#{}", waves::t_fs(app.sim.time_ns) / 1_000_000)),
+            "{text}"
+        );
+        assert!(
+            text.lines().any(|l| l.starts_with('z')),
+            "the floating net is exported as z: {text}"
+        );
+        // and the status tells the user where the file went
+        assert!(
+            app.status.contains("wave.waves.vcd"),
+            "{}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn exporting_an_empty_panel_says_so_instead_of_writing_a_stub_file() {
+        let mut app = loaded();
+        app.export_waves_vcd();
+        assert!(app.status.contains("no traces"), "{}", app.status);
     }
 
     #[test]
