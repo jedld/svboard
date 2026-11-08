@@ -379,9 +379,9 @@ window is read from the traces of the failing run, not guessed.
 Reproduce the evidence trail (2026-11-07, Icarus 12.0, clang 18.1.3,
 Python capstone 5.0.7):
 
-Twenty fixtures, all with RTL parity green, and the other two layers reported separately
-(9 with an architectural oracle, 11 declaring that layer not applicable with a reason, 9
-carrying program-level commit assertions):
+Twenty-two fixtures, all with RTL parity green, and the other two layers reported
+separately (9 with an architectural oracle, 13 declaring that layer not applicable with a
+reason, 11 carrying program-level commit assertions):
 
 | fixture | what differs | parity / oracle / self-check |
 | --- | --- | --- |
@@ -401,14 +401,16 @@ carrying program-level commit assertions):
 | `cpu_pcpi`, `cpu_pcpi_wait` | `ENABLE_PCPI=1`, `PCPI_DELAY=0`/`5` | PASS / n/a (declared) / PASS |
 | `cpu_catch_illegal` | `CATCH_ILLINSN=1`, unimplemented CSR write caught | PASS / n/a (declared) / PASS |
 | `cpu_no_catch_illegal` | the same program with `CATCH_ILLINSN=0` | PASS / n/a (declared) / PASS |
+| `cpu_irq_nested` | request level held across a whole handler visit | PASS / n/a (declared) / PASS |
+| `cpu_irq_pulse_in_handler` | same program, the request is gone before the handler returns | PASS / n/a (declared) / PASS |
 
 ```bash
 cargo test --release                                    # 314 passed, 0 failed, 25 ignored
 ./target/release/svboard --parity --tier fast           # pass=7  fail=0 skip=0
 ./target/release/svboard --parity --tier extended       # pass=14 fail=0 skip=0
 SVBOARD_CAPSTONE_REQUIRED=1 \
-  ./target/release/svboard --capstone --tier extended   # 20 fixtures, all rtl-parity=PASS
-python3 tests/capstone/harness/verify_image.py          # A-F PASS over 11 image variants
+  ./target/release/svboard --capstone --tier extended   # 22 fixtures, all rtl-parity=PASS
+python3 tests/capstone/harness/verify_image.py          # A-F PASS over 12 image variants
 ```
 
 Out of scope, and stated rather than glossed: misaligned accesses (the base ISA
@@ -424,12 +426,15 @@ timer, `LATCHED_IRQ`, `MASKED_IRQ`), compressed instructions, counters, multiply
 and a custom PCPI device are all covered now, each in its own section below.  Still
 open: an architectural test suite beyond this hand-authored RV32I/RV32M/RV32IC/custom
 subset (riscv-tests and friends need an ELF/toolchain path this harness does not
-have); a request arriving *while* the handler already runs (re-entrancy, which
-`irq_active`/`irq_state` decide and `retirq` does not stack); `getq`/`setq` slots above
-3, which index outside the four queue registers and would need undefined-index and
-four-state semantics in scope first; and a PCPI device that never answers, which cannot
-be exercised without turning on `CATCH_ILLINSN` and so changing what unimplemented
-instructions mean in every other fixture.
+have); an interrupt nesting *stack*, which this core does not have (a request arriving
+while the handler already runs is covered by `cpu_irq_nested` and
+`cpu_irq_pulse_in_handler`, which show it held off by `irq_active` and then taken or
+dropped, rather than nested); `getq`/`setq` slots above 3, which index outside the four
+queue registers and would need undefined-index and four-state semantics in scope first;
+and a PCPI device that never answers.  That last one used to be unreachable, since the
+core's pcpi timeout machinery is gated on `WITH_PCPI && CATCH_ILLINSN` and every fixture
+kept `CATCH_ILLINSN` at 0; `cpu_catch_illegal` turns it on and the PCPI device exists, so
+the combination is now available and simply has not been made into a fixture yet.
 
 ## RV32M: the same pinned RTL, configured as a different machine
 
@@ -782,6 +787,74 @@ deciding whether an entry may happen; `MASKED_IRQ` is applied to `irq_pending` i
 so a force-masked source is invisible to `irq_pending`, to `waitirq`'s read-back and to
 the entry test, and no instruction can re-enable it.  The force-masked fixture shows
 `irq_pending` never setting.
+
+### A request that arrives while the handler is already running
+
+Two more fixtures share a third interrupt program (`capstone-12`) and differ only in the
+pulse schedule.  That program's handler counts its own entries in a register the entry
+machinery does not touch (with `ENABLE_IRQ_QREGS` clear, entry writes only `cpuregs[3]`
+and `[4]`) and commits `0x20 + n`, so the commit stream says which entry it is, and the
+assertions can require exactly two entries or exactly one and forbid a third.
+
+The pinned core has two relevant rules, both read off the RTL before the program was
+written:
+
+```verilog
+assign launch_next_insn = ... && (!ENABLE_IRQ || irq_delay || irq_active || !(irq_pending & ~irq_mask));
+...
+if (ENABLE_IRQ && ((decoder_trigger && !irq_active && !irq_delay && |(irq_pending & ~irq_mask)) || irq_state))
+```
+
+so an unmasked pending request blocks instruction launch - but *not* while `irq_active` is
+set, which is what lets the handler itself keep running - and entry is gated off entirely
+while `irq_active` or `irq_delay` is set.  The two schedules show both halves:
+
+| fixture | schedule | cycles | commits | entries |
+| --- | --- | --- | --- | --- |
+| `cpu_irq_nested` | level held from cycle 20 for 200 cycles | 150 | 5 | two: `0x21`, then `0x22` |
+| `cpu_irq_pulse_in_handler` | level ends at 70 (handler still running); a 2-cycle request at 76-77 | 108 | 4 | one: `0x21` only |
+
+Sampled traces of the two, at the same cycles, make the mechanism visible rather than
+inferred (`irq_pending`/`irq_mask`/`irq_active`/`irq_state`, all bit-0 relevant here):
+
+```
+cpu_irq_nested            54 pend=1 mask=...1110 act=0 state=00   <- entry machinery starts
+cpu_irq_nested            62 pend=1 mask=...1110 act=1 state=00   <- handler running, request still there
+cpu_irq_nested            78 pend=1 mask=...1110 act=1 state=00   <- seen, not taken
+cpu_irq_pulse_in_handler  74 pend=0 mask=...1110 act=1 state=00   <- level ended mid-handler
+cpu_irq_pulse_in_handler  78 pend=1 mask=...1110 act=1 state=00   <- short request lands mid-handler
+```
+
+In the held case, entry happens again after `retirq` clears `irq_active` (the second entry
+begins at cycle 96, `irq_active` falls again at 133), and it is the *second* handler visit
+that re-masks the sources - which is what prevents the still-held level producing a third
+entry and looping the run forever.  In the short-request case nothing is pending at the
+return, so main simply continues, and the second-entry marker is forbidden.
+
+The pulse windows came from the sibling run's trace, not from a guess: entry machinery at
+cycles 55-57, handler body 56-86, `retirq` clearing `irq_active` at 87 - so the first
+window ends at 70 and the short one sits at 76-77, both strictly inside the handler and
+strictly before the return.  `input_pulses` rejects two overlapping windows on the same
+signal, which is why they are placed apart rather than expressed as one window with a
+hole.
+
+**`maskirq` polarity is the reverse of what the mnemonic suggests, and the traces said so
+before I did.**  `maskirq rd, rs1` writes `irq_mask <= rs1 | MASKED_IRQ`, the reset value
+is all-ones, and entry requires `irq_pending & ~irq_mask` - so a **set** bit *masks* a
+source.  The first version of this program wrote `1` intending "unmask bit 0", and no
+interrupt ever happened: `irq_mask` stayed `0x0000_0001`, `irq_pending` sat at 1, and the
+run finished normally with no entry at all.  Writing `-2` (bit 0 clear, everything else
+masked) is what makes bit 0 the only live source.  This is the kind of thing that only
+reads as obvious afterwards, so it is written into the program source where the next
+person writing an interrupt program will meet it.
+
+Two defects in my own program, both located from the trace rather than by blaming the
+core: the mask polarity just described, and an inverted handler branch (`bne` where
+`beq` belonged) that made the handler re-mask the sources on its **first** visit, so no
+second entry was possible and the assertion failed.  The trace line that gave it away was
+`irq_mask` going to all-ones inside the first handler visit.  The core was correct both
+times; the fixture descriptions now record the measured timings rather than the ones I
+first asserted.
 
 ## The co-processor interface: a device the harness authors
 

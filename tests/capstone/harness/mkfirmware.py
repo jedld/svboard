@@ -1427,6 +1427,69 @@ end:
     j      end
 """
 
+# capstone-12: re-entrancy.  The core gates interrupt entry on `irq_active`
+# (`decoder_trigger && !irq_active && !irq_delay && |(irq_pending & ~irq_mask)`), and it
+# deliberately keeps launching instructions while `irq_active` even with a request
+# pending (`launch_next_insn` allows irq_active through), so a request that is present
+# *while the handler is running* is not lost but is also not taken until the handler
+# returns.  What happens afterwards depends only on whether a request is still pending
+# at that point, which is a stimulus question rather than a program question - so one
+# program and two pulse schedules give two different, both deterministic, outcomes.
+# The handler counts entries in a register the entry machinery does not touch (entry
+# writes only cpuregs[3] and [4] when ENABLE_IRQ_QREGS is clear) and commits 0x20+n, so
+# the commit stream reports which entry it is and the assertions can require exactly two
+# entries or exactly one.  Mask polarity is worth spelling out because the mnemonic
+# misleads: maskirq writes `irq_mask <= rs1 | MASKED_IRQ`, the reset value is all-ones,
+# and entry requires `irq_pending & ~irq_mask` - a SET bit masks a source.  The second
+# entry re-masks everything, so the held level
+# in the first schedule cannot produce a third entry that would loop the run forever.
+PROGRAM_REENTR = r"""
+_start:
+    j      main              # 0x00
+    addi   x0, x0, 0         # 0x04
+    addi   x0, x0, 0         # 0x08
+    addi   x0, x0, 0         # 0x0C filler: irq_entry must land on PROGADDR_IRQ
+irq_entry:                   # must sit at PROGADDR_IRQ (0x10) - see check F
+    addi   x9, x9, 1         # which entry is this (entry only clobbers x3/x4)
+    addi   x10, x0, 0x20
+    add    x11, x10, x9      # marker = 0x20 + entry number
+    sw     x11, 0(x15)       # commit: 0x21 for the first entry, 0x22 for the second
+    beq    x9, x13, nores    # first entry (x9 has just become 1): skip the re-mask and
+                             # leave the sources as the program set them, so the held
+                             # level can take a second entry.  The first version of this
+                             # program had the branch the other way round, so the
+                             # handler re-masked everything on its FIRST entry and the
+                             # second entry never happened - the trace showed irq_mask
+                             # going to all-ones inside the first handler visit, which is
+                             # what made it obvious.
+    addi   x10, x0, -1
+    maskirq x6, x10          # second entry: re-mask so a held level cannot take a third
+nores:
+    retirq
+main:
+    lui    x15, 0x40000      # trace port
+    lui    x14, 0x80000      # halt port
+    addi   x13, x0, 1        # the entry number at which the handler re-masks
+    addi   x9, x0, 0         # entry counter
+    addi   x10, x0, -1
+    maskirq x6, x10          # every source masked while the schedule starts
+    addi   x2, x0, 0x11
+    sw     x2, 0(x15)        # commit A: before the mask is cleared
+    addi   x1, x0, -2        # 0xfffffffe: bit 0 CLEAR, all others set.  maskirq writes
+    maskirq x7, x1           # irq_mask <= rs1 | MASKED_IRQ and entry needs
+                             # (irq_pending & ~irq_mask), so a SET bit masks a source -
+                             # the reverse of what the mnemonic suggests.  The first
+                             # version of this program wrote 1 here and no interrupt
+                             # ever happened, which is how the polarity got measured.
+    addi   x12, x0, 0x33
+    sw     x12, 0(x15)       # commit B: reached with one entry or two
+    sw     x0, 0(x14)        # halt
+
+    # --- halt: a store to the halt port ends the run
+end:
+    j      end
+"""
+
 VARIANTS = {
     "capstone-1": (PROGRAM, "../firmware/capstone-1"),
     "capstone-2": (PROGRAM_LONG, "../firmware/capstone-2"),
@@ -1446,6 +1509,7 @@ VARIANTS = {
     "capstone-9": (PROGRAM_PCPI, "../firmware/capstone-9"),
     "capstone-10": (PROGRAM_LATCH, "../firmware/capstone-10"),
     "capstone-11": (PROGRAM_ILLGN, "../firmware/capstone-11"),
+    "capstone-12": (PROGRAM_REENTR, "../firmware/capstone-12"),
 }
 
 # The instruction set each variant needs, for the external assembler that
