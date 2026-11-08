@@ -80,6 +80,16 @@ pub struct Stats {
     pub schematic_ms: u128,
     pub draw_ms: u128,
     pub draw_ops: usize,
+    /// The waveform panel's recorder attached to the same stepper, measured as a
+    /// second pass so `sim_ms` stays the pure-stepper number and the difference
+    /// is attributable to recording.
+    pub watch_signals: usize,
+    pub wave_events: usize,
+    pub wave_dropped: usize,
+    /// The newest event time recorded, in femtoseconds: proof that the panel's
+    /// events carry the design's own time and not a sample index.
+    pub wave_last_fs: i64,
+    pub wave_ms: u128,
     pub peak_rss_kb: Option<u64>,
 }
 
@@ -228,6 +238,27 @@ fn measure_files_scoped(
         st.cycles = sim.cycles;
     }
 
+    if st.cycles > 0 {
+        // The panel's own recorder, on the same stepper, for the same number of
+        // cycles, over every signal the top scope declares. `--stats` is where a
+        // cost claim gets measured instead of asserted: `wave_events` is what
+        // bounds a user's history depth, and `wave_ms - sim_ms` is what
+        // recording costs on a real design.
+        let mut traces = crate::waves::watch_scope(&sim, sim.top);
+        let t = Instant::now();
+        for _ in 0..cycles {
+            sim.step_half();
+            crate::waves::record_all(&sim, &mut traces, sim.time_ns);
+            sim.step_half();
+            crate::waves::record_all(&sim, &mut traces, sim.time_ns);
+        }
+        st.wave_ms = t.elapsed().as_millis();
+        st.watch_signals = traces.len();
+        st.wave_events = traces.iter().map(|x| x.ev.len()).sum();
+        st.wave_dropped = traces.iter().map(|x| x.dropped).sum();
+        st.wave_last_fs = traces.iter().filter_map(|x| x.last_t()).max().unwrap_or(0);
+    }
+
     let sid = if scope.is_empty() {
         sim.top
     } else {
@@ -284,6 +315,23 @@ impl Stats {
             println!(
                 "  simulate   cycles={} in {} ms ({rate:.0} cycles/s, two-state engine)",
                 self.cycles, self.sim_ms
+            );
+        }
+        if self.watch_signals > 0 {
+            let per_cycle = if self.cycles > 0 {
+                self.wave_events as f64 / self.cycles as f64
+            } else {
+                0.0
+            };
+            println!(
+                "  waveforms  traces={} (every top-scope signal) · events={} ({per_cycle:.1}/cycle) \
+                 to {} · sim+record pass {} ms (sim alone {} ms) · older dropped={}",
+                self.watch_signals,
+                self.wave_events,
+                crate::waves::fmt_t(self.wave_last_fs),
+                self.wave_ms,
+                self.sim_ms,
+                self.wave_dropped
             );
         }
         if self.net_nodes > 0 {
@@ -395,6 +443,30 @@ mod tests {
         assert!(st.net_nodes > 0, "a driven design has a schematic");
         assert!(!st.net_summarized, "a small design is drawn in full");
         assert!(st.draw_ops > 0, "the board is actually drawn");
+    }
+
+    #[test]
+    fn stats_measures_what_the_waveform_recorder_costs() {
+        // the same design, watched at every top-scope signal: the event count is
+        // what bounds history, and it must not be one entry per cycle
+        let d = dir("wavecost");
+        let file = d.join("cnt.sv");
+        std::fs::write(
+            &file,
+            "module cnt(input clk, output reg [7:0] q);\n\
+             always @(posedge clk) q <= q + 8'd1;\nendmodule\n",
+        )
+        .unwrap();
+        let st = measure(file.to_str().unwrap(), "", 20).expect("measured");
+        assert_eq!(st.cycles, 20);
+        assert!(st.watch_signals >= 2, "clk and q at least");
+        assert!(
+            st.wave_events <= 2 * (st.cycles as usize + 1),
+            "an 8-bit counter changes once a cycle and the clock twice, got {}",
+            st.wave_events
+        );
+        assert_eq!(st.wave_dropped, 0, "nothing near the cap here");
+        assert!(st.wave_ms < 5_000, "recording must not swamp the run");
     }
 
     #[test]
