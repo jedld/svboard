@@ -123,10 +123,20 @@ mismatched brackets, unterminated strings, block keywords with no `:`), using
 strings and comments are ignored; it deliberately reports nothing about anything
 subtler. `App::diag_cache` (per open buffer, re-run after ~0.35 s of typing) is
 what the editor squiggles; `App::load_diags` (computed in `install_design` and
-on failed loads by `App::diagnose`) is what the board lists. The board overlay
-rows are allocated as clickable rects *before* `paint_board`, like the minimap,
-so a click opens that line instead of probing the port underneath; a load that
-failed keeps the old board and `App::load_error` says whose circuit that is.
+on failed loads by `App::diagnose`) is what the board lists. The wording of the
+board overlay lives in `App::notice_lines` — text, style, what a click opens and
+what a copy gives — which `diag_notice` lays out and `notice_clip` /
+`notice_clip_all` put on the clipboard, so the panel and the clipboard cannot
+disagree and neither needs a window to test. Its rows are allocated *before*
+`paint_board`, like the minimap, so a click opens that line instead of probing
+the port underneath; **every** row is allocated, not just the clickable ones,
+because a row must also be right-clickable to copy it. Two egui facts make that
+work and are easy to break from inside: a context menu is remembered by widget id
+across frames, so rows are named from their own text (`Id::unique` would be a new
+id every frame, which is exactly wrong here), and `Response::context_menu` must
+be called on every frame the menu is open, not only on the frame that was
+right-clicked. A load that failed keeps the old board and `App::load_error` says
+whose circuit that is.
 Parser messages name tokens the way a person would (`'DFlipFlop'`, `end of
 file`) via `parser::tok_name`, never the `Debug` form, because they are read by
 users now.
@@ -219,7 +229,13 @@ automatically.
 - The GUI can't be exercised by unit tests. Put logic in pure functions/modules
   so it is testable without a window, then call it from `App`.
 - Most modules have a `#[cfg(test)] mod tests` — extend the nearest one rather
-  than adding a new test harness.
+  than adding a new test harness. Note that the headless egui tests read text out
+  of `FullOutput::shapes`, which carries **only the root layer**: a widget inside
+  an `egui::Window` draws nothing there. Logic behind a window (or any widget a
+  test cannot reach) goes in a method the test calls directly — e.g.
+  `App::rebase_edit_rows`, which is what the group editor's base buttons call.
+  `Config::set` also persists to disk on the spot, so a test that drives anything
+  writing a setting points `cfg.user_path` at a temp folder first.
 - The editor is a hand-written widget (`editor.rs`), not egui's
   `CodeWidget`; extend its command set there.
 - Never run a blocking `rfd` call (`pick_file` / `pick_folder` / `save_file`) on
@@ -235,6 +251,26 @@ automatically.
   `ui.allocate_rect` happens *after* the canvas painter allocation — egui
   resolves overlapping widgets top-down by allocation order, so this is what
   lets a press on the minimap move the view instead of panning the board.
+- A **number base** is one decision shared by three places: the read-out, the edit
+  box, and the wave rows. `waves::Fmt::render_bits(w, signed, bits)` is the single
+  renderer (the snapshot-taking `Fmt::render` delegates to it). Editing adds the
+  layer in `values.rs`: `edit_text` renders for a box (padded to the width, digit
+  runs grouped in fours, bare for decimal), `parse` reads any of those forms back,
+  and `rewrite` converts what the person *typed* into a newly picked base while
+  **saying** what the new text could not hold — a number too wide for the signal,
+  or the signed/unsigned disagreement a set top bit means. Padding and truncation
+  are never silent. `Fmt::Ascii` is display-only: `values::TYPEABLE` is what an
+  editor may offer, `values::EDITABLE` what a read-out may. The choice lives in
+  `inspector.numberBase`, because the base you work in is a habit, not a per-click
+  accident.
+- In `layout.rs::wires`, a scope's ports join their child instances' connection
+  groups by **which way the value flows inside that scope**, not by the direction
+  printed on the module edge: a parent **output** port wired straight to a child's
+  output port (`.y (y)`, extremely common) is that child's *load*, and treating it
+  as a second driver leaves the group with two sources and no target — no wire is
+  drawn and the pin looks disconnected. A parent **input** port is a source for the
+  child pins it feeds. `a_parent_output_port_wired_to_a_child_output_port_is_connected`
+  is the regression test.
 - The Explorer tree has the same ordering rule going the other way: the
   right-click-on-empty-space menu (`New File…` / `New Folder…` / `Open
   Containing Folder`) is a `ui.interact` of `available_rect_before_wrap()` done
@@ -243,6 +279,50 @@ automatically.
   menu. Allocating it before the `ScrollArea` (as an outer-Ui sibling) makes the
   scroll viewport swallow the click and the menu never opens — the headless
   harness does not reproduce that, so it needs the real window to notice.
+- Tree names are never cut to fit the Explorer: rows are `theme::list_row_scroll`
+  (icon + whole name + the row's buttons, wide enough to keep its open/close
+  triangle clickable) inside `ScrollArea::both()`, so a long path is scrolled to,
+  not ellipsised. The filter box is hidden until the header's search button is
+  clicked, and clicking it again closes the box and clears the filter.
+- Creating and renaming are **inline in the tree** (`App::name_row`): a name box on
+  the row being renamed, or inside the folder that will hold a new file — never a
+  modal dialog, never a field above the tree. The new-file box carries a `type…`
+  menu over `files::KINDS`, which rewrites the typed name's extension (`set_ext`)
+  so the extension and the starter template always agree. Right-clicking a
+  **folder** offers **New File…/New Folder…** and the folder clicked, not the
+  breadcrumb, is where they create (`App::entry_dir`); a file's menu offers file
+  actions only, and blank tree space keeps the create-here menu.
+- A run command always has something to run: `pytb::find_testbench` picks the
+  loaded design's bench (Explorer's Python group, then `<top>_tb`/`<top>_testbench`/
+  `tb_<top>`/`test_<top>` in the design's folder and the project root, then any
+  `.py` that mentions the top), and when there is none the command writes the
+  template beside the design and runs that, saying so in the Console.
+- Every panel has a check-marked entry in the top-bar **Panels** menu
+  (`App::panel_toggle`) and writes the panel's setting when it has one — the
+  activity bar writes the same key. A new panel means a menu entry plus its
+  setting in `config.rs` (default + README table row), not a window-only flag.
+- The middle of the window is one `Center` value (`Board` / `Source` / `Both`),
+  not a `view_source` bool; the session file still carries the two-state flag
+  plus `splitView`/`boardRight`. Both views share the centre through
+  `App::center_view`, which hosts the board in an `egui::Panel` so each half gets
+  its own clip rect and the divider drags. Two gotchas: the board is drawn by
+  `board_area(ui, ctx)` precisely so it can live in a panel instead of the whole
+  centre, and the right-hand and bottom panels need **different id salts** —
+  egui keys a panel's remembered size by id, so one id for both orientations
+  hands the second one the first one's geometry (or nothing).
+- Saving an HDL source re-elaborates the design on screen: `save_refresh` (a pure
+  function) decides *whether* — Ignore / Rebuild / Filelist / Unsaved(n) / Busy —
+  and is tested on its own; `App::refresh_board_render` does it and puts back
+  what survives a rebuild **by name** (scope `path`, `sel_name`, watched signal
+  names, zoom/cam), because `Loc`s and scope ids die with the old model. A failed
+  rebuild must leave the old board standing (`load_files` returns whether the
+  design was replaced), and a save while the design is running or while another
+  of its sources is unsaved must not rebuild anything.
+- A gate-schematic summary box is labelled with the **signal it drives**, never
+  with a generic word: a board of boxes called `q`, `state`, `carry` is readable
+  and a board of boxes called "logic summary" is not. The combinational/register
+  story and how much logic is folded inside belong in `gates::Net::summary_note`,
+  which counts the detail net the box stands for.
 
 ## Editor panes (split view)
 

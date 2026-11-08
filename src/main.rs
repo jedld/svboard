@@ -4,9 +4,11 @@ mod ast;
 mod board;
 mod capstone;
 mod config;
-mod dialogs;
 mod diag;
+mod dialogs;
 mod editor;
+#[cfg(test)]
+mod example_parity;
 mod export;
 mod extensions;
 mod files;
@@ -18,19 +20,18 @@ mod index;
 mod layout;
 mod lexer;
 mod logic4;
+mod parity_harness;
 mod parser;
 mod preproc;
 mod pytb;
 mod session;
+mod sim;
 mod source_resolve;
 mod stats;
-mod parity_harness;
-#[cfg(test)]
-mod example_parity;
-mod sim;
 mod svbuild;
 mod term;
 mod theme;
+mod values;
 mod vcd;
 mod waves;
 
@@ -41,7 +42,7 @@ use logic4::Bit;
 use sim::{Loc, Sim, Val};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use theme::{Icon, Theme, activity_button, header, icon_button, list_row, list_row_scroll};
+use theme::{Icon, Theme, activity_button, header, icon_button, list_row_scroll};
 
 /// Inline Explorer prompt: what the typed name will be used for.
 #[derive(Clone, PartialEq)]
@@ -61,6 +62,38 @@ enum SplitDir {
 }
 
 /// A leaf pane: one editor group with its own tabs + editor state.
+/// What the centre of the window holds. `Both` is the pair a person edits
+/// together — the source and the picture the simulator draws of it — without
+/// flipping between them to check an edit took.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum Center {
+    /// the circuit board only
+    #[default]
+    Board,
+    /// the editor panes only
+    Source,
+    /// editors on one side, the circuit board on the other, divider draggable
+    Both,
+}
+
+impl Center {
+    /// Are the editors on screen? (For the keyboard paths and session files that
+    /// only ever had two states: source is up unless the board is the only thing
+    /// shown.)
+    fn shows_source(self) -> bool {
+        !matches!(self, Center::Board)
+    }
+
+    /// The session's `viewSource` flag: the two-state view this enum came from.
+    fn from_view_source(view_source: bool) -> Center {
+        if view_source {
+            Center::Source
+        } else {
+            Center::Board
+        }
+    }
+}
+
 struct Leaf {
     id: u32,
     tabs: Vec<String>,
@@ -346,6 +379,10 @@ fn detect_ff_changes(
 #[derive(Default)]
 struct EditModal {
     scope: usize,
+    /// What base the rows are written in. The same choice the Inspector's base
+    /// row offers, because a group being driven usually wants one base for the
+    /// whole group: masks in hex, counters in decimal, flags in binary.
+    fmt: waves::Fmt,
     filter: String,
     rows: std::collections::HashMap<usize, (String, String)>,
     errs: std::collections::HashMap<usize, String>,
@@ -454,7 +491,9 @@ fn design_stamp(p: &str) -> Option<Vec<(std::path::PathBuf, std::time::SystemTim
     let path = std::path::Path::new(p);
     let mut paths = vec![path.to_path_buf()];
     if matches!(path.extension().and_then(|s| s.to_str()), Some("sv" | "v")) {
-        let dir = path.parent().filter(|p| !p.as_os_str().is_empty())
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::Path::new("."));
         paths.clear();
         for entry in std::fs::read_dir(dir).ok()? {
@@ -466,10 +505,13 @@ fn design_stamp(p: &str) -> Option<Vec<(std::path::PathBuf, std::time::SystemTim
         }
     }
     paths.sort();
-    paths.into_iter().map(|path| {
-        let meta = std::fs::metadata(&path).ok()?;
-        Some((path, meta.modified().ok()?, meta.len()))
-    }).collect()
+    paths
+        .into_iter()
+        .map(|path| {
+            let meta = std::fs::metadata(&path).ok()?;
+            Some((path, meta.modified().ok()?, meta.len()))
+        })
+        .collect()
 }
 
 struct GateDetail {
@@ -515,6 +557,13 @@ struct App {
     running: bool,
     rate_mhz: f64,
     acc: f64,
+    /// "Run to Time…": the prompt window, what was typed into it, and the time
+    /// being walked up to — in femtoseconds, the unit the waveform ruler, its
+    /// marker and `waves::parse_time` all speak.
+    run_to_open: bool,
+    run_to_text: String,
+    run_to_focus: bool,
+    run_to_fs: Option<i64>,
     selected: Option<Loc>,
     sel_name: String,
     watches: Vec<waves::Trace>,
@@ -588,14 +637,29 @@ struct App {
     /// Folders expanded in the Explorer tree, and the filter / reveal state.
     expanded: std::collections::HashSet<std::path::PathBuf>,
     tree_filter: String,
+    /// The Explorer's filter box is hidden until the search button asks for it.
+    tree_filter_open: bool,
+    filter_focus: bool,
     revealed: Option<String>,
     path_entry: String,
     entry: Option<Entry>,
     entry_name: String,
     entry_focus: bool,
+    /// The folder an inline New file / New folder prompt will create in: the
+    /// folder that was right-clicked, or the one being browsed. Travels with
+    /// `entry`.
+    entry_dir: Option<std::path::PathBuf>,
     pending_delete: Option<std::path::PathBuf>,
-    view_source: bool,
+    center: Center,
+    /// In the split view, is the board on the right (vs below)?
+    board_right: bool,
+    /// The single view to come back to when a split view is turned off.
+    was_center: Center,
     show_browser: bool,
+    /// The bar along the bottom, off from the Panels menu.
+    show_status: bool,
+    /// What base the Inspector shows and types values in (`inspector.numberBase`).
+    insp_fmt: waves::Fmt,
     need_fit: bool,
     params: Params,
     origin: Vec2,
@@ -679,7 +743,7 @@ impl App {
             sim: Sim::new(ast::Design {
                 modules: vec![],
                 packages: vec![],
-                                                typedefs: Vec::new(),
+                typedefs: Vec::new(),
             }),
             cur_key: None,
             cur_stamp: None,
@@ -700,6 +764,10 @@ impl App {
             running: false,
             rate_mhz: 1.0,
             acc: 0.0,
+            run_to_open: false,
+            run_to_text: String::new(),
+            run_to_focus: false,
+            run_to_fs: None,
             selected: None,
             sel_name: String::new(),
             watches: Vec::new(),
@@ -745,14 +813,21 @@ impl App {
             browser_path: String::new(),
             expanded: Default::default(),
             tree_filter: String::new(),
+            tree_filter_open: false,
+            filter_focus: false,
             revealed: None,
             path_entry: String::new(),
             entry: None,
             entry_name: String::new(),
             entry_focus: false,
+            entry_dir: None,
             pending_delete: None,
-            view_source: false,
+            center: Center::Board,
+            board_right: true,
+            was_center: Center::Board,
             show_browser: true,
+            show_status: true,
+            insp_fmt: waves::Fmt::Auto,
             need_fit: true,
             params: Params::default(),
             origin: Vec2::ZERO,
@@ -873,7 +948,7 @@ impl App {
         }
         for sc in &scripts {
             a.open_file_tab(sc);
-            a.view_source = true;
+            a.center = Center::Source;
             if a.project_root.is_none() {
                 if let Some(d) = std::path::Path::new(sc).parent() {
                     a.set_root(d.to_path_buf());
@@ -933,9 +1008,42 @@ impl App {
         self.load_files(&files, path);
     }
 
+    /// The dotted path of the scope the board is inside (`top.u_core`), which is
+    /// how a drill-in position is remembered across a rebuild: ids die with the
+    /// model, paths do not.
+    fn scope_path(&self, id: usize) -> Option<String> {
+        self.sim.scopes.get(id).map(|s| s.path.clone())
+    }
+
+    /// Resolve a display name (`scope.path.sig`) against the design on screen.
+    /// Names are what a rebuild can carry over; `Loc`s and scope ids are not.
+    fn loc_by_name(&self, name: &str) -> Option<Loc> {
+        let (scope, sig) = match name.rsplit_once('.') {
+            Some((sc, g)) => (sc, g),
+            None => (
+                self.sim
+                    .scopes
+                    .get(self.sim.top)
+                    .map(|x| x.path.as_str())
+                    .unwrap_or(""),
+                name,
+            ),
+        };
+        let sc = self.sim.scopes.iter().find(|x| x.path == scope)?;
+        let &sid = sc.signals.get(sig)?;
+        Some(Loc {
+            sig: sid,
+            path: vec![],
+            lo: 0,
+            w: self.sim.sigs[sid].w,
+        })
+    }
+
     /// Parse + elaborate; a panic in the front end becomes an error so a bad
-    /// file never takes the app down or clobbers the current design.
-    fn load_files(&mut self, files_in: &[String], path: &str) {
+    /// file never takes the app down or clobbers the current design. True when
+    /// the design on screen is the new one — false means the old board is still
+    /// there, with the failure in `load_error`.
+    fn load_files(&mut self, files_in: &[String], path: &str) -> bool {
         let files: Vec<String> = files_in.to_vec();
         let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             Self::build_design(&files, path)
@@ -943,18 +1051,21 @@ impl App {
         match built {
             Ok(Ok((sim, top))) => {
                 self.load_error = None;
-                self.install_design(sim, top, &files, path)
+                self.install_design(sim, top, &files, path);
+                true
             }
             Ok(Err(e)) => {
                 self.status = e.clone();
                 self.load_error = Some((path.to_string(), e));
                 self.load_diags = Self::diagnose(&files);
+                false
             }
             Err(_) => {
                 let e = format!("cannot elaborate {}: invalid or unsupported source", path);
                 self.status = e.clone();
                 self.load_error = Some((path.to_string(), e));
                 self.load_diags = Self::diagnose(&files);
+                false
             }
         }
     }
@@ -981,8 +1092,7 @@ impl App {
                 .map(|p| p.to_path_buf())
                 .unwrap_or_default();
             pp.add_include_dir(&dir);
-            let t = std::fs::read_to_string(f)
-                .map_err(|e| format!("cannot read {}: {}", f, e))?;
+            let t = std::fs::read_to_string(f).map_err(|e| format!("cannot read {}: {}", f, e))?;
             let t = pp.run(&t, &dir);
             let toks = lexer::tokenize(&t);
             let mut p = parser::Parser::new(toks, f);
@@ -1120,7 +1230,7 @@ impl App {
         let key = s.key.clone();
         self.put_slot(s);
         self.open_file_tab(&key);
-        self.view_source = false;
+        self.center = Center::Board;
     }
 
     /// Syntax diagnostics of a design's own source files, read from disk (that
@@ -1306,6 +1416,78 @@ impl App {
         self.detect_state_changes();
     }
 
+    /// "Run to Time…": open the prompt, started off with where the clock is now.
+    fn start_run_to_time(&mut self) {
+        if !self.loaded {
+            self.status = "load a design before running it to a time".into();
+            return;
+        }
+        self.run_to_text = waves::fmt_t(waves::t_fs(self.sim.time_ns));
+        self.run_to_open = true;
+        self.run_to_focus = true;
+    }
+
+    /// Walk the clock to `fs` (femtoseconds) instead of jumping there: there is
+    /// no rewind, so a time the design has already passed is refused rather than
+    /// left to spin forever reaching nothing.
+    fn run_to_time(&mut self, fs: i64) {
+        if !self.loaded {
+            self.status = "load a design before running it to a time".into();
+            return;
+        }
+        let now = waves::t_fs(self.sim.time_ns);
+        if fs <= now {
+            self.status = format!(
+                "the design is already at {} — Reset first",
+                waves::fmt_t(now)
+            );
+            return;
+        }
+        self.running = false;
+        self.run_to_fs = Some(fs);
+        self.run_to_open = false;
+        self.status = format!("running to {}…", waves::fmt_t(fs));
+    }
+
+    /// Walk the requested time a frame at a time, as fast as the engine can
+    /// rather than at the panel's clock rate: the pump pattern the other long
+    /// jobs use, so the window keeps moving and the waveforms fill as it goes.
+    /// True while there is more to do, so the caller asks for another frame.
+    fn run_to_tick(&mut self) -> bool {
+        let Some(target) = self.run_to_fs else {
+            return false;
+        };
+        if !self.loaded {
+            self.run_to_fs = None;
+            return false;
+        }
+        if let Err(message) = self.sim.set_clock_rate_mhz(self.rate_mhz) {
+            self.status = message;
+            self.run_to_fs = None;
+            return false;
+        }
+        let from = self.sim.time_ns;
+        for _ in 0..20_000 {
+            if waves::t_fs(self.sim.time_ns) >= target {
+                break;
+            }
+            self.sim.step_half();
+            self.sample_all();
+        }
+        if self.sim.time_ns <= from {
+            self.run_to_fs = None;
+            self.status = "the clock stopped advancing".into();
+            return false;
+        }
+        if waves::t_fs(self.sim.time_ns) >= target {
+            self.run_to_fs = None;
+            self.status = format!("ran to {}", waves::fmt_t(target));
+            false
+        } else {
+            true
+        }
+    }
+
     /// Notice when a state component (D flip-flop symbol, e.g. the FF driving
     /// a counter) changes value, so the canvas can flash an indicator on it.
     fn detect_state_changes(&mut self) {
@@ -1371,7 +1553,8 @@ impl App {
     }
 
     fn unwatch_signal(&mut self, sid: usize) {
-        self.watches.retain(|w| !(w.loc.sig == sid && w.loc.path.is_empty()));
+        self.watches
+            .retain(|w| !(w.loc.sig == sid && w.loc.path.is_empty()));
     }
 
     /// Watch every shown signal that is not already watched. The status reports
@@ -1415,13 +1598,19 @@ impl App {
 
     fn remove_many(&mut self, rows: &[(String, usize)]) {
         let before = self.watches.len();
-        self.watches
-            .retain(|w| !rows.iter().any(|(_, sid)| w.loc.sig == *sid && w.loc.path.is_empty()));
+        self.watches.retain(|w| {
+            !rows
+                .iter()
+                .any(|(_, sid)| w.loc.sig == *sid && w.loc.path.is_empty())
+        });
         let gone = before - self.watches.len();
         self.status = if gone == 0 {
             "none of the shown signals were watched".into()
         } else {
-            format!("removed {gone} watch(es); {} traces left", self.watches.len())
+            format!(
+                "removed {gone} watch(es); {} traces left",
+                self.watches.len()
+            )
         };
     }
 
@@ -1973,6 +2162,109 @@ impl App {
         self.sync_active_tab();
     }
 
+    /// The middle of the window: the editors, the circuit board, or the two of
+    /// them sharing the space. Split out of `ui` because a headless test can
+    /// check that a split really gives the board a half instead of the whole.
+    fn center_view(&mut self, ui: &mut egui::Ui, ctx: &Context) {
+        match self.center {
+            Center::Source => self.render_panes(ui, ctx),
+            Center::Board => self.board_area(ui, ctx),
+            Center::Both => {
+                // The board goes in a panel inside the centre, so each half gets
+                // its own clip rect (neither paints over the other) and the panel
+                // brings its own divider: it drags, and the fraction is remembered.
+                if self.board_right {
+                    egui::Panel::right("svboard-half-board-right")
+                        .resizable(true)
+                        .min_size(200.0)
+                        .default_size((ui.available_width() * 0.52).max(300.0))
+                        .show_inside(ui, |ui| self.board_area(ui, ctx));
+                } else {
+                    egui::Panel::bottom("svboard-half-board-bottom")
+                        .resizable(true)
+                        .min_size(150.0)
+                        .default_size((ui.available_height() * 0.52).max(240.0))
+                        .show_inside(ui, |ui| self.board_area(ui, ctx));
+                }
+                self.render_panes(ui, ctx);
+            }
+        }
+    }
+
+    /// The circuit board canvas: the painter, the minimap and the diagnostics
+    /// overlay over it. Drawn into the centre, or into a panel beside the editors
+    /// in the split view — which is why it takes the `ui` rather than assuming the
+    /// whole middle of the window.
+    fn board_area(&mut self, ui: &mut egui::Ui, ctx: &Context) {
+        let th = self.th;
+        self.avail = ui.available_size();
+        if self.need_fit {
+            self.fit_view();
+        }
+        let (resp, painter) = ui.allocate_painter(self.avail, Sense::click_and_drag());
+        let rect = resp.rect;
+        self.origin = rect.min.to_vec2();
+        painter.rect_filled(rect, 0.0, th.board);
+        // Navigation minimap (bottom-right overlay): allocated after the
+        // canvas so it sits above it in the hover stack — pressing on it
+        // drags its viewport, not the board underneath.
+        let mm = self.minimap_rect(rect);
+        let mresp = mm.map(|m| ui.allocate_rect(m, Sense::click_and_drag()));
+        // The diagnostics overlay sits above the canvas in the hover
+        // stack as well: hovering a problem does not hover a net under it,
+        // clicking one opens its line instead of probing a port, and
+        // right-clicking one copies it. That is why its rows are allocated
+        // here and only painted after the board (see `notice_alloc`).
+        let nl = self.notice_alloc(ui, &painter, rect);
+        self.paint_board(&resp, &painter, rect, ctx);
+        self.notice_layer(nl, &painter, ctx);
+        if let (Some(m), Some(mr)) = (mm, mresp) {
+            let hot = mr.hovered() || mr.dragged();
+            if hot {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            self.minimap_navigate(&mr, m, ctx);
+            self.paint_minimap(&painter, rect, m, hot);
+        }
+    }
+
+    /// Put the code on screen — but never undo a split view the person asked
+    /// for: opening a file in a split leaves the split alone.
+    fn center_on_code(&mut self) {
+        if self.center == Center::Board {
+            self.center = Center::Source;
+        }
+    }
+
+    /// Put the circuit board on screen, again leaving a split view as it was.
+    fn center_on_board(&mut self) {
+        if self.center == Center::Source {
+            self.center = Center::Board;
+        }
+    }
+
+    /// The source and its circuit render in one window. Turning it off goes back
+    /// to whichever single view was up before, not to a fixed one.
+    fn toggle_split_view(&mut self) {
+        match self.center {
+            Center::Both => self.center = self.was_center,
+            other => {
+                self.was_center = other;
+                self.center = Center::Both;
+            }
+        }
+    }
+
+    /// Move the board to the other side of the split (right ↔ below), which is
+    /// the adjustment a narrow-tall window and a wide-short one need different
+    /// — and open the split if it is not open yet.
+    fn flip_board_side(&mut self) {
+        self.board_right = !self.board_right;
+        if self.center != Center::Both {
+            self.toggle_split_view();
+        }
+    }
+
     fn save_file(&mut self, path: &str) {
         let Some(text) = self.src_cache.get(path) else {
             return;
@@ -1991,9 +2283,129 @@ impl App {
                     self.settings_json_stale = true;
                     self.settings_json_msg = Some(format!("saved — {}", short_name(path)));
                 }
+                // The board is a picture of this code, so saving the code redraws
+                // the picture: no ⟲ Reload to remember, no stale wires.
+                let mut dirty: Vec<String> = self.dirty.iter().cloned().collect();
+                dirty.sort();
+                let busy = self.running || self.script_running();
+                match save_refresh(
+                    self.loaded,
+                    busy,
+                    self.cur_key.as_deref(),
+                    &self.files.clone(),
+                    &dirty,
+                    path,
+                ) {
+                    OnSave::Ignore => {}
+                    OnSave::Unsaved(n) => {
+                        self.status = format!(
+                            "saved {} — {} source(s) of this design still unsaved, so the board was left alone (⟲ Reload to build from disk)",
+                            short_name(path),
+                            n
+                        );
+                    }
+                    OnSave::Busy => {
+                        self.status = format!(
+                            "saved {} — board not rebuilt while the design is running (⟲ Reload to apply)",
+                            short_name(path)
+                        );
+                    }
+                    OnSave::Rebuild | OnSave::Filelist => {
+                        // a design that no longer elaborates keeps the board it
+                        // had, and `load_files` has said what is wrong with the
+                        // source that does not parse
+                        if self.refresh_board_render() {
+                            self.status = format!("saved {} — board rebuilt", short_name(path));
+                        }
+                    }
+                }
             }
             Err(e) => self.status = format!("cannot save {path}: {e}"),
         }
+    }
+
+    /// Re-elaborate the design the board is showing, so the render matches the
+    /// source that is now on disk, and put back everything the person had
+    /// arranged. Names and numbers survive a rebuild — scope ids, `Loc`s and
+    /// recorded samples do not, so time and values restart at reset and the
+    /// Console/status say which design the new one is.
+    fn refresh_board_render(&mut self) -> bool {
+        let Some(key) = self.cur_key.clone() else {
+            return false;
+        };
+        // what the board looked like, in terms a new model can answer
+        let drill = self.scope_path(self.focus);
+        let sel = (!self.sel_name.is_empty()).then(|| self.sel_name.clone());
+        let views = self.remembered_wave_views();
+        // the rows of a VCD being read are not this design's, and the live rows
+        // stashed behind them are: keep both by name
+        let file = self.wave_file.clone();
+        let live: Vec<session::WaveView> = if file.is_some() {
+            self.wave_live
+                .iter()
+                .map(|w| session::WaveView {
+                    name: w.name.clone(),
+                    base: None,
+                    invert: false,
+                    alias: w.alias.clone(),
+                    color: w.color,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (zoom, cam, running, rate) = (self.zoom, self.cam, self.running, self.rate_mhz);
+        let sources = self.files.clone();
+
+        let rebuilt = if key.ends_with(".f") {
+            // a filelist may name different files now, so it is read again
+            self.load_file(&key);
+            self.cur_stamp.is_some() && self.cur_key.as_deref() == Some(key.as_str())
+        } else {
+            self.load_files(&sources, &key)
+        };
+        if !rebuilt {
+            return false;
+        }
+        // the framing they set, not a fresh fit-to-window
+        self.need_fit = false;
+        self.zoom = zoom;
+        self.cam = cam;
+        // drill back into the scope they were inside, if it is still there
+        if let Some(want) = drill
+            && let Some(sc) = self.sim.scopes.iter().position(|s| s.path == want)
+        {
+            let mut chain = vec![sc];
+            let mut cur = self.sim.scopes[sc].parent;
+            while cur != usize::MAX && cur != self.sim.top {
+                chain.push(cur);
+                cur = self.sim.scopes[cur].parent;
+            }
+            chain.push(self.sim.top);
+            chain.reverse();
+            self.path_chain = chain;
+            self.focus = sc;
+        }
+        if let Some(name) = sel
+            && let Some(loc) = self.loc_by_name(&name)
+        {
+            self.selected = Some(loc);
+            self.sel_name = name;
+        }
+        // the flip-flop blink trackers still hold the old model's values, which
+        // would flash a ring for a change that happened in a design no longer here
+        self.node_val.clear();
+        self.node_blink.clear();
+        if file.is_some() {
+            self.restore_waveforms(&live);
+        } else {
+            self.restore_waveforms(&views);
+        }
+        // a design that was stepping keeps stepping: the edit is now part of the
+        // run the person is watching
+        self.rate_mhz = rate;
+        self.running = running;
+        true
     }
 
     fn save_all(&mut self) {
@@ -2033,6 +2445,7 @@ impl App {
         }
         self.edit_modal = Some(EditModal {
             scope: self.focus,
+            fmt: self.insp_fmt,
             ..Default::default()
         });
     }
@@ -2098,6 +2511,59 @@ impl App {
         n
     }
 
+    /// Move every row of an open group editor to another base, converting what is
+    /// written in it. Returns what the new text could not say — a number that does
+    /// not fit its signal, spelled out per signal — for the status bar.
+    fn rebase_edit_rows(&mut self, m: &mut EditModal, fmt: waves::Fmt) -> Option<String> {
+        m.fmt = fmt;
+        let mut notes = Vec::new();
+        let want: Vec<(usize, usize, bool, String)> = m
+            .rows
+            .keys()
+            .map(|sid| {
+                let sg = &self.sim.sigs[*sid];
+                (*sid, sg.w, sg.signed, sg.name.clone())
+            })
+            .collect();
+        for (sid, w, signed, name) in want {
+            if let Some(entry) = m.rows.get_mut(&sid) {
+                // A row nobody has typed in is simply drawn again in the new base —
+                // that is what switching base means for it, and it covers a value
+                // that is `x`, which no base can be asked to convert. A row someone
+                // *has* typed in is converted, because the number they wrote is
+                // theirs, not the one on the wire.
+                let clean = entry.0 == entry.1;
+                let text = if clean {
+                    let v = self.sim.read(&Loc {
+                        sig: sid,
+                        path: vec![],
+                        lo: 0,
+                        w,
+                    });
+                    values::edit_text(fmt, w, signed, &v.bits)
+                } else {
+                    let r = values::rewrite(&entry.1, w, signed, fmt);
+                    if let Some(n) = r.note {
+                        notes.push(format!("{name}: {n}"));
+                    }
+                    r.text
+                };
+                if clean {
+                    // a row nobody typed in is not an edit just because its base
+                    // changed: both halves of the pair move together, so it is
+                    // still "unchanged" for Apply, for the filter, and for Revert
+                    entry.0 = text.clone();
+                }
+                entry.1 = text;
+            }
+        }
+        if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join(" · "))
+        }
+    }
+
     fn edit_modal_window(&mut self, ctx: &Context) {
         let Some(mut m) = self.edit_modal.take() else {
             return;
@@ -2144,6 +2610,28 @@ impl App {
                             .color(th.dim),
                     );
                 });
+                // The same base buttons as the Inspector, for the whole group at
+                // once: switching base re-writes every row that is on screen, so a
+                // group half-typed in decimal can be read in hex without retyping.
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("base:").small().color(th.dim));
+                    // no ascii here: every button in a value *editor* has to be a
+                    // base the edited text can be read back from
+                    for f in values::TYPEABLE {
+                        if ui
+                            .selectable_label(m.fmt == f, f.label())
+                            .on_hover_text(format!(
+                                "show and type every row in {}; converts what is written",
+                                f.label()
+                            ))
+                            .clicked()
+                        {
+                            if let Some(n) = self.rebase_edit_rows(&mut m, f) {
+                                self.status = n;
+                            }
+                        }
+                    }
+                });
                 ui.label(
                     egui::RichText::new(
                         "Edit any number of values, then Apply. Formats: 0x.., 0b.., W'h.., decimal.",
@@ -2162,10 +2650,18 @@ impl App {
                             let sid = *sid;
                             let w = self.sim.sigs[sid].w;
                             let entry = m.rows.entry(sid).or_insert_with(|| {
-                                let t = self
-                                    .sim
-                                    .read(&Loc { sig: sid, path: vec![], lo: 0, w })
-                                    .fmt_hex();
+                                let v = self.sim.read(&Loc {
+                                    sig: sid,
+                                    path: vec![],
+                                    lo: 0,
+                                    w,
+                                });
+                                let t = values::edit_text(
+                                    m.fmt,
+                                    w,
+                                    self.sim.sigs[sid].signed,
+                                    &v.bits,
+                                );
                                 (t.clone(), t)
                             });
                             let dirty = entry.0 != entry.1;
@@ -2503,14 +2999,14 @@ impl App {
         // .py testbenches and custom-editor files (images, PDFs…) are only
         // opened as tabs; they never become the loaded design.
         if ps.ends_with(".py") || self.ext.handles(&ps) {
-            self.view_source = true;
+            self.center_on_code();
             if let Some(r) = self.project_root.clone() {
                 session::push_recent(&r, &self.files.clone());
             }
             return;
         }
         self.load_file(&ps);
-        self.view_source = false;
+        self.center_on_board();
         if let Some(r) = self.project_root.clone() {
             session::push_recent(&r, &self.files.clone());
         }
@@ -2544,7 +3040,9 @@ impl App {
             design: self.files.clone(),
             open_files: self.open_files.clone(),
             active_file: self.active_tab.clone(),
-            view_source: self.view_source,
+            view_source: matches!(self.center, Center::Source),
+            split_view: self.center == Center::Both,
+            board_right: self.board_right,
             active_pane: self.active_pane,
             show_browser: self.show_browser,
             show_console: self.show_console,
@@ -2587,7 +3085,13 @@ impl App {
         self.show_inspector = s.show_inspector;
         self.show_board = s.show_board;
         self.show_extensions = s.show_extensions;
-        self.view_source = s.view_source;
+        self.center = if s.split_view {
+            Center::Both
+        } else {
+            Center::from_view_source(s.view_source)
+        };
+        self.was_center = Center::from_view_source(s.view_source);
+        self.board_right = s.board_right;
         if let Some(r) = s.rate_mhz {
             self.rate_mhz = r;
         }
@@ -2660,27 +3164,7 @@ impl App {
     fn restore_waveforms(&mut self, saved: &[session::WaveView]) {
         for view in saved {
             let name = view.name.clone();
-            // split "scopepath.sig" into scope + signal
-            let (scope, sig) = match name.rsplit_once('.') {
-                Some((s, g)) => (s.to_string(), g.to_string()),
-                None => (
-                    self.sim
-                        .scopes
-                        .get(self.sim.top)
-                        .map(|x| x.path.clone())
-                        .unwrap_or_default(),
-                    name.clone(),
-                ),
-            };
-            if let Some(sc) = self.sim.scopes.iter().find(|x| x.path == scope)
-                && let Some(&sid) = sc.signals.get(&sig)
-            {
-                let loc = Loc {
-                    sig: sid,
-                    path: vec![],
-                    lo: 0,
-                    w: self.sim.sigs[sid].w,
-                };
+            if let Some(loc) = self.loc_by_name(&name) {
                 self.add_watch(loc, name.clone());
                 // the settings belong to the row add_watch just put in place
                 if let Some(w) = self.watches.iter_mut().find(|w| w.name == name) {
@@ -2772,14 +3256,38 @@ impl App {
         }
     }
 
-    fn start_entry(&mut self, kind: Entry, name: &str) {
-        if self.target_dir().is_none() {
+    /// Where the open prompt will create: the folder it was started from (a
+    /// right-clicked folder in the tree), as long as it is still a folder.
+    fn entry_target(&self) -> Option<std::path::PathBuf> {
+        self.entry_dir
+            .clone()
+            .filter(|d| d.is_dir())
+            .or_else(|| self.target_dir())
+    }
+
+    /// Open the inline Explorer prompt. `dir` is the folder a new file or
+    /// folder goes into; `None` means the folder currently being browsed.
+    fn start_entry(&mut self, kind: Entry, name: &str, dir: Option<std::path::PathBuf>) {
+        let Some(dir) = dir.filter(|d| d.is_dir()).or_else(|| self.target_dir()) else {
             self.status = "open a folder first".into();
             return;
-        }
+        };
         self.entry = Some(kind);
         self.entry_name = name.to_string();
+        self.entry_dir = Some(dir);
         self.entry_focus = true;
+        // The box is drawn inside the tree, so open the tree down to where it
+        // lives — a collapsed folder would otherwise swallow the prompt.
+        if let Some(host) = self.entry_host() {
+            let mut p: Option<&std::path::Path> = Some(&host);
+            while let Some(d) = p {
+                if self.project_root.as_deref() == Some(d) {
+                    break;
+                }
+                self.expanded.insert(d.to_path_buf());
+                p = d.parent();
+            }
+        }
     }
 
     /// Python testbench template for the loaded design (or a placeholder).
@@ -2798,37 +3306,53 @@ impl App {
         pytb::template(&top, &ports)
     }
 
+    /// The name the prompt will use: checked as typed, so an empty box says
+    /// "enter a name" instead of creating a file called `.sv`, and with `.sv`
+    /// added for a new file that gave no extension.
+    fn entry_named(&self, kind: &Entry) -> Result<String, String> {
+        let name = self.entry_name.trim();
+        files::validate_name(name)?;
+        if matches!(kind, Entry::NewFile) {
+            Ok(files::with_default_ext(name))
+        } else {
+            Ok(name.to_string())
+        }
+    }
+
     fn commit_entry(&mut self) {
         let Some(kind) = self.entry.clone() else {
             return;
         };
-        let name = self.entry_name.trim().to_string();
-        let res: Result<std::path::PathBuf, String> = match &kind {
-            Entry::NewFile => match self.target_dir() {
+        let named = self.entry_named(&kind);
+        let res: Result<std::path::PathBuf, String> = match (named, &kind) {
+            (Err(e), _) => Err(e),
+            (Ok(name), Entry::NewFile) => match self.entry_target() {
                 Some(dir) => {
-                    let name = files::with_default_ext(&name);
                     let content = files::template_for(&name, &self.py_template());
                     files::create_file(&dir, &name, &content)
                 }
                 None => Err("open a folder first".into()),
             },
-            Entry::NewFolder => self
-                .target_dir()
+            (Ok(name), Entry::NewFolder) => self
+                .entry_target()
                 .ok_or_else(|| "open a folder first".to_string())
                 .and_then(|d| files::create_dir(&d, &name)),
-            Entry::Rename(p) => files::rename(p, &name),
+            (Ok(name), Entry::Rename(p)) => files::rename(p, &name),
         };
         match res {
             Ok(path) => {
                 self.entry = None;
+                self.entry_dir = None;
                 let ps = path.to_string_lossy().to_string();
                 match kind {
                     Entry::NewFile => {
                         self.open_file_tab(&ps);
-                        self.view_source = true;
+                        self.center_on_code();
                         self.status = format!("created {}", path.display());
                     }
                     Entry::NewFolder => {
+                        // the new folder should be visible where it was made
+                        self.expanded.insert(path.clone());
                         self.browser_path = ps;
                         self.status = format!("created folder {}", path.display());
                     }
@@ -2906,6 +3430,20 @@ impl App {
 
     fn row_menu(&mut self, r: &egui::Response, path: &std::path::Path, name: &str) {
         r.context_menu(|ui| {
+            // A folder is a place to put things, so this is where "make
+            // something here" belongs for anything but the root. The prompt is
+            // aimed at this folder, not at whatever the tree is browsing.
+            if path.is_dir() {
+                if ui.button("New File…").clicked() {
+                    self.start_entry(Entry::NewFile, "", Some(path.to_path_buf()));
+                    ui.close();
+                }
+                if ui.button("New Folder…").clicked() {
+                    self.start_entry(Entry::NewFolder, "", Some(path.to_path_buf()));
+                    ui.close();
+                }
+                ui.separator();
+            }
             if ui.button("Reveal in File Manager").clicked() {
                 if let Err(e) = reveal_in_file_manager(path) {
                     self.status = format!("cannot open file manager: {e}");
@@ -2929,7 +3467,7 @@ impl App {
             }
             ui.separator();
             if ui.button("Rename…").clicked() {
-                self.start_entry(Entry::Rename(path.to_path_buf()), name);
+                self.start_entry(Entry::Rename(path.to_path_buf()), name, None);
                 ui.close();
             }
             if ui.button("Delete").clicked() {
@@ -2937,6 +3475,122 @@ impl App {
                 ui.close();
             }
         });
+    }
+
+    /// The folder the inline name box lives in: the folder a new file or folder
+    /// is being made in, or the folder holding the thing being renamed. Its
+    /// ancestors stay open, or the box could be collapsed out of existence.
+    fn entry_host(&self) -> Option<std::path::PathBuf> {
+        match &self.entry {
+            Some(Entry::NewFile) | Some(Entry::NewFolder) => self.entry_target(),
+            Some(Entry::Rename(p)) => p.parent().map(|p| p.to_path_buf()),
+            None => None,
+        }
+    }
+
+    /// The name box drawn **in the tree**: on the row that is being renamed, or
+    /// as one more row at the end of the folder a new file/folder is being
+    /// created in. VS Code puts the box where the thing goes, so there is no
+    /// second place to look; Enter creates and Esc cancels, and for a new file
+    /// the type picker sits at the end of the box — picking a type rewrites the
+    /// extension of whatever name has been typed, and a typed extension names
+    /// the type back.
+    fn name_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        th: &Theme,
+        kind: &Entry,
+        icon: Icon,
+        icol: Option<Color32>,
+    ) {
+        let new_file = matches!(kind, Entry::NewFile);
+        let renaming = matches!(kind, Entry::Rename(_));
+        let hint = if new_file {
+            "name (e.g. adder.sv, tb.py)"
+        } else if renaming {
+            "new name"
+        } else {
+            "folder name"
+        };
+        let mut pick: Option<&'static str> = None;
+        let mut ok = false;
+        let mut cancel = false;
+        egui::Frame::new()
+            .fill(th.select)
+            .corner_radius(2.0)
+            .inner_margin(egui::Margin::symmetric(4, 2))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // the icon slot is what lines the box up with its row
+                    let (ir, _) = ui.allocate_exact_size(Vec2::new(15.0, 15.0), Sense::hover());
+                    theme::paint_icon(ui.painter(), ir, icon, icol.unwrap_or(th.dim), th.sidebar);
+                    // right-to-left, so the box takes whatever width is left
+                    // over the type picker instead of a guessed width
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if new_file {
+                            let typed = files::kind_of_name(&self.entry_name);
+                            let label = typed
+                                .map(|k| format!(".{}", k.ext))
+                                .unwrap_or_else(|| "type…".into());
+                            ui.menu_button(label, |ui| {
+                                for k in files::KINDS {
+                                    let what = if k.ext.is_empty() {
+                                        k.label.to_string()
+                                    } else {
+                                        format!("{}   .{}", k.label, k.ext)
+                                    };
+                                    if ui.button(what).on_hover_text(k.note).clicked() {
+                                        pick = Some(k.ext);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
+                        let r = ui.add(
+                            egui::TextEdit::singleline(&mut self.entry_name)
+                                .hint_text(hint)
+                                .font(egui::FontId::proportional(13.0))
+                                .desired_width(ui.available_width()),
+                        );
+                        let r = r.on_hover_text("Enter: create · Esc: cancel");
+                        if self.entry_focus {
+                            r.request_focus();
+                            r.scroll_to_me(Some(egui::Align::Center));
+                            self.entry_focus = false;
+                            if renaming {
+                                // a rename starts on the stem, not on the
+                                // extension, so typing replaces the name only
+                                let n = self.entry_name.clone();
+                                let end =
+                                    n.rfind('.').filter(|i| *i > 0).unwrap_or(n.chars().count());
+                                if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), r.id) {
+                                    st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                        egui::text::CCursor::new(0),
+                                        egui::text::CCursor::new(end),
+                                    )));
+                                    st.store(ui.ctx(), r.id);
+                                }
+                            }
+                        }
+                        ok |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        // Escape cancels the name, but not while the type list
+                        // is the thing holding the keyboard — then it closes it.
+                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        cancel |= esc && r.has_focus();
+                    });
+                });
+            });
+        if let Some(ext) = pick {
+            // Choosing a type is not choosing to create: the name stays in the
+            // box and the box keeps the caret.
+            self.entry_name = files::set_ext(&self.entry_name, ext);
+            self.entry_focus = true;
+        } else if ok {
+            self.commit_entry();
+        } else if cancel {
+            self.entry = None;
+            self.entry_dir = None;
+        }
     }
 
     fn file_browser(&mut self, ui: &mut egui::Ui, ctx: &Context) {
@@ -2954,14 +3608,14 @@ impl App {
                 Icon::NewFile,
                 "New file…  (.sv, .v, .py, …)",
                 26.0,
-                Some(Color32::from_rgb(0x4b, 0x8b, 0xbe)),
+                Some(new_file_color()),
             )
             .clicked()
             {
-                self.start_entry(Entry::NewFile, "");
+                self.start_entry(Entry::NewFile, "", None);
             }
             if icon_button(ui, &th, Icon::Folder, "New folder…", 26.0, Some(th.warn)).clicked() {
-                self.start_entry(Entry::NewFolder, "");
+                self.start_entry(Entry::NewFolder, "", None);
             }
             if self.project_root.is_some()
                 && icon_button(
@@ -3012,31 +3666,6 @@ impl App {
                 }
                 ui.label(egui::RichText::new(short_path(&cur, &root)).small().weak());
             });
-            if let Some(kind) = self.entry.clone() {
-                let hint = match kind {
-                    Entry::NewFile => "file name (e.g. adder.sv, tb.py)",
-                    Entry::NewFolder => "folder name",
-                    Entry::Rename(_) => "new name",
-                };
-                ui.horizontal(|ui| {
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut self.entry_name)
-                            .hint_text(hint)
-                            .desired_width(ui.available_width() - 56.0),
-                    );
-                    if self.entry_focus {
-                        r.request_focus();
-                        self.entry_focus = false;
-                    }
-                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                    if ui.small_button("OK").clicked() || enter {
-                        self.commit_entry();
-                    } else if esc || ui.small_button("✕").clicked() {
-                        self.entry = None;
-                    }
-                });
-            }
             if let Some(p) = self.pending_delete.clone() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -3055,14 +3684,49 @@ impl App {
                     }
                 });
             }
-            // filter + collapse/expand controls
+            // The filter box stays out of the way until asked for, the way VS
+            // Code's "Find in Explorer" does, so the row is mostly the tree
+            // controls. Hiding it clears it: a filter that cannot be seen must
+            // not keep hiding files. Escape in the box does the same.
             ui.horizontal(|ui| {
-                let w = (ui.available_width() - 60.0).max(60.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.tree_filter)
-                        .hint_text("filter files…")
-                        .desired_width(w),
-                );
+                let searching = self.tree_filter_open;
+                let tip = if searching {
+                    "Hide file filter"
+                } else {
+                    "Filter files… (show only names containing this text)"
+                };
+                if icon_button(
+                    ui,
+                    &th,
+                    Icon::Search,
+                    tip,
+                    22.0,
+                    if searching { Some(th.accent) } else { None },
+                )
+                .clicked()
+                {
+                    self.tree_filter_open = !searching;
+                    if self.tree_filter_open {
+                        self.filter_focus = true;
+                    } else {
+                        self.tree_filter.clear();
+                    }
+                }
+                if searching {
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.tree_filter)
+                            .hint_text("filter files…")
+                            .desired_width((ui.available_width() - 56.0).max(60.0)),
+                    );
+                    if self.filter_focus {
+                        r.request_focus();
+                        self.filter_focus = false;
+                    }
+                    if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.tree_filter.clear();
+                        self.tree_filter_open = false;
+                    }
+                }
                 if ui
                     .small_button("⊟")
                     .on_hover_text("Collapse all folders")
@@ -3102,11 +3766,16 @@ impl App {
             // them and a right-click that lands on a row still belongs to that
             // row's own menu.
             let mut blank: Option<egui::Response> = None;
+            // The tree scrolls sideways too: a row is as wide as the visible
+            // panel, but a name longer than that keeps its length, so it can be
+            // scrolled to and read in full instead of being cut with an ellipsis.
+            let view_w = ui.available_width();
             egui::ScrollArea::both()
                 .id_salt("explorer-tree")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    if !self.tree_dir(ui, &root, &q, 0) {
+                    let view = (view_w, ui.cursor().min.x);
+                    if !self.tree_dir(ui, &root, &q, 0, view) {
                         ui.label(egui::RichText::new("nothing to show").small().weak());
                     }
                     blank = Some(ui.interact(
@@ -3117,17 +3786,13 @@ impl App {
                 });
             if let Some(blank) = blank {
                 blank.context_menu(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("in {here}"))
-                            .small()
-                            .weak(),
-                    );
+                    ui.label(egui::RichText::new(format!("in {here}")).small().weak());
                     if ui.button("New File…").clicked() {
-                        self.start_entry(Entry::NewFile, "");
+                        self.start_entry(Entry::NewFile, "", Some(cur.clone()));
                         ui.close();
                     }
                     if ui.button("New Folder…").clicked() {
-                        self.start_entry(Entry::NewFolder, "");
+                        self.start_entry(Entry::NewFolder, "", Some(cur.clone()));
                         ui.close();
                     }
                     ui.separator();
@@ -3152,6 +3817,7 @@ impl App {
         dir: &std::path::Path,
         q: &str,
         depth: usize,
+        view: (f32, f32),
     ) -> bool {
         let th = self.th;
         let Ok(rd) = std::fs::read_dir(dir) else {
@@ -3170,22 +3836,56 @@ impl App {
             )
         });
         let mut shown = false;
+        // A row spans the visible tree, so hover and selection reach the panel
+        // edge; `view` is (visible width, left edge of the tree), which lets a
+        // row subtract the indentation it sits at. The horizontal scrollbar then
+        // appears only for names too long to fit, never for nesting.
+        let fill = (view.0 - (ui.cursor().min.x - view.1)).max(60.0);
+        // The inline name box belongs to one place in this folder: the row being
+        // renamed, or one more row at the end for a new file/folder.
+        let kind = self.entry.clone();
+        let host = self.entry_host();
         for e in entries {
             let path = e.path();
             let name = e.file_name().to_string_lossy().to_string();
+            // a rename edits the row itself, filter or no filter
+            let renaming = matches!(&kind, Some(Entry::Rename(old)) if *old == path);
+            if renaming {
+                shown = true;
+                let (ic, icol) = if path.is_dir() {
+                    (Icon::Folder, Some(th.warn))
+                } else {
+                    self.ext
+                        .reg
+                        .icon_for(&name)
+                        .unwrap_or_else(|| file_icon(&name))
+                };
+                // `kind` is the rename this row is editing: that is why we are here
+                if let Some(k) = kind.as_ref() {
+                    self.name_row(ui, &th, k, ic, icol);
+                }
+                continue;
+            }
             if path.is_dir() {
-                let open = !q.is_empty() || self.expanded.contains(&path);
-                if !q.is_empty() && (depth > 12 || !dir_has_match(&path, q, 0)) {
+                // The box lives inside a folder, so that folder and every folder
+                // above it stay open: collapsing one must not hide the box.
+                let hosting = host.as_ref().is_some_and(|h| h.starts_with(&path));
+                let open = !q.is_empty() || hosting || self.expanded.contains(&path);
+                if !q.is_empty() && !hosting && (depth > 12 || !dir_has_match(&path, q, 0)) {
                     continue;
                 }
                 shown = true;
                 let ic = if open { Icon::FolderOpen } else { Icon::Folder };
                 let sel = self.browser_path == path.to_string_lossy();
-                let r = list_row(ui, &th, ic, Some(th.warn), &name, sel, false)
-                    .on_hover_text("click: expand/collapse · right-click: rename/delete");
+                let r = list_row_scroll(ui, &th, ic, Some(th.warn), &name, fill, sel)
+                    .on_hover_text(
+                        "click: expand/collapse · right-click: new file / rename / delete",
+                    );
                 if r.clicked() {
                     self.browser_path = path.to_string_lossy().to_string();
-                    if self.expanded.contains(&path) {
+                    if hosting {
+                        self.expanded.insert(path.clone());
+                    } else if self.expanded.contains(&path) {
                         self.expanded.remove(&path);
                     } else {
                         self.expanded.insert(path.clone());
@@ -3194,7 +3894,7 @@ impl App {
                 self.row_menu(&r, &path, &name);
                 if open && depth < 32 {
                     ui.indent(("tree", &path), |ui| {
-                        self.tree_dir(ui, &path, q, depth + 1);
+                        self.tree_dir(ui, &path, q, depth + 1, view);
                     });
                 }
             } else {
@@ -3208,7 +3908,7 @@ impl App {
                     .reg
                     .icon_for(&name)
                     .unwrap_or_else(|| file_icon(&name));
-                let r = list_row(ui, &th, ic, icol, &name, selected, false)
+                let r = list_row_scroll(ui, &th, ic, icol, &name, fill, selected)
                     .on_hover_text("click: open in editor · double-click: load as design (.sv/.f) · right-click: rename/delete");
                 let design = [".sv", ".v", ".vh", ".svh", ".f"]
                     .iter()
@@ -3220,9 +3920,21 @@ impl App {
                         self.browser_path = p.to_string_lossy().to_string();
                     }
                     self.open_file_tab(&path.to_string_lossy());
-                    self.view_source = true;
+                    self.center_on_code();
                 }
                 self.row_menu(&r, &path, &name);
+            }
+        }
+        // The new file/folder box is the last row of the folder it creates in,
+        // which is where the thing will be once it exists.
+        if let (Some(k), Some(h)) = (&kind, &host) {
+            if matches!(k, Entry::NewFile | Entry::NewFolder) && h.as_path() == dir {
+                shown = true;
+                let (ic, icol) = match k {
+                    Entry::NewFolder => (Icon::Folder, Some(th.warn)),
+                    _ => (Icon::NewFile, Some(new_file_color())),
+                };
+                self.name_row(ui, &th, k, ic, icol);
             }
         }
         shown || depth > 0
@@ -3239,6 +3951,89 @@ fn canon(p: &str) -> String {
     std::fs::canonicalize(p)
         .map(|x| x.to_string_lossy().to_string())
         .unwrap_or_else(|_| p.to_string())
+}
+
+/// What saving a file means for the circuit board on screen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OnSave {
+    /// nothing to refresh: no design is loaded, or this file is not one of the
+    /// sources it was built from
+    Ignore,
+    /// re-elaborate the sources the design on screen came from
+    Rebuild,
+    /// the design on screen came from a filelist: re-read it (the save may have
+    /// changed *which* files the design is) and rebuild from that
+    Filelist,
+    /// the design on screen would need `n` buffers that are not on disk yet, so a
+    /// rebuild now would draw a mix of saved and unsaved code
+    Unsaved(usize),
+    /// something is driving the design (it is running, or a testbench owns it), so
+    /// re-elaborating would throw away a run the person started
+    Busy,
+}
+
+/// Does `p` live under one of the folders the design was built from? `include`
+/// and `ifdef` headers are found beside the file that names them, so an `.svh`
+/// next to the design changes the design even when no filelist names it.
+fn under_design_tree(p: &str, files: &[String]) -> bool {
+    let Some(dir) = std::path::Path::new(p).parent() else {
+        return false;
+    };
+    files.iter().any(|f| {
+        std::path::Path::new(f)
+            .parent()
+            .is_some_and(|base| dir.starts_with(base))
+    })
+}
+
+/// True for the source files a design is made of — modules and the headers they
+/// include — as opposed to a testbench, a constraints file or a README.
+fn is_hdl_source(p: &str) -> bool {
+    p.ends_with(".sv") || p.ends_with(".v") || p.ends_with(".svh") || p.ends_with(".vh")
+}
+
+/// Decide what a save does to the board render. Pure, because this is the part
+/// worth arguing about in a test: which files count as this design's sources, and
+/// when a rebuild would be built from a mix of saved and unsaved code, or would
+/// stomp on a run in progress. `path` is the file just written (its buffer is
+/// clean by then); `dirty` is every buffer that still has unsaved edits.
+fn save_refresh(
+    loaded: bool,
+    busy: bool,
+    key: Option<&str>,
+    files: &[String],
+    dirty: &[String],
+    path: &str,
+) -> OnSave {
+    if !loaded {
+        return OnSave::Ignore;
+    }
+    // the filelist itself, or a member of it: svboard keeps only the filelist in
+    // `files`, so the filelist is what has to be read again
+    let named = key == Some(path) || files.iter().any(|f| f == path);
+    let what = if named && path.ends_with(".f") {
+        OnSave::Filelist
+    } else if named {
+        OnSave::Rebuild
+    } else if path.ends_with(".f") || (is_hdl_source(path) && under_design_tree(path, files)) {
+        // a filelist somewhere else, or a header/include the design pulls in
+        OnSave::Rebuild
+    } else {
+        return OnSave::Ignore;
+    };
+    if busy {
+        return OnSave::Busy;
+    }
+    // Only what belongs to this design counts: an unsaved README elsewhere in the
+    // project is nobody's business here.
+    let n = dirty
+        .iter()
+        .filter(|d| d.as_str() != path && (is_hdl_source(d) || d.ends_with(".f")))
+        .filter(|d| {
+            key == Some(d.as_str()) || files.iter().any(|f| f == *d) || under_design_tree(d, files)
+        })
+        .count();
+    if n > 0 { OnSave::Unsaved(n) } else { what }
 }
 
 fn short_name(p: &str) -> String {
@@ -3480,12 +4275,75 @@ enum NoticeJump {
     Notes,
 }
 
-/// One laid-out line of that overlay.
+/// How a row of that overlay is painted: the headline of a failed load or a
+/// count of problems, a quiet line of explanation, or an ordinary entry.
+#[derive(Clone, Copy, PartialEq)]
+enum NoticeStyle {
+    Fail,
+    Dim,
+    Item,
+}
+
+/// One line of the overlay as text, before any layout (see `notice_lines`).
+/// `copy` says what the clipboard gets instead of the line itself: the row that
+/// only counts notes copies the notes. `None` means the row copies its own line.
+#[derive(Clone)]
+struct NoticeLine {
+    text: String,
+    style: NoticeStyle,
+    jump: Option<NoticeJump>,
+    copy: Option<String>,
+}
+
+/// One laid-out line of that overlay. `gal` is what the board paints and may be
+/// shortened with an ellipsis; `text` keeps the whole line so copying a row
+/// copies what it says, not what fit in the panel.
 struct NoticeRow {
     rect: Rect,
     gal: std::sync::Arc<egui::Galley>,
     color: Color32,
     jump: Option<NoticeJump>,
+    text: String,
+    copy: Option<String>,
+}
+
+/// The overlay's rows and the responses allocated for them. `notice_alloc` makes
+/// them before the board is painted, `notice_layer` paints them and reads the
+/// clicks after — see the note on hover-stack ordering in `App::ui`.
+struct NoticeLayer {
+    panel: Rect,
+    rows: Vec<NoticeRow>,
+    hits: Vec<egui::Response>,
+}
+
+/// What the clipboard gets for one overlay row: its own copy text when it has
+/// one (the notes row copies every note), otherwise the line as written.
+fn notice_clip(rows: &[NoticeRow], i: usize) -> String {
+    rows[i].copy.clone().unwrap_or_else(|| rows[i].text.clone())
+}
+
+/// Enough of a row to label a context menu with the row that was right-clicked,
+/// without the menu growing as wide as the longest note.
+fn elide_for_menu(s: &str) -> String {
+    let t = s.trim();
+    let n = t.chars().count();
+    if n <= 70 {
+        return t.to_string();
+    }
+    t.chars().take(70).collect::<String>() + "\u{2026}"
+}
+
+/// What the clipboard gets for the whole overlay as shown: one block that can be
+/// pasted into a report, an issue, or a terminal next to the design it came from.
+fn notice_clip_all(rows: &[NoticeRow]) -> String {
+    let mut out = String::new();
+    for i in 0..rows.len() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&notice_clip(rows, i));
+    }
+    out
 }
 
 /// Draw one leaf pane: its tab strip and the editor for its active tab.
@@ -3530,9 +4388,8 @@ fn draw_leaf(
                             for (i, f) in tabs.iter().enumerate() {
                                 let name = f.rsplit('/').next().unwrap_or(f).to_string();
                                 let active = leaf.active_tab.as_deref() == Some(f.as_str());
-                                let (ic, icol) = ext.reg
-                                    .icon_for(f.as_str())
-                                    .unwrap_or_else(|| file_icon(f));
+                                let (ic, icol) =
+                                    ext.reg.icon_for(f.as_str()).unwrap_or_else(|| file_icon(f));
                                 let (resp, close) = theme::tab(
                                     ui,
                                     th,
@@ -3656,7 +4513,10 @@ fn draw_leaf(
         let d = diag::check(&t, text);
         diag_cache.insert(t.clone(), (h, now, d));
     }
-    let diags = diag_cache.get(&t).map(|(_, _, d)| d.clone()).unwrap_or_default();
+    let diags = diag_cache
+        .get(&t)
+        .map(|(_, _, d)| d.clone())
+        .unwrap_or_default();
 
     // Fold regions for this buffer and its per-path set of collapsed headers.
     let regions = fold::fold_regions(text, lang);
@@ -3843,6 +4703,11 @@ fn symbol_switch(ui: &mut egui::Ui, th: &Theme, on: bool) -> egui::Response {
         .on_hover_text("switch (SPDT) — click to flip")
 }
 
+/// The accent the Explorer puts on its "new file" affordances.
+fn new_file_color() -> Color32 {
+    Color32::from_rgb(0x4b, 0x8b, 0xbe)
+}
+
 fn file_icon(path: &str) -> (Icon, Option<Color32>) {
     if path.ends_with(".py") {
         (Icon::Python, None)
@@ -3897,6 +4762,8 @@ impl App {
         self.show_console = s.show_console;
         self.show_inspector = s.show_inspector;
         self.show_waves = s.show_waves;
+        self.show_status = s.show_status;
+        self.insp_fmt = waves::Fmt::from_label(&s.inspector_base);
         if has("editor.fontSize") {
             let fs = s.font_size as f32;
             self.root
@@ -3983,7 +4850,7 @@ impl App {
         };
         let ps = canon(&path.to_string_lossy());
         self.open_file_tab(&ps);
-        self.view_source = true;
+        self.center = Center::Source;
         self.status = "editing settings JSON — Ctrl+S to apply".into();
     }
 
@@ -4219,19 +5086,133 @@ impl App {
         self.settings_open = open;
     }
 
+    /// Pick the base the Inspector shows and types values in, and convert what is
+    /// already in the edit box to it. With the box empty it is seeded with the
+    /// value the signal has right now, so switching base is also a way to begin an
+    /// edit from the current value rather than from nothing. The choice is kept in
+    /// `inspector.numberBase`, because the base you work in is a habit held for a
+    /// session, not a per-click accident.
+    fn set_inspector_base(&mut self, fmt: waves::Fmt, w: usize, signed: bool) {
+        self.insp_fmt = fmt;
+        self.cfg.set(
+            true,
+            "inspector.numberBase",
+            Some(serde_json::json!(fmt.label())),
+        );
+        if fmt == waves::Fmt::Ascii {
+            // Characters are a way to read a value, never a way to write one, so
+            // the read-out changes and the box keeps whatever is in it.
+            self.status =
+                "ascii reads the value: keep typing hex, binary or decimal to change it".into();
+            return;
+        }
+        let (text, note) = if self.edit_buf.trim().is_empty() {
+            match self.selected.clone().map(|l| self.sim.read(&l)) {
+                // An unknown value has nothing to convert, and putting `x` in the
+                // box only sets the person up for an error when they next press
+                // Tab: this box takes values a signal can be *driven with*.
+                Some(v) if !v.has_unknown() => (values::edit_text(fmt, w, signed, &v.bits), None),
+                Some(_) => (
+                    String::new(),
+                    Some("the value is unknown (x or z): type a value to drive it".into()),
+                ),
+                None => (String::new(), None),
+            }
+        } else {
+            let r = values::rewrite(&self.edit_buf, w, signed, fmt);
+            (r.text, r.note)
+        };
+        self.edit_buf = text;
+        if let Some(n) = note {
+            self.status = format!("{n} ({})", fmt.label());
+        }
+    }
+
+    /// Write what was typed in the Inspector's edit box into `loc`. The number is
+    /// truncated to the signal's width the way an assignment truncates it — but
+    /// what fell off the top is said, because a 300 that quietly became 44 is how
+    /// an afternoon goes wrong.
+    fn commit_inspector_edit(&mut self, loc: &Loc, txt: &str) {
+        match parse_wide(txt, loc.w) {
+            Ok(bits) => {
+                let bits: Vec<Bit> = bits
+                    .into_iter()
+                    .map(|b| if b { Bit::One } else { Bit::Zero })
+                    .collect();
+                // what the write means, in the base being worked in, is said
+                // before the bits move into the signal
+                let wrote =
+                    values::edit_text(self.insp_fmt, loc.w, self.sim.sigs[loc.sig].signed, &bits);
+                self.sim.set_val(
+                    loc,
+                    Val {
+                        bits,
+                        signed: false,
+                    },
+                );
+                self.running = false;
+                self.sample_all();
+                self.edit_buf.clear();
+                let name = self.sel_name.clone();
+                self.status = match values::truncation(txt, loc.w) {
+                    Some(n) => n,
+                    None => format!("set {name} to {wrote}"),
+                };
+            }
+            Err(e) => self.status = format!("invalid value: {e}"),
+        }
+    }
+
     fn inspector(&mut self, ui: &mut egui::Ui) {
         let th = self.th;
         if let Some(loc) = self.selected.clone() {
             let v = self.sim.read(&loc);
+            let signed = self.sim.sigs[loc.sig].signed;
             ui.label(egui::RichText::new(&self.sel_name).strong());
-            ui.label(egui::RichText::new(format!("{} bits", loc.w)).color(th.dim));
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} bit{}",
+                    loc.w,
+                    if loc.w == 1 { "" } else { "s" }
+                ))
+                .color(th.dim),
+            );
+            // Which base is useful depends on what is being looked at: a mask reads
+            // in hex, a counter in decimal, a shifter in binary, a flag in 0/1. So
+            // the base is a control on the panel, not a guess baked into the code —
+            // and picking one re-writes whatever is in the edit box below, instead
+            // of leaving a hex number under a binary label. They wrap, because seven
+            // of them do not fit in a narrow Inspector.
+            ui.horizontal_wrapped(|ui| {
+                for f in values::EDITABLE {
+                    if ui
+                        .selectable_label(self.insp_fmt == f, f.label())
+                        .on_hover_text(format!(
+                            "show and type values in {}; converts what is in the box",
+                            f.label()
+                        ))
+                        .clicked()
+                    {
+                        self.set_inspector_base(f, loc.w, signed);
+                    }
+                }
+            });
             ui.label("value:");
             egui::ScrollArea::horizontal()
                 .id_salt("insp-value")
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.add(
-                        egui::Label::new(egui::RichText::new(v.fmt_auto()).monospace()).extend(),
+                        egui::Label::new(
+                            egui::RichText::new(values::edit_text(
+                                self.insp_fmt,
+                                loc.w,
+                                signed,
+                                &v.bits,
+                            ))
+                            .monospace(),
+                        )
+                        .extend(),
                     );
                 });
             ui.horizontal(|ui| {
@@ -4249,25 +5230,8 @@ impl App {
             });
             let txt = &mut self.edit_buf;
             if ui.text_edit_singleline(txt).lost_focus() && !txt.trim().is_empty() {
-                match parse_wide(txt, loc.w) {
-                    Ok(bits) => {
-                        let bits: Vec<Bit> = bits
-                            .into_iter()
-                            .map(|b| if b { Bit::One } else { Bit::Zero })
-                            .collect();
-                        self.sim.set_val(
-                            &loc,
-                            Val {
-                                bits,
-                                signed: false,
-                            },
-                        );
-                        self.running = false;
-                        self.sample_all();
-                        self.edit_buf.clear();
-                    }
-                    Err(e) => self.status = format!("invalid value: {e}"),
-                }
+                let txt = self.edit_buf.clone();
+                self.commit_inspector_edit(&loc, &txt);
             }
             ui.label(
                 egui::RichText::new("hex (0x..), binary (0b..), W'h.. or decimal")
@@ -4361,8 +5325,15 @@ impl App {
                     {
                         self.add_many(sc, &vis);
                     }
-                    if icon_button(ui, &th, Icon::Trash, "stop watching every shown signal", 20.0, None)
-                        .clicked()
+                    if icon_button(
+                        ui,
+                        &th,
+                        Icon::Trash,
+                        "stop watching every shown signal",
+                        20.0,
+                        None,
+                    )
+                    .clicked()
                     {
                         self.remove_many(&vis);
                     }
@@ -4407,7 +5378,11 @@ impl App {
                             ui,
                             &th,
                             if watched { Icon::Wave } else { Icon::Hdl },
-                            if watched { Some(th.warn) } else { Some(th.in_body) },
+                            if watched {
+                                Some(th.warn)
+                            } else {
+                                Some(th.in_body)
+                            },
                             &format!("{n} = {}", v.fmt_auto()),
                             view_w,
                             cur,
@@ -4427,8 +5402,9 @@ impl App {
                                     format!("{scpath}.{n}"),
                                 );
                             } else {
-                                self.status =
-                                    format!("{scpath}.{n} is not one packed value; pick an element");
+                                self.status = format!(
+                                    "{scpath}.{n} is not one packed value; pick an element"
+                                );
                             }
                         }
                         if r.clicked() {
@@ -5079,6 +6055,9 @@ impl eframe::App for App {
         if self.pump_sv() {
             ctx.request_repaint();
         }
+        if self.run_to_tick() {
+            ctx.request_repaint();
+        }
         if self.term.pump(600) {
             ctx.request_repaint();
         }
@@ -5258,46 +6237,50 @@ impl eframe::App for App {
                         }
                         ui.separator();
                         if ui.button("Split right  (Ctrl+\\)").clicked() {
-                            self.view_source = true;
+                            self.center_on_code();
                             self.split_active(SplitDir::Columns);
                             ui.close();
                         }
                         if ui.button("Split down  (Ctrl+Alt+\\)").clicked() {
-                            self.view_source = true;
+                            self.center_on_code();
                             self.split_active(SplitDir::Rows);
                             ui.close();
                         }
                         ui.separator();
+                        // The source and the render of it together — not two editor
+                        // tabs, but the code and the board the simulator draws.
                         {
-                            let lbl = if self.show_sims {
-                                "✓ Simulations"
+                            let both = self.center == Center::Both;
+                            let side = if self.board_right { "right" } else { "bottom" };
+                            let lbl = if both {
+                                "✓ Code & Board — board on the "
                             } else {
-                                "  Simulations"
+                                "  Code & Board — board on the "
                             };
                             if ui
-                                .button(lbl)
-                                .on_hover_text("Manage running simulations")
+                                .button(format!("{lbl}{side}  (Alt+B)"))
+                                .on_hover_text(
+                                    "the editor and this design's circuit board at once, with a divider you can drag",
+                                )
                                 .clicked()
                             {
-                                self.show_sims = !self.show_sims;
+                                self.toggle_split_view();
+                                ui.close();
+                            }
+                            if ui
+                                .button(if self.board_right {
+                                    "  Board at the bottom  (Alt+Shift+B)"
+                                } else {
+                                    "  Board on the right  (Alt+Shift+B)"
+                                })
+                                .on_hover_text("which side the board gets in the split view")
+                                .clicked()
+                            {
+                                self.flip_board_side();
                                 ui.close();
                             }
                         }
-                        // Output panel (project iverilog build/run) visibility.
-                        {
-                            let lbl = if self.show_output {
-                                "✓ Output"
-                            } else {
-                                "  Output"
-                            };
-                            if ui
-                                .button(lbl)
-                                .on_hover_text("Show the build/run Output panel")
-                                .clicked()
-                            {
-                                self.show_output = !self.show_output;
-                            }
-                        }
+                        ui.separator();
                         // Word-wrap toggle for the focused editor (mirrors the
                         // Alt+Z shortcut; ✓ marks the currently-on state).
                         {
@@ -5330,6 +6313,179 @@ impl eframe::App for App {
                             .clicked()
                         {
                             self.set_theme(!th.light, &ctx);
+                            ui.close();
+                        }
+                    });
+                    // ---- Panels: what is on screen at all ----
+                    // Every panel's show/hide in one place. The activity bar on
+                    // the far left does the same for the panels it carries, and
+                    // where a panel has a setting, both write that setting.
+                    ui.menu_button("Panels", |ui| {
+                        let mut close = false;
+                        if self.panel_toggle(
+                            ui,
+                            "Explorer",
+                            self.show_browser,
+                            "the project file tree",
+                            "window.showExplorer",
+                        ) {
+                            self.show_browser = !self.show_browser;
+                            close = true;
+                        }
+                        if self.panel_toggle(
+                            ui,
+                            "Inspector",
+                            self.show_inspector,
+                            "the design controls: clock rate, selection, watches",
+                            "window.showInspector",
+                        ) {
+                            self.show_inspector = !self.show_inspector;
+                            close = true;
+                        }
+                        if self.panel_toggle(
+                            ui,
+                            "Testbench Console",
+                            self.show_console,
+                            "the Python testbench console",
+                            "window.showConsole",
+                        ) {
+                            self.show_console = !self.show_console;
+                            close = true;
+                        }
+                        if self.panel_toggle(
+                            ui,
+                            "Terminal",
+                            self.show_term,
+                            "the integrated OS terminal",
+                            "",
+                        ) {
+                            self.show_term = !self.show_term;
+                            if self.show_term && self.term.is_empty() {
+                                self.new_terminal();
+                            }
+                            close = true;
+                        }
+                        if self.panel_toggle(
+                            ui,
+                            "Waveforms",
+                            self.show_waves,
+                            "the waveform panel",
+                            "window.showWaveforms",
+                        ) {
+                            self.show_waves = !self.show_waves;
+                            close = true;
+                        }
+                        if self.panel_toggle(
+                            ui,
+                            "Output",
+                            self.show_output,
+                            "the build/run output panel",
+                            "",
+                        ) {
+                            self.show_output = !self.show_output;
+                            close = true;
+                        }
+                        if self.panel_toggle(
+                            ui,
+                            "Simulations",
+                            self.show_sims,
+                            "manage the designs that are simulating at once",
+                            "",
+                        ) {
+                            self.show_sims = !self.show_sims;
+                            close = true;
+                        }
+                        ui.separator();
+                        if self.panel_toggle(
+                            ui,
+                            "Status Bar",
+                            self.show_status,
+                            "the bar along the bottom of the window",
+                            "window.showStatusBar",
+                        ) {
+                            self.show_status = !self.show_status;
+                            close = true;
+                        }
+                        if close {
+                            ui.close();
+                        }
+                    });
+                    // ---- Simulate: this design's own run commands ----
+                    // The toolbar icons do the same things; the menu puts the
+                    // testbench beside them because they belong together, and
+                    // says what each one is measured in.
+                    ui.menu_button("Simulate", |ui| {
+                        let loaded = self.loaded;
+                        if ui
+                            .add_enabled_ui(loaded, |ui| {
+                                ui.button("Run Testbench").on_hover_text(
+                                    "run the Python testbench of the loaded design (the Console's Run, and Ctrl+R, run whichever .py tab is open); when the design has no bench yet, one is written beside it from its top module's template and run",
+                                )
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.run_design_testbench();
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled_ui(loaded, |ui| {
+                                ui.button(if self.running {
+                                    "⏸ Pause Simulation"
+                                } else {
+                                    "▶ Simulate"
+                                })
+                                .on_hover_text("run / pause the design at the clock rate in the Inspector (Space)")
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.running = !self.running;
+                            ctx.request_repaint();
+                            ui.close();
+                        }
+                        if ui
+                            .button("Step")
+                            .on_hover_text("advance exactly one full clock cycle (→)")
+                            .clicked()
+                        {
+                            self.step_cycle();
+                            ui.close();
+                        }
+                        if ui
+                            .button("Run to Time…")
+                            .on_hover_text("advance the design to a time, e.g. 2us or 800ns")
+                            .clicked()
+                        {
+                            self.start_run_to_time();
+                            ui.close();
+                        }
+                        if ui
+                            .button("Reset")
+                            .on_hover_text("put the design back at cycle 0 and clear the waveforms")
+                            .clicked()
+                        {
+                            self.reset_sim();
+                            ui.close();
+                        }
+                        ui.separator();
+                        let waves_lbl = if self.show_waves {
+                            "✓ Waveform Viewer"
+                        } else {
+                            "  Waveform Viewer"
+                        };
+                        if ui
+                            .button(waves_lbl)
+                            .on_hover_text("show / hide the waveform panel")
+                            .clicked()
+                        {
+                            self.show_waves = !self.show_waves;
+                            self.cfg.set(
+                                true,
+                                "window.showWaveforms",
+                                Some(serde_json::json!(self.show_waves)),
+                            );
                             ui.close();
                         }
                     });
@@ -5547,112 +6703,120 @@ impl eframe::App for App {
             });
 
         // ---- status bar ----
-        egui::Panel::bottom("status")
-            .frame(fr(th.accent, 10, 2))
-            .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let white = Color32::WHITE;
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(&self.status).color(white).size(12.0))
-                            .truncate(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(if th.light { "Light+" } else { "Dark+" })
-                                .color(white)
-                                .size(12.0),
+        if self.show_status {
+            egui::Panel::bottom("status")
+                .frame(fr(th.accent, 10, 2))
+                .show_inside(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let white = Color32::WHITE;
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&self.status).color(white).size(12.0))
+                                .truncate(),
                         );
-                        if self.view_source {
-                            if let Some(t) = &self.active_tab {
-                                let lang = match editor::lang_of(t) {
-                                    editor::Lang::Python => "Python",
-                                    editor::Lang::Verilog => "SystemVerilog",
-                                    editor::Lang::Plain => "Plain Text",
-                                };
-                                ui.label(egui::RichText::new(lang).color(white).size(12.0));
-                                if let Some(l) = self.root.find_leaf(self.active_pane) {
-                                    let (lc, c) = l.editor.caret;
-                                    let sel = if l.editor.selected_chars > 0 {
-                                        format!(" ({} selected)", l.editor.selected_chars)
-                                    } else {
-                                        String::new()
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(format!("Ln {lc}, Col {c}{sel}"))
-                                            .color(white)
-                                            .size(12.0),
-                                    );
-                                }
-                            }
-                        }
-                        // Syntax problems in the buffer on screen: the editor
-                        // squiggles the lines and ticks the overview rail, this
-                        // counts them and lists them on hover. When the language
-                        // has no parser it says so plainly — no mark does not
-                        // mean no error, it means nothing looked.
-                        let cur = self
-                            .root
-                            .find_leaf(self.active_pane)
-                            .and_then(|l| l.active_tab.clone());
-                        let diags: Vec<&diag::Diag> = cur
-                            .as_deref()
-                            .and_then(|p| self.diag_cache.get(p))
-                            .map(|(_, _, d)| d.iter().collect())
-                            .unwrap_or_default();
-                        if !diags.is_empty() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
-                                egui::RichText::new(format!("\u{2715} {} syntax", diags.len()))
-                                    .color(self.th.bad)
-                                    .size(12.0),
-                            )
-                            .on_hover_ui(|ui| {
-                                for d in diags.iter().take(10) {
-                                    ui.label(format!("line {}: {}", d.line, d.msg));
-                                }
-                                if diags.len() > 10 {
-                                    ui.label(format!("\u{2026} +{} more", diags.len() - 10));
-                                }
-                            });
-                        } else if cur
-                            .as_deref()
-                            .is_some_and(|p| diag::checker(editor::lang_of(p)).is_none())
-                        {
-                            ui.label(
-                                egui::RichText::new("syntax not checked")
-                                    .color(self.th.dim)
-                                    .size(12.0),
-                            )
-                            .on_hover_text(format!(
-                                "svboard reports syntax problems for {}; this file's language has no parser here, so a clean file and an unchecked one look the same",
-                                diag::supported().join(", ")
-                            ));
-                        }
-                        if let Some(b) = &self.board {
-                            ui.label(
-                                egui::RichText::new(format!("board: {}", b.id))
+                                egui::RichText::new(if th.light { "Light+" } else { "Dark+" })
                                     .color(white)
                                     .size(12.0),
                             );
-                        }
-                        ui.label(
-                            egui::RichText::new(format!("⚠ {}", self.sim.warnings.len()))
-                                .color(white)
-                                .size(12.0),
-                        );
-                        if let Some(ok) = self.last_run_ok {
-                            ui.label(
-                                egui::RichText::new(if ok {
-                                    "✔ testbench passed"
-                                } else {
-                                    "✘ testbench failed"
-                                })
-                                .color(white)
-                                .size(12.0),
+                            if self.center.shows_source() {
+                                if let Some(t) = &self.active_tab {
+                                    let lang = match editor::lang_of(t) {
+                                        editor::Lang::Python => "Python",
+                                        editor::Lang::Verilog => "SystemVerilog",
+                                        editor::Lang::Plain => "Plain Text",
+                                    };
+                                    ui.label(egui::RichText::new(lang).color(white).size(12.0));
+                                    if let Some(l) = self.root.find_leaf(self.active_pane) {
+                                        let (lc, c) = l.editor.caret;
+                                        let sel = if l.editor.selected_chars > 0 {
+                                            format!(" ({} selected)", l.editor.selected_chars)
+                                        } else {
+                                            String::new()
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(format!("Ln {lc}, Col {c}{sel}"))
+                                                .color(white)
+                                                .size(12.0),
+                                        );
+                                    }
+                                }
+                            }
+                            // Syntax problems in the buffer on screen: the editor
+                            // squiggles the lines and ticks the overview rail, this
+                            // counts them and lists them on hover. When the language
+                            // has no parser it says so plainly — no mark does not
+                            // mean no error, it means nothing looked.
+                            let cur = self
+                                .root
+                                .find_leaf(self.active_pane)
+                                .and_then(|l| l.active_tab.clone());
+                            let diags: Vec<&diag::Diag> = cur
+                                .as_deref()
+                                .and_then(|p| self.diag_cache.get(p))
+                                .map(|(_, _, d)| d.iter().collect())
+                                .unwrap_or_default();
+                            if !diags.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!("\u{2715} {} syntax", diags.len()))
+                                        .color(self.th.bad)
+                                        .size(12.0),
+                                )
+                                .on_hover_ui(|ui| {
+                                    for d in diags.iter().take(10) {
+                                        ui.label(format!("line {}: {}", d.line, d.msg));
+                                    }
+                                    if diags.len() > 10 {
+                                        ui.label(format!("\u{2026} +{} more", diags.len() - 10));
+                                    }
+                                });
+                            } else if cur
+                                .as_deref()
+                                .is_some_and(|p| diag::checker(editor::lang_of(p)).is_none())
+                            {
+                                ui.label(
+                                    egui::RichText::new("syntax not checked")
+                                        .color(self.th.dim)
+                                        .size(12.0),
+                                )
+                                .on_hover_text(format!(
+                                    "svboard reports syntax problems for {}; this file's language has no parser here, so a clean file and an unchecked one look the same",
+                                    diag::supported().join(", ")
+                                ));
+                            }
+                            if let Some(b) = &self.board {
+                                ui.label(
+                                    egui::RichText::new(format!("board: {}", b.id))
+                                        .color(white)
+                                        .size(12.0),
+                                );
+                            }
+                            let notes = ui.label(
+                                egui::RichText::new(format!("\u{26a0} {}", self.sim.warnings.len()))
+                                    .color(white)
+                                    .size(12.0),
                             );
-                        }
+                            // the count is where the note is noticed, so it is also
+                            // the shortest way to the list of them
+                            if notes.on_hover_text("elaboration notes & warnings: click to read").clicked()
+                            {
+                                self.warnings_open = !self.warnings_open;
+                            }
+                            if let Some(ok) = self.last_run_ok {
+                                ui.label(
+                                    egui::RichText::new(if ok {
+                                        "✔ testbench passed"
+                                    } else {
+                                        "✘ testbench failed"
+                                    })
+                                    .color(white)
+                                    .size(12.0),
+                                );
+                            }
+                        });
                     });
                 });
-            });
+        }
 
         // drag & drop a file or folder to open it
         let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
@@ -5804,8 +6968,10 @@ impl eframe::App for App {
         if self.show_browser {
             egui::Panel::left("proj")
                 .frame(fr(th.sidebar, 8, 6).stroke(Stroke::new(1.0, th.border)))
-                .default_size(240.0)
-                .size_range(170.0..=320.0)
+                // wide enough for the tree controls (search, collapse, expand)
+                // beside a file name, and room to drag for the names themselves
+                .default_size(286.0)
+                .size_range(170.0..=460.0)
                 .show_inside(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add_space(4.0);
@@ -6443,19 +7609,15 @@ impl eframe::App for App {
                     .collapsible(false)
                     .resizable(false)
                     .show(&ctx, |ui| {
-                        ui.label(
-                            egui::RichText::new(real)
-                                .small()
-                                .monospace()
-                                .color(th.dim),
-                        );
+                        ui.label(egui::RichText::new(real).small().monospace().color(th.dim));
                         let re = ui.add_sized(
                             [230.0, 20.0],
                             egui::TextEdit::singleline(&mut self.wave_alias_buf)
                                 .hint_text("awaddr")
                                 .desired_width(230.0),
                         );
-                        let enter = re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let enter =
+                            re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         ui.horizontal(|ui| {
                             if ui.button("apply").clicked() || enter {
                                 let a = self.wave_alias_buf.clone();
@@ -6594,7 +7756,7 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(fr(th.editor, 0, 0))
             .show_inside(ui, |ui| {
-                if self.view_source || !self.open_files.is_empty() {
+                if self.center.shows_source() || !self.open_files.is_empty() {
                     egui::Frame::new().fill(th.tab_bar).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -6604,7 +7766,9 @@ impl eframe::App for App {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
-                                    let src = self.view_source;
+                                    let center = self.center;
+                                    let src = center.shows_source();
+                                    let both = center == Center::Both;
                                     if src {
                                         // split the focused pane (VS Code Ctrl+\ variants)
                                         if icon_button(
@@ -6636,25 +7800,55 @@ impl eframe::App for App {
                                         ui,
                                         &th,
                                         Icon::Code,
-                                        "Source editor",
+                                        "Source editor only",
                                         26.0,
-                                        Some(if src { th.accent } else { th.dim }),
+                                        Some(if center == Center::Source {
+                                            th.accent
+                                        } else {
+                                            th.dim
+                                        }),
                                     )
                                     .clicked()
                                     {
-                                        self.view_source = true;
+                                        self.center = Center::Source;
+                                    }
+                                    // the two views together: the edit and the render it
+                                    // produces, both on screen, divider draggable
+                                    let side = if self.board_right { "right" } else { "below" };
+                                    if icon_button(
+                                        ui,
+                                        &th,
+                                        Icon::CodeBoard,
+                                        if both {
+                                            "Close the split: code and circuit board"
+                                        } else {
+                                            "Code beside the circuit board (board on the right; Alt+B)"
+                                        },
+                                        26.0,
+                                        Some(if both { th.accent } else { th.dim }),
+                                    )
+                                    .on_hover_text(format!(
+                                        "Alt+B toggles it; the divider drags, and the board goes {side}"
+                                    ))
+                                    .clicked()
+                                    {
+                                        self.toggle_split_view();
                                     }
                                     if icon_button(
                                         ui,
                                         &th,
                                         Icon::Board,
-                                        "Circuit board",
+                                        "Circuit board only",
                                         26.0,
-                                        Some(if !src { th.accent } else { th.dim }),
+                                        Some(if center == Center::Board {
+                                            th.accent
+                                        } else {
+                                            th.dim
+                                        }),
                                     )
                                     .clicked()
                                     {
-                                        self.view_source = false;
+                                        self.center = Center::Board;
                                     }
                                     if src {
                                         let t = self.active_tab.clone().unwrap_or_default();
@@ -6727,70 +7921,7 @@ impl eframe::App for App {
                     );
                 }
 
-                if self.view_source {
-                    self.render_panes(ui, &ctx);
-                    return;
-                }
-
-                self.avail = ui.available_size();
-                if self.need_fit {
-                    self.fit_view();
-                }
-                let (resp, painter) = ui.allocate_painter(self.avail, Sense::click_and_drag());
-                let rect = resp.rect;
-                self.origin = rect.min.to_vec2();
-                painter.rect_filled(rect, 0.0, th.board);
-                // Navigation minimap (bottom-right overlay): allocated after the
-                // canvas so it sits above it in the hover stack — pressing on it
-                // drags its viewport, not the board underneath.
-                let mm = self.minimap_rect(rect);
-                let mresp = mm.map(|m| ui.allocate_rect(m, Sense::click_and_drag()));
-                // The diagnostics overlay sits above the canvas in the hover
-                // stack as well: hovering a problem does not hover a net under it,
-                // and clicking one opens its line instead of probing a port.
-                let (npanel, nrows) = self.diag_notice(&painter, rect);
-                let nhits: Vec<(usize, egui::Response, NoticeJump)> = nrows
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, r)| {
-                        r.jump
-                            .clone()
-                            .map(|j| (i, ui.allocate_rect(r.rect, Sense::click()), j))
-                    })
-                    .collect();
-                self.paint_board(&resp, &painter, rect, &ctx);
-                self.paint_diag_notice(&painter, npanel, &nrows);
-                let mut jump: Option<NoticeJump> = None;
-                for (i, rr, j) in nhits {
-                    if !rr.hovered() {
-                        continue;
-                    }
-                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    let row = &nrows[i];
-                    painter.line_segment(
-                        [
-                            Pos2::new(row.rect.min.x + 3.5, row.rect.min.y + 1.0),
-                            Pos2::new(row.rect.min.x + 3.5, row.rect.max.y - 1.0),
-                        ],
-                        Stroke::new(2.0, self.th.warn),
-                    );
-                    if rr.clicked() {
-                        jump = Some(j);
-                    }
-                }
-                match jump {
-                    Some(NoticeJump::Line(p, line)) => self.open_diag_line(&ctx, &p, line),
-                    Some(NoticeJump::Notes) => self.warnings_open = true,
-                    None => {}
-                }
-                if let (Some(m), Some(mr)) = (mm, mresp) {
-                    let hot = mr.hovered() || mr.dragged();
-                    if hot {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    self.minimap_navigate(&mr, m, &ctx);
-                    self.paint_minimap(&painter, rect, m, hot);
-                }
+                self.center_view(ui, &ctx);
             });
 
         self.gate_detail_window(&ctx);
@@ -6853,25 +7984,9 @@ impl eframe::App for App {
         }
 
         if self.warnings_open {
-            let mut wopen = true;
-            egui::Window::new("Elaboration notes & warnings")
-                .open(&mut wopen)
-                .resizable(true)
-                .default_pos([140.0, 70.0])
-                .show(&ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(420.0)
-                        .show(ui, |ui| {
-                            if self.sim.warnings.is_empty() {
-                                ui.label("none");
-                            }
-                            for w in &self.sim.warnings {
-                                ui.label(w);
-                            }
-                        });
-                });
-            self.warnings_open = wopen;
+            self.notes_window(&ctx);
         }
+        self.run_to_window(&ctx);
 
         // Terminal toggle: Ctrl+` (only when the terminal itself isn't focused,
         // so a focused terminal sends the backtick to the shell instead).
@@ -6885,12 +8000,16 @@ impl eframe::App for App {
         }
 
         // Pane splitting / group focus: VS Code Ctrl+\ and Ctrl+1/2/3.
-        let (split_cols, split_rows, focus_group) = ctx.input_mut(|i| {
+        let (split_cols, split_rows, flip_board, split_board, focus_group) = ctx.input_mut(|i| {
             let cols = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Backslash);
             let rows = i.consume_key(
                 egui::Modifiers::ALT | egui::Modifiers::COMMAND,
                 egui::Key::Backslash,
             );
+            // Alt+B: the code and its circuit board in one window. The flip is
+            // checked first so Shift is not swallowed by the plain toggle.
+            let flip = i.consume_key(egui::Modifiers::ALT | egui::Modifiers::SHIFT, egui::Key::B);
+            let split_board = i.consume_key(egui::Modifiers::ALT, egui::Key::B);
             let fg = if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num1) {
                 1
             } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num2) {
@@ -6902,15 +8021,21 @@ impl eframe::App for App {
             } else {
                 0
             };
-            (cols, rows, fg)
+            (cols, rows, flip, split_board, fg)
         });
         if split_cols {
-            self.view_source = true;
+            self.center_on_code();
             self.split_active(SplitDir::Columns);
         }
         if split_rows {
-            self.view_source = true;
+            self.center_on_code();
             self.split_active(SplitDir::Rows);
+        }
+        if flip_board {
+            self.flip_board_side();
+        }
+        if split_board {
+            self.toggle_split_view();
         }
         if focus_group != 0 {
             self.focus_group(focus_group);
@@ -7088,11 +8213,18 @@ impl App {
             self.sim.scopes[sid].path,
             name.sig.as_deref().unwrap_or(&name.label)
         );
-        self.gate_detail = Some(GateDetail { scope: sid, title, net: detail, zoom: 1.0 });
+        self.gate_detail = Some(GateDetail {
+            scope: sid,
+            title,
+            net: detail,
+            zoom: 1.0,
+        });
     }
 
     fn gate_detail_window(&mut self, ctx: &Context) {
-        let Some(detail) = &mut self.gate_detail else { return };
+        let Some(detail) = &mut self.gate_detail else {
+            return;
+        };
         let mut open = true;
         let th = self.th;
         let sim = &self.sim;
@@ -7108,10 +8240,15 @@ impl App {
                         detail.zoom = 1.0;
                     }
                 });
-                ui.label(egui::RichText::new("Named signals are shown as inputs; scroll to explore.").color(th.dim));
-                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                    gate_detail_canvas(ui, &detail.net, sim, detail.scope, detail.zoom, &th);
-                });
+                ui.label(
+                    egui::RichText::new("Named signals are shown as inputs; scroll to explore.")
+                        .color(th.dim),
+                );
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        gate_detail_canvas(ui, &detail.net, sim, detail.scope, detail.zoom, &th);
+                    });
             });
         if !open {
             self.gate_detail = None;
@@ -7140,19 +8277,12 @@ impl App {
         gal
     }
 
-    /// The circuit board's diagnostics overlay: what the front end refused to
-    /// elaborate, the syntax problems it found in the design's own files, and the
-    /// count of elaboration notes. A clean design shows nothing at all.
-    ///
-    /// Laid out here, before painting, so the caller can allocate the clickable
-    /// rows first: clicking a problem must open that line, not probe the wire
-    /// underneath the notice (the same trick the navigation minimap uses).
-    fn diag_notice(&self, painter: &egui::Painter, rect: Rect) -> (Rect, Vec<NoticeRow>) {
-        let th = self.th;
-        let head = egui::FontId::proportional(12.5);
-        let sub = egui::FontId::proportional(11.0);
-        let max_w = (rect.width() - 44.0).max(180.0);
-        let mut lines: Vec<(String, Color32, egui::FontId, Option<NoticeJump>)> = Vec::new();
+    /// The overlay's lines as text, with no painting and no layout in sight: what
+    /// the panel says, and what copying it gives. `diag_notice` lays these out and
+    /// `notice_clip*` turn them into clipboard text, so the two can never drift
+    /// apart and the wording is testable without a window.
+    fn notice_lines(&self) -> Vec<NoticeLine> {
+        let mut lines: Vec<NoticeLine> = Vec::new();
 
         // A file that fails to elaborate does not throw the running design away:
         // the canvas keeps the board it already had, so say which file failed and
@@ -7164,69 +8294,91 @@ impl App {
                 .as_deref()
                 .map(short_name)
                 .unwrap_or_else(|| "no design".to_string());
-            lines.push((
-                format!("\u{26a0} {} did not elaborate: {}", short_name(p), e),
-                th.warn,
-                head.clone(),
-                None,
-            ));
-            lines.push((
-                format!("the board on screen still belongs to {shown}"),
-                th.dim,
-                sub.clone(),
-                None,
-            ));
+            lines.push(NoticeLine {
+                text: format!("\u{26a0} {} did not elaborate: {}", short_name(p), e),
+                style: NoticeStyle::Fail,
+                jump: None,
+                copy: None,
+            });
+            lines.push(NoticeLine {
+                text: format!("the board on screen still belongs to {shown}"),
+                style: NoticeStyle::Dim,
+                jump: None,
+                copy: None,
+            });
         }
         // Syntax problems in the files this design was built from: one row each,
         // each opening that line in the source view.
         if !self.load_diags.is_empty() {
             let n = self.load_diags.len();
-            lines.push((
-                format!("\u{2715} {n} syntax problem(s) in the loaded design"),
-                th.warn,
-                head.clone(),
-                None,
-            ));
+            lines.push(NoticeLine {
+                text: format!("\u{2715} {n} syntax problem(s) in the loaded design"),
+                style: NoticeStyle::Fail,
+                jump: None,
+                copy: None,
+            });
             for (file, d) in self.load_diags.iter().take(6) {
-                lines.push((
-                    format!("  {}:{}  {}", short_name(file), d.line, d.msg),
-                    th.text,
-                    sub.clone(),
-                    Some(NoticeJump::Line(file.clone(), d.line)),
-                ));
+                lines.push(NoticeLine {
+                    text: format!("  {}:{}  {}", short_name(file), d.line, d.msg),
+                    style: NoticeStyle::Item,
+                    jump: Some(NoticeJump::Line(file.clone(), d.line)),
+                    copy: None,
+                });
             }
             if n > 6 {
-                lines.push((
-                    format!("  \u{2026} +{} more", n - 6),
-                    th.dim,
-                    sub.clone(),
-                    None,
-                ));
+                lines.push(NoticeLine {
+                    text: format!("  \u{2026} +{} more", n - 6),
+                    style: NoticeStyle::Dim,
+                    jump: None,
+                    copy: None,
+                });
             }
         }
         // Elaboration notes: they do not stop the design, but they say parts of
         // it were dropped or assumed — reachable from the board too.
         if !self.sim.warnings.is_empty() {
-            lines.push((
-                format!(
-                    "\u{2691} {} elaboration note(s) \u{2014} click to read",
+            lines.push(NoticeLine {
+                text: format!(
+                    "\u{2691} {} elaboration note(s) \u{2014} click to read, right-click to copy",
                     self.sim.warnings.len()
                 ),
-                th.dim,
-                sub.clone(),
-                Some(NoticeJump::Notes),
-            ));
+                style: NoticeStyle::Dim,
+                jump: Some(NoticeJump::Notes),
+                // the notes themselves: the row is only a count, and the panel
+                // would elide it anyway, so copying it must give what was asked
+                // for, in full.
+                copy: Some(self.sim.warnings.join("\n")),
+            });
         }
+        lines
+    }
+
+    /// Lay the lines out for this much room: one row each, elided to fit, with the
+    /// panel they sit on. A clean design has no rows and no panel.
+    fn diag_notice(&self, painter: &egui::Painter, rect: Rect) -> (Rect, Vec<NoticeRow>) {
+        let th = self.th;
+        let head = egui::FontId::proportional(12.5);
+        let sub = egui::FontId::proportional(11.0);
+        let max_w = (rect.width() - 44.0).max(180.0);
+        let lines = self.notice_lines();
         if lines.is_empty() {
             return (Rect::NOTHING, Vec::new());
         }
         let mut rows: Vec<NoticeRow> = Vec::new();
-        for (text, color, font, jump) in lines {
+        for line in lines {
+            let (color, font) = match line.style {
+                NoticeStyle::Fail => (th.warn, head.clone()),
+                NoticeStyle::Dim => (th.dim, sub.clone()),
+                NoticeStyle::Item => (th.text, sub.clone()),
+            };
+            let text = line.text;
             rows.push(NoticeRow {
                 rect: Rect::NOTHING,
                 gal: Self::elide(painter, &text, max_w, &font, color),
                 color,
-                jump,
+                jump: line.jump,
+                copy: line.copy,
+                text,
             });
         }
         let w = rows.iter().fold(0.0f32, |a, r| a.max(r.gal.rect.width()));
@@ -7273,6 +8425,210 @@ impl App {
         }
     }
 
+    /// Allocate every overlay row, clickable or not, so each one can also be
+    /// right-clicked to copy it. Must run before `paint_board`: egui resolves
+    /// overlapping widgets top-down by allocation order, which is what keeps a
+    /// press on the panel from panning the board or probing the port underneath
+    /// (the same ordering the minimap relies on).
+    fn notice_alloc(&self, ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect) -> NoticeLayer {
+        let (panel, rows) = self.diag_notice(painter, rect);
+        let hits = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                // `Id::unique` would be a different id every frame, and a context
+                // menu is remembered by id: open it on one frame, act on it the
+                // next. So each row is named by what it says instead.
+                let id = egui::Id::new(("svboard-notice", i, r.text.clone()));
+                ui.interact(r.rect, id, Sense::click())
+            })
+            .collect();
+        NoticeLayer { panel, rows, hits }
+    }
+
+    /// Paint the overlay over the finished board, then act on what happened to
+    /// its rows: hover marks the rows that lead somewhere, a left click follows
+    /// them, and a right click on any row offers its text to the clipboard —
+    /// including for the rows that lead nowhere, and for the note list the row
+    /// only counts.
+    fn notice_layer(&mut self, l: NoticeLayer, painter: &egui::Painter, ctx: &egui::Context) {
+        let NoticeLayer { panel, rows, hits } = l;
+        self.paint_diag_notice(painter, panel, &rows);
+        let mut jump: Option<NoticeJump> = None;
+        for (i, rr) in hits.into_iter().enumerate() {
+            let row = &rows[i];
+            if rr.hovered() && row.jump.is_some() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                painter.line_segment(
+                    [
+                        Pos2::new(row.rect.min.x + 3.5, row.rect.min.y + 1.0),
+                        Pos2::new(row.rect.min.x + 3.5, row.rect.max.y - 1.0),
+                    ],
+                    Stroke::new(2.0, self.th.warn),
+                );
+            }
+            // Registered on every frame, not only the one that was right-clicked:
+            // egui remembers the open menu by id and redraws it from here, so
+            // calling this only on the click would open it for a single frame and
+            // never let the hand reach it.
+            rr.context_menu(|ui| {
+                ui.label(egui::RichText::new(elide_for_menu(&row.text)).small().weak());
+                if ui
+                    .button("copy this line")
+                    .on_hover_text("one line whole: a syntax problem, or every note when the row only counts them")
+                    .clicked()
+                {
+                    ui.ctx().copy_text(notice_clip(&rows, i));
+                    ui.close();
+                }
+                if ui
+                    .button(format!("copy all {} line(s)", rows.len()))
+                    .on_hover_text("the whole panel, as one block")
+                    .clicked()
+                {
+                    ui.ctx().copy_text(notice_clip_all(&rows));
+                    ui.close();
+                }
+            });
+            if rr.clicked() {
+                jump = row.jump.clone();
+            }
+        }
+        match jump {
+            Some(NoticeJump::Line(p, line)) => self.open_diag_line(ctx, &p, line),
+            Some(NoticeJump::Notes) => self.warnings_open = true,
+            None => {}
+        }
+    }
+
+    /// The elaboration notes as a window: every note in full, wrapped to the
+    /// window instead of running off it, drag-selectable like any other text, and
+    /// one button away from the clipboard whole. Opened from the activity bar, the
+    /// status bar and the board's own overlay row.
+    /// One entry of the Panels menu: a check mark on what is on screen, and a
+    /// click that flips the panel and writes the same setting the activity bar
+    /// writes, so the choice outlives the window either way. `key` is empty for
+    /// panels that are not a setting (yet). True when the entry was clicked.
+    fn panel_toggle(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: &str,
+        on: bool,
+        tip: &str,
+        key: &str,
+    ) -> bool {
+        let r = ui
+            .button(if on {
+                format!("✓ {label}")
+            } else {
+                format!("  {label}")
+            })
+            .on_hover_text(tip);
+        if !r.clicked() {
+            return false;
+        }
+        if !key.is_empty() {
+            self.cfg.set(true, key, Some(serde_json::json!(!on)));
+        }
+        true
+    }
+
+    /// The prompt "Run to Time…" opens: one box for a time, read the way the
+    /// waveform ruler reads one, and a line saying where the clock is so a bare
+    /// number can be judged against it. Enter runs; Esc closes.
+    fn run_to_window(&mut self, ctx: &Context) {
+        if !self.run_to_open {
+            return;
+        }
+        let mut open = true;
+        let mut go: Option<i64> = None;
+        let now = waves::fmt_t(waves::t_fs(self.sim.time_ns));
+        egui::Window::new("Run to time")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 48.0))
+            .show(ctx, |ui| {
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.run_to_text)
+                        .hint_text("e.g. 2us, 800ns, 30")
+                        .desired_width(220.0),
+                );
+                if self.run_to_focus {
+                    r.request_focus();
+                    self.run_to_focus = false;
+                }
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.label(
+                    egui::RichText::new(format!(
+                        "a bare number is nanoseconds · the design is at {now}"
+                    ))
+                    .small()
+                    .weak(),
+                );
+                if ui.button("Run").clicked() || enter {
+                    match waves::parse_time(&self.run_to_text) {
+                        Some(fs) => go = Some(fs),
+                        None => self.status = "not a time: try 2us, 800 ns, or 30".into(),
+                    }
+                }
+            });
+        self.run_to_open = open;
+        if let Some(fs) = go {
+            self.run_to_time(fs);
+        }
+    }
+
+    fn notes_window(&mut self, ctx: &egui::Context) {
+        let mut wopen = true;
+        let th = self.th;
+        egui::Window::new("Elaboration notes & warnings")
+            .open(&mut wopen)
+            .resizable(true)
+            // a width to wrap at: without one the window is as wide as its
+            // longest note, which for an elaboration note is a line no one reads
+            .default_width(560.0)
+            .default_pos([140.0, 70.0])
+            .show(ctx, |ui| {
+                let n = self.sim.warnings.len();
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(format!("copy all {n}"))
+                        .on_hover_text("put every note on the clipboard, one per line")
+                        .clicked()
+                    {
+                        ctx.copy_text(self.sim.warnings.join("\n"));
+                    }
+                    ui.label(
+                        egui::RichText::new("drag over a note to select it, right-click for Copy")
+                            .small()
+                            .color(th.dim),
+                    );
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(420.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if self.sim.warnings.is_empty() {
+                            ui.label("none");
+                        }
+                        for w in &self.sim.warnings {
+                            // A painted board row is elided to fit the panel; here
+                            // the note is shown whole, and selectable(true) is what
+                            // makes dragging over it copy a word rather than pan a
+                            // view.
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(w).color(th.text))
+                                    .selectable(true)
+                                    .wrap(),
+                            );
+                        }
+                    });
+            });
+        self.warnings_open = wopen;
+    }
+
     /// Jump from a board diagnostic to the offending line: open the file, switch
     /// to the source view, and scroll its editor to that line.
     fn open_diag_line(&mut self, ctx: &Context, path: &str, line: usize) {
@@ -7292,7 +8648,7 @@ impl App {
             editor::jump(ctx, &mut leaf.editor, path, id, start, end);
         }
         self.active_pane = pane;
-        self.view_source = true;
+        self.center_on_code();
         self.status = format!("\u{2192} {}:{} (syntax)", short_name(path), line);
     }
 
@@ -7373,15 +8729,33 @@ impl App {
                 if let Some((sid, ni, _)) = best {
                     self.hover_gate = Some((sid, ni));
                 }
-                if self.hover_port.is_none() && self.hover_net.is_none() && self.hover_gate.is_none() {
+                if self.hover_port.is_none()
+                    && self.hover_net.is_none()
+                    && self.hover_gate.is_none()
+                {
                     let mut closest = hit;
                     for b in &self.lay.boxes {
-                        let (Some(net), Some(o)) = (self.lay.gates.get(&b.scope), self.lay.gate_origin.get(&b.scope)) else { continue };
+                        let (Some(net), Some(o)) = (
+                            self.lay.gates.get(&b.scope),
+                            self.lay.gate_origin.get(&b.scope),
+                        ) else {
+                            continue;
+                        };
                         let local = Pos2::new(wp.x - o[0], wp.y - o[1]);
-                        if local.x < -hit || local.y < -hit || local.x > net.w + hit || local.y > net.h + hit { continue; }
+                        if local.x < -hit
+                            || local.y < -hit
+                            || local.x > net.w + hit
+                            || local.y > net.h + hit
+                        {
+                            continue;
+                        }
                         for w in &net.wires {
                             for pair in w.pts.windows(2) {
-                                let distance = seg_distance(Pos2::new(pair[0].0, pair[0].1), Pos2::new(pair[1].0, pair[1].1), local);
+                                let distance = seg_distance(
+                                    Pos2::new(pair[0].0, pair[0].1),
+                                    Pos2::new(pair[1].0, pair[1].1),
+                                    local,
+                                );
                                 if distance < closest {
                                     closest = distance;
                                     self.hover_gate_wire = Some((b.scope, w.src));
@@ -7393,7 +8767,11 @@ impl App {
             }
             // module / generate box: fallback when nothing more specific is
             // under the pointer; the shallowest (outermost) box wins
-            if self.hover_port.is_none() && self.hover_net.is_none() && self.hover_gate.is_none() && self.hover_gate_wire.is_none() {
+            if self.hover_port.is_none()
+                && self.hover_net.is_none()
+                && self.hover_gate.is_none()
+                && self.hover_gate_wire.is_none()
+            {
                 let mut best: Option<(usize, usize)> = None; // (scope, depth)
                 for b in &self.lay.boxes {
                     if b.rect[0] <= wp.x
@@ -7421,7 +8799,9 @@ impl App {
         // A summary takes precedence over crossing board wires.
         let hovered_summary = if self.hover_port.is_none() {
             self.hover_gate.filter(|&(sid, ni)| {
-                self.lay.gates.get(&sid)
+                self.lay
+                    .gates
+                    .get(&sid)
                     .and_then(|net| net.nodes.get(ni))
                     .is_some_and(|node| node.summary_target.is_some())
             })
@@ -7438,7 +8818,10 @@ impl App {
         }
 
         // click
-        if let Some(pp) = resp.interact_pointer_pos().filter(|_| hovered_summary.is_none()) {
+        if let Some(pp) = resp
+            .interact_pointer_pos()
+            .filter(|_| hovered_summary.is_none())
+        {
             let wp = self.to_world(pp);
             let hit = 9.0 / zoom;
             let hit_port = nearest_port(&self.lay.ports, wp, hit);
@@ -7668,27 +9051,51 @@ impl App {
             if pts.len() >= 2 {
                 painter.add(egui::Shape::line(
                     pts,
-                    Stroke::new(if hot { 2.8 } else if w.bold { 2.4 } else { 1.2 }, col),
+                    Stroke::new(
+                        if hot {
+                            2.8
+                        } else if w.bold {
+                            2.4
+                        } else {
+                            1.2
+                        },
+                        col,
+                    ),
                 ));
             }
         }
-        for (_, w) in self.lay.wires.iter().enumerate().filter(|(i, _)| highlight.wires[*i]) {
+        for (_, w) in self
+            .lay
+            .wires
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| highlight.wires[*i])
+        {
             if !polyline_visible(&w.pts, world_vis) || w.pts.len() < 2 {
                 continue;
             }
-            let pts: Vec<Pos2> = w.pts.iter().map(|p| self.to_screen(Pos2::new(p.x, p.y))).collect();
+            let pts: Vec<Pos2> = w
+                .pts
+                .iter()
+                .map(|p| self.to_screen(Pos2::new(p.x, p.y)))
+                .collect();
             painter.add(egui::Shape::line(pts.clone(), Stroke::new(6.0, th.board)));
             painter.add(egui::Shape::line(pts, Stroke::new(3.2, th.accent)));
         }
         if self.hover_net.is_some() || self.hover_port.is_some() {
-            let endpoints: std::collections::HashSet<_> = self.lay.wires.iter()
+            let endpoints: std::collections::HashSet<_> = self
+                .lay
+                .wires
+                .iter()
                 .zip(&highlight.wires)
                 .filter(|(_, hot)| **hot)
                 .flat_map(|(w, _)| w.pts.first().into_iter().chain(w.pts.last()))
                 .map(|p| (p.x.to_bits(), p.y.to_bits()))
                 .collect();
             for (&sid, net) in &self.lay.gates {
-                let Some(origin) = self.lay.gate_origin.get(&sid) else { continue };
+                let Some(origin) = self.lay.gate_origin.get(&sid) else {
+                    continue;
+                };
                 for n in &net.nodes {
                     let x = match n.kind {
                         gates::Kind::Input => n.x,
@@ -7699,15 +9106,25 @@ impl App {
                     if endpoints.contains(&(anchor.0.to_bits(), anchor.1.to_bits())) {
                         let r = Rect::from_min_max(
                             self.to_screen(Pos2::new(origin[0] + n.x - 2.5, origin[1] + n.y - 2.5)),
-                            self.to_screen(Pos2::new(origin[0] + n.x + n.w + 2.5, origin[1] + n.y + n.h + 2.5)),
+                            self.to_screen(Pos2::new(
+                                origin[0] + n.x + n.w + 2.5,
+                                origin[1] + n.y + n.h + 2.5,
+                            )),
                         );
-                        painter.rect_stroke(r, 3.0, Stroke::new(1.5, th.accent), egui::StrokeKind::Middle);
+                        painter.rect_stroke(
+                            r,
+                            3.0,
+                            Stroke::new(1.5, th.accent),
+                            egui::StrokeKind::Middle,
+                        );
                     }
                 }
             }
         }
         if let Some((sid, src)) = self.hover_gate_wire {
-            if let (Some(net), Some(origin)) = (self.lay.gates.get(&sid), self.lay.gate_origin.get(&sid)) {
+            if let (Some(net), Some(origin)) =
+                (self.lay.gates.get(&sid), self.lay.gate_origin.get(&sid))
+            {
                 let canvas = EguiCanvas {
                     painter,
                     origin: self.to_screen(Pos2::new(origin[0], origin[1])),
@@ -7721,8 +9138,15 @@ impl App {
                 continue;
             }
             let p = self.to_screen(Pos2::new(d.pos.x, d.pos.y));
-            painter.circle_filled(p, if highlight.dots[i] { 4.0 } else { 2.6 },
-                if highlight.dots[i] { th.accent } else { th.wire(pal_rgb(d.color)) });
+            painter.circle_filled(
+                p,
+                if highlight.dots[i] { 4.0 } else { 2.6 },
+                if highlight.dots[i] {
+                    th.accent
+                } else {
+                    th.wire(pal_rgb(d.color))
+                },
+            );
         }
 
         // ports with live values
@@ -7758,7 +9182,13 @@ impl App {
                 } else if v.top() {
                     txt = format!("{} ●", p.name);
                 }
-                let col = if hot { th.text } else if is_out { th.out_text } else { th.in_text };
+                let col = if hot {
+                    th.text
+                } else if is_out {
+                    th.out_text
+                } else {
+                    th.in_text
+                };
                 let align = if is_out {
                     egui::Align2::RIGHT_CENTER
                 } else {
@@ -7812,7 +9242,10 @@ impl App {
         }
         let k = (max_w / b[2]).min(max_h / b[3]).min(2.0);
         let size = Vec2::new(b[2] * k, b[3] * k);
-        Some(Rect::from_min_size(area.max - size - Vec2::splat(10.0), size))
+        Some(Rect::from_min_size(
+            area.max - size - Vec2::splat(10.0),
+            size,
+        ))
     }
 
     /// Draw the minimap: a flat overview of the whole layout (net routes,
@@ -7853,14 +9286,20 @@ impl App {
         }
         // port pins as tiny dots
         for p in &self.lay.ports {
-            let col = if p.dir == "output" { th.out_body } else { th.in_body };
+            let col = if p.dir == "output" {
+                th.out_body
+            } else {
+                th.in_body
+            };
             painter.circle_filled(m2p(Pos2::new(p.pos.x, p.pos.y)), 1.2, col);
         }
 
         // viewport: the world rect the canvas currently shows, clipped to the
         // design bounds so the marker stays inside the panel
-        let wr = Rect::from_min_max(self.to_world(canvas.min), self.to_world(canvas.max))
-            .intersect(Rect::from_min_max(Pos2::new(b[0], b[1]), Pos2::new(b[2], b[3])));
+        let wr =
+            Rect::from_min_max(self.to_world(canvas.min), self.to_world(canvas.max)).intersect(
+                Rect::from_min_max(Pos2::new(b[0], b[1]), Pos2::new(b[2], b[3])),
+            );
         if wr.min.x <= wr.max.x && wr.min.y <= wr.max.y {
             let vr = Rect::from_min_max(m2p(wr.min), m2p(wr.max));
             if vr.width() > 1.0 && vr.height() > 1.0 {
@@ -7878,7 +9317,12 @@ impl App {
         }
 
         // frame + quiet label (the label only brightens while hovered)
-        painter.rect_stroke(mm, 4.0, Stroke::new(1.0, th.border), egui::StrokeKind::Middle);
+        painter.rect_stroke(
+            mm,
+            4.0,
+            Stroke::new(1.0, th.border),
+            egui::StrokeKind::Middle,
+        );
         painter.text(
             mm.min + Vec2::new(5.0, 4.0),
             egui::Align2::LEFT_TOP,
@@ -7929,31 +9373,66 @@ impl App {
         let mut lines: Vec<(String, String)> = Vec::new();
         if self.hover_port.is_some() || self.hover_net.is_some() {
             let highlight = self.lay.highlight(self.hover_net, self.hover_port);
-            let endpoints: Vec<String> = self.lay.ports.iter().zip(&highlight.ports)
+            let endpoints: Vec<String> = self
+                .lay
+                .ports
+                .iter()
+                .zip(&highlight.ports)
                 .filter(|(_, connected)| **connected)
                 .map(|(p, _)| format!("{}.{}", self.sim.scopes[p.scope].path, p.name))
                 .collect();
-            let shown = endpoints.iter().take(6).cloned().collect::<Vec<_>>().join(", ");
-            let suffix = if endpoints.len() > 6 { format!(" +{} more", endpoints.len() - 6) } else { String::new() };
+            let shown = endpoints
+                .iter()
+                .take(6)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let suffix = if endpoints.len() > 6 {
+                format!(" +{} more", endpoints.len() - 6)
+            } else {
+                String::new()
+            };
             let title = if let Some(pi) = self.hover_port {
                 let p = &self.lay.ports[pi];
-                format!("{} — {}.{} · {}", p.dir, self.sim.scopes[p.scope].path, p.name, self.sim.read(&p.loc).fmt_compact())
+                format!(
+                    "{} — {}.{} · {}",
+                    p.dir,
+                    self.sim.scopes[p.scope].path,
+                    p.name,
+                    self.sim.read(&p.loc).fmt_compact()
+                )
             } else {
                 format!("net — {}", self.lay.wires[self.hover_net.unwrap()].label)
             };
-            lines.push((title, if endpoints.is_empty() { "click to inspect".into() } else { format!("Connected: {shown}{suffix}") }));
+            lines.push((
+                title,
+                if endpoints.is_empty() {
+                    "click to inspect".into()
+                } else {
+                    format!("Connected: {shown}{suffix}")
+                },
+            ));
         } else if let Some((sid, src)) = self.hover_gate_wire {
             let net = &self.lay.gates[&sid];
             let node = &net.nodes[src];
-            let name = node.sig.as_deref().filter(|s| !s.is_empty()).unwrap_or(&node.label);
-            lines.push((format!("logic trace — {name}"),
-                format!("{} connected symbol(s)", gate_wire_nodes(net, src).len())));
+            let name = node
+                .sig
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&node.label);
+            lines.push((
+                format!("logic trace — {name}"),
+                format!("{} connected symbol(s)", gate_wire_nodes(net, src).len()),
+            ));
         } else if let Some((sid, ni)) = self.hover_gate {
             let Some(net) = self.lay.gates.get(&sid) else {
                 return;
             };
             let Some(n) = net.nodes.get(ni) else { return };
             let (what, why) = n.kind.describe();
+            // A summary box is named for the signal it drives, so the hover text
+            // is where "12 gates and 3 registers hide inside it" still gets said.
+            let note = net.summary_note(ni);
             let mut title = match n.kind {
                 gates::Kind::Input | gates::Kind::Output | gates::Kind::Tap => {
                     format!(
@@ -7962,14 +9441,17 @@ impl App {
                         if n.label.is_empty() { "?" } else { &n.label }
                     )
                 }
+                _ if note.is_some() => n.label.clone(),
                 _ => what.to_string(),
             };
             if n.bits > 1 {
                 title = format!("{title} [{}-bit]", n.bits);
             }
-            let mut detail = why.to_string();
-            if n.summary_target.is_some() {
-                title = format!("{} — {}", n.label, n.sig.as_deref().unwrap_or("?"));
+            let mut detail = match &note {
+                Some(note) => note.clone(),
+                None => why.to_string(),
+            };
+            if n.summary_target.is_some() && note.is_none() {
                 detail = "Click to inspect the detailed logic".to_string();
             }
             if let Some(lv) = gates::live_value(&self.sim, sid, n) {
@@ -8231,10 +9713,7 @@ impl App {
         self.wview.hits.clear();
         let now = waves::t_fs(self.sim.time_ns);
         self.wview.follow_now(now);
-        self.status = format!(
-            "back to the running design: {} row(s)",
-            self.watches.len()
-        );
+        self.status = format!("back to the running design: {} row(s)", self.watches.len());
     }
 
     /// Write the panel's recording out as a VCD.
@@ -8285,10 +9764,7 @@ impl App {
                 let skipped = if r.skipped.is_empty() {
                     String::new()
                 } else {
-                    format!(
-                        "; not exportable: {}",
-                        r.skipped.join(", ")
-                    )
+                    format!("; not exportable: {}", r.skipped.join(", "))
                 };
                 self.status = format!(
                     "wrote {} signal(s), {} change(s) to {}{skipped}",
@@ -8325,11 +9801,13 @@ impl App {
                     waves::fmt_t(t)
                 );
             }
-            None => self.status = format!(
-                "no {} edge after {}",
-                if back { "earlier" } else { "later" },
-                waves::fmt_t(from)
-            ),
+            None => {
+                self.status = format!(
+                    "no {} edge after {}",
+                    if back { "earlier" } else { "later" },
+                    waves::fmt_t(from)
+                )
+            }
         }
     }
 
@@ -8392,7 +9870,9 @@ impl App {
         let Some(w) = self.watches.get_mut(i) else {
             return;
         };
-        let clean = alias.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+        let clean = alias
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty());
         match clean {
             Some(a) => {
                 w.alias = Some(a.clone());
@@ -8420,7 +9900,15 @@ impl App {
             .watches
             .iter()
             .filter_map(|w| w.find_value(from, &want, back).map(|t| (t, w.name.clone())))
-            .reduce(|a, b| if back { if b.0 > a.0 { b } else { a } } else if b.0 < a.0 { b } else { a });
+            .reduce(|a, b| {
+                if back {
+                    if b.0 > a.0 { b } else { a }
+                } else if b.0 < a.0 {
+                    b
+                } else {
+                    a
+                }
+            });
         match best {
             Some((t, name)) => {
                 self.wview.follow = false;
@@ -8433,10 +9921,12 @@ impl App {
                     waves::fmt_t(t)
                 );
             }
-            None => self.status = format!(
-                "no watched row became \u{201c}{want}\u{201d} {} the marker",
-                if back { "before" } else { "after" }
-            ),
+            None => {
+                self.status = format!(
+                    "no watched row became \u{201c}{want}\u{201d} {} the marker",
+                    if back { "before" } else { "after" }
+                )
+            }
         }
     }
 
@@ -8494,8 +9984,7 @@ impl App {
     fn goto_wave_time(&mut self) {
         let raw = self.wave_goto.trim().to_string();
         if raw.is_empty() {
-            self.status =
-                "type a time to go to: 287ns, 1.5us, 30ps (a bare number is ns)".into();
+            self.status = "type a time to go to: 287ns, 1.5us, 30ps (a bare number is ns)".into();
             return;
         }
         match waves::parse_time(&raw) {
@@ -8505,9 +9994,10 @@ impl App {
                     .ensure_visible(t, self.wave_px_per_fs, self.wave_plot_w);
                 self.status = format!("marker at {}", waves::fmt_t(t));
             }
-            None => self.status = format!(
-                "{raw:?} is not a time: try 287ns, 1.5us, 30ps, or 287 for ns"
-            ),
+            None => {
+                self.status =
+                    format!("{raw:?} is not a time: try 287ns, 1.5us, 30ps, or 287 for ns")
+            }
         }
     }
 
@@ -8639,11 +10129,19 @@ impl App {
                             ui.close();
                         }
                         ui.horizontal(|ui| {
-                            if ui.button("\u{2191}").on_hover_text("move this row up").clicked() {
+                            if ui
+                                .button("\u{2191}")
+                                .on_hover_text("move this row up")
+                                .clicked()
+                            {
                                 act = Some(WaveAct::Move(ti, -1));
                                 ui.close();
                             }
-                            if ui.button("\u{2193}").on_hover_text("move this row down").clicked() {
+                            if ui
+                                .button("\u{2193}")
+                                .on_hover_text("move this row down")
+                                .clicked()
+                            {
                                 act = Some(WaveAct::Move(ti, 1));
                                 ui.close();
                             }
@@ -8685,7 +10183,11 @@ impl App {
             Some(WaveAct::Invert(i)) => {
                 if i < self.watches.len() {
                     self.watches[i].invert = !self.watches[i].invert;
-                    self.status = format!("{}: invert {}", self.watches[i].name, if self.watches[i].invert { "on" } else { "off" });
+                    self.status = format!(
+                        "{}: invert {}",
+                        self.watches[i].name,
+                        if self.watches[i].invert { "on" } else { "off" }
+                    );
                 }
             }
             Some(WaveAct::Copy(i)) => {
@@ -8783,14 +10285,18 @@ enum DetailHover {
 fn gate_detail_hit(net: &gates::Net, point: Pos2, tolerance: f32) -> Option<DetailHover> {
     if let Some((i, node)) = net.nodes.iter().enumerate().find(|(_, n)| {
         n.kind != gates::Kind::Dummy
-            && point.x >= n.x && point.x <= n.x + n.w
-            && point.y >= n.y && point.y <= n.y + n.h
+            && point.x >= n.x
+            && point.x <= n.x + n.w
+            && point.y >= n.y
+            && point.y <= n.y + n.h
     }) {
         if matches!(node.kind, gates::Kind::Input | gates::Kind::Output) {
             let source = if node.kind == gates::Kind::Input {
                 Some(i)
             } else {
-                node.ins.first().and_then(|&input| gate_real_source(net, input))
+                node.ins
+                    .first()
+                    .and_then(|&input| gate_real_source(net, input))
             };
             if let Some(src) = source.filter(|&src| net.wires.iter().any(|w| w.src == src)) {
                 return Some(DetailHover::Trace(src));
@@ -8798,16 +10304,27 @@ fn gate_detail_hit(net: &gates::Net, point: Pos2, tolerance: f32) -> Option<Deta
         }
         return Some(DetailHover::Node(i));
     }
-    net.wires.iter().filter_map(|wire| {
-        let distance = wire.pts.windows(2).map(|p| {
-            seg_distance(Pos2::new(p[0].0, p[0].1), Pos2::new(p[1].0, p[1].1), point)
-        }).fold(f32::INFINITY, f32::min);
-        (distance <= tolerance).then_some((wire.src, distance))
-    }).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(src, _)| DetailHover::Trace(src))
+    net.wires
+        .iter()
+        .filter_map(|wire| {
+            let distance = wire
+                .pts
+                .windows(2)
+                .map(|p| seg_distance(Pos2::new(p[0].0, p[0].1), Pos2::new(p[1].0, p[1].1), point))
+                .fold(f32::INFINITY, f32::min);
+            (distance <= tolerance).then_some((wire.src, distance))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(src, _)| DetailHover::Trace(src))
 }
 
 fn gate_detail_canvas(
-    ui: &mut egui::Ui, net: &gates::Net, sim: &Sim, scope: usize, zoom: f32, th: &Theme,
+    ui: &mut egui::Ui,
+    net: &gates::Net,
+    sim: &Sim,
+    scope: usize,
+    zoom: f32,
+    th: &Theme,
 ) -> Option<DetailHover> {
     let pad = 24.0;
     let size = Vec2::new((net.w + 2.0 * pad) * zoom, (net.h + 2.0 * pad) * zoom);
@@ -8818,23 +10335,51 @@ fn gate_detail_canvas(
         origin: resp.rect.min + Vec2::splat(pad * zoom),
         k: zoom,
     };
-    gates::draw(net, &mut canvas, th, th.box_leaf, &|i| gates::live_value(sim, scope, &net.nodes[i]));
-    let hover = resp.hover_pos().filter(|pos| ui.clip_rect().contains(*pos)).and_then(|pos| {
-        let local = (pos - canvas.origin) / zoom;
-        gate_detail_hit(net, Pos2::new(local.x, local.y), 9.0 / zoom)
+    gates::draw(net, &mut canvas, th, th.box_leaf, &|i| {
+        gates::live_value(sim, scope, &net.nodes[i])
     });
+    let hover = resp
+        .hover_pos()
+        .filter(|pos| ui.clip_rect().contains(*pos))
+        .and_then(|pos| {
+            let local = (pos - canvas.origin) / zoom;
+            gate_detail_hit(net, Pos2::new(local.x, local.y), 9.0 / zoom)
+        });
     match hover {
         Some(DetailHover::Trace(src)) => {
             draw_gate_wire_highlight(&canvas, net, src, th.box_leaf, th.accent);
             let node = &net.nodes[src];
-            let name = node.sig.as_deref().filter(|s| !s.is_empty()).unwrap_or(&node.label);
-            let endpoints = gate_wire_nodes(net, src).into_iter().map(|i| {
-                let n = &net.nodes[i];
-                let (kind, _) = n.kind.describe();
-                if n.label.is_empty() { kind.to_string() } else { format!("{kind} — {}", n.label) }
-            }).collect::<Vec<_>>();
-            let suffix = if endpoints.len() > 6 { format!(" +{} more", endpoints.len() - 6) } else { String::new() };
-            resp.on_hover_text(format!("logic trace — {name}\nConnected: {}{suffix}", endpoints.iter().take(6).cloned().collect::<Vec<_>>().join(", ")));
+            let name = node
+                .sig
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&node.label);
+            let endpoints = gate_wire_nodes(net, src)
+                .into_iter()
+                .map(|i| {
+                    let n = &net.nodes[i];
+                    let (kind, _) = n.kind.describe();
+                    if n.label.is_empty() {
+                        kind.to_string()
+                    } else {
+                        format!("{kind} — {}", n.label)
+                    }
+                })
+                .collect::<Vec<_>>();
+            let suffix = if endpoints.len() > 6 {
+                format!(" +{} more", endpoints.len() - 6)
+            } else {
+                String::new()
+            };
+            resp.on_hover_text(format!(
+                "logic trace — {name}\nConnected: {}{suffix}",
+                endpoints
+                    .iter()
+                    .take(6)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         Some(DetailHover::Node(i)) => {
             let node = &net.nodes[i];
@@ -8843,7 +10388,11 @@ fn gate_detail_canvas(
             resp.on_hover_text(format!(
                 "{}{}\n{}{}",
                 name,
-                if node.label.is_empty() { String::new() } else { format!(" — {}", node.label) },
+                if node.label.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", node.label)
+                },
                 description,
                 value.map_or_else(String::new, |v| format!("\nValue: {}", v.text))
             ));
@@ -8854,12 +10403,24 @@ fn gate_detail_canvas(
 }
 
 fn draw_gate_wire_highlight(
-    canvas: &EguiCanvas<'_>, net: &gates::Net, src: usize, background: Color32, accent: Color32,
+    canvas: &EguiCanvas<'_>,
+    net: &gates::Net,
+    src: usize,
+    background: Color32,
+    accent: Color32,
 ) {
-    for wire in net.wires.iter().filter(|wire| wire.src == src && wire.pts.len() >= 2) {
+    for wire in net
+        .wires
+        .iter()
+        .filter(|wire| wire.src == src && wire.pts.len() >= 2)
+    {
         let pts: Vec<Pos2> = wire.pts.iter().map(|&point| canvas.p(point)).collect();
-        canvas.painter.add(egui::Shape::line(pts.clone(), Stroke::new(6.0, background)));
-        canvas.painter.add(egui::Shape::line(pts, Stroke::new(3.2, accent)));
+        canvas
+            .painter
+            .add(egui::Shape::line(pts.clone(), Stroke::new(6.0, background)));
+        canvas
+            .painter
+            .add(egui::Shape::line(pts, Stroke::new(3.2, accent)));
     }
     for i in gate_wire_nodes(net, src) {
         let node = &net.nodes[i];
@@ -8867,7 +10428,12 @@ fn draw_gate_wire_highlight(
             canvas.p((node.x - 2.5, node.y - 2.5)),
             canvas.p((node.x + node.w + 2.5, node.y + node.h + 2.5)),
         );
-        canvas.painter.rect_stroke(rect, 3.0, Stroke::new(1.5, accent), egui::StrokeKind::Middle);
+        canvas.painter.rect_stroke(
+            rect,
+            3.0,
+            Stroke::new(1.5, accent),
+            egui::StrokeKind::Middle,
+        );
     }
 }
 
@@ -8889,7 +10455,11 @@ fn gate_wire_nodes(net: &gates::Net, src: usize) -> Vec<usize> {
         if node.kind == gates::Kind::Dummy || i == src {
             continue;
         }
-        if node.ins.iter().any(|&input| gate_real_source(net, input) == Some(src)) {
+        if node
+            .ins
+            .iter()
+            .any(|&input| gate_real_source(net, input) == Some(src))
+        {
             result.push(i);
         }
     }
@@ -8919,20 +10489,38 @@ fn polyline_near(pts: &[layout::Pos], p: Pos2, tol: f32) -> bool {
 }
 
 fn nearest_wire(wires: &[layout::WireNode], p: Pos2, tol: f32) -> Option<usize> {
-    wires.iter().enumerate().filter_map(|(i, wire)| {
-        let distance = wire.pts.windows(2).map(|pair| {
-            seg_distance(Pos2::new(pair[0].x, pair[0].y), Pos2::new(pair[1].x, pair[1].y), p)
-        }).fold(f32::INFINITY, f32::min);
-        (distance <= tol).then_some((i, distance))
-    }).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+    wires
+        .iter()
+        .enumerate()
+        .filter_map(|(i, wire)| {
+            let distance = wire
+                .pts
+                .windows(2)
+                .map(|pair| {
+                    seg_distance(
+                        Pos2::new(pair[0].x, pair[0].y),
+                        Pos2::new(pair[1].x, pair[1].y),
+                        p,
+                    )
+                })
+                .fold(f32::INFINITY, f32::min);
+            (distance <= tol).then_some((i, distance))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
 }
 
 fn nearest_port(ports: &[layout::PortNode], p: Pos2, tol: f32) -> Option<usize> {
-    ports.iter().enumerate().filter_map(|(i, port)| {
-        let dx = port.pos.x - p.x;
-        let dy = port.pos.y - p.y;
-        (dx.abs() < tol && dy.abs() < tol).then_some((i, dx * dx + dy * dy))
-    }).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+    ports
+        .iter()
+        .enumerate()
+        .filter_map(|(i, port)| {
+            let dx = port.pos.x - p.x;
+            let dy = port.pos.y - p.y;
+            (dx.abs() < tol && dy.abs() < tol).then_some((i, dx * dx + dy * dy))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
 }
 
 fn seg_near(a: Pos2, b: Pos2, p: Pos2, tol: f32) -> bool {
@@ -9143,7 +10731,8 @@ mod gate_detail_tests {
 
     #[test]
     fn clock_time_manual_and_background_steps_follow_rate() {
-        let source = "module top(input clk, output reg q); always @(posedge clk) q <= ~q; endmodule";
+        let source =
+            "module top(input clk, output reg q); always @(posedge clk) q <= ~q; endmodule";
         let design = parser::Parser::new(lexer::tokenize(source), "clock.sv").parse_design();
         let mut app = App::blank();
         app.sim = Sim::new(design);
@@ -9191,24 +10780,47 @@ mod gate_detail_tests {
         let mut sim = Sim::new(design);
         sim.build("top");
         let summary = gates::from_scope(&sim, sim.top).unwrap();
-        let index = summary.nodes.iter().position(|node| node.summary_target.is_some()).unwrap();
+        let index = summary
+            .nodes
+            .iter()
+            .position(|node| node.summary_target.is_some())
+            .unwrap();
         let net = gates::summary_detail(&summary, index).unwrap();
-        let input = net.nodes.iter().enumerate().find(|(i, node)| node.kind == gates::Kind::Input
-            && net.wires.iter().filter(|w| w.src == *i).count() >= 2).map(|(i, _)| i).unwrap();
-        let output = net.nodes.iter().position(|node| node.kind == gates::Kind::Output).unwrap();
+        let input = net
+            .nodes
+            .iter()
+            .enumerate()
+            .find(|(i, node)| {
+                node.kind == gates::Kind::Input
+                    && net.wires.iter().filter(|w| w.src == *i).count() >= 2
+            })
+            .map(|(i, _)| i)
+            .unwrap();
+        let output = net
+            .nodes
+            .iter()
+            .position(|node| node.kind == gates::Kind::Output)
+            .unwrap();
         let output_src = gate_real_source(&net, net.nodes[output].ins[0]).unwrap();
         let connector_point = |i: usize| {
             let n = &net.nodes[i];
             Pos2::new(n.x + n.w / 2.0, n.y + n.h / 2.0)
         };
-        let (src, trace_point) = net.wires.iter().find_map(|wire| {
-            wire.pts.windows(2).find_map(|pair| {
-                let p = Pos2::new((pair[0].0 + pair[1].0) / 2.0, (pair[0].1 + pair[1].1) / 2.0);
-                (gate_detail_hit(&net, p, 0.1) == Some(DetailHover::Trace(wire.src)))
-                    .then_some((wire.src, p))
+        let (src, trace_point) = net
+            .wires
+            .iter()
+            .find_map(|wire| {
+                wire.pts.windows(2).find_map(|pair| {
+                    let p = Pos2::new((pair[0].0 + pair[1].0) / 2.0, (pair[0].1 + pair[1].1) / 2.0);
+                    (gate_detail_hit(&net, p, 0.1) == Some(DetailHover::Trace(wire.src)))
+                        .then_some((wire.src, p))
+                })
             })
-        }).expect("detail has a clear trace");
-        assert!(gate_wire_nodes(&net, input).len() >= 3, "fan-out includes source and consumers");
+            .expect("detail has a clear trace");
+        assert!(
+            gate_wire_nodes(&net, input).len() >= 3,
+            "fan-out includes source and consumers"
+        );
         let th = Theme::dark();
         for zoom in [0.5_f32, 2.0] {
             let ctx = Context::default();
@@ -9219,13 +10831,18 @@ mod gate_detail_tests {
                 let mut actual_offset = Vec2::ZERO;
                 let input = egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
-                    events: pointer.map(|p| vec![egui::Event::PointerMoved(p)]).unwrap_or_default(),
+                    events: pointer
+                        .map(|p| vec![egui::Event::PointerMoved(p)])
+                        .unwrap_or_default(),
                     ..Default::default()
                 };
                 let output = ctx.run_ui(input, |ui| {
-                    let scroll = egui::ScrollArea::both().id_salt(("detail-test", zoom.to_bits()))
-                        .max_width(500.0).max_height(350.0)
-                        .scroll_offset(offset).show(ui, |ui| {
+                    let scroll = egui::ScrollArea::both()
+                        .id_salt(("detail-test", zoom.to_bits()))
+                        .max_width(500.0)
+                        .max_height(350.0)
+                        .scroll_offset(offset)
+                        .show(ui, |ui| {
                             canvas_origin = ui.cursor().min + Vec2::splat(24.0 * zoom);
                             hit = gate_detail_canvas(ui, &net, &sim, sim.top, zoom, &th);
                         });
@@ -9233,8 +10850,13 @@ mod gate_detail_tests {
                 });
                 (output, canvas_origin, hit, actual_offset)
             };
-            for (p, expected) in [(trace_point, src), (connector_point(input), input), (connector_point(output), output_src)] {
-                let offset = Vec2::new((p.x * zoom - 180.0).max(0.0), (p.y * zoom - 120.0).max(0.0));
+            for (p, expected) in [
+                (trace_point, src),
+                (connector_point(input), input),
+                (connector_point(output), output_src),
+            ] {
+                let offset =
+                    Vec2::new((p.x * zoom - 180.0).max(0.0), (p.y * zoom - 120.0).max(0.0));
                 let (mut first, origin, _, actual_offset) = frame(None, offset);
                 observed_scroll |= actual_offset.x > 0.0 || actual_offset.y > 0.0;
                 first.textures_delta.clear();
@@ -9242,10 +10864,22 @@ mod gate_detail_tests {
                 let (mut result, _, hit, _) = frame(Some(screen), offset);
                 result.textures_delta.clear();
                 assert_eq!(hit, Some(DetailHover::Trace(expected)), "zoom {zoom}");
-                let highlighted = result.shapes.iter().filter(|shape| matches!(
-                    &shape.shape, egui::Shape::Path(path) if path.stroke.width == 3.2
-                )).count();
-                assert_eq!(highlighted, net.wires.iter().filter(|w| w.src == expected && w.pts.len() >= 2).count());
+                let highlighted = result
+                    .shapes
+                    .iter()
+                    .filter(|shape| {
+                        matches!(
+                            &shape.shape, egui::Shape::Path(path) if path.stroke.width == 3.2
+                        )
+                    })
+                    .count();
+                assert_eq!(
+                    highlighted,
+                    net.wires
+                        .iter()
+                        .filter(|w| w.src == expected && w.pts.len() >= 2)
+                        .count()
+                );
                 let outlined = result.shapes.iter().filter(|shape| matches!(
                     &shape.shape, egui::Shape::Rect(rect) if rect.stroke.width == 1.5 && rect.stroke.color == th.accent
                 )).count();
@@ -9270,18 +10904,34 @@ mod gate_detail_tests {
         app.params.logic = false;
         app.lay = layout::build_layout(&app.sim, &app.params);
         app.zoom = 1.0;
-        let (wi, target) = app.lay.wires.iter().enumerate().find_map(|(i, w)| {
-            w.pts.windows(2).find_map(|pair| {
-                let a = Pos2::new(pair[0].x, pair[0].y);
-                let b = Pos2::new(pair[1].x, pair[1].y);
-                let mid = a + (b - a) * 0.5;
-                ((a.distance(b) > 25.0)
-                    && app.lay.ports.iter().all(|p| mid.distance(Pos2::new(p.pos.x, p.pos.y)) > 12.0)
-                    && nearest_wire(&app.lay.wires, mid, 9.0) == Some(i))
+        let (wi, target) = app
+            .lay
+            .wires
+            .iter()
+            .enumerate()
+            .find_map(|(i, w)| {
+                w.pts.windows(2).find_map(|pair| {
+                    let a = Pos2::new(pair[0].x, pair[0].y);
+                    let b = Pos2::new(pair[1].x, pair[1].y);
+                    let mid = a + (b - a) * 0.5;
+                    ((a.distance(b) > 25.0)
+                        && app
+                            .lay
+                            .ports
+                            .iter()
+                            .all(|p| mid.distance(Pos2::new(p.pos.x, p.pos.y)) > 12.0)
+                        && nearest_wire(&app.lay.wires, mid, 9.0) == Some(i))
                     .then_some((i, mid))
+                })
             })
-        }).expect("fixture has a hittable wire");
-        let port = app.lay.highlight(Some(wi), None).ports.iter().position(|v| *v).unwrap();
+            .expect("fixture has a hittable wire");
+        let port = app
+            .lay
+            .highlight(Some(wi), None)
+            .ports
+            .iter()
+            .position(|v| *v)
+            .unwrap();
         let port_pos = app.lay.ports[port].pos;
         let ctx = Context::default();
         let screen_target = Pos2::new(300.0, 250.0);
@@ -9291,7 +10941,8 @@ mod gate_detail_tests {
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
-            let (resp, painter) = ui.allocate_painter(Vec2::new(800.0, 600.0), Sense::click_and_drag());
+            let (resp, painter) =
+                ui.allocate_painter(Vec2::new(800.0, 600.0), Sense::click_and_drag());
             app.origin = resp.rect.min.to_vec2();
             app.paint_board(&resp, &painter, resp.rect, &ctx);
         });
@@ -9308,7 +10959,8 @@ mod gate_detail_tests {
                 ..Default::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
-                let (resp, painter) = ui.allocate_painter(Vec2::new(800.0, 600.0), Sense::click_and_drag());
+                let (resp, painter) =
+                    ui.allocate_painter(Vec2::new(800.0, 600.0), Sense::click_and_drag());
                 app.origin = resp.rect.min.to_vec2();
                 app.paint_board(&resp, &painter, resp.rect, &ctx);
             });
@@ -9327,15 +10979,27 @@ mod gate_detail_tests {
     fn closest_trace_wins_when_hit_areas_overlap() {
         let wire = |y| layout::WireNode {
             pts: vec![layout::Pos { x: 0.0, y }, layout::Pos { x: 30.0, y }],
-            loc: Loc { sig: 0, path: vec![], lo: 0, w: 1 },
-            color: 0, label: String::new(), net_sig: 0, bold: false,
+            loc: Loc {
+                sig: 0,
+                path: vec![],
+                lo: 0,
+                w: 1,
+            },
+            color: 0,
+            label: String::new(),
+            net_sig: 0,
+            bold: false,
         };
-        assert_eq!(nearest_wire(&[wire(0.0), wire(5.0)], Pos2::new(15.0, 4.0), 9.0), Some(1));
+        assert_eq!(
+            nearest_wire(&[wire(0.0), wire(5.0)], Pos2::new(15.0, 4.0), 9.0),
+            Some(1)
+        );
     }
 
     #[test]
     fn hovering_logic_trace_highlights_source_and_consumers() {
-        let sv = "module top(input a, input b, input c, output y); assign y = (a & b) | c; endmodule";
+        let sv =
+            "module top(input a, input b, input c, output y); assign y = (a & b) | c; endmodule";
         let design = parser::Parser::new(lexer::tokenize(sv), "test.sv").parse_design();
         let mut app = App::blank();
         app.sim = Sim::new(design);
@@ -9345,21 +11009,42 @@ mod gate_detail_tests {
         let sid = app.sim.top;
         let net = &app.lay.gates[&sid];
         let origin = app.lay.gate_origin[&sid];
-        let (src, point) = net.wires.iter().find_map(|wire| {
-            wire.pts.windows(2).find_map(|pair| {
-                let local = Pos2::new((pair[0].0 + pair[1].0) / 2.0, (pair[0].1 + pair[1].1) / 2.0);
-                let world = local + Vec2::new(origin[0], origin[1]);
-                let clear = net.nodes.iter().all(|n| n.kind == gates::Kind::Dummy ||
-                    local.x < n.x - 3.0 || local.x > n.x + n.w + 3.0 ||
-                    local.y < n.y - 3.0 || local.y > n.y + n.h + 3.0);
-                let distinct = net.wires.iter().filter(|w| w.src != wire.src).all(|w|
-                    w.pts.windows(2).all(|p| seg_distance(
-                        Pos2::new(p[0].0, p[0].1), Pos2::new(p[1].0, p[1].1), local) > 1.0));
-                (clear && distinct && nearest_wire(&app.lay.wires, world, 9.0).is_none() &&
-                    app.lay.ports.iter().all(|p| world.distance(Pos2::new(p.pos.x, p.pos.y)) > 12.0))
+        let (src, point) = net
+            .wires
+            .iter()
+            .find_map(|wire| {
+                wire.pts.windows(2).find_map(|pair| {
+                    let local =
+                        Pos2::new((pair[0].0 + pair[1].0) / 2.0, (pair[0].1 + pair[1].1) / 2.0);
+                    let world = local + Vec2::new(origin[0], origin[1]);
+                    let clear = net.nodes.iter().all(|n| {
+                        n.kind == gates::Kind::Dummy
+                            || local.x < n.x - 3.0
+                            || local.x > n.x + n.w + 3.0
+                            || local.y < n.y - 3.0
+                            || local.y > n.y + n.h + 3.0
+                    });
+                    let distinct = net.wires.iter().filter(|w| w.src != wire.src).all(|w| {
+                        w.pts.windows(2).all(|p| {
+                            seg_distance(
+                                Pos2::new(p[0].0, p[0].1),
+                                Pos2::new(p[1].0, p[1].1),
+                                local,
+                            ) > 1.0
+                        })
+                    });
+                    (clear
+                        && distinct
+                        && nearest_wire(&app.lay.wires, world, 9.0).is_none()
+                        && app
+                            .lay
+                            .ports
+                            .iter()
+                            .all(|p| world.distance(Pos2::new(p.pos.x, p.pos.y)) > 12.0))
                     .then_some((wire.src, world))
+                })
             })
-        }).expect("fixture has a clear internal wire");
+            .expect("fixture has a clear internal wire");
         let nodes = gate_wire_nodes(net, src);
         assert!(nodes.len() >= 2);
         assert_eq!(nodes[0], src);
@@ -9368,11 +11053,16 @@ mod gate_detail_tests {
         for move_pointer in [false, true] {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
-                events: if move_pointer { vec![egui::Event::PointerMoved(app.to_screen(point))] } else { vec![] },
+                events: if move_pointer {
+                    vec![egui::Event::PointerMoved(app.to_screen(point))]
+                } else {
+                    vec![]
+                },
                 ..Default::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
-                let (resp, painter) = ui.allocate_painter(Vec2::new(800.0, 600.0), Sense::click_and_drag());
+                let (resp, painter) =
+                    ui.allocate_painter(Vec2::new(800.0, 600.0), Sense::click_and_drag());
                 app.origin = resp.rect.min.to_vec2();
                 app.paint_board(&resp, &painter, resp.rect, &ctx);
             });
@@ -9398,19 +11088,39 @@ mod gate_detail_tests {
         app.zoom = 1.0;
         let sid = app.sim.top;
         let net = &app.lay.gates[&sid];
-        let node = net.nodes.iter().find(|n| n.summary_target.is_some()).unwrap();
+        let node = net
+            .nodes
+            .iter()
+            .find(|n| n.summary_target.is_some())
+            .unwrap();
         let origin = app.lay.gate_origin[&sid];
         let target = Pos2::new(400.0, 300.0);
-        app.cam = target.to_vec2() - Vec2::new(origin[0] + node.x + node.w / 2.0, origin[1] + node.y + node.h / 2.0);
+        app.cam = target.to_vec2()
+            - Vec2::new(
+                origin[0] + node.x + node.w / 2.0,
+                origin[1] + node.y + node.h / 2.0,
+            );
         let ctx = Context::default();
         for events in [
             vec![egui::Event::PointerMoved(target)],
-            vec![egui::Event::PointerMoved(target), egui::Event::PointerButton {
-                pos: target, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE,
-            }],
-            vec![egui::Event::PointerMoved(target), egui::Event::PointerButton {
-                pos: target, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE,
-            }],
+            vec![
+                egui::Event::PointerMoved(target),
+                egui::Event::PointerButton {
+                    pos: target,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![
+                egui::Event::PointerMoved(target),
+                egui::Event::PointerButton {
+                    pos: target,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
         ] {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
@@ -9418,7 +11128,8 @@ mod gate_detail_tests {
                 ..Default::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
-                let (resp, painter) = ui.allocate_painter(Vec2::new(800.0, 600.0), Sense::click_and_drag());
+                let (resp, painter) =
+                    ui.allocate_painter(Vec2::new(800.0, 600.0), Sense::click_and_drag());
                 app.origin = resp.rect.min.to_vec2();
                 app.paint_board(&resp, &painter, resp.rect, &ctx);
             });
@@ -9426,7 +11137,13 @@ mod gate_detail_tests {
         }
         let detail = app.gate_detail.as_ref().expect("click opens detail");
         assert_eq!(detail.scope, sid);
-        assert!(detail.net.nodes.iter().any(|n| n.kind == gates::Kind::Block && n.label == "+"));
+        assert!(
+            detail
+                .net
+                .nodes
+                .iter()
+                .any(|n| n.kind == gates::Kind::Block && n.label == "+")
+        );
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
             ..Default::default()
@@ -9438,73 +11155,165 @@ mod gate_detail_tests {
         assert!(app.gate_detail.is_none());
     }
 
-    // --- Explorer: right-click on empty space ------------------------------
+    // --- Explorer: tree menus, the inline name box, the filter -------------
 
-    #[test]
-    fn a_right_click_on_blank_explorer_offers_to_create_here_a_row_does_not() {
-        let dir = std::env::temp_dir().join(format!("svexplorer_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("dut.v"), "module dut; endmodule\n").unwrap();
-        let mut app = App::blank();
-        app.set_root(dir.clone());
-        let ctx = Context::default();
-        let mut run = |events: Vec<egui::Event>| {
+    /// Drives the Explorer panel a frame at a time. `app` stays reachable
+    /// between frames, so a test can check what a click did to it.
+    struct Explorer<'a> {
+        app: &'a mut App,
+        ctx: Context,
+    }
+
+    impl Explorer<'_> {
+        fn new(app: &mut App) -> Explorer<'_> {
+            Explorer {
+                app,
+                ctx: Context::default(),
+            }
+        }
+
+        fn run(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 520.0))),
                 events,
                 ..Default::default()
             };
+            let Self { app, ctx } = self;
             let mut out = ctx.run_ui(input, |ui| {
-                app.file_browser(ui, &ctx);
+                app.file_browser(ui, ctx);
             });
             out.textures_delta.clear();
             out
-        };
-        let words = |out: &egui::FullOutput| -> Vec<String> {
-            out.shapes
-                .iter()
-                .filter_map(|s| match &s.shape {
-                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
-                    _ => None,
-                })
-                .collect()
-        };
-        let spots = |out: &egui::FullOutput| -> Vec<(String, Pos2, f32, f32)> {
-            out.shapes
-                .iter()
-                .filter_map(|s| match &s.shape {
-                    egui::Shape::Text(t) => {
-                        Some((t.galley.text().to_string(), t.pos, t.galley.rect.width(), t.galley.rect.height()))
-                    }
-                    _ => None,
-                })
-                .collect()
-        };
-        let right_click = |p: Pos2| -> Vec<egui::Event> {
-            let m = egui::Modifiers::default();
-            vec![
-                egui::Event::PointerMoved(p),
-                egui::Event::PointerButton {
-                    pos: p,
-                    button: egui::PointerButton::Secondary,
-                    pressed: true,
-                    modifiers: m,
-                },
-                egui::Event::PointerButton {
-                    pos: p,
-                    button: egui::PointerButton::Secondary,
-                    pressed: false,
-                    modifiers: m,
-                },
-            ]
-        };
+        }
 
-        let first = run(vec![]);
-        let row = spots(&first)
+        /// The centre of the leftmost clickable widget crossing the line `y`.
+        /// An icon button draws no text, so this is how a test clicks one.
+        fn leftmost_on(&self, y: f32) -> Pos2 {
+            let mut best: Option<Pos2> = None;
+            self.ctx.viewport(|vp| {
+                for w in vp
+                    .prev_pass
+                    .widgets
+                    .layers()
+                    .flat_map(|(_, list)| list.iter())
+                {
+                    if !w.enabled || !w.sense.senses_click() || !w.rect.y_range().contains(y) {
+                        continue;
+                    }
+                    let c = w.rect.center();
+                    if best.is_none_or(|b: Pos2| c.x < b.x) {
+                        best = Some(c);
+                    }
+                }
+            });
+            best.expect("a clickable widget crosses that line")
+        }
+    }
+
+    /// Every string a frame drew, with where it was drawn and how big.
+    fn spots(out: &egui::FullOutput) -> Vec<(String, Pos2, f32, f32)> {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_string(),
+                    t.pos,
+                    t.galley.rect.width(),
+                    t.galley.rect.height(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn words(out: &egui::FullOutput) -> Vec<String> {
+        spots(out).into_iter().map(|(t, ..)| t).collect()
+    }
+
+    /// The middle of a drawn string, so that row, entry or button can be
+    /// clicked. `nth` picks among several draws of the same text.
+    fn spot(out: &egui::FullOutput, what: &str) -> Option<Pos2> {
+        spots(out)
             .into_iter()
-            .find(|(t, ..)| t == "dut.v")
-            .map(|(_, pos, w, h)| pos + Vec2::new(w * 0.5, h * 0.5))
-            .expect("the tree lists dut.v");
+            .find(|(t, ..)| t == what)
+            .map(|(_, p, w, h)| p + Vec2::new(w * 0.5, h * 0.5))
+    }
+
+    /// Every place a string was drawn, for a name that should appear once.
+    fn draws(out: &egui::FullOutput, what: &str) -> Vec<Pos2> {
+        spots(out)
+            .into_iter()
+            .filter(|(t, ..)| t == what)
+            .map(|(_, p, w, h)| p + Vec2::new(w * 0.5, h * 0.5))
+            .collect()
+    }
+
+    /// Same as `spot`, for an item whose text starts with `what` (a file type
+    /// row is "Python testbench   .py").
+    fn spot_starting(out: &egui::FullOutput, what: &str) -> Option<Pos2> {
+        spots(out)
+            .into_iter()
+            .find(|(t, ..)| t.starts_with(what))
+            .map(|(_, p, w, h)| p + Vec2::new(w * 0.5, h * 0.5))
+    }
+
+    fn click_with(p: Pos2, button: egui::PointerButton) -> Vec<egui::Event> {
+        let m = egui::Modifiers::default();
+        vec![
+            egui::Event::PointerMoved(p),
+            egui::Event::PointerButton {
+                pos: p,
+                button,
+                pressed: true,
+                modifiers: m,
+            },
+            egui::Event::PointerButton {
+                pos: p,
+                button,
+                pressed: false,
+                modifiers: m,
+            },
+        ]
+    }
+
+    fn right_click(p: Pos2) -> Vec<egui::Event> {
+        click_with(p, egui::PointerButton::Secondary)
+    }
+
+    fn left_click(p: Pos2) -> Vec<egui::Event> {
+        click_with(p, egui::PointerButton::Primary)
+    }
+
+    /// Press and release one key, for the box that holds the caret.
+    fn key(k: egui::Key) -> Vec<egui::Event> {
+        let ev = |pressed: bool| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        vec![ev(true), ev(false)]
+    }
+
+    /// A temp project: a folder with a file in it, and a file beside it.
+    fn tree_project(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("svexplorer_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_right_click_on_blank_explorer_offers_to_create_here_a_row_does_not() {
+        let dir = tree_project("blank");
+        std::fs::write(dir.join("dut.v"), "module dut; endmodule\n").unwrap();
+        let mut app = App::blank();
+        app.set_root(dir.clone());
+        let mut ex = Explorer::new(&mut app);
+
+        let first = ex.run(vec![]);
+        let row = spot(&first, "dut.v").expect("the tree lists dut.v");
         // well below the last row, but inside the tree area: nothing there
         let deepest = spots(&first)
             .iter()
@@ -9512,8 +11321,8 @@ mod gate_detail_tests {
             .fold(row.y, f32::max);
         let blank = Pos2::new(row.x, (deepest + 60.0).min(500.0));
 
-        run(right_click(row));
-        let txt = words(&run(vec![]));
+        ex.run(right_click(row));
+        let txt = words(&ex.run(vec![]));
         assert!(
             txt.iter().any(|s| s == "Copy Relative Path"),
             "a row keeps its own menu: {txt:?}"
@@ -9523,8 +11332,8 @@ mod gate_detail_tests {
             "the blank menu must not open under a row: {txt:?}"
         );
 
-        run(right_click(blank));
-        let txt = words(&run(vec![]));
+        ex.run(right_click(blank));
+        let txt = words(&ex.run(vec![]));
         for want in ["New File…", "New Folder…", "Open Containing Folder"] {
             assert!(
                 txt.iter().any(|s| s == want),
@@ -9537,14 +11346,1330 @@ mod gate_detail_tests {
         );
 
         // the menu does what it says: clicking New Folder starts the create flow
-        let menu = run(vec![]);
-        let item = spots(&menu)
-            .into_iter()
-            .find(|(t, ..)| t == "New Folder…")
-            .map(|(_, pos, w, h)| pos + Vec2::new(w * 0.5, h * 0.5))
-            .expect("the blank menu offers New Folder");
-        let left = |p: Pos2| {
-            let m = egui::Modifiers::default();
+        let menu = ex.run(vec![]);
+        let item = spot(&menu, "New Folder…").expect("the blank menu offers New Folder");
+        ex.run(left_click(item));
+        ex.run(vec![]);
+        assert!(
+            matches!(ex.app.entry, Some(Entry::NewFolder)),
+            "New Folder in the menu opens the create prompt"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A folder is a place to put things, so its own menu says so — and the box
+    /// it opens is a row of that folder asking for a name *and* a type.
+    #[test]
+    fn right_clicking_a_folder_offers_a_new_file_whose_type_names_the_extension() {
+        let dir = tree_project("dir");
+        let rtl = dir.join("rtl");
+        std::fs::create_dir_all(&rtl).unwrap();
+        std::fs::write(rtl.join("dut.v"), "module dut; endmodule\n").unwrap();
+        std::fs::write(dir.join("top.sv"), "module top; endmodule\n").unwrap();
+        let mut app = App::blank();
+        app.set_root(dir.clone());
+        let mut ex = Explorer::new(&mut app);
+
+        let first = ex.run(vec![]);
+        let folder = spot(&first, "rtl").expect("the tree lists the rtl folder");
+        let file = spot(&first, "top.sv").expect("the tree lists top.sv");
+
+        // a folder's menu creates inside that folder
+        ex.run(right_click(folder));
+        let txt = words(&ex.run(vec![]));
+        for want in ["New File…", "New Folder…", "Rename…", "Delete"] {
+            assert!(
+                txt.iter().any(|s| s == want),
+                "{want} missing from a folder's menu: {txt:?}"
+            );
+        }
+        // a file is not a place to put things, so its menu does not offer one
+        ex.run(right_click(file));
+        let txt = words(&ex.run(vec![]));
+        assert!(
+            !txt.iter().any(|s| s == "New File…"),
+            "a file row must not offer to create inside it: {txt:?}"
+        );
+
+        ex.run(right_click(folder));
+        let menu = ex.run(vec![]);
+        let item = spot(&menu, "New File…").expect("a folder's menu offers a new file");
+        ex.run(left_click(item));
+        let prompt = ex.run(vec![]);
+        assert!(
+            matches!(ex.app.entry, Some(Entry::NewFile)),
+            "New File in the folder menu opens the create prompt"
+        );
+        assert_eq!(
+            ex.app.entry_dir.as_deref(),
+            Some(rtl.as_path()),
+            "the prompt points at the right-clicked folder, not the one being browsed"
+        );
+        // the box is a row of rtl/, not a field above the tree: it sits inside
+        // the folder, after that folder's own rows
+        let said = words(&prompt);
+        let box_at = spot(&prompt, "type…").expect("the new file box asks for a type: {said:?}");
+        let inside = spot(&prompt, "dut.v").expect("rtl's own file is listed");
+        assert!(
+            box_at.x > folder.x + 16.0 && box_at.y > inside.y,
+            "the box is a row inside rtl/: folder row at {folder:?}, box at {box_at:?}, last file row at {inside:?}"
+        );
+        assert!(
+            said.iter().any(|s| s == "name (e.g. adder.sv, tb.py)"),
+            "the box is empty and says what it wants: {said:?}"
+        );
+
+        // the name is typed into the box; then the type picker at its end gives
+        // it an extension, without creating anything yet
+        ex.app.entry_name = "counter".into();
+        let row = ex.run(vec![]);
+        assert!(
+            words(&row).iter().any(|s| s == "counter"),
+            "the box shows the typed name"
+        );
+        let picker = spot(&row, "type…").expect("the new file box offers a file type");
+        ex.run(left_click(picker));
+        let list = ex.run(vec![]);
+        let kinds = words(&list);
+        for want in ["SystemVerilog", "Python testbench", "no extension"] {
+            assert!(
+                kinds.iter().any(|s| s.starts_with(want)),
+                "{want} missing from the type list: {kinds:?}"
+            );
+        }
+        let python = spot_starting(&list, "Python testbench").expect("the type list offers Python");
+        ex.run(left_click(python));
+        let named = ex.run(vec![]);
+        assert_eq!(
+            ex.app.entry_name, "counter.py",
+            "picking a type rewrites the extension of the typed name"
+        );
+        assert!(
+            ex.app.entry.is_some(),
+            "choosing a type is not choosing to create the file yet"
+        );
+        let shown = words(&named);
+        assert!(
+            shown.iter().any(|s| s == ".py"),
+            "the box now names the type it has: {shown:?}"
+        );
+
+        // Enter creates it inside the folder, from that type's template
+        ex.run(key(egui::Key::Enter));
+        ex.run(vec![]);
+        let made = rtl.join("counter.py");
+        assert!(made.is_file(), "counter.py was created inside rtl/");
+        assert!(
+            !dir.join("counter.py").is_file(),
+            "…and not beside it, where the tree was browsing"
+        );
+        let text = std::fs::read_to_string(&made).unwrap();
+        assert!(
+            text.contains("import svboard as sb"),
+            "a .py file starts from the testbench template: {text:?}"
+        );
+        assert_eq!(
+            ex.app.active_tab.as_deref(),
+            Some(made.to_string_lossy().as_ref()),
+            "the new file opens where it was made"
+        );
+        assert!(ex.app.entry.is_none(), "the prompt closed with the name");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A rename edits the name on the row itself: one name on screen, in the
+    /// place the row already had it, not a separate field above the tree.
+    #[test]
+    fn rename_edits_the_name_on_its_own_row_not_in_a_box_above_the_tree() {
+        let dir = tree_project("rename");
+        std::fs::write(dir.join("dut.v"), "module dut; endmodule\n").unwrap();
+        let mut app = App::blank();
+        app.set_root(dir.clone());
+        let mut ex = Explorer::new(&mut app);
+
+        let first = ex.run(vec![]);
+        let row = spot(&first, "dut.v").expect("the tree lists dut.v");
+        ex.run(right_click(row));
+        let menu = ex.run(vec![]);
+        let item = spot(&menu, "Rename…").expect("a row's menu offers Rename");
+        ex.run(left_click(item));
+        let on_row = ex.run(vec![]);
+        assert!(
+            matches!(ex.app.entry, Some(Entry::Rename(_))),
+            "Rename opens the prompt"
+        );
+        assert_eq!(ex.app.entry_name, "dut.v", "the box starts on that name");
+        let at = draws(&on_row, "dut.v");
+        assert_eq!(
+            at.len(),
+            1,
+            "the row is the box: the name is drawn once, not as a label and again above the tree: {:?}",
+            words(&on_row)
+        );
+        assert!(
+            (at[0].y - row.y).abs() < 20.0,
+            "the box sits on the row it renames: row at {row:?}, box at {:?}",
+            at[0]
+        );
+
+        ex.app.entry_name = "counter.sv".into();
+        ex.run(key(egui::Key::Enter));
+        ex.run(vec![]);
+        assert!(dir.join("counter.sv").is_file(), "dut.v became counter.sv");
+        assert!(!dir.join("dut.v").is_file(), "the old name is gone");
+        assert!(ex.app.entry.is_none(), "the prompt closed with the rename");
+        let again = ex.run(vec![]);
+        assert!(
+            again.shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "counter.sv")
+            ),
+            "the tree lists the new name"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The filter box is not on screen until asked for, and hiding it stops the
+    /// filtering it was doing.
+    #[test]
+    fn the_explorer_filter_box_is_hidden_until_the_search_button_is_used() {
+        let dir = tree_project("filter");
+        std::fs::write(dir.join("dut.v"), "module dut; endmodule\n").unwrap();
+        let mut app = App::blank();
+        app.set_root(dir.clone());
+        let mut ex = Explorer::new(&mut app);
+
+        // The search icon is the first item of the tree-controls row, so it is
+        // the leftmost widget on the line the collapse button sits on. That row
+        // does not move when the box opens, so one point clicks it open and shut
+        // again.
+        let first = ex.run(vec![]);
+        let row = spot(&first, "⊟").expect("the row has the collapse button");
+        let magnifier = ex.leftmost_on(row.y);
+        let txt = words(&first);
+        assert!(
+            !txt.iter().any(|s| s == "filter files…"),
+            "the filter box is hidden until asked for: {txt:?}"
+        );
+        assert!(
+            txt.iter().any(|s| s == "dut.v"),
+            "the tree is listed: {txt:?}"
+        );
+
+        ex.run(left_click(magnifier));
+        let open = ex.run(vec![]);
+        assert!(
+            words(&open).iter().any(|s| s == "filter files…"),
+            "the search button opens the filter box: {:?}",
+            words(&open)
+        );
+        ex.app.tree_filter = "nope".into();
+        let hidden = ex.run(vec![]);
+        assert!(
+            !words(&hidden).iter().any(|s| s == "dut.v"),
+            "a filter that is showing filters the tree"
+        );
+
+        ex.run(left_click(magnifier));
+        let shut = ex.run(vec![]);
+        let txt = words(&shut);
+        assert!(
+            !txt.iter().any(|s| s == "filter files…"),
+            "the search button closes it again: {txt:?}"
+        );
+        assert!(
+            ex.app.tree_filter.is_empty(),
+            "a filter nobody can see must not keep hiding files"
+        );
+        assert!(
+            txt.iter().any(|s| s == "dut.v"),
+            "the tree is back: {txt:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A name longer than the panel is not cut short: it keeps its length, so
+    /// the tree scrolls sideways and the name can still be read in full.
+    #[test]
+    fn a_long_name_in_the_tree_is_scrolled_to_not_cut_short() {
+        let dir = tree_project("wide");
+        let long = "a_very_long_module_instance_name_that_does_not_fit_this_panel.v";
+        std::fs::write(dir.join(long), "module a; endmodule\n").unwrap();
+        let mut app = App::blank();
+        app.set_root(dir.clone());
+        let mut ex = Explorer::new(&mut app);
+        let out = ex.run(vec![]);
+        assert_eq!(
+            draws(&out, long).len(),
+            1,
+            "the name is drawn whole, not with an ellipsis: {:?}",
+            words(&out)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // --- Simulate menu commands: what they do, without a window -----------
+
+    /// A folder with a counter in it, loaded as the design.
+    fn design_in_a_folder(tag: &str) -> (App, std::path::PathBuf) {
+        let dir = tree_project(tag);
+        let src = dir.join("counter.sv");
+        std::fs::write(
+            &src,
+            "module counter(\n    input  logic       clk,\n    input  logic       rst,\n    output logic [7:0] q\n);\n    always_ff @(posedge clk) begin\n        if (rst) q <= '0;\n        else     q <= q + 1;\n    end\nendmodule\n",
+        )
+        .unwrap();
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        a.rate_mhz = 1.0;
+        a.load_file(&src.to_string_lossy());
+        assert!(a.loaded, "the counter elaborates: {}", a.status);
+        (a, dir)
+    }
+
+    #[test]
+    fn run_to_time_walks_the_clock_to_the_time_typed_and_stops_there() {
+        let (mut a, dir) = design_in_a_folder("runto");
+        let target = waves::parse_time("2us").expect("2us is a time");
+        a.start_run_to_time();
+        assert!(a.run_to_open, "the menu item opens a prompt");
+        assert_eq!(
+            a.run_to_text,
+            waves::fmt_t(waves::t_fs(a.sim.time_ns)),
+            "the prompt starts at where the clock is"
+        );
+        a.run_to_time(target);
+        assert_eq!(a.run_to_fs, Some(target), "the jump is queued");
+        assert!(!a.run_to_open, "the prompt closes once the jump starts");
+        assert!(!a.running, "walking to a time is not free-running");
+        let mut frames = 0;
+        while a.run_to_tick() && frames < 50 {
+            frames += 1;
+        }
+        assert!(
+            waves::t_fs(a.sim.time_ns) >= target,
+            "the clock reached {}, it was left at {}",
+            waves::fmt_t(target),
+            waves::fmt_t(waves::t_fs(a.sim.time_ns))
+        );
+        assert!(a.run_to_fs.is_none(), "the jump ends when it arrives");
+        assert!(a.status.contains("ran to"), "{}", a.status);
+        // a time already passed is refused, not left to spin reaching nothing
+        a.run_to_time(target);
+        assert!(a.run_to_fs.is_none());
+        assert!(a.status.contains("already at"), "{}", a.status);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn running_the_designs_testbench_writes_one_when_the_folder_has_none() {
+        let (mut a, dir) = design_in_a_folder("tb");
+        a.run_design_testbench();
+        let made = dir.join("counter_tb.py");
+        assert!(
+            made.is_file(),
+            "the bench the design did not have is written beside it"
+        );
+        let text = std::fs::read_to_string(&made).unwrap();
+        assert!(
+            text.contains("import svboard as sb") && text.contains("# Top module: counter"),
+            "it is the template for this design's top: {text}"
+        );
+        assert!(
+            a.console
+                .iter()
+                .any(|(_, t)| t.contains("wrote counter_tb.py")),
+            "the console says what it had to make: {:?}",
+            a.console
+        );
+        assert_eq!(
+            a.active_tab.as_deref(),
+            Some(made.to_string_lossy().as_ref()),
+            "the bench that was run is the one on screen"
+        );
+        a.stop_script();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A panel menu entry marks what is on screen and flips what is clicked.
+    /// The key is empty here on purpose: a real key would write the developer's
+    /// settings file from a test.
+    #[test]
+    fn a_panel_menu_entry_marks_the_open_panel_and_clicking_it_closes_it() {
+        let mut a = App::blank();
+        let ctx = Context::default();
+        let one = |a: &mut App, evs: Vec<egui::Event>| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 200.0))),
+                    events: evs,
+                    ..Default::default()
+                },
+                |ui| {
+                    // what the Panels menu does: ask, then flip
+                    let on = a.show_status;
+                    if a.panel_toggle(ui, "Status Bar", on, "the bar along the bottom", "") {
+                        a.show_status = !on;
+                    }
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        assert!(a.show_status, "the status bar starts on");
+        let first = one(&mut a, vec![]);
+        let txt = words(&first);
+        assert!(
+            txt.iter().any(|s| s == "✓ Status Bar"),
+            "an open panel is marked: {txt:?}"
+        );
+        let item = spot(&first, "✓ Status Bar").expect("the entry is drawn");
+        one(&mut a, left_click(item));
+        let after = one(&mut a, vec![]);
+        assert!(!a.show_status, "clicking the entry hides the panel");
+        let txt = words(&after);
+        assert!(
+            txt.iter().any(|s| s == "  Status Bar"),
+            "and the mark goes away: {txt:?}"
+        );
+    }
+
+    // --- The base a value is shown and typed in ----------------------------
+
+    /// A design to poke values at, with its settings file moved into the temp
+    /// folder: choosing a base writes the setting where it is chosen, and
+    /// `Config::set` persists on the spot — a test that let that through would
+    /// edit the developer's own settings. Pinning the base also keeps the test
+    /// from being moved by whatever the developer happens to have set.
+    fn design_for_values(tag: &str) -> (App, std::path::PathBuf) {
+        let (mut a, dir) = design_in_a_folder(tag);
+        a.cfg.user_path = dir.join("settings.json");
+        a.insp_fmt = waves::Fmt::Auto;
+        (a, dir)
+    }
+
+    /// The Inspector offers the base its value is shown and typed in. The read-out
+    /// follows the one picked, and whatever has already been typed in the box is
+    /// converted into it rather than thrown away.
+    #[test]
+    fn a_base_picked_in_the_inspector_rewrites_the_value_being_typed() {
+        let (mut a, dir) = design_for_values("inspbase");
+        let sid = a.sim.sigs.iter().position(|s| s.name == "q").unwrap();
+        a.selected = Some(Loc {
+            sig: sid,
+            path: vec![],
+            lo: 0,
+            w: 8,
+        });
+        a.sel_name = "q".into();
+        // an unrun counter is all `x`, and a value of `x` is a case of its own;
+        // what is being tested here is the base, so put a known value on the wire
+        a.sim.set_val(
+            &Loc {
+                sig: sid,
+                path: vec![],
+                lo: 0,
+                w: 8,
+            },
+            Val::from_i128(10, 8),
+        );
+        a.edit_buf = "10".into();
+        let ctx = Context::default();
+        let one = |a: &mut App, evs: Vec<egui::Event>| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 460.0))),
+                    events: evs,
+                    ..Default::default()
+                },
+                |ui| a.inspector(ui),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let first = one(&mut a, vec![]);
+        let txt = words(&first);
+        for b in ["auto", "bin", "oct", "dec", "signed", "hex", "ascii"] {
+            assert!(txt.iter().any(|s| s == b), "{b} is not offered: {txt:?}");
+        }
+        assert_eq!(a.insp_fmt, waves::Fmt::Auto, "it starts at auto");
+        let saved = std::fs::read_to_string(dir.join("settings.json")).unwrap_or_default();
+        assert!(
+            !saved.contains("inspector.numberBase"),
+            "nothing has been written yet: {saved}"
+        );
+        one(
+            &mut a,
+            left_click(spot(&first, "hex").expect("the hex button")),
+        );
+        assert_eq!(a.insp_fmt, waves::Fmt::Hex, "the click picks the base");
+        assert_eq!(
+            a.edit_buf, "8'h0a",
+            "the 10 that was typed is hex now, padded to the width"
+        );
+        let after = one(&mut a, vec![]);
+        let txt = words(&after);
+        assert!(
+            txt.iter().any(|s| s == "8'h0a"),
+            "the read-out follows the base too: {txt:?}"
+        );
+        // and a second switch converts what is in the box *now*, which is hex
+        one(
+            &mut a,
+            left_click(spot(&after, "bin").expect("the bin button")),
+        );
+        assert_eq!(
+            a.edit_buf, "8'b0000_1010",
+            "grouped, because 8 bits in ones and zeros blur"
+        );
+        // an empty box is seeded from the wire, so switching base is also how you
+        // start an edit from the value the signal actually has
+        a.edit_buf.clear();
+        one(
+            &mut a,
+            left_click(spot(&after, "dec").expect("the dec button")),
+        );
+        assert_eq!(a.edit_buf, "10", "the box starts at the value on the wire");
+        // ascii is for reading a value, so it does not eat what was typed
+        a.edit_buf = "8'h41".into();
+        one(
+            &mut a,
+            left_click(spot(&after, "ascii").expect("the ascii button")),
+        );
+        assert_eq!(
+            a.edit_buf, "8'h41",
+            "text that cannot be re-read is left alone"
+        );
+        assert!(a.status.contains("ascii"), "{}", a.status);
+        let saved = std::fs::read_to_string(dir.join("settings.json")).unwrap_or_default();
+        assert!(
+            saved.contains("\"inspector.numberBase\": \"ascii\""),
+            "the base you work in is kept for the next session: {saved}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// What is typed in the Inspector's box is written the way an assignment
+    /// writes it — truncated to the width — and the number that fell off the top
+    /// is said out loud rather than left to be found later.
+    #[test]
+    fn a_too_wide_value_written_in_the_inspector_says_what_it_lost() {
+        let (mut a, dir) = design_for_values("inspcommit");
+        let sid = a.sim.sigs.iter().position(|s| s.name == "q").unwrap();
+        let loc = Loc {
+            sig: sid,
+            path: vec![],
+            lo: 0,
+            w: 8,
+        };
+        a.selected = Some(loc.clone());
+        a.sel_name = "q".into();
+        a.commit_inspector_edit(&loc, "300");
+        assert!(a.edit_buf.is_empty(), "the box empties once written");
+        assert!(
+            a.status.contains("does not fit in 8 bits"),
+            "the write reports its own truncation: {}",
+            a.status
+        );
+        assert_eq!(a.sim.read(&loc).fmt_hex(), "8'h2C", "44 = 300 mod 256");
+        // a value that fits is simply confirmed, in the base being worked in
+        a.insp_fmt = waves::Fmt::Bin;
+        a.commit_inspector_edit(&loc, "7");
+        assert_eq!(a.status, "set q to 8'b0000_0111", "{}", a.status);
+        // text that is not a value writes nothing
+        a.commit_inspector_edit(&loc, "0x");
+        assert!(a.status.contains("invalid value"), "{}", a.status);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A signal nobody has driven yet holds `x`, which is nothing to convert: the
+    /// read-out shows it, the box stays empty, and the status bar says what the
+    /// person has to do instead — type a value, because an edit box takes a value
+    /// a signal can be driven with.
+    #[test]
+    fn an_unknown_value_is_read_not_converted() {
+        let (mut a, dir) = design_for_values("inspunknown");
+        let sid = a.sim.sigs.iter().position(|s| s.name == "q").unwrap();
+        a.selected = Some(Loc {
+            sig: sid,
+            path: vec![],
+            lo: 0,
+            w: 8,
+        });
+        a.sel_name = "q".into();
+        let at = Loc {
+            sig: sid,
+            path: vec![],
+            lo: 0,
+            w: 8,
+        };
+        assert!(
+            a.sim.read(&at).has_unknown(),
+            "an unrun counter's q is unknown"
+        );
+        let ctx = Context::default();
+        let one = |a: &mut App, evs: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 460.0))),
+                    events: evs,
+                    ..Default::default()
+                },
+                |ui| a.inspector(ui),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let first = one(&mut a, vec![]);
+        let txt = words(&first);
+        assert!(
+            txt.iter().any(|s| s.contains('x') && s.contains("'b")),
+            "the read-out says what it is: {txt:?}"
+        );
+        one(
+            &mut a,
+            left_click(spot(&first, "hex").expect("the hex button")),
+        );
+        assert_eq!(a.edit_buf, "", "nothing untypeable is put in the box");
+        assert!(a.status.contains("unknown"), "{}", a.status);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A number too wide for the signal is reported when the base changes, not
+    /// quietly cut to the bits that fit.
+    #[test]
+    fn a_value_wider_than_the_signal_says_so_when_the_base_changes() {
+        let (mut a, dir) = design_for_values("inspwide");
+        let sid = a.sim.sigs.iter().position(|s| s.name == "q").unwrap();
+        a.selected = Some(Loc {
+            sig: sid,
+            path: vec![],
+            lo: 0,
+            w: 8,
+        });
+        a.sel_name = "q".into();
+        a.edit_buf = "300".into();
+        let ctx = Context::default();
+        let one = |a: &mut App, evs: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 460.0))),
+                    events: evs,
+                    ..Default::default()
+                },
+                |ui| a.inspector(ui),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let first = one(&mut a, vec![]);
+        one(
+            &mut a,
+            left_click(spot(&first, "hex").expect("the hex button")),
+        );
+        assert_eq!(a.edit_buf, "8'h2c", "44 = 300 mod 256");
+        assert!(
+            a.status.contains("does not fit in 8 bits"),
+            "the truncation is said out loud: {}",
+            a.status
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// signed and unsigned are a disagreement about the top bit, so switching to
+    /// one of them states the other reading.
+    #[test]
+    fn switching_to_signed_in_the_inspector_says_what_the_top_bit_means() {
+        let (mut a, dir) = design_for_values("inspsign");
+        let sid = a.sim.sigs.iter().position(|s| s.name == "q").unwrap();
+        let loc = Loc {
+            sig: sid,
+            path: vec![],
+            lo: 0,
+            w: 8,
+        };
+        a.sim.set_val(&loc, Val::from_i128(200, 8));
+        a.selected = Some(loc);
+        a.sel_name = "q".into();
+        // a note needs something in the box to convert: an empty box is seeded
+        // with the value, which needs no warning of its own
+        a.edit_buf = "200".into();
+        let ctx = Context::default();
+        let one = |a: &mut App, evs: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 460.0))),
+                    events: evs,
+                    ..Default::default()
+                },
+                |ui| a.inspector(ui),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let first = one(&mut a, vec![]);
+        one(
+            &mut a,
+            left_click(spot(&first, "signed").expect("the signed button")),
+        );
+        assert_eq!(a.edit_buf, "-56", "200 read as a signed 8 bit value");
+        assert!(
+            a.status.contains("top bit is set") && a.status.contains("200"),
+            "both readings are given: {}",
+            a.status
+        );
+        // typing it back in that form lands on the same bits
+        let r = values::rewrite("-56", 8, true, waves::Fmt::Hex);
+        assert_eq!(r.text, "8'hc8");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The multi-signal editor converts the whole group at once: a mask is driven
+    /// in hex, a counter in decimal, and switching base does not mean retyping.
+    #[test]
+    fn the_group_editor_takes_every_row_to_the_chosen_base() {
+        let (mut a, dir) = design_for_values("modalbase");
+        assert_ne!(a.focus, usize::MAX, "loading focuses the top scope");
+        a.open_edit_modal();
+        let ctx = Context::default();
+        // one frame of the window, which is where the rows get seeded in the base
+        // the Inspector was last using
+        let mut opened = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 620.0))),
+                events: vec![],
+                ..Default::default()
+            },
+            |ui| {
+                let c = ui.ctx();
+                a.edit_modal_window(c);
+            },
+        );
+        opened.textures_delta.clear();
+        let mut m = a.edit_modal.take().expect("the editor stays open");
+        let seeded: Vec<String> = m.rows.values().map(|(_, t)| t.clone()).collect();
+        assert!(!seeded.is_empty(), "the rows are seeded: {seeded:?}");
+        assert!(
+            seeded
+                .iter()
+                .all(|t| t == "x" || t.contains('x') || t.contains("'b") || !t.contains('\'')),
+            "auto is where it starts: {seeded:?}"
+        );
+        assert_eq!(m.fmt, waves::Fmt::Auto, "seeded from the Inspector's base");
+        let note = a.rebase_edit_rows(&mut m, waves::Fmt::Bin);
+        assert!(
+            note.is_none(),
+            "nothing was typed, so nothing is at stake: {note:?}"
+        );
+        assert!(
+            m.rows.values().all(|(_, t)| t.contains("'b")),
+            "every row moved to binary at once: {:?}",
+            m.rows
+        );
+        let note = a.rebase_edit_rows(&mut m, waves::Fmt::Hex);
+        assert!(
+            m.rows.values().all(|(_, t)| t.contains("'h")),
+            "and back to hex together: {:?}",
+            m.rows
+        );
+        assert!(note.is_none(), "{note:?}");
+        // a row holding a number too wide for its signal says which one, rather
+        // than being quietly cut to the bits that fit
+        let sid = *m.rows.keys().next().expect("a row to spoil");
+        m.rows.get_mut(&sid).unwrap().1 = "300".into();
+        let w = a.sim.sigs[sid].w;
+        let note = a
+            .rebase_edit_rows(&mut m, waves::Fmt::Bin)
+            .expect("a warning");
+        assert!(
+            note.contains(&a.sim.sigs[sid].name) && note.contains("does not fit in"),
+            "the row that cannot be written as-is is named: {note}"
+        );
+        assert_eq!(
+            w, a.sim.sigs[sid].w,
+            "the signal width is what it always was"
+        );
+        a.edit_modal = Some(m);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // --- Saving source redraws the board ----------------------------------
+
+    /// Which of these saves redraw the board on screen, and why not.
+    #[test]
+    fn saving_a_file_only_rebuilds_the_design_it_belongs_to() {
+        let dir = "/proj";
+        let design = || vec![format!("{dir}/cnt.sv")];
+        let none: &[String] = &[];
+        // the design's own source: yes
+        assert_eq!(
+            save_refresh(
+                true,
+                false,
+                Some("/proj/cnt.sv"),
+                &design(),
+                none,
+                "/proj/cnt.sv"
+            ),
+            OnSave::Rebuild
+        );
+        // a testbench, a constraints file, a README: the board does not care
+        assert_eq!(
+            save_refresh(
+                true,
+                false,
+                Some("/proj/cnt.sv"),
+                &design(),
+                none,
+                "/proj/cnt_tb.py"
+            ),
+            OnSave::Ignore
+        );
+        assert_eq!(
+            save_refresh(
+                true,
+                false,
+                Some("/proj/cnt.sv"),
+                &design(),
+                none,
+                "/notes/readme.md"
+            ),
+            OnSave::Ignore
+        );
+        // a header the design includes but no filelist names: still its source
+        assert_eq!(
+            save_refresh(
+                true,
+                false,
+                Some("/proj/cnt.sv"),
+                &design(),
+                none,
+                "/proj/defs.svh"
+            ),
+            OnSave::Rebuild
+        );
+        // the filelist the design was built from has to be read again
+        assert_eq!(
+            save_refresh(
+                true,
+                false,
+                Some("/proj/all.f"),
+                &vec!["/proj/all.f".into()],
+                none,
+                "/proj/all.f"
+            ),
+            OnSave::Filelist
+        );
+        // no design on screen: nothing to refresh
+        assert_eq!(
+            save_refresh(false, false, None, &design(), none, "/proj/cnt.sv"),
+            OnSave::Ignore
+        );
+        // another of this design's sources is not on disk yet, so a rebuild would
+        // draw a mix of saved and unsaved code
+        assert_eq!(
+            save_refresh(
+                true,
+                false,
+                Some("/proj/cnt.sv"),
+                &design(),
+                &["/proj/sub.sv".to_string()],
+                "/proj/cnt.sv",
+            ),
+            OnSave::Unsaved(1)
+        );
+        // an unsaved file that is not part of the design is nobody's business
+        assert_eq!(
+            save_refresh(
+                true,
+                false,
+                Some("/proj/cnt.sv"),
+                &design(),
+                &["/elsewhere/x.sv".to_string()],
+                "/proj/cnt.sv",
+            ),
+            OnSave::Rebuild
+        );
+        // the file just saved is never counted against itself
+        assert_eq!(
+            save_refresh(
+                true,
+                false,
+                Some("/proj/cnt.sv"),
+                &design(),
+                &["/proj/cnt.sv".to_string()],
+                "/proj/cnt.sv",
+            ),
+            OnSave::Rebuild
+        );
+        // something is driving the sim: rebuilding would throw the run away
+        assert_eq!(
+            save_refresh(
+                true,
+                true,
+                Some("/proj/cnt.sv"),
+                &design(),
+                none,
+                "/proj/cnt.sv"
+            ),
+            OnSave::Busy
+        );
+        // …but a file the design does not care about is still just a save
+        assert_eq!(
+            save_refresh(
+                true,
+                true,
+                Some("/proj/cnt.sv"),
+                &design(),
+                none,
+                "/proj/cnt_tb.py"
+            ),
+            OnSave::Ignore
+        );
+    }
+
+    /// A temp project holding a design with a submodule, plus its editor buffer.
+    fn design_with_a_buffer(tag: &str) -> (App, std::path::PathBuf, String) {
+        let dir = tree_project(tag);
+        let src = dir.join("cnt.sv");
+        std::fs::write(
+            &src,
+            "module sub(input logic clk, output logic [3:0] r);\n  always_ff @(posedge clk) r <= r + 1;\nendmodule\nmodule cnt(input logic clk, output logic [3:0] q);\n  sub u_s(.clk(clk), .r(q));\nendmodule\n",
+        )
+        .unwrap();
+        let ps = src.to_string_lossy().to_string();
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        a.open_file_tab(&ps);
+        a.load_file(&ps);
+        assert!(a.loaded, "{}", a.status);
+        (a, dir, ps)
+    }
+
+    /// Type in the buffer the way keystrokes do, without a window.
+    fn type_into(a: &mut App, path: &str, text: &str) {
+        a.src_cache.insert(path.to_string(), text.to_string());
+        a.dirty.insert(path.to_string());
+    }
+
+    #[test]
+    fn saving_a_verilog_buffer_rebuilds_the_board_and_keeps_what_was_arranged() {
+        let (mut a, dir, ps) = design_with_a_buffer("redraw");
+        // what the person had on screen: inside u_s, watching q, holding r,
+        // zoomed and panned the way they left it
+        let sub = a
+            .sim
+            .scopes
+            .iter()
+            .position(|s| s.path == "cnt.u_s")
+            .expect("the sub-scope is on screen");
+        a.path_chain = vec![a.sim.top, sub];
+        a.focus = sub;
+        let loc = a.loc_by_name("cnt.q").expect("cnt.q exists");
+        a.add_watch(loc.clone(), "cnt.q".into());
+        a.watches[0].fmt = waves::Fmt::Hex;
+        a.selected = Some(loc);
+        a.sel_name = "cnt.q".into();
+        a.zoom = 0.73;
+        a.cam = Vec2::new(12.0, -31.0);
+        // …and an edit: a net the old board cannot have
+        type_into(
+            &mut a,
+            &ps,
+            "module sub(input logic clk, output logic [3:0] r);\n  always_ff @(posedge clk) r <= r + 1;\nendmodule\nmodule cnt(input logic clk, output logic [3:0] q);\n  logic [3:0] sum;\n  assign sum = q;\n  sub u_s(.clk(clk), .r(q));\nendmodule\n",
+        );
+        a.save_file(&ps);
+
+        assert!(
+            a.loc_by_name("cnt.sum").is_some(),
+            "the board on screen is the code on disk: {}",
+            a.status
+        );
+        assert!(a.status.contains("board rebuilt"), "{}", a.status);
+        assert!(!a.need_fit, "the view is not yanked back to fit-to-window");
+        assert_eq!(a.zoom, 0.73);
+        assert_eq!(a.cam, Vec2::new(12.0, -31.0));
+        assert_eq!(
+            a.scope_path(a.focus).as_deref(),
+            Some("cnt.u_s"),
+            "still inside the scope that was drilled into"
+        );
+        assert_eq!(a.path_chain.len(), 2, "the way back down is intact");
+        assert_eq!(
+            a.watches
+                .iter()
+                .map(|w| w.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cnt.q"],
+            "the watched signal came back"
+        );
+        assert_eq!(a.watches[0].fmt, waves::Fmt::Hex, "with its base");
+        assert_eq!(a.sel_name, "cnt.q");
+        assert!(a.selected.is_some(), "and the selection is still selected");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_save_that_no_longer_elaborates_keeps_the_board_that_worked() {
+        let (mut a, dir, ps) = design_with_a_buffer("broken");
+        let signals = a.sim.sigs.len();
+        type_into(&mut a, &ps, "// the module was deleted by mistake\n");
+        a.save_file(&ps);
+        // the file really is broken on disk — this is not the save failing
+        assert_eq!(
+            std::fs::read_to_string(&ps).unwrap(),
+            "// the module was deleted by mistake\n"
+        );
+        assert!(a.loaded, "the working design is still on screen");
+        assert_eq!(a.sim.sigs.len(), signals, "and it is the same design");
+        assert!(
+            a.load_error.is_some(),
+            "the source that does not build is the thing being reported"
+        );
+        assert!(a.status.contains("no modules"), "{}", a.status);
+        assert!(
+            !a.status.contains("board rebuilt"),
+            "nothing was rebuilt: {}",
+            a.status
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_save_is_left_alone_while_the_design_is_running_or_another_file_is_unsaved() {
+        // running: the run belongs to the person, the board can wait
+        let (mut a, dir, ps) = design_with_a_buffer("running");
+        a.running = true;
+        type_into(
+            &mut a,
+            &ps,
+            "module cnt(input logic clk, output logic [3:0] q);\n  logic [3:0] sum;\n  assign sum = q;\nendmodule\n",
+        );
+        a.save_file(&ps);
+        assert!(
+            a.loc_by_name("cnt.sum").is_none(),
+            "no rebuild in the middle of a run"
+        );
+        assert!(a.status.contains("not rebuilt"), "{}", a.status);
+        assert!(a.running, "the run was not touched");
+        std::fs::remove_dir_all(&dir).ok();
+
+        // an unsaved second source: rebuilding would draw half the edit
+        let (mut a, dir, ps) = design_with_a_buffer("halfsaved");
+        let other = dir.join("sub.sv");
+        std::fs::write(
+            &other,
+            "module sub(input logic clk, output logic [3:0] r);\nendmodule\n",
+        )
+        .unwrap();
+        a.dirty.insert(other.to_string_lossy().to_string());
+        type_into(
+            &mut a,
+            &ps,
+            "module sub(input logic clk, output logic [3:0] r);\n  always_ff @(posedge clk) r <= r + 1;\nendmodule\nmodule cnt(input logic clk, output logic [3:0] q);\n  logic [3:0] sum;\n  assign sum = q;\n  sub u_s(.clk(clk), .r(q));\nendmodule\n",
+        );
+        a.save_file(&ps);
+        assert!(a.loc_by_name("cnt.sum").is_none(), "no half-built board");
+        assert!(a.status.contains("still unsaved"), "{}", a.status);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // --- Code and its circuit render, in one window ------------------------
+
+    #[test]
+    fn the_split_view_goes_back_to_whichever_single_view_it_came_from() {
+        let mut a = App::blank();
+        a.center = Center::Board;
+        a.toggle_split_view();
+        assert_eq!(a.center, Center::Both, "the split opens");
+        a.toggle_split_view();
+        assert_eq!(a.center, Center::Board, "and closes back to the board");
+        a.center = Center::Source;
+        a.toggle_split_view();
+        a.toggle_split_view();
+        assert_eq!(a.center, Center::Source, "…or back to the code");
+        // opening a file inside a split does not throw the split away
+        a.center = Center::Both;
+        a.center_on_code();
+        assert_eq!(a.center, Center::Both);
+        a.center_on_board();
+        assert_eq!(a.center, Center::Both);
+        // and the other side of the split opens it when it was not open
+        a.center = Center::Source;
+        a.board_right = true;
+        a.flip_board_side();
+        assert_eq!(a.center, Center::Both);
+        assert!(!a.board_right, "the board moved to the bottom");
+    }
+
+    #[test]
+    fn a_split_view_gives_the_board_its_half_of_the_centre() {
+        let (mut a, dir, ps) = design_with_a_buffer("splitview");
+        let ctx = Context::default();
+        let run = |a: &mut App| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
+                    ..Default::default()
+                },
+                |ui| a.center_view(ui, &ctx),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        // the board alone takes the whole middle
+        a.center = Center::Board;
+        let out = run(&mut a);
+        assert!(!out.shapes.is_empty(), "the board draws");
+        assert!(
+            a.avail.x > 950.0,
+            "unsplit, the canvas is the whole centre: {:?}",
+            a.avail
+        );
+        // split: the tab strip and the board are both there, sharing the space
+        a.center = Center::Both;
+        a.board_right = true;
+        let out = run(&mut a);
+        let txt = words(&out);
+        assert!(
+            txt.iter().any(|w| w.contains("cnt.sv")),
+            "the editor is on screen next to the board: {txt:?}"
+        );
+        assert!(
+            a.avail.x > 200.0 && a.avail.x < 950.0,
+            "the board was handed a half, not the whole centre: {:?}",
+            a.avail
+        );
+        assert!(!out.shapes.is_empty(), "and it still draws");
+        // the board at the bottom instead: the width is the editors' again
+        a.board_right = false;
+        let out = run(&mut a);
+        assert!(
+            a.avail.y > 150.0 && a.avail.y < 650.0,
+            "the board took a slice off the bottom: {:?}",
+            a.avail
+        );
+        assert!(a.avail.x > 950.0, "across the full width: {:?}", a.avail);
+        assert!(!out.shapes.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // --- Board diagnostics overlay: copy what it says ---------------------
+
+    /// An `App` whose front end reported everything the overlay can show at once:
+    /// a load that failed, two syntax problems in a file that did parse, and two
+    /// elaboration notes about one that did not.
+    fn design_with_problems() -> App {
+        let mut a = App::blank();
+        a.load_error = Some(("broken.sv".into(), "expected ';' near 'endmodule'".into()));
+        a.load_diags = vec![
+            (
+                "dut.sv".into(),
+                diag::Diag {
+                    line: 3,
+                    msg: "expected ';'".into(),
+                },
+            ),
+            (
+                "dut.sv".into(),
+                diag::Diag {
+                    line: 9,
+                    msg: "expected 'endmodule'".into(),
+                },
+            ),
+        ];
+        a.sim
+            .warnings
+            .push("port 'a' is 2 bits, the driver is 3: truncated".into());
+        a.sim
+            .warnings
+            .push("cannot evaluate 'mem[9]': index out of range".into());
+        a
+    }
+
+    fn copied(out: &egui::FullOutput) -> Vec<String> {
+        out.platform_output
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_long_note_wraps_inside_the_notes_window_instead_of_pushing_it_wide() {
+        let mut a = App::blank();
+        a.warnings_open = true;
+        a.sim.warnings.push(
+            "a very long elaboration note that goes on and on and on for quite a \
+             while, long enough to be more than a comfortable line of text"
+                .into(),
+        );
+        let ctx = Context::default();
+        let wide = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0));
+        let mut run = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(wide),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |_ui| a.notes_window(&ctx));
+            out.textures_delta.clear();
+            out
+        };
+        // egui tessellates its fonts on the first pass
+        run(vec![]);
+        let out = run(vec![]);
+        let drawn = out.shapes.iter().fold(Rect::NOTHING, |acc, s| {
+            acc.union(s.shape.visual_bounding_rect())
+        });
+        assert!(
+            drawn.width() < wide.width() * 0.5,
+            "the window opens to a readable width ({}), not to the screen",
+            drawn.width()
+        );
+        let rows = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with("a very long elaboration") => {
+                Some(t.galley.rows.len())
+            }
+            _ => None,
+        });
+        assert!(
+            matches!(rows, Some(n) if n > 1),
+            "the long note is wrapped inside the window, not painted off its edge: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn every_row_of_the_board_notice_is_copyable_in_full_not_as_painted() {
+        let a = design_with_problems();
+        let ctx = Context::default();
+        // a Context has no fonts until it has run one pass, and laying a row out
+        // needs them
+        let mut warm = ctx.run_ui(egui::RawInput::default(), |_| {});
+        warm.textures_delta.clear();
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::unique("notice-copy"),
+        ));
+        let (panel, rows) = a.diag_notice(
+            &painter,
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 320.0)),
+        );
+        assert!(panel.is_positive(), "a design with problems gets a panel");
+        let i = rows
+            .iter()
+            .position(|r| r.jump == Some(NoticeJump::Notes))
+            .expect("a row for the notes");
+        // what the board paints for that row is only a count…
+        assert!(
+            rows[i].gal.text().contains("2 elaboration note(s)"),
+            "{}",
+            rows[i].gal.text()
+        );
+        // …and what copying it gives is the notes themselves, whole.
+        let one = notice_clip(&rows, i);
+        assert!(
+            one.contains("port 'a' is 2 bits") && one.contains("mem[9]"),
+            "{one}"
+        );
+        assert_eq!(one.lines().count(), 2, "one note per line, nothing else");
+        // the whole panel at once, rows that lead nowhere included
+        let all = notice_clip_all(&rows);
+        for want in [
+            "did not elaborate",
+            "dut.sv:3",
+            "dut.sv:9",
+            "mem[9]",
+            "still belongs to no design",
+        ] {
+            assert!(all.contains(want), "{want} missing from:\n{all}");
+        }
+        assert_eq!(
+            all.lines().count(),
+            rows.len() + 1,
+            "one line per row, the count row expanding into both notes"
+        );
+        // a panel too narrow for a line shortens what it paints, never what it copies
+        let (_, narrow) = a.diag_notice(
+            &painter,
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(150.0, 320.0)),
+        );
+        let j = narrow.iter().position(|r| r.jump.is_none()).unwrap();
+        assert!(
+            narrow[j].gal.text().contains('\u{2026}'),
+            "the narrow panel elides: {}",
+            narrow[j].gal.text()
+        );
+        assert!(
+            !notice_clip(&narrow, j).contains('\u{2026}'),
+            "the clipboard does not"
+        );
+    }
+
+    #[test]
+    fn right_clicking_a_row_of_the_board_notice_copies_it() {
+        let mut a = design_with_problems();
+        let ctx = Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 520.0));
+        // where the rows ended up, so the clicks below land on them: the same
+        // rows the frame paints, read back out of it
+        let centers: std::cell::RefCell<Vec<Pos2>> = Default::default();
+        let mut run = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let (_resp, painter) = ui.allocate_painter(screen.size(), Sense::click_and_drag());
+                let nl = a.notice_alloc(ui, &painter, screen);
+                *centers.borrow_mut() = nl.rows.iter().map(|r| r.rect.center()).collect();
+                a.notice_layer(nl, &painter, &ctx);
+            });
+            out.textures_delta.clear();
+            out
+        };
+        run(vec![]);
+        assert_eq!(
+            centers.borrow().len(),
+            6,
+            "one rect per line, even the ones with nothing to open"
+        );
+        let spots = |out: &egui::FullOutput| -> Vec<(String, Pos2, f32, f32)> {
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((
+                        t.galley.text().to_string(),
+                        t.pos,
+                        t.galley.rect.width(),
+                        t.galley.rect.height(),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        };
+        let m = egui::Modifiers::default();
+        let right_click = |p: Pos2| -> Vec<egui::Event> {
+            vec![
+                egui::Event::PointerMoved(p),
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: m,
+                },
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: m,
+                },
+            ]
+        };
+        let left = |p: Pos2| -> Vec<egui::Event> {
             vec![
                 egui::Event::PointerMoved(p),
                 egui::Event::PointerButton {
@@ -9561,13 +12686,158 @@ mod gate_detail_tests {
                 },
             ]
         };
-        run(left(item));
-        run(vec![]);
-        assert!(
-            matches!(app.entry, Some(Entry::NewFolder)),
-            "New Folder in the menu opens the create prompt"
+        let item = |out: &egui::FullOutput, what: &str| -> Pos2 {
+            spots(out)
+                .into_iter()
+                .find(|(t, ..)| t == what)
+                .map(|(_, pos, w, h)| pos + Vec2::new(w * 0.5, h * 0.5))
+                .unwrap_or_else(|| panic!("{what} is not in the menu: {:?}", words_of(out)))
+        };
+        fn words_of(out: &egui::FullOutput) -> Vec<String> {
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        // the notes row: it only counts, but it is the one worth copying
+        let notes_row = *centers.borrow().last().unwrap();
+        run(right_click(notes_row));
+        let menu = run(vec![]);
+        for want in ["copy this line", "copy all 6 line(s)"] {
+            assert!(
+                words_of(&menu).iter().any(|s| s == want),
+                "{want} missing from the menu: {:?}",
+                words_of(&menu)
+            );
+        }
+        let got = copied(&run(vec![egui::Event::PointerMoved(item(
+            &menu,
+            "copy this line",
+        ))]));
+        assert!(got.is_empty(), "hovering the menu must not copy anything");
+        let got = copied(&run(left(item(&menu, "copy this line"))));
+        assert_eq!(got.len(), 1, "one line, one copy");
+        assert_eq!(
+            got[0],
+            "port 'a' is 2 bits, the driver is 3: truncated\n\
+             cannot evaluate 'mem[9]': index out of range",
+            "the row that counts notes copies the notes"
         );
-        std::fs::remove_dir_all(&dir).ok();
+
+        // a row that is only an explanation still copies (second row: whose board)
+        let whose_board = centers.borrow()[1];
+        run(right_click(whose_board));
+        let menu = run(vec![]);
+        let got = copied(&run(left(item(&menu, "copy this line"))));
+        assert_eq!(
+            got[0], "the board on screen still belongs to no design",
+            "a row with nothing to open still has text to copy"
+        );
+
+        // and the whole panel, in one go, elisions left out
+        let headline = centers.borrow()[0];
+        run(right_click(headline));
+        let menu = run(vec![]);
+        let all = copied(&run(left(item(&menu, "copy all 6 line(s)"))));
+        assert_eq!(all.len(), 1, "one copy for the whole panel");
+        let all = &all[0];
+        assert_eq!(all.lines().count(), 7, "{all}");
+        assert!(all.contains("dut.sv:9"), "{all}");
+    }
+
+    #[test]
+    fn the_notes_window_shows_each_note_whole_and_copies_the_lot() {
+        let mut a = design_with_problems();
+        a.warnings_open = true;
+        let ctx = Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 500.0));
+        let mut run = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |_ui| a.notes_window(&ctx));
+            out.textures_delta.clear();
+            out
+        };
+        // egui tessellates its fonts on the first pass, so the first frame has
+        // no text in it: run one, and read the next.
+        run(vec![]);
+        let first = run(vec![]);
+        let galleys: Vec<(String, Pos2, f32)> = first
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_string(), t.pos, t.galley.rect.width()))
+                }
+                _ => None,
+            })
+            .collect();
+        // the whole note, not a shortened one: a window has room the panel does not
+        let note = galleys
+            .iter()
+            .find(|(t, ..)| t.starts_with("port 'a' is 2 bits"))
+            .expect("the first note, in full");
+        assert_eq!(note.0, "port 'a' is 2 bits, the driver is 3: truncated");
+        let button = galleys
+            .iter()
+            .find(|(t, ..)| t == "copy all 2")
+            .map(|(_, pos, w)| *pos + Vec2::new(w * 0.5, 8.0))
+            .expect("a button to copy the whole list");
+        let m = egui::Modifiers::default();
+        let got = copied(&run(vec![
+            egui::Event::PointerMoved(button),
+            egui::Event::PointerButton {
+                pos: button,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: m,
+            },
+            egui::Event::PointerButton {
+                pos: button,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: m,
+            },
+        ]));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].lines().count(), 2, "every note, one per line");
+
+        // the other way in: drag over a note and press the copy shortcut, as a
+        // person would — the text is a selectable label, not a painted line
+        let (text, pos, w) = galleys
+            .into_iter()
+            .find(|(t, ..)| t.starts_with("cannot evaluate"))
+            .expect("the second note");
+        let y = pos.y + 6.0;
+        let drag = vec![
+            egui::Event::PointerMoved(Pos2::new(pos.x + 2.0, y)),
+            egui::Event::PointerButton {
+                pos: Pos2::new(pos.x + 2.0, y),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: m,
+            },
+            egui::Event::PointerMoved(Pos2::new(pos.x + w - 2.0, y)),
+            egui::Event::PointerButton {
+                pos: Pos2::new(pos.x + w - 2.0, y),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: m,
+            },
+        ];
+        run(drag);
+        let got = copied(&run(vec![egui::Event::Copy]));
+        assert!(
+            got.iter().any(|s| s.contains("index out of range")),
+            "drag-selecting the note and copying gives {text:?}: {got:?}"
+        );
     }
 }
 
@@ -9668,10 +12938,18 @@ mod wave_panel_tests {
         let l = loc_of(&app, "q");
         app.add_watch(l.clone(), "top.q".into());
         app.add_watch(l.clone(), "top.q".into());
-        assert_eq!(app.watches.len(), 1, "the same location is never watched twice");
+        assert_eq!(
+            app.watches.len(),
+            1,
+            "the same location is never watched twice"
+        );
         // adding reports the value it seeded the trace with, because without
         // that first event the panel has nothing to draw before the first change
-        assert!(app.status.starts_with("watching top.q = "), "{}", app.status);
+        assert!(
+            app.status.starts_with("watching top.q = "),
+            "{}",
+            app.status
+        );
         app.remove_watch(0);
         assert!(app.watches.is_empty());
         assert!(app.status.contains("removed top.q"), "{}", app.status);
@@ -9687,8 +12965,16 @@ mod wave_panel_tests {
         for _ in 0..12 {
             app.step_cycle();
         }
-        assert_eq!(app.watches[0].ev.len(), 13, "one per change, plus the initial value");
-        assert_eq!(app.watches[1].ev.len(), 1, "a signal that never moved costs one entry");
+        assert_eq!(
+            app.watches[0].ev.len(),
+            13,
+            "one per change, plus the initial value"
+        );
+        assert_eq!(
+            app.watches[1].ev.len(),
+            1,
+            "a signal that never moved costs one entry"
+        );
         // the newest change is the last *posedge*, which falls half a cycle before
         // the end of the cycle it drove: stepping samples twice per cycle so a
         // watched clock shows its edges, and a change is stamped when it happens
@@ -9710,13 +12996,21 @@ mod wave_panel_tests {
         for _ in 0..4 {
             app.step_cycle();
         }
-        let ev: Vec<f64> = app.watches[0].ev.iter().map(|e| e.t_fs as f64 / 1000.0).collect();
+        let ev: Vec<f64> = app.watches[0]
+            .ev
+            .iter()
+            .map(|e| e.t_fs as f64 / 1000.0)
+            .collect();
         assert_eq!(
             app.watches[0].hits_for("1").len(),
             4,
             "one rising edge per cycle: {ev:?}"
         );
-        assert_eq!(app.watches[0].ev.len(), 9, "t=0 plus a change every half cycle: {ev:?}");
+        assert_eq!(
+            app.watches[0].ev.len(),
+            9,
+            "t=0 plus a change every half cycle: {ev:?}"
+        );
         assert_eq!(
             app.watches[0].level_now(),
             Some(waves::Level::Low),
@@ -9736,7 +13030,11 @@ mod wave_panel_tests {
         assert!(parked > 1, "a parked design keeps stepping and recording");
         app.put_slot(slot);
         assert_eq!(app.watches.len(), 1);
-        assert_eq!(app.watches[0].ev.len(), parked, "switching back loses nothing");
+        assert_eq!(
+            app.watches[0].ev.len(),
+            parked,
+            "switching back loses nothing"
+        );
     }
 
     #[test]
@@ -9809,7 +13107,8 @@ mod wave_panel_tests {
         let (out, _) = painted(&mut app, 900.0, 200.0);
         let w = words(&out);
         assert!(
-            w.iter().any(|s| s.contains('\u{394}') && s.contains("20.000 ns")),
+            w.iter()
+                .any(|s| s.contains('\u{394}') && s.contains("20.000 ns")),
             "the panel writes the measured duration, not two numbers to subtract: {w:?}"
         );
     }
@@ -9864,7 +13163,11 @@ mod wave_panel_tests {
             "{}",
             app.status
         );
-        assert!(app.status.contains("top.q"), "the answer says which row: {}", app.status);
+        assert!(
+            app.status.contains("top.q"),
+            "the answer says which row: {}",
+            app.status
+        );
         // and marking puts a tick on the axis at every place it happened
         app.mark_wave_hits();
         assert_eq!(app.wview.hits, vec![waves::t_fs(95.0)], "{}", app.status);
@@ -9908,7 +13211,12 @@ mod wave_panel_tests {
             app.status
         );
         app.jump_wave_hit(true);
-        assert_eq!(app.wview.marker_fs, Some(waves::t_fs(5.0)), "{}", app.status);
+        assert_eq!(
+            app.wview.marker_fs,
+            Some(waves::t_fs(5.0)),
+            "{}",
+            app.status
+        );
         assert!(app.status.contains("no more marks"), "{}", app.status);
 
         // clearing the marks returns the arrows to one-at-a-time searching
@@ -9916,10 +13224,20 @@ mod wave_panel_tests {
         app.wview.marker_fs = Some(waves::t_fs(50.0));
         app.wave_search = "8'h05".into();
         app.search_wave(false);
-        assert_eq!(app.wview.marker_fs, Some(waves::t_fs(50.0)), "nothing after 50 ns became 5: {}", app.status);
+        assert_eq!(
+            app.wview.marker_fs,
+            Some(waves::t_fs(50.0)),
+            "nothing after 50 ns became 5: {}",
+            app.status
+        );
         app.wave_search = "8'h0b".into();
         app.search_wave(false);
-        assert_eq!(app.wview.marker_fs, Some(waves::t_fs(105.0)), "{}", app.status);
+        assert_eq!(
+            app.wview.marker_fs,
+            Some(waves::t_fs(105.0)),
+            "{}",
+            app.status
+        );
     }
 
     #[test]
@@ -9942,8 +13260,7 @@ mod wave_panel_tests {
         );
         app.set_row_alias(0, Some("  "));
         assert_eq!(
-            app.watches[0].alias,
-            None,
+            app.watches[0].alias, None,
             "an empty label clears back to the shortened path rather than painting blank"
         );
         app.set_row_alias(0, Some("counter"));
@@ -9963,10 +13280,7 @@ mod wave_panel_tests {
         );
         app.set_row_color(0, None);
         let auto = painted_colors(&mut app, 900.0, 200.0);
-        assert!(
-            !auto.contains(&pal_rgb(5)),
-            "auto colour gives it back"
-        );
+        assert!(!auto.contains(&pal_rgb(5)), "auto colour gives it back");
 
         // order: the row the user put next to its partner stays there
         let names: Vec<String> = app.watches.iter().map(|t| t.name.clone()).collect();
@@ -10088,7 +13402,10 @@ mod wave_panel_tests {
         }
         let (out, _) = painted(&mut app, 900.0, 200.0);
         let w = words(&out);
-        assert!(w.iter().any(|t| t == "7"), "auto base reads as decimal: {w:?}");
+        assert!(
+            w.iter().any(|t| t == "7"),
+            "auto base reads as decimal: {w:?}"
+        );
         app.watches[0].fmt = waves::Fmt::Bin;
         let (out, _) = painted(&mut app, 900.0, 200.0);
         let w = words(&out);
@@ -10119,8 +13436,14 @@ mod wave_panel_tests {
         let w = words(&out);
         let (out, _) = painted(&mut app, 900.0, 200.0);
         let w = words(&out);
-        assert!(w.iter().any(|t| t == "z"), "a floating net reads as z, got {w:?}");
-        assert!(w.iter().any(|t| t == "x"), "an unknown net reads as x, got {w:?}");
+        assert!(
+            w.iter().any(|t| t == "z"),
+            "a floating net reads as z, got {w:?}"
+        );
+        assert!(
+            w.iter().any(|t| t == "x"),
+            "an unknown net reads as x, got {w:?}"
+        );
         assert!(
             !w.iter().any(|t| t == "0"),
             "neither unknown may print as a driven zero: {w:?}"
@@ -10134,7 +13457,10 @@ mod wave_panel_tests {
         for _ in 0..12 {
             app.step_cycle();
         }
-        app.wview.fit(&app.watches, 900.0 - app.wview.name_w - app.wview.val_w - 12.0);
+        app.wview.fit(
+            &app.watches,
+            900.0 - app.wview.name_w - app.wview.val_w - 12.0,
+        );
         let (out, geo) = painted(&mut app, 900.0, 200.0);
         let w = words(&out);
         let ticks: Vec<&String> = w
@@ -10221,13 +13547,17 @@ mod wave_panel_tests {
         assert!(
             app.watches.iter().any(|w| w.name == "top.u_sub.q"),
             "a row from the child scope carries the child's path: {:?}",
-            app.watches.iter().map(|w| w.name.clone()).collect::<Vec<_>>()
+            app.watches
+                .iter()
+                .map(|w| w.name.clone())
+                .collect::<Vec<_>>()
         );
         // and the top scope's own signals are unaffected by the dive
-        assert!(!app
-            .shown_signals(app.sim.top, "")
-            .iter()
-            .any(|(n, _)| n == "q"));
+        assert!(
+            !app.shown_signals(app.sim.top, "")
+                .iter()
+                .any(|(n, _)| n == "q")
+        );
     }
 
     #[test]
@@ -10239,7 +13569,10 @@ mod wave_panel_tests {
         );
         let rows = app.shown_signals(app.sim.top, "");
         let mem = rows.iter().find(|(n, _)| n == "mem").expect("mem listed");
-        assert!(!app.watchable(mem.1), "an unpacked array is several locations");
+        assert!(
+            !app.watchable(mem.1),
+            "an unpacked array is several locations"
+        );
         app.add_many(app.sim.top, &rows);
         assert!(
             app.watches.iter().any(|w| w.name == "top.q")
@@ -10279,20 +13612,13 @@ mod wave_panel_tests {
         // the stamps are the times the panel recorded, in the design's own unit:
         // the newest one is the newest change, not a cycle counter
         let newest = app.watches.iter().filter_map(|w| w.last_t()).max().unwrap();
-        assert!(
-            text.contains(&format!("#{}", newest / 1_000_000)),
-            "{text}"
-        );
+        assert!(text.contains(&format!("#{}", newest / 1_000_000)), "{text}");
         assert!(
             text.lines().any(|l| l.starts_with('z')),
             "the floating net is exported as z: {text}"
         );
         // and the status tells the user where the file went
-        assert!(
-            app.status.contains("wave.waves.vcd"),
-            "{}",
-            app.status
-        );
+        assert!(app.status.contains("wave.waves.vcd"), "{}", app.status);
     }
 
     #[test]
@@ -10332,7 +13658,8 @@ b1100 \"\n\
     /// keeps tests out of each other's way: they run in parallel, and one test
     /// clearing its directory must not clear another's file out from under it.
     fn read_vcd_path(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("svboard_waves_read_{tag}_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("svboard_waves_read_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("seen.vcd");
@@ -10352,7 +13679,12 @@ b1100 \"\n\
 
         app.load_waves_vcd(&read_vcd_path("takeover"));
         assert!(app.reading_file(), "{}", app.status);
-        assert_eq!(app.watches.len(), 2, "the file has two rows: {}", app.status);
+        assert_eq!(
+            app.watches.len(),
+            2,
+            "the file has two rows: {}",
+            app.status
+        );
         assert!(
             app.watches.iter().all(|w| w.is_file_trace()),
             "a file row says it is not wired to the engine"
@@ -10417,7 +13749,12 @@ b1100 \"\n\
             app.status
         );
         app.jump_edge(true);
-        assert_eq!(app.wview.marker_fs, Some(waves::t_fs(25.0)), "{}", app.status);
+        assert_eq!(
+            app.wview.marker_fs,
+            Some(waves::t_fs(25.0)),
+            "{}",
+            app.status
+        );
         assert!(
             app.status.contains("25.000 ns"),
             "the marker lands on a time of the file, not of the run: {}",
@@ -10435,7 +13772,8 @@ b1100 \"\n\
             app.step_cycle();
         }
         let live_events: usize = app.watches.iter().map(|w| w.ev.len()).sum();
-        let dir = std::env::temp_dir().join(format!("svboard_waves_noexport_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("svboard_waves_noexport_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         app.project_root = Some(dir.clone());
@@ -10446,7 +13784,12 @@ b1100 \"\n\
         assert_eq!(app.watches.len(), 2, "watching was refused: {}", app.status);
         assert!(app.status.contains("live"), "{}", app.status);
         app.add_many(app.sim.top, &rows);
-        assert_eq!(app.watches.len(), 2, "bulk watching refused too: {}", app.status);
+        assert_eq!(
+            app.watches.len(),
+            2,
+            "bulk watching refused too: {}",
+            app.status
+        );
         app.export_waves_vcd();
         assert!(app.status.contains("came from"), "{}", app.status);
         assert!(
@@ -10456,7 +13799,10 @@ b1100 \"\n\
         // dismissal is not needed to keep the live rows: they are still there,
         // and one click puts them back
         app.waves_back_to_live();
-        assert_eq!(app.watches.iter().map(|w| w.ev.len()).sum::<usize>(), live_events);
+        assert_eq!(
+            app.watches.iter().map(|w| w.ev.len()).sum::<usize>(),
+            live_events
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10466,7 +13812,11 @@ b1100 \"\n\
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("not-a-vcd.vcd");
-        std::fs::write(&p, "// this is a verilog file, not a dump\nmodule m; endmodule\n").unwrap();
+        std::fs::write(
+            &p,
+            "// this is a verilog file, not a dump\nmodule m; endmodule\n",
+        )
+        .unwrap();
         let mut app = loaded();
         app.add_watch(loc_of(&app, "q"), "top.q".into());
         app.step_cycle();
@@ -10561,4 +13911,3 @@ b1100 \"\n\
         assert!(w.iter().any(|t| t == "3"), "marker readout: {w:?}");
     }
 }
-

@@ -32,6 +32,15 @@ make desktop                 # adds a "svboard" launcher + icon to the menu
 desktop entry points at `run.sh`, so it keeps self-rebuilding when sources
 change. Override the install location with `make install PREFIX=/usr/local`.
 
+That launcher is also what puts the **svboard logo in the taskbar**. The window
+sets its own icon from `assets/icon.rgba` (which is what X11 shows), but a
+Wayland session looks the window's app id (`svboard`) up in an installed
+`.desktop` file — with none installed it draws its own generic icon no matter
+what the program asks for. `make desktop` installs the entry plus raster icons
+in the hicolor theme (`assets/make-icons.py` scales them from the same artwork),
+and the entry's `StartupWMClass` matches the app id. Log out and back in if the
+icon does not change by itself.
+
 Other Makefile targets: `build` (release), `debug`, `check` (headless
 elaboration self-test on the bundled examples), `clean`. Extra GUI args go through `ARGS`
 (`make ARGS=examples/tlfsm.v run`).
@@ -223,7 +232,7 @@ Icarus's dump of the same design, and the reader is tested on a file Icarus wrot
 | **Center tabs** | tabbed editor strip (double-click / ✕ to close) with a **⚡ Board / Source** toggle; Source view is a full code editor (see below), ▶ load compiles it. Lines the front end could not parse are squiggled, dotted in the gutter and ticked on the overview rail; the status bar counts them |
 | **2nd bar** | 🔍 fit · ＋/－ zoom · breadcrumb of the zoom scope chain (`top › u_core › g_pe_rows[0] › …`) |
 | **Canvas** | the circuit board: nested chips, routed wires, live per-port value badges. Hovering a gate symbol, module instance, or generate block shows a tooltip naming its kind (e.g. *D flip-flop — clocked storage*, with its live value); state symbols (FFs such as a counter's) pulse a subtle ring for a moment after they update. Wide-bus values print in full (`26'h04c4b20`, never elided) |
-| **Right panel** | Inspector (selected port/net value, set 0/1, text entry) + a filterable **signal browser** of any scope in the design (scope chooser, **double-click** a row to watch/unwatch, a wave button that watches everything the filter matches) |
+| **Right panel** | Inspector (selected port/net value with **base buttons** — auto/bin/oct/dec/signed/hex/ascii — set 0/1, text entry) + a filterable **signal browser** of any scope in the design (scope chooser, **double-click** a row to watch/unwatch, a wave button that watches everything the filter matches) |
 | **Bottom panel** | **waveform inspector** — watched signals as rows on a real time axis: 1-bit signals draw square waves, wider signals draw bus bands with a printed value, and `x`/`z` are drawn and printed as unknown/floating rather than as a level or a `0`. Records *value changes*, so zooming out costs no extra recording. Wheel zooms/scrolls, drag pans, markers and edge search read exact times. See [Waveform inspector](#waveform-inspector) |
 | **Board panel** | FPGA-board activity-bar icon (chip): board picker, one-click Build/Deploy, constraint + apio.ini scaffolding, and interactive on-board I/O widgets (see [FPGA board support](#fpga-board-support)) |
 
@@ -235,6 +244,20 @@ Icarus's dump of the same design, and the reader is tested on a file Icarus wrot
 - **Double-click a chip** = dive in (zoom to that scope). Use the breadcrumb or
   the `fit`/`－` buttons to zoom back out.
 - **Space** = run/pause, **→** = single full clock cycle, **Ctrl+S** = save, **Ctrl+R** = run the active `.py` testbench (use the ⟲ Reset button to reset the design).
+- **Saving a Verilog/SystemVerilog source redraws the board.** The board is a
+  picture of that code, so the render is re-elaborated from disk: the drill-in
+  scope, the selection, the watched signals (by name), the zoom and the pan all
+  come back, and a design that was stepping keeps stepping. It is skipped when it
+  would cost you something — while the design is running, or while another source
+  of the same design still has unsaved edits (the status bar says which) — and a
+  source that no longer elaborates leaves the working board on screen with the
+  error in the status bar and the diagnostics overlay.
+- **Alt+B** (or the ⌗ icon in the strip above the editors) shows the source and
+  this design's circuit board **in the same window**: editors on one side, the
+  render on the other, divider draggable, and Alt+Shift+B moves the board to the
+  bottom when the window is tall rather than wide. The ⌗ button closes the split
+  and goes back to whichever single view was up before; opening a file never
+  closes it.
 - Over the waveform panel: **wheel** = scroll time, **Ctrl+wheel** = zoom about the
   cursor, **drag** = pan time, **vertical drag** = scroll rows, **right-click** = drop
   a marker on the nearest transition, **,** / **.** = previous / next change of any
@@ -243,6 +266,11 @@ Icarus's dump of the same design, and the reader is tested on a file Icarus wrot
   `,`, `.` and `m`.
 - Set a net/port to a constant with the inspector's text box — accepts
   decimal, `0x..` hex, `0b..` binary, or `NN'h..`-style literals.
+- The **Simulate** menu drives the loaded design without hunting for toolbar icons:
+  **Run Testbench** (this design's own `.py` bench), **Pause/Simulate**, **Step**,
+  **Run to Time…** (type a time like `2us` or `40ns`; the clock walks to it and stops, the jump is
+  refused when that time has already passed), and **Reset**. The menu titles mark what is happening;
+  **Run to Time…** is greyed while the design is free-running, since a jump only makes sense stopped.
 
 ### How the picture is "derived from the Verilog"
 - Each module **instance** becomes a box on the board, nested inside its
@@ -353,6 +381,37 @@ The export is checked against Icarus: `svboards_vcd_reads_as_icaruss_vcd_of_the_
 dumps the same design from both engines and compares the value streams time for
 time, so the file is not merely self-consistent.
 
+### Choosing the base a value is shown and typed in
+
+The Inspector writes its value in whichever base you are working in: **auto · bin · oct · dec ·
+signed · hex · ascii**, as a row of buttons under the signal's name. A mask reads in hex, a
+counter in decimal, a shifter in binary, a flag in 0/1 — so the base is a control on the panel
+rather than a guess baked into the code. And picking one **converts what is already in the edit
+box** instead of leaving `0x2a` under a "binary" label: type `10`, click **bin**, and the box
+reads `8'b0000_1010` — padded to the signal's width, digit runs grouped in fours because long
+runs of ones and zeros blur; click **dec** and it is `10` again. An empty box is filled with the
+value the signal has at that moment, so switching base is also a way to start an edit from the
+current value rather than from nothing.
+
+What a base cannot say is said out loud rather than hidden:
+
+- `300` in an 8-bit signal leaves the box at `8'h2c` and the status bar says *"300 does not fit
+  in 8 bits: only 44 is kept, the bits above bit 7 are dropped"* — the cut is reported, never
+  silent.
+- signed and unsigned are a disagreement about the top bit, so switching to one of them while it
+  is set states both readings: *"the top bit is set: read signed this is -56, read unsigned 200"*.
+- **ascii** is a way to read a value, never a way to write one: it changes the read-out and
+  leaves the box alone, and the group editor does not offer it at all.
+- a base with no digit for `x` does not invent a zero to fill the gap — decimal of an unknown
+  value falls back to binary, which can show it. In an edit box that is not a display question:
+  whatever is in the box is what **Apply** drives, and an `x` drawn as `0` would drive the
+  signal by being looked at.
+
+The same buttons sit in **Edit values…** (the multi-signal editor) and move every row on screen
+at once: a row nobody has typed in is redrawn from the wire in the new base, a row someone *has*
+typed in is converted, because the number they wrote is theirs. Which base the Inspector uses is
+the setting `inspector.numberBase`, so the next session starts in the base you work in.
+
 ## Supported SystemVerilog subset
 Synthesizable-ish subset (typical RTL designs **and** the bundled public examples):
 - **Preprocessor**: `` `define `` (object & function-like), `` `undef ``,
@@ -431,14 +490,27 @@ baseline comes from the git index (falling back to `HEAD`); untracked files show
 no gutter. Markers refresh when you reopen a tab or save the file.
 
 ### Creating and editing files
-- In the Explorer, click **New file** (or **New folder**), type a name and press Enter. The file is
-  created in the folder you are browsing (`.sv` is added if you give no extension) and opens in the
-  editor. `.sv`/`.v` files start from a module skeleton, `.py` files from a testbench template for the
-  loaded design. Existing files are never overwritten.
-- Right-click any file or folder for **Rename…** / **Delete**.
+- In the Explorer, click **New file** (or **New folder**) and a name box appears **in the tree**,
+  inside the folder the new file will land in — no dialog, no field somewhere else in the panel.
+  Type a name, press Enter, and the file is created there and opened in the editor. `.sv` is added
+  when the name has no extension, and the **`type…` menu** next to the box picks the extension from
+  a list (SystemVerilog, Verilog, SV header, Python testbench, filelist, XDC, JSON, Markdown, Tcl,
+  shell, C, text, CSV, or none) — choosing a type rewrites the extension of what you typed, so
+  `counter` + *Python testbench* becomes `counter.py`. `.sv`/`.v` files start from a module
+  skeleton, `.py` files from a testbench template for the loaded design, other kinds from a matching
+  header. Existing files are never overwritten, and **Rename…** edits the row itself (the stem is
+  pre-selected, so retyping the stem and pressing Enter keeps the extension).
+- Right-click any file or folder for **Rename…** / **Delete**; right-click a **folder** also for
+  **New File…** / **New Folder…**, which create inside that folder even when the breadcrumb is
+  browsing elsewhere.
 - Right-click the empty space in the tree for **New File…**, **New Folder…** and **Open Containing
   Folder**; the menu names the folder it would create in, and a right-click that lands on a row keeps
   that row's own menu.
+- The filter box is hidden until the **search button** in the Explorer header is clicked; clicking it
+  again closes the box and clears the filter (as does Escape inside it). Typing filters the tree by
+  name — folders stay open while filtered, and a folder matching the filter shows everything inside
+  it. A name longer than the panel is drawn whole and scrolled with the horizontal scrollbar, so no
+  row hides its open/close triangle behind an ellipsis.
 - The editor highlights SystemVerilog/Verilog (keywords, types, `` `directives``, `$system tasks`,
   sized literals) and Python (keywords, builtins, decorators, f-strings, triple quotes), and supports
   auto-indent, auto-closing brackets/quotes, and the shortcuts below. Ctrl+S saves.
@@ -455,6 +527,8 @@ no gutter. Markers refresh when you reopen a tab or save the file.
 | Ctrl+\ | split the focused pane **right** (side by side) |
 | Ctrl+Alt+\ | split the focused pane **down** (stacked) |
 | Ctrl+1 … Ctrl+4 | focus editor pane 1…4 (left→right / top→bottom) |
+| Alt+B | the code and its **circuit board** in one window (again to close it) |
+| Alt+Shift+B | move the board between the right side and the bottom |
 
 ### Syntax errors are marked where they are
 A file that does not parse is not left to a status-bar count. The line the front
@@ -472,6 +546,19 @@ line opens the file at that line in the source view. A design that failed to
 load keeps the board it had, and the panel names the file, the reason, and whose
 circuit is actually on screen. `svboard --check design.v` prints the same report
 as `diag: file:line: message`, so a headless run says what a squiggle says.
+
+What that panel says can be copied, even though the board paints it rather than
+drawing a text widget: **right-click any row** for *copy this line* or *copy all
+N line(s)*. What reaches the clipboard is the whole line, never the shortened
+form the panel had room for — and the row that only counts notes copies **every
+note**, one per line, so a pile of notes becomes something you can paste next to
+the design that made them.
+
+The notes themselves live in a window, opened by **⚠** in the activity bar, by
+the **⚠ N** count in the status bar, or by the *⚑ N elaboration note(s)* row on
+the board. There each note is shown whole and wrapped to the window width: drag
+over one to select it, right-click for *Copy*, or press **copy all N** for the
+lot.
 
 Only languages svboard has a parser for are checked: **SystemVerilog/Verilog**
 (the same front end that elaborates the design, so a squiggle means exactly
@@ -537,7 +624,7 @@ D flip-flops with clock notch (and async reset pins) for `always_ff`, and boxes 
 comparison and shift operators. Wires are coloured by live value, and wide buses show their value.
 Zoom in (or focus a module) to read it; symbols are hidden when zoomed far out. Toggle it in
 **Settings → show internal logic gates**. Schematics with more than 160 nodes use labeled
-per-output logic or register summaries connected to their source signals rather than individual
+one summary box per driven signal — each named for the signal it drives, and hovering one says how many gates, operations and registers are folded inside — connected to their source signals rather than individual
 gates. These summaries omit intermediate operations and stop at named signals. Modules with no
 logic remain plain boxes. Click a summary block to open its detailed logic in a scrollable,
 zoomable window with live values. Hover a trace or its input/output connector to highlight its
@@ -549,7 +636,11 @@ gate delays, drive strengths, and unnamed or arrayed instances are not covered
 by this support.
 
 ### Menu bar & Help
-The menu bar has **File** (export, quit), **View** (fit, settings, theme) and **Help**. Help → **About svboard**
+The menu bar has **File** (new file/folder, export, quit), **View** (fit, splits, word wrap,
+settings, theme, and the code/board split), **Panels** (check-marked entries for Explorer, Inspector, Testbench Console,
+Terminal, Waveforms, Output, Simulations and the Status Bar — where a panel has a setting, the menu
+writes it, so the choice is remembered across restarts), **Simulate** (see below), and **Help**.
+Help → **About svboard**
 shows the logo, version, git revision/branch (marked `-dirty` for uncommitted builds), build date, target,
 compiler and developer info, with a *Copy build info* button for bug reports. It also lists keyboard/mouse
 shortcuts and links to this guide, the issue tracker and the commit history. `svboard --version` prints the same
@@ -584,6 +675,7 @@ Example `settings.json`:
   "window.showWaveforms": true,
   "window.showConsole": false,
   "editor.fontSize": 14,
+  "inspector.numberBase": "hex",
   "files.autoSave": "afterDelay",
   "files.autoSaveDelay": 1000,
   "simulation.clockRateMHz": 1.0,
@@ -599,6 +691,8 @@ Example `settings.json`:
 |---|---|---|
 | `window.theme` | `dark` \| `light` | color theme |
 | `window.showExplorer/showConsole/showInspector/showWaveforms/showBoard` | bool | panel visibility |
+| `window.showStatusBar` | bool | the bar along the bottom (also the **Panels** menu) |
+| `inspector.numberBase` | `auto` \| `bin` \| `oct` \| `dec` \| `signed` \| `hex` \| `ascii` | base the Inspector shows and types values in (its base buttons also convert what is in the edit box) |
 | `editor.fontSize` | 8–32 | editor font size |
 | `files.autoSave` | `off` \| `afterDelay` \| `onFocusChange` \| `onWindowChange` | autosave mode |
 | `files.autoSaveDelay` | ms | delay for `afterDelay` |
@@ -624,6 +718,13 @@ Any `.py` file can drive the circuit while you watch it on the board. In the GUI
 **🐍 New testbench** (creates a template) → edit in the Source view → **▶ Run (Ctrl+R)**.
 Output appears in the **Console**; pass/fail is shown in the status bar. The board
 switches to live view while the script runs; watched signals go to the waveforms.
+
+**Simulate → Run Testbench** (or ▶ when no `.py` tab is open) runs *this design's* bench, so the
+button always has something to run: the Explorer's Python icon group first, then `<top>_tb.py`,
+`<top>_testbench.py`, `tb_<top>.py` or `test_<top>.py` in the design's folder and then the project
+root, then any `.py` that mentions the top module's name. If the project has none of those, the
+command writes a testbench template for the loaded top module beside the design, opens it, and runs
+it — the Console says that it created the file.
 
 ```python
 import svboard as sb

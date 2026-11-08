@@ -68,7 +68,11 @@ pub fn fmt_t(fs: i64) -> String {
 /// femtoseconds, so a typed time lands on exactly the same number the marker
 /// stores from a click.
 pub fn parse_time(text: &str) -> Option<i64> {
-    let t: String = text.trim().chars().filter(|c| !c.is_whitespace() && *c != ',').collect();
+    let t: String = text
+        .trim()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ',')
+        .collect();
     let neg = t.starts_with('-');
     let digits = t.trim_start_matches(['-', '+']);
     // a bare number has no unit at all, which is the common case: the panel's
@@ -182,7 +186,6 @@ impl Snapshot {
             Snapshot::Wide(b) => b.get(i).copied().unwrap_or(Bit::Zero),
         }
     }
-
 }
 
 /// How a single-bit trace is drawn. `Unknown` and `Float` are deliberately not
@@ -198,11 +201,12 @@ pub enum Level {
 // ------------------------------------------------------------------- format
 
 /// How a value is written in the value column and inside a bus band.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Fmt {
     /// scalar: one of `0/1/x/z`; ≤16 bits: decimal (signed when the signal
     /// is); wider: hex; anything carrying an unknown: binary, the only base
     /// that shows all four states without inventing a digit for them
+    #[default]
     Auto,
     Bin,
     Oct,
@@ -262,37 +266,43 @@ impl Fmt {
     /// `Dec`/`Signed`/`Ascii` stay bare, because a bare number is what a
     /// reader wants in a column of numbers.
     pub fn render(self, w: usize, signed: bool, s: &Snapshot, invert: bool) -> String {
-        let bits: Vec<Bit> = if invert && w <= 64 {
-            (0..w).map(|i| s.bit(i).not()).collect()
-        } else if invert {
+        let bits: Vec<Bit> = if invert {
             (0..w).map(|i| s.bit(i).not()).collect()
         } else {
             (0..w).map(|i| s.bit(i)).collect()
         };
+        self.render_bits(w, signed, &bits)
+    }
+
+    /// The same format applied to bits in hand rather than to a recorded
+    /// snapshot — what the Inspector needs when it writes a value into an edit
+    /// box, so the read-out, the wave row and the box cannot disagree about what
+    /// a base means.
+    pub fn render_bits(self, w: usize, signed: bool, bits: &[Bit]) -> String {
         match self {
             Fmt::Auto => {
                 if w <= 1 {
                     return bits[0].as_char().to_string();
                 }
                 if bits.iter().any(|b| matches!(b, Bit::X | Bit::Z)) {
-                    return format!("{w}'b{}", bit_text(&bits));
+                    return format!("{w}'b{}", bit_text(bits));
                 }
                 if w <= 16 {
                     if signed {
-                        signed_of(&bits).to_string()
+                        signed_of(bits).to_string()
                     } else {
-                        unsigned_of(&bits).to_string()
+                        unsigned_of(bits).to_string()
                     }
                 } else {
-                    group_text(w, 4, &bits, "h")
+                    group_text(w, 4, bits, "h")
                 }
             }
-            Fmt::Bin => format!("{w}'b{}", bit_text(&bits)),
-            Fmt::Oct => group_text(w, 3, &bits, "o"),
-            Fmt::Dec => unsigned_of(&bits).to_string(),
-            Fmt::Signed => signed_of(&bits).to_string(),
-            Fmt::Hex => group_text(w, 4, &bits, "h"),
-            Fmt::Ascii => ascii_of(w, &bits),
+            Fmt::Bin => format!("{w}'b{}", bit_text(bits)),
+            Fmt::Oct => group_text(w, 3, bits, "o"),
+            Fmt::Dec => unsigned_of(bits).to_string(),
+            Fmt::Signed => signed_of(bits).to_string(),
+            Fmt::Hex => group_text(w, 4, bits, "h"),
+            Fmt::Ascii => ascii_of(w, bits),
         }
     }
 }
@@ -301,7 +311,7 @@ fn bit_text(bits: &[Bit]) -> String {
     bits.iter().rev().map(|b| b.as_char()).collect()
 }
 
-fn unsigned_of(bits: &[Bit]) -> u128 {
+pub(crate) fn unsigned_of(bits: &[Bit]) -> u128 {
     let mut v: u128 = 0;
     for (i, b) in bits.iter().enumerate().take(127) {
         if *b == Bit::One {
@@ -311,7 +321,7 @@ fn unsigned_of(bits: &[Bit]) -> u128 {
     v
 }
 
-fn signed_of(bits: &[Bit]) -> i128 {
+pub(crate) fn signed_of(bits: &[Bit]) -> i128 {
     let u = unsigned_of(bits);
     if bits.len() < 127 && bits.last() == Some(&Bit::One) {
         (u as i128).wrapping_sub(1i128 << bits.len())
@@ -593,7 +603,14 @@ impl Trace {
         // drawn in: a search for `8'h0c` should find the row whether or not the
         // user happens to have that row set to hex, and a search typed from a
         // log line arrives in whatever base the log wrote it in.
-        for f in [Fmt::Auto, Fmt::Hex, Fmt::Bin, Fmt::Oct, Fmt::Dec, Fmt::Signed] {
+        for f in [
+            Fmt::Auto,
+            Fmt::Hex,
+            Fmt::Bin,
+            Fmt::Oct,
+            Fmt::Dec,
+            Fmt::Signed,
+        ] {
             let shown = Fmt::render(f, self.w, self.signed, s, self.invert);
             if shown.eq_ignore_ascii_case(want) {
                 return true;
@@ -705,7 +722,11 @@ impl Trace {
         // a click that lands on an edge belongs to that edge, so it is the
         // candidate rather than whatever came before it
         let i = self.ev.partition_point(|e| e.t_fs <= at_fs);
-        let before = if i > 0 { Some(self.ev[i - 1].t_fs) } else { None };
+        let before = if i > 0 {
+            Some(self.ev[i - 1].t_fs)
+        } else {
+            None
+        };
         let after = self.ev.get(i).map(|e| e.t_fs);
         match (before, after) {
             (None, None) => None,
@@ -900,8 +921,7 @@ impl View {
         }
         let t = self.t_right_fs as f64 - (plot_x1 - x) as f64 / px;
         self.px_per_fs = (px * f).clamp(1e-12, 1e12);
-        self.t_right_fs =
-            (t + (plot_x1 - x) as f64 / self.px_per_fs).round() as i64;
+        self.t_right_fs = (t + (plot_x1 - x) as f64 / self.px_per_fs).round() as i64;
         self.follow = false;
     }
 
@@ -1030,11 +1050,7 @@ impl Geo {
             return None;
         }
         let i = ((y - self.plot.min.y) / (self.row_h + 1.0)).floor() as usize;
-        if i > 4096 {
-            None
-        } else {
-            Some(self.first + i)
-        }
+        if i > 4096 { None } else { Some(self.first + i) }
     }
 }
 
@@ -1133,7 +1149,16 @@ pub fn paint(
         }
         let tr = &traces[ti];
         paint_name(painter, rect.min.x, gutter, *row, tr, th);
-        paint_trace(painter, plot, *row, tr, th, row_color(tr, ti), t_right, px_per_fs);
+        paint_trace(
+            painter,
+            plot,
+            *row,
+            tr,
+            th,
+            row_color(tr, ti),
+            t_right,
+            px_per_fs,
+        );
         if let Some(v) = tr.value_at(t_ref) {
             painter.text(
                 egui::pos2(plot.max.x + 5.0, row.center().y),
@@ -1179,10 +1204,7 @@ pub fn paint(
                 continue;
             }
             painter.line_segment(
-                [
-                    egui::pos2(x, plot.max.y - 5.0),
-                    egui::pos2(x, plot.max.y),
-                ],
+                [egui::pos2(x, plot.max.y - 5.0), egui::pos2(x, plot.max.y)],
                 egui::Stroke::new(1.6, th.warn),
             );
         }
@@ -1230,7 +1252,13 @@ pub fn paint(
     geo
 }
 
-fn paint_ruler(painter: &egui::Painter, plot: egui::Rect, t_right: i64, px_per_fs: f64, th: &Theme) {
+fn paint_ruler(
+    painter: &egui::Painter,
+    plot: egui::Rect,
+    t_right: i64,
+    px_per_fs: f64,
+    th: &Theme,
+) {
     let step = tick_step_fs(px_per_fs, 64.0);
     if step == i64::MAX || step <= 0 {
         return;
@@ -1440,9 +1468,7 @@ fn paint_trace(
                 );
             }
             let txt = tr.show(&e.v);
-            if row.height() > 10.0
-                && (x1 - x0) > txt.chars().count() as f32 * CHAR_W + 6.0
-            {
+            if row.height() > 10.0 && (x1 - x0) > txt.chars().count() as f32 * CHAR_W + 6.0 {
                 painter.text(
                     egui::pos2((x0 + x1) / 2.0, row.center().y),
                     egui::Align2::CENTER_CENTER,
@@ -1545,11 +1571,26 @@ mod tests {
         if kind == 'd' {
             let n: u128 = body.parse().unwrap_or(0);
             for i in 0..w {
-                lsb.push(if (n >> i) & 1 == 1 { Bit::One } else { Bit::Zero });
+                lsb.push(if (n >> i) & 1 == 1 {
+                    Bit::One
+                } else {
+                    Bit::Zero
+                });
             }
         } else {
-            let base: u32 = match kind { 'b' => 2, 'o' => 8, 'h' => 16, _ => 2 };
-            let group: u32 = if base == 2 { 1 } else if base == 8 { 3 } else { 4 };
+            let base: u32 = match kind {
+                'b' => 2,
+                'o' => 8,
+                'h' => 16,
+                _ => 2,
+            };
+            let group: u32 = if base == 2 {
+                1
+            } else if base == 8 {
+                3
+            } else {
+                4
+            };
             let mut msb: Vec<Bit> = Vec::new();
             for c in body.chars() {
                 match c {
@@ -1558,7 +1599,11 @@ mod tests {
                     c => {
                         let v = c.to_digit(base).expect("an octal/hex/binary digit");
                         for k in (0..group).rev() {
-                            msb.push(if (v >> k) & 1 == 1 { Bit::One } else { Bit::Zero });
+                            msb.push(if (v >> k) & 1 == 1 {
+                                Bit::One
+                            } else {
+                                Bit::Zero
+                            });
                         }
                     }
                 }
@@ -1610,7 +1655,13 @@ mod tests {
     fn test_literal_helper_agrees_with_the_simulators_own_literals() {
         // the tests are only worth as much as this helper; check it against the
         // parser's own understanding of the same text
-        for (src, want) in [("4'b0101", 5u64), ("8'hf0", 240), ("12'd7", 7), ("6'b100011", 35), ("16'h6869", 0x6869)] {
+        for (src, want) in [
+            ("4'b0101", 5u64),
+            ("8'hf0", 240),
+            ("12'd7", 7),
+            ("6'b100011", 35),
+            ("16'h6869", 0x6869),
+        ] {
             let v = val(src);
             let w = src[..src.find('\'').unwrap()].parse::<usize>().unwrap();
             assert_eq!(v.bits.len(), w, "{src} width");
@@ -1656,7 +1707,10 @@ mod tests {
             }
         }
         // Small up to 64 bits, Wide past that; the observable bits are the same
-        assert!(matches!(Snapshot::of(&val("64'h0")), Snapshot::Small { .. }));
+        assert!(matches!(
+            Snapshot::of(&val("64'h0")),
+            Snapshot::Small { .. }
+        ));
         assert!(matches!(Snapshot::of(&val("65'b0")), Snapshot::Wide(_)));
         let w65 = Snapshot::of(&val("65'b1"));
         assert_eq!(w65.bit(0), Bit::One);
@@ -1669,11 +1723,23 @@ mod tests {
         assert_eq!(Fmt::render(Fmt::Auto, 4, false, &a, false), "10");
         assert_eq!(Fmt::render(Fmt::Hex, 4, false, &a, false), "4'ha");
         assert_eq!(Fmt::render(Fmt::Bin, 4, false, &a, false), "4'b1010");
-        assert_eq!(Fmt::render(Fmt::Oct, 6, false, &snap("6'b100011"), false), "6'o43");
-        assert_eq!(Fmt::render(Fmt::Dec, 4, false, &snap("4'b1111"), false), "15");
-        assert_eq!(Fmt::render(Fmt::Signed, 4, true, &snap("4'b1111"), false), "-1");
+        assert_eq!(
+            Fmt::render(Fmt::Oct, 6, false, &snap("6'b100011"), false),
+            "6'o43"
+        );
+        assert_eq!(
+            Fmt::render(Fmt::Dec, 4, false, &snap("4'b1111"), false),
+            "15"
+        );
+        assert_eq!(
+            Fmt::render(Fmt::Signed, 4, true, &snap("4'b1111"), false),
+            "-1"
+        );
         // signedness comes from the signal, not from the format
-        assert_eq!(Fmt::render(Fmt::Auto, 4, true, &snap("4'b1111"), false), "-1");
+        assert_eq!(
+            Fmt::render(Fmt::Auto, 4, true, &snap("4'b1111"), false),
+            "-1"
+        );
         // a 26-bit bus, which is the case the old panel drew as "high"
         // 26 bits is 7 hex digits, so the top nibble prints as 0 — the same
         // thing the board's own value badges print (README: "never elided")
@@ -1684,9 +1750,18 @@ mod tests {
         // ascii, most significant byte first
         // Verilog packs a string with the first character in the high byte,
         // so "hi" is 16'h6869, not 16'h6968
-        assert_eq!(Fmt::render(Fmt::Ascii, 16, false, &snap("16'h6869"), false), "hi");
-        assert_eq!(Fmt::render(Fmt::Ascii, 16, false, &snap("16'h6968"), false), "ih");
-        assert_eq!(Fmt::render(Fmt::Ascii, 8, false, &snap("8'h07"), false), "?");
+        assert_eq!(
+            Fmt::render(Fmt::Ascii, 16, false, &snap("16'h6869"), false),
+            "hi"
+        );
+        assert_eq!(
+            Fmt::render(Fmt::Ascii, 16, false, &snap("16'h6968"), false),
+            "ih"
+        );
+        assert_eq!(
+            Fmt::render(Fmt::Ascii, 8, false, &snap("8'h07"), false),
+            "?"
+        );
     }
 
     #[test]
@@ -1708,7 +1783,10 @@ mod tests {
         assert_eq!(Fmt::render(Fmt::Hex, 8, false, &allz, false), "8'hzz");
         assert_eq!(Fmt::render(Fmt::Auto, 1, false, &allz, false), "z");
         // z against driven bits in the same digit is x: no digit can show both
-        let partly = Snapshot::Small { lo: 0b0000_0001, hi: 0b0000_1000 };
+        let partly = Snapshot::Small {
+            lo: 0b0000_0001,
+            hi: 0b0000_1000,
+        };
         assert_eq!(Fmt::render(Fmt::Hex, 4, false, &partly, false), "4'hx");
     }
 
@@ -1746,7 +1824,10 @@ mod tests {
         t.record(100, &val("8'd1"));
         t.record(150, &val("8'd2"));
         assert_eq!(t.ev.len(), 3);
-        assert!(t.value_at(-1).is_none(), "before the trace begins there is no data");
+        assert!(
+            t.value_at(-1).is_none(),
+            "before the trace begins there is no data"
+        );
         assert_eq!(t.value_at(0).map(|s| t.show(s)), Some("0".into()));
         assert_eq!(t.value_at(120).map(|s| t.show(s)), Some("1".into()));
         assert_eq!(t.value_at(100_000).map(|s| t.show(s)), Some("2".into()));
@@ -1801,15 +1882,27 @@ mod tests {
         }
         // undefined bits are searchable in their own right: half the reason to
         // search is finding where a net went x or z
-        assert!(t.value_matches(&t.ev[2].v, "z"), "a floating row answers to z");
-        assert!(!t.value_matches(&t.ev[0].v, "z"), "a driven 0 is not floating");
-        assert!(!t.value_matches(&t.ev[1].v, "1"), "a bus is not matched by its low bit");
+        assert!(
+            t.value_matches(&t.ev[2].v, "z"),
+            "a floating row answers to z"
+        );
+        assert!(
+            !t.value_matches(&t.ev[0].v, "z"),
+            "a driven 0 is not floating"
+        );
+        assert!(
+            !t.value_matches(&t.ev[1].v, "1"),
+            "a bus is not matched by its low bit"
+        );
         t.record(t_fs(30.0), &val("8'h0x"));
         assert!(
             t.value_matches(&t.ev[3].v, "x"),
             "one unknown bit inside a known-looking bus is findable"
         );
-        assert!(!t.value_matches(&t.ev[1].v, "x"), "a fully driven bus is not");
+        assert!(
+            !t.value_matches(&t.ev[1].v, "x"),
+            "a fully driven bus is not"
+        );
         assert_eq!(t.hits_for("12"), vec![t_fs(10.0)]);
         assert_eq!(t.hits_for("z"), vec![t_fs(20.0)]);
         assert_eq!(t.find_value(t_fs(0.0), "0c", false), Some(t_fs(10.0)));
@@ -1825,7 +1918,11 @@ mod tests {
         c.record(t_fs(5.0), &val("1'b1"));
         assert_eq!(c.hits_for("1"), vec![t_fs(5.0)]);
         assert_eq!(c.hits_for("0"), vec![t_fs(0.0)]);
-        assert_eq!(c.hits_for(""), Vec::<i64>::new(), "an empty search marks nothing");
+        assert_eq!(
+            c.hits_for(""),
+            Vec::<i64>::new(),
+            "an empty search marks nothing"
+        );
     }
 
     #[test]
@@ -1843,7 +1940,11 @@ mod tests {
         t.color = Some(7);
         assert_eq!(row_color(&t, 3), pal_rgb(7), "a chosen slot is honoured");
         t.color = None;
-        assert_eq!(row_color(&t, 3), pal_rgb(3), "and giving it back puts it back");
+        assert_eq!(
+            row_color(&t, 3),
+            pal_rgb(3),
+            "and giving it back puts it back"
+        );
     }
 
     #[test]
@@ -1887,7 +1988,11 @@ mod tests {
         assert_eq!(geo(&v).t_of(400.0), 900);
         v.zoom_about(4.0, 400.0, 500.0, 1.0);
         assert_eq!(v.px_per_fs, 4.0);
-        assert_eq!(geo(&v).t_of(400.0), 900, "the time under the cursor is the same");
+        assert_eq!(
+            geo(&v).t_of(400.0),
+            900,
+            "the time under the cursor is the same"
+        );
     }
 
     #[test]
@@ -1898,7 +2003,10 @@ mod tests {
         v.fit(&[t], 1000.0);
         let span_px = (t_fs(500.0) - t_fs(0.0)) as f64 * v.px_per_fs;
         assert!(span_px <= 1000.0, "fit must fit: {span_px} px");
-        assert!(span_px > 800.0, "fit should not leave a huge margin: {span_px} px");
+        assert!(
+            span_px > 800.0,
+            "fit should not leave a huge margin: {span_px} px"
+        );
         assert!(!v.follow);
     }
 
@@ -1914,7 +2022,10 @@ mod tests {
         assert_eq!(v.t_right_fs, 1225, "panned forward, with 25 fs of air");
         assert!(!v.follow, "a jump out of the window stops following");
         v.ensure_visible(400, 1.0, 500.0);
-        assert_eq!(v.t_right_fs, 875, "panned back, 400 now 25 fs inside the left edge");
+        assert_eq!(
+            v.t_right_fs, 875,
+            "panned back, 400 now 25 fs inside the left edge"
+        );
         // no geometry yet (nothing painted): a jump must not invent a window
         let before = v.t_right_fs;
         v.ensure_visible(9_000_000, 0.0, 0.0);

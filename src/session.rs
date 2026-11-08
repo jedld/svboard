@@ -27,6 +27,10 @@ pub struct Session {
     pub active_file: Option<String>,
     /// True when the focused pane showed source (vs the circuit canvas).
     pub view_source: bool,
+    /// True when the source and the circuit board shared the centre (split view).
+    pub split_view: bool,
+    /// Which side the board was on in the split view: right, or below.
+    pub board_right: bool,
     /// Active editor pane id (best-effort; panes are rebuilt lazily).
     pub active_pane: u32,
     /// Docked panel visibility.
@@ -84,13 +88,15 @@ fn wave_views(v: Option<&Value>) -> Vec<WaveView> {
                 .filter_map(|x| match x {
                     // the old shape: just a name
                     Value::String(name) => Some(WaveView::from(name.as_str())),
-                    Value::Object(o) => o.get("name").and_then(Value::as_str).map(|name| WaveView {
-                        name: name.to_string(),
-                        base: o.get("base").and_then(Value::as_str).map(String::from),
-                        invert: o.get("invert").and_then(Value::as_bool).unwrap_or(false),
-                        alias: o.get("alias").and_then(Value::as_str).map(String::from),
-                        color: o.get("color").and_then(Value::as_u64).map(|c| c as usize),
-                    }),
+                    Value::Object(o) => {
+                        o.get("name").and_then(Value::as_str).map(|name| WaveView {
+                            name: name.to_string(),
+                            base: o.get("base").and_then(Value::as_str).map(String::from),
+                            invert: o.get("invert").and_then(Value::as_bool).unwrap_or(false),
+                            alias: o.get("alias").and_then(Value::as_str).map(String::from),
+                            color: o.get("color").and_then(Value::as_u64).map(|c| c as usize),
+                        })
+                    }
                     _ => None,
                 })
                 .collect()
@@ -126,6 +132,8 @@ impl Session {
             "openFiles": self.open_files,
             "activeFile": self.active_file,
             "viewSource": self.view_source,
+            "splitView": self.split_view,
+            "boardRight": self.board_right,
             "activePane": self.active_pane,
             "panels": {
                 "browser": self.show_browser,
@@ -164,6 +172,8 @@ impl Session {
             open_files: strs(v.get("openFiles")),
             active_file: opt_str(v.get("activeFile")),
             view_source: boolean(v.get("viewSource"), false),
+            split_view: boolean(v.get("splitView"), false),
+            board_right: boolean(v.get("boardRight"), true),
             active_pane: v.get("activePane").and_then(Value::as_u64).unwrap_or(0) as u32,
             show_browser: boolean(p.get("browser"), true),
             show_console: boolean(p.get("console"), false),
@@ -284,6 +294,8 @@ mod tests {
             open_files: vec!["a.sv".into(), "b.py".into()],
             active_file: Some("b.py".into()),
             view_source: true,
+            split_view: true,
+            board_right: false,
             show_inspector: false,
             board_id: Some("microphase-a7-lite".into()),
             waveforms: vec!["clk".into(), "rst_n".into()],
