@@ -48,8 +48,11 @@ def find(tool):
     return hits[-1] if hits else None
 
 
-def clang_encode(asmlines, cc, objcopy, entry="_start", march="rv32i"):
-    """Assemble `asmlines` (list) and return the little-endian word list."""
+def clang_encode(asmlines, cc, objcopy, entry="_start", march="rv32i", raw=False):
+    """Assemble `asmlines` (list) and return the .text bytes (raw=True) or the
+    little-endian word list.  Bytes are the honest unit: with compressed instructions
+    .text is not a whole number of words, and a program whose instructions are 16 and
+    32 bits mixed has no word-level shape at all."""
     with tempfile.TemporaryDirectory() as d:
         src = os.path.join(d, "prog.S")
         elf = os.path.join(d, "prog.elf")
@@ -68,6 +71,8 @@ def clang_encode(asmlines, cc, objcopy, entry="_start", march="rv32i"):
         if r.returncode != 0:
             raise SystemExit(f"llvm-objcopy failed: {r.stderr.strip()}")
         data = open(binf, "rb").read()
+    if raw:
+        return data
     if len(data) % 4:
         raise SystemExit(f"clang .text length {len(data)} is not a whole number of words")
     return [int.from_bytes(data[i:i + 4], "little") for i in range(0, len(data), 4)]
@@ -86,21 +91,95 @@ def program_text():
 
 
 def check_program(cc, objcopy):
-    words = mkfirmware.assemble(program_text())
-    ours = [w for _, w, _ in words]
-    listing = [t for _, _, t in words]
+    """Check A: clang must assemble our program into the machine code we think we
+    wrote.  For the fixed-width ISA that is a byte-for-byte comparison.  For a
+    compressed ISA it cannot be: clang is free to encode the same source with other
+    legal encodings (it compresses a `lui` we wrote as 32 bits, and it may expand an
+    explicit `c.j` where we did not), so what has to agree is the *instruction
+    stream* - each instruction's decoded fields, with pc-relative branches compared
+    by which instruction they land on rather than by a byte offset that depends on
+    the other instructions' widths.  Both streams are decoded through the oracle's
+    own expansion table, so a compressed form that means something different from the
+    32-bit instruction it is being compared with fails here."""
+    instrs = mkfirmware.assemble(program_text())
+    mine = mkfirmware.image_bytes(instrs)
+    listing = [t for _, _, _, t in instrs]
     lines = [l.split("#")[0].rstrip() for l in program_text().splitlines()]
     asm = [".text", ".globl _start"] + [l for l in lines if l.strip()]
-    theirs = clang_encode(asm, cc, objcopy, march=mkfirmware.march_of(VARIANT))
-    if len(theirs) != len(ours):
-        print(f"FAIL A: word count ours {len(ours)}, clang {len(theirs)}")
-        return False
-    bad = [(i, o, t, listing[i]) for i, (o, t) in enumerate(zip(ours, theirs)) if o != t]
-    if bad:
+    march = mkfirmware.march_of(VARIANT)
+    theirs = clang_encode(asm, cc, objcopy, march=march, raw=True)
+    if theirs == mine:
+        print(f"PASS A: clang encodes our program byte for byte "
+              f"({len(mine)} bytes, {len(instrs)} instructions)")
+        return True
+    if "c" not in march:
+        # Nothing about a fixed-width RV32I program should differ: report the words.
+        myw = mkfirmware.image_words(instrs)
+        theirw = [int.from_bytes(theirs[i:i + 4], "little")
+                  for i in range(0, len(theirs) - len(theirs) % 4, 4)]
+        if len(myw) != len(theirw):
+            print(f"FAIL A: word count ours {len(myw)}, clang {len(theirw)}")
+            return False
+        bad = [(i, o, t, listing[min(i, len(listing) - 1)])
+               for i, (o, t) in enumerate(zip(myw, theirw)) if o != t]
         for i, o, t, l in bad[:10]:
-            print(f"FAIL A word {i} (@{i*4:04x}): ours {o:08x} clang {t:08x}  [{l}]")
+            print(f"FAIL A word {i} (@{i * 4:04x}): ours {o:08x} clang {t:08x}  [{l}]")
+        return not bad
+    return _compare_streams(mine, theirs, listing, march)
+
+
+def _key(stream, idx):
+    """A comparable identity for one instruction: its decoded fields, with a
+    pc-relative target replaced by the index of the instruction it lands on."""
+    addr, raw, ex, size = stream
+    d = riscv_iss.decode(ex)
+    if d is None:
+        return ("undecodable", raw)
+    op = d["op"]
+    if op == 0x6F:
+        tgt, field = addr + d["imm_j"], "j"
+    elif op == 0x63:
+        tgt, field = addr + d["imm_b"], "b"
+    elif op in (0x37, 0x17):
+        tgt, field = None, d["imm_u"]
+    elif op == 0x23:
+        tgt, field = None, d["imm_s"]
+    elif op == 0x67:
+        tgt, field = None, d["imm_i"]
+    else:
+        tgt, field = None, d["imm_i"]
+    if tgt is not None:
+        field = f"->#{idx.get(tgt, '?%x' % tgt)}"
+    return (op, d["rd"], d["rs1"], d["rs2"], d["f3"], d["f7"], d["sh"], field)
+
+
+def _compare_streams(mine, theirs, listing, march):
+    a = list(riscv_iss.iter_stream(mine, len(mine)))
+    try:
+        b = list(riscv_iss.iter_stream(theirs, len(theirs)))
+    except ValueError as e:
+        print(f"FAIL A: clang's bytes do not walk as instructions we understand: {e}")
         return False
-    print(f"PASS A: clang encodes our program identically ({len(ours)} words)")
+    if len(a) != len(b):
+        print(f"FAIL A: instruction count ours {len(a)}, clang {len(b)}")
+        return False
+    ia = {addr: i for i, (addr, _, _, _) in enumerate(a)}
+    ib = {addr: i for i, (addr, _, _, _) in enumerate(b)}
+    bad = []
+    for i, (x, y) in enumerate(zip(a, b)):
+        ka, kb = _key(x, ia), _key(y, ib)
+        if ka != kb:
+            bad.append((i, x, y, ka, kb))
+    if bad:
+        for i, x, y, ka, kb in bad[:10]:
+            src = listing[i] if i < len(listing) else "?"
+            print(f"FAIL A[{i}] @{x[0]:04x}: ours {x[1]:08x} -> {ka} | "
+                  f"clang {y[1]:08x} -> {kb}   [{src}]")
+        return False
+    w2 = sum(1 for x in a if x[3] == 2)
+    print(f"PASS A: clang's encoding of our program decodes to the same "
+          f"{len(a)} instructions ({march}; {w2} of ours are 16-bit, "
+          f"byte counts differ: ours {len(mine)}, clang {len(theirs)})")
     return True
 
 
@@ -249,19 +328,27 @@ def check_decoder(cc, objcopy):
 
 # --------------------------------------------------------------- check C
 
-def check_capstone(words):
+def check_capstone(data, rvc=False):
+    """Decode-completeness sanity check with an external decoder: every byte of the
+    program (not the image padding) must decode, and with a compressed ISA the
+    decoder has to be told the 16-bit forms exist at all."""
     try:
-        from capstone import Cs, CS_ARCH_RISCV, CS_MODE_RISCV32
+        from capstone import Cs, CS_ARCH_RISCV, CS_MODE_RISCV32, CS_MODE_RISCVC
     except ImportError:
         print("SKIP C: capstone not installed")
         return None
-    code = b"".join(w.to_bytes(4, "little") for w in words)
-    md = Cs(CS_ARCH_RISCV, CS_MODE_RISCV32)
-    got = list(md.disasm(code, 0))
-    if len(got) * 4 != len(code):
-        print(f"FAIL C: capstone decoded {len(got)} of {len(words)} words")
+    mode = CS_MODE_RISCV32 | (CS_MODE_RISCVC if rvc else 0)
+    md = Cs(CS_ARCH_RISCV, mode)
+    got = list(md.disasm(data, 0))
+    consumed = sum(i.size for i in got)
+    if consumed != len(data):
+        print(f"FAIL C: capstone decoded {consumed} of {len(data)} program bytes "
+              f"({len(got)} instructions)")
         return False
-    print(f"PASS C: capstone decodes all {len(words)} program words")
+    n16 = sum(1 for i in got if i.size == 2)
+    print(f"PASS C: capstone decodes all {len(data)} program bytes "
+          f"({len(got)} instructions, {n16} of them 16-bit)")
+    return True
     return True
 
 
@@ -274,12 +361,10 @@ def check_generated_up_to_date():
     here = os.path.dirname(os.path.abspath(__file__))
     for name, (_text, outdir) in mkfirmware.VARIANTS.items():
         d = os.path.normpath(os.path.join(here, outdir))
-        words = mkfirmware.assemble(_text)
-        want_hex = "\n".join(f"{w:08x}" for _, w, _ in words) + "\n"
-        want_svh = ("// GENERATED by mkfirmware.py — do not edit.\n"
-                    + "".join(f"    mem[{a >> 2}] = 32'h{w:08x}; // {t}\n"
-                              for a, w, t in words))
-        want_lst = "".join(f"{a:04x}  {w:08x}  {t}\n" for a, w, t in words)
+        instrs = mkfirmware.assemble(_text)
+        want_hex = mkfirmware.hex_text(instrs)
+        want_svh = mkfirmware.svh_text(instrs)
+        want_lst = mkfirmware.listing_text(instrs)
         for fname, want in (("firmware.hex", want_hex),
                             ("cpu_firmware.svh", want_svh),
                             ("firmware.listing.txt", want_lst)):
@@ -302,35 +387,228 @@ def check_generated_up_to_date():
     return ok
 
 
+# --------------------------------------------------------------- check E
+#
+# The compressed encodings my assembler emits are checked against an independent
+# decoder, not against themselves: each form is assembled, capstone names the
+# instruction and operands it finds, and the oracle's expansion table must produce
+# the 32-bit instruction (and therefore the decoded fields) that the specification
+# says the form is equivalent to.  Three artifacts have to agree - assembler, external
+# decoder, oracle's table - which is what makes a mis-copied bit field a build failure
+# instead of a fixture that runs differently on the two engines.
+
+ABI_TO_NUM = {
+    "zero": 0, "ra": 1, "sp": 2, "gp": 3, "tp": 4, "t0": 5, "t1": 6, "t2": 7,
+    "s0": 8, "fp": 8, "s1": 9, "a0": 10, "a1": 11, "a2": 12, "a3": 13, "a4": 14,
+    "a5": 15, "a6": 16, "a7": 17, "s2": 18, "s3": 19, "s4": 20, "s5": 21, "s6": 22,
+    "s7": 23, "s8": 24, "s9": 25, "s10": 26, "s11": 27, "t3": 28, "t4": 29,
+    "t5": 30, "t6": 31,
+}
+
+# (source line, expected mnemonic, expected operands in capstone's printed order,
+#  expected 32-bit expansion per the specification)
+COMPRESSED_CASES = [
+    ("c.li x8, 7",      "c.li",   [8, 7],            0x00700413),
+    ("c.li x9, -32",    "c.li",   [9, -32],          0xFE000493),
+    ("c.addi x15, -1",  "c.addi", [15, -1],          0xFFF78793),
+    ("c.addi x12, 31",  "c.addi", [12, 31],          0x01F60613),
+    ("c.lui x10, 8",    "c.lui",  [10, 8],           0x00008537),
+    ("c.mv x8, x31",    "c.mv",   [8, 31],           0x01F00433),
+    ("c.mv x9, x1",     "c.mv",   [9, 1],            0x001004B3),
+    # (c.add/c.xor/c.or/c.and expand to `op rd, rd, rs2`, so rd appears twice: an
+    # expected value with rs1 = 0 was my first wrong guess, and the external decoder
+    # is what showed the encodings themselves were right.)
+    ("c.add x8, x9",    "c.add",  [8, 9],            0x00940433),
+    ("c.xor x8, x15",   "c.xor",  [8, 15],           0x00F44433),
+    ("c.or x12, x13",   "c.or",   [12, 13],          0x00D66633),
+    ("c.and x14, x15",  "c.and",  [14, 15],          0x00F77733),
+    ("c.lw x11, 0(x12)",   "c.lw", [11, 0, 12],      0x00062583),
+    ("c.lw x8, 124(x9)",   "c.lw", [8, 124, 9],      0x07C4A403),
+    ("c.sw x9, 4(x12)",    "c.sw", [9, 4, 12],       0x00962223),
+    ("c.sw x15, 124(x8)",  "c.sw", [15, 124, 8],     0x06F42E23),
+]
+
+# Encodings that must be refused rather than emitted: each one either lands in a HINT
+# slot, exceeds a field, or means a different instruction than the mnemonic suggests.
+COMPRESSED_REJECTIONS = [
+    ("c.add x15, x0",  "that encoding is c.jalr"),
+    ("c.mv x8, x0",    "c.mv with x0 is a HINT slot"),
+    ("c.mv x0, x1",    "c.mv into x0 is a HINT"),
+    ("c.li x0, 5",     "c.li into x0 is a HINT"),
+    ("c.addi x0, 1",   "c.addi x0 is the nop/HINT encoding"),
+    ("c.lui x2, 4",    "funct3=011 with rd=x2 is c.addi16sp"),
+    ("c.li x8, 32",    "6-bit immediate range"),
+    ("c.addi x8, -33", "6-bit immediate range"),
+    ("c.lw x8, 128(x9)",  "the 7-bit scaled offset tops out at 124"),
+    ("c.sw x9, 2(x12)",   "word offsets only: the low two bits are not in the encoding"),
+    ("c.xor x8, x31",     "both operands must be x8..x15"),
+    ("c.lw x8, 0(x5)",    "the base must be x8..x15"),
+]
+
+
+def _operand(tok):
+    """One operand token to a number: an ABI name, an xN name, or a literal
+    immediate (capstone prints some of them in hex, e.g. `0x1f`)."""
+    tok = tok.strip()
+    if tok in ABI_TO_NUM:
+        return ABI_TO_NUM[tok]
+    if tok.startswith("x") and tok[1:].isdigit():
+        return int(tok[1:])
+    try:
+        return int(tok, 0)
+    except ValueError:
+        return -1
+
+
+def _flat_operands(op_str):
+    """`a1, 0(a2)` -> [11, 0, 12], in the order capstone prints them."""
+    out = []
+    for tok in op_str.split(","):
+        tok = tok.strip()
+        if "(" in tok:
+            imm, rest = tok.split("(", 1)
+            out.append(_operand(imm))
+            out.append(_operand(rest.rstrip(")")))
+        else:
+            out.append(_operand(tok))
+    return out
+
+
+def reg_num(t):
+    t = t.strip()
+    if t.startswith("x") and t[1:].isdigit():
+        return int(t[1:])
+    return -1
+
+
+def check_compressed_encodings():
+    try:
+        from capstone import Cs, CS_ARCH_RISCV, CS_MODE_RISCV32, CS_MODE_RISCVC
+    except ImportError:
+        print("SKIP E: capstone not installed")
+        return None
+    md = Cs(CS_ARCH_RISCV, CS_MODE_RISCV32 | CS_MODE_RISCVC)
+    bad = 0
+    for src, mnem, want, expand_to in COMPRESSED_CASES:
+        instrs = mkfirmware.assemble(src)
+        if len(instrs) != 1 or instrs[0][1] != 2:
+            print(f"FAIL E {src!r}: assembler produced {instrs}, expected one 16-bit form")
+            bad += 1
+            continue
+        half = instrs[0][2]
+        got = list(md.disasm(half.to_bytes(2, "little"), 0))
+        if len(got) != 1 or got[0].size != 2:
+            print(f"FAIL E {src!r} = {half:04x}: capstone decoded {got}")
+            bad += 1
+            continue
+        ins = got[0]
+        ops = _flat_operands(ins.op_str)
+        if ins.mnemonic != mnem or ops != want:
+            print(f"FAIL E {src!r} = {half:04x}: capstone reads it as "
+                  f"{ins.mnemonic} {ins.op_str} -> {ops}, expected {mnem} {want}")
+            bad += 1
+            continue
+        exp = riscv_iss.expand16(half)
+        if exp is None or exp[0] != expand_to:
+            print(f"FAIL E {src!r} = {half:04x}: the oracle expands it to "
+                  f"{'nothing' if exp is None else hex(exp[0])}, "
+                  f"the specification says {expand_to:08x}")
+            bad += 1
+    for src, why in COMPRESSED_REJECTIONS:
+        try:
+            got = mkfirmware.assemble(src)
+        except SystemExit as e:
+            continue
+        print(f"FAIL E {src!r} was accepted ({got}); it should be refused: {why}")
+        bad += 1
+    # pc-relative forms: the assembler resolves labels, capstone prints the byte
+    # offset, and both must describe the same jump in each direction.
+    # The expected offsets are relative to the *compressed* layout: a 2-bit-misaligned
+    # 32-bit instruction is legal in RVC, so a `lui` following a c.j sits at +2 and the
+    # jump that precedes it travels further than a word-aligned layout suggests.  (My
+    # first expectations assumed word alignment and were wrong; capstone disagreed with
+    # me, not with the assembler, which is the value of having the third witness.)
+    for prog, at, want_off in (
+            ("L0: c.j L1\nlui x15, 0x1\nL1: lui x14, 0x2", 0, 6),
+            ("lui x15, 0x1\nL1: lui x14, 0x2\nL0: c.j L1", 2, -4),
+            ("L0: c.j L1\nlui x15, 0x1\nlui x14, 0x2\nlui x13, 0x4\nL1: lui x12, 0x8", 0, 14)):
+        instrs = mkfirmware.assemble(prog)
+        addr, sz, val, text = instrs[at]
+        if sz != 2:
+            print(f"FAIL E c.j case {text!r}: not 16-bit")
+            bad += 1
+            continue
+        got = list(md.disasm(val.to_bytes(2, "little"), 0))
+        if len(got) != 1:
+            print(f"FAIL E c.j case {text!r} = {val:04x}: capstone decoded {got}")
+            bad += 1
+            continue
+        off = int(got[0].op_str, 0)
+        if off != want_off:
+            print(f"FAIL E c.j case {text!r} = {val:04x}: capstone sees offset {off}, "
+                  f"the assembler meant {want_off}")
+            bad += 1
+    if bad:
+        return False
+    n = len(COMPRESSED_CASES) + len(COMPRESSED_REJECTIONS) + 3
+    print(f"PASS E: {n} compressed encodings agree between my assembler, capstone and "
+          f"the oracle's expansion table")
+    return True
+
+
+def run_variant(variant, cc, objcopy):
+    """Checks A and C for one variant.  Returns (ran, ok)."""
+    global VARIANT
+    VARIANT = variant
+    ran, ok = 0, True
+    if cc is not None and objcopy is not None:
+        ran += 1
+        ok &= check_program(cc, objcopy)
+    instrs = mkfirmware.assemble(program_text())
+    c = check_capstone(mkfirmware.image_bytes(instrs),
+                       rvc="c" in mkfirmware.march_of(variant))
+    if c is not None:
+        ran += 1
+        ok &= c
+    return ran, ok
+
+
 def main():
     global VARIANT
     args = sys.argv[1:]
+    only = None
     if "--variant" in args:
-        VARIANT = args[args.index("--variant") + 1]
-        if VARIANT not in mkfirmware.VARIANTS:
-            print(f"unknown variant {VARIANT!r} (known: {', '.join(mkfirmware.VARIANTS)})")
+        only = args[args.index("--variant") + 1]
+        if only not in mkfirmware.VARIANTS:
+            print(f"unknown variant {only!r} (known: {', '.join(mkfirmware.VARIANTS)})")
             return 2
     cc, objcopy = find("clang"), find("llvm-objcopy")
-    ran = 0
-    ok = True
+    ran, ok = 0, True
     if cc is None or objcopy is None:
         print("SKIP A/B: clang and/or llvm-objcopy not installed")
     else:
         print("oracle: " + subprocess.run([cc, "--version"], capture_output=True,
                                           text=True).stdout.splitlines()[0])
-        ran += 1
-        ok &= check_program(cc, objcopy)
-        ran += 1
-        ok &= check_decoder(cc, objcopy)
+        # Every variant, not just the first: the compressed one is assembled for a
+        # different march, lays out a byte stream rather than words, and is the only
+        # one check A compares semantically rather than byte for byte - leaving it out
+        # of the gate would leave the riskiest image unverified.
+        for v in ([only] if only else list(mkfirmware.VARIANTS)):
+            r, o = run_variant(v, cc, objcopy)
+            ran += r
+            ok &= o
+        VARIANT = only or "capstone-1"
+        if only is None:
+            ran += 1
+            ok &= check_decoder(cc, objcopy)
+        e = check_compressed_encodings()
+        if e is not None:
+            ran += 1
+            ok &= e
     # Check D runs regardless of which external tools are present: it compares
     # the checked-in generated artifacts against the assembler's output.
     ok &= check_generated_up_to_date()
     ran += 1
-    words = [w for _, w, _ in mkfirmware.assemble(program_text())]
-    c = check_capstone(words)
-    if c is not None:
-        ran += 1
-        ok &= c
     if ran == 0:
         print("no external software oracle available: image and ISS decoder are UNVERIFIED")
         return 3

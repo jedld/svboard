@@ -185,6 +185,21 @@ engine: an engine change should shrink or clear unknown regions, so a fixture
 that suddenly needs wider windows after an engine edit deserves a look rather
 than a rewrite.
 
+### The image self-checks (A-E)
+
+`verify_image.py` runs without touching either simulator; it checks the *program image*
+and the oracle's own decoder against external software.  Checks A and C run once per
+variant - the compressed variant is the riskiest image, so leaving it out of the gate
+would be exactly the wrong place to save time - B and E once overall, and D always:
+
+| check | what it pins | external witness |
+| --- | --- | --- |
+| A | clang assembles our source into the machine code we claim: byte-for-byte for fixed-width ISAs, instruction-stream equality for a compressed one | clang |
+| B | the ISS decoder recovers the exact fields of 500 seeded legal RV32I encodings | clang |
+| C | every program byte decodes, with the 16-bit forms enabled only for a compressed march | capstone |
+| D | every checked-in generated image, listing and `cpu_firmware.svh` equals what its source assembles to (all variants) | none needed |
+| E | every compressed encoding my assembler emits is named back with the same operands, expands to the specified 32-bit instruction, and the encodings that must be refused are refused | capstone |
+
 ## The commit contract (what the oracle checks)
 
 The harness defines a commit as a *completed* write transaction on the bus, not
@@ -335,8 +350,8 @@ Longer programs, bus wait states and reset during execution are what
 `cpu_rv32i_long`, `cpu_rv32i_ws` and `cpu_rv32i_rst` cover.  Still open: an
 architectural test suite beyond this hand-authored RV32I+RV32M subset (riscv-tests
 and friends need an ELF/toolchain path this harness does not have), and the
-configurations nobody has turned on yet (IRQ, compressed ISA, a custom PCPI
-device); counters are covered below.
+configurations nobody has turned on yet (IRQ, a custom PCPI device); counters and
+compressed instructions are covered below.
 
 ## RV32M: the same pinned RTL, configured as a different machine
 
@@ -443,6 +458,81 @@ Two things this round corrected rather than confirmed:
   result does — capstone-1 and capstone-4 differ there (`deef47df` against
   `f8cb9de7`) while agreeing on all 31 commits and on the compared window.  What the
   harness compares is the commit stream and the RAM window, not that fingerprint.
+
+## Compressed instructions: the same pinned RTL, asked to fetch 16-bit instructions
+
+```
+cpu_rv32ic rtl-parity=PASS oracle=PASS cycles=140 observations=10444 commits=8
+  config | picorv32_ez_top params: COMPRESSED_ISA=1
+  oracle | 8 commits match the ISS on both engines; RAM window matches; 25 steps, signature 2281bcac
+```
+
+`COMPRESSED_ISA` reaches the core as a harness parameter, so the pinned RTL is still
+untouched.  It is the largest configuration change available, because it does not add
+decodes - it changes what an instruction *boundary* is.  The core grows machinery for
+exactly that: the shuffle of `mem_rdata_latched[1:0]` into an instruction length, the
+`mem_16bit_buffer` that holds the upper half of a word while a straddling 32-bit
+instruction waits for the next fetch, and the immediate formats that only exist to
+expand 16-bit forms.  A compressed program also puts data at addresses the other
+fixtures never use: a 32-bit instruction is legal at an address whose low two bits are
+`10`, so branch offsets in this program are not word-aligned multiples.
+
+Our side needed real work, which is why this took a round on its own.  `mkfirmware.py`
+modelled a program as a list of 32-bit words, which is only true while every
+instruction is four bytes.  It now lays out `(addr, size, value, text)` per
+instruction, emits a byte stream, and recovers image words by repacking four bytes at a
+time; `image_bytes()` asserts the layout is dense, so an address that disagrees with its
+byte offset - the symptom of a label that moved between the two passes - is an error
+rather than a corrupted image.  The generated writers (`hex_text`, `svh_text`,
+`listing_text`) are shared with check D, so the artifacts and the check that they are up
+to date cannot drift apart.
+
+Three independent witnesses over the encodings, and each of them caught a mistake:
+
+* **My assembler** got its bit layouts from clang - single-form probe programs, fields
+  read off the result - and nothing more: `c.lw`/`c.sw` spread a 7-bit offset over five
+  separate bits, and `c.j` permutes its 12-bit offset in an order that is neither
+  increasing nor reversible by eye.
+* **Check E** encodes a matrix with my own assembler, then asks *capstone* to name the
+  instruction and operands back and asks the oracle's expansion table for the 32-bit
+  instruction.  16 encodings, 3 pc-relative jump cases, and 12 encodings that must be
+  **refused** rather than emitted (HINT slots, out-of-range immediates, a `c.lw` base
+  outside x8..x15, and `c.add x15, x0`, whose bits are actually `c.jalr`).
+* **Check A** is byte-for-byte for the fixed-width ISAs.  For `rv32ic` it cannot be:
+  clang lawfully picks different legal encodings (it compressed a `lui` I wrote as
+  32-bit, and its `.text` is 60 bytes against my 76), so A compares the *instruction
+  stream* - decoded fields, with pc-relative branches compared by which instruction they
+  land on rather than by a byte offset that depends on the other instructions' widths.
+
+The oracle executes the same program by expanding every 16-bit form to the 32-bit
+instruction the specification says it is equivalent to, in one table, written from the
+specification rather than from the RTL.  The fixture's oracle PASS *is* the claim that
+the RTL agrees with that table; nothing assumes it.
+
+Eight defects, all mine, each caught by something outside itself:
+
+1. The oracle's fetch read only the low half of a 32-bit instruction.  The opcode and
+   `rd` survive that, so every `lui`/`addi` decoded with a zero immediate and the run
+   looked plausible until the register values were printed.
+2. The CI-format immediate was taken from the wrong bits (`imm[4]` out of `rd`'s field).
+3. `imm >> 5` for a negative immediate is an arithmetic shift in Python, so the sign bit
+   smeared across the top of the encoding.  Masked shifts only.
+4. The oracle table had `c.add`'s funct6 as `100100`; it is `100101`.  One bit, and the
+   expansion means a different operation.
+5. `c.j`'s field position was treated as the offset bit, turning `c.j +2` into a jump
+   roughly 2 KB away.
+6. `c.add rd, x0` silently encodes `c.jalr`: refused by the assembler now, excluded from
+   the oracle table, and pinned as a rejection case in check E.
+7. My *expected* expansions in check E assumed `op rd, x0, rs2`; the compressed R-type
+   forms are `op rd, rd, rs2`, so capstone disagreed with me rather than with the
+   assembler.
+8. My expected jump offsets assumed word-aligned layout, which a compressed program does
+   not have.
+
+(One tool note worth keeping: capstone takes the RISC-V mode as `CS_MODE_RISCV32 |
+CS_MODE_RISCVC`.  Passing the mode where the architecture belongs made it disassemble
+the same bytes as SPARC, which is a mistake that fails loudly rather than quietly, but
+only if you look at the mnemonic.)
 
 ## Bugs this longer fixture found
 

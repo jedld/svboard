@@ -212,6 +212,124 @@ def decode(insn):
     return d
 
 
+# ------------------------------------------------------- compressed instruction forms
+#
+# Every 16-bit encoding the machine accepts, expanded to the 32-bit instruction the
+# specification says it is equivalent to.  The field layouts come from the compressed
+# format tables (CI / CR / CSS / CISS / CA / CJ), and the *meaning* comes from each
+# instruction's Operation column - not from anything the RTL does.  Keeping expansion
+# in one table means the executor models a single instruction set, and it is the table
+# that is under test: check A of verify_image.py expands clang's independent encoding
+# of the same source through this same table and requires the instruction streams to
+# agree, so a wrong field or a wrong equivalence shows up as a build failure.
+#
+# Encodings the table does not cover are reported as unsupported rather than guessed
+# at; that includes the HINT slots and the pointer forms (c.jr/c.jalr/c.add16sp),
+# which none of these programs use.
+
+def _ity(imm, rs1, f3, rd, op):
+    return ((imm & 0xFFF) << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op
+
+
+def _sty(imm, rs1, rs2, f3):
+    return (((imm >> 5) & 0x7F) << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | \
+           ((imm & 0x1F) << 7) | 0x23
+
+
+def _ity2(f7, rs2, rs1, f3, rd):
+    return (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | 0x33
+
+
+def _jty(off, rd):
+    """JAL with the standard J-type packing, matching decode()'s imm_j extraction."""
+    o = off & 0x1FFFFF
+    return ((((off >> 20) & 1) << 31) | (((o >> 1) & 0x3FF) << 21) |
+            (((o >> 11) & 1) << 20) | (((o >> 12) & 0xFF) << 12) | (rd << 7) | 0x6F)
+
+
+def expand16(h):
+    """(32-bit instruction, size) for a 16-bit encoding; None if unsupported."""
+    op, f3 = h & 3, (h >> 13) & 7
+    off = 0                                      # only the CJ branch assembles this one
+    if op == 0b00:                       # CISS: c.lw / c.sw, word-aligned offsets
+        off = ((((h >> 12) & 1) << 5) | (((h >> 10) & 3) << 3) |
+               (((h >> 5) & 1) << 6) | (((h >> 6) & 1) << 2))
+        rs1 = 8 + ((h >> 7) & 7)
+        if f3 == 0b010:
+            return _ity(off, rs1, 2, 8 + ((h >> 2) & 7), 0x03), 2
+        if f3 == 0b110:
+            return _sty(off, rs1, 8 + ((h >> 2) & 7), 2), 2
+        return None
+    if op == 0b01:
+        # CI-format immediate: imm[4:0] live in bits[6:2] (not bits[11:7], which is
+        # rd), and bit 12 is imm[5], the sign of a 6-bit signed value.
+        imm = (((h >> 12) & 1) << 5) | ((h >> 2) & 0x1F)
+        if (h >> 12) & 1:
+            imm |= ~0x1F                                   # sign-extend to 32 bits
+        rd = (h >> 7) & 0x1F
+        if f3 == 0b000:
+            return _ity(imm, rd, 0, rd, 0x13), 2            # c.addi rd, rd, n
+        if f3 == 0b010:
+            return _ity(imm, 0, 0, rd, 0x13), 2             # c.li  rd, x0, n
+        if f3 == 0b011:
+            return ((imm & 0xFFFFF) << 12) | (rd << 7) | 0x37, 2   # c.lui rd, n
+        if f3 == 0b100 and ((h >> 10) & 7) == 0b011:        # CA: c.xor/c.or/c.and
+            rd2, rs2 = 8 + ((h >> 7) & 7), 8 + ((h >> 2) & 7)
+            f3m = {0b01: 0x4, 0b10: 0x6, 0b11: 0x7}.get((h >> 5) & 3)
+            if f3m is None:
+                return None                                # c.sub/c.add (CA quadrant 10)
+            return _ity2(0, rs2, rd2, f3m, rd2), 2
+        if f3 == 0b101:                                    # CJ: c.j, offset permuted
+            # (offset bit, encoding bit position inside the field at [12:2]) - the
+            # pairs are the published CJ order, and they are neither increasing nor
+            # reversible by eye, which is why they are written as pairs rather than
+            # as arithmetic.  An earlier version treated the field position as the
+            # offset bit and turned `c.j +2` into a jump 2050 bytes away.
+            for ob, fb in ((5, 0), (1, 1), (2, 2), (3, 3), (7, 4), (6, 5), (10, 6),
+                           (8, 7), (9, 8), (4, 9), (11, 10)):
+                if (h >> (fb + 2)) & 1:
+                    off |= 1 << ob
+            if (off >> 11) & 1:                            # 12-bit signed byte offset
+                off -= 1 << 12
+            return _jty(off, 0), 2
+        return None
+    if op == 0b10:
+        f6, rd, rs2 = (h >> 10) & 0x3F, (h >> 7) & 0x1F, (h >> 2) & 0x1F
+        if f6 == 0b100001 and rs2 != 0:
+            return _ity2(0, rs2, 0, 0, rd), 2              # c.mv rd, x0, rs2
+        if f6 == 0b100101 and rs2 != 0:   # c.add (with rs2=x0 this slot is c.jalr)
+            # off and the expansion means a different operation; check A
+            # (mine against clang, both expanded through this table) is
+            # what pins it.
+            return _ity2(0, rs2, rd, 0, rd), 2             # c.add rd, rd, rs2
+        return None                                        # c.jr/c.jalr/c.nop slots
+    return None
+
+
+def iter_stream(data, limit=None):
+    """Walk a byte stream the way the machine fetches from it: (addr, raw encoding,
+    expanded 32-bit instruction, size).  `limit` bounds the walk to the bytes that
+    actually belong to the program, since image words are zero-padded and padding is
+    not code.  verify_image's check A walks clang's independent encoding of the same
+    source through this function, so the comparison is between instruction streams,
+    not byte layouts: two assemblers may lawfully choose different encodings."""
+    addr, n = 0, len(data) if limit is None else min(limit, len(data))
+    while addr + 2 <= n:
+        half = int.from_bytes(data[addr:addr + 2], "little")
+        if (half & 3) == 3:
+            if addr + 4 > n:
+                raise ValueError(f"truncated 32-bit instruction at {addr:04x}")
+            w = int.from_bytes(data[addr:addr + 4], "little")
+            yield addr, w, w, 4
+            addr += 4
+        else:
+            got = expand16(half)
+            if got is None:
+                raise ValueError(f"unsupported 16-bit encoding {half:04x} at {addr:04x}")
+            yield addr, half, got[0], 2
+            addr += 2
+
+
 class Iss:
     """Cycle-independent RV32I machine with the capstone memory map baked in."""
 
@@ -225,6 +343,7 @@ class Iss:
         self.commits = []                    # (addr, wdata, wstrb), program order
         self.retires = []                    # (pc, insn) in program order
         self.halted = False
+        self.insn_size = 4                 # width of the instruction being executed
         # Counter reads the machine executed: a fixture whose commit stream depends
         # on one of these has no comparable architectural result, and this count is
         # how that shows up in the report instead of being invisible.
@@ -286,7 +405,29 @@ class Iss:
 
     # -------------------------------------------------------------- execute
     def step(self):
-        insn = self.load(self.pc, 4, False)
+        # Instruction fetch follows the specification, not the core: bits[1:0] != 11
+        # means the instruction is 16 bits wide, and it is executed by expanding it
+        # to the 32-bit instruction it is defined to be equivalent to.  A four-byte
+        # read at pc always covers both halves of a 32-bit instruction even when pc
+        # is only halfword aligned, which is the case the RTL's word fetch has extra
+        # machinery for; the oracle needs no such machinery because it never fetches
+        # a word, it fetches an instruction.
+        half = self.load(self.pc, 2, False)
+        size = 4
+        if (half & 3) == 3:
+            # bits[1:0] = 11 -> a 32-bit instruction; the four bytes at pc cover both
+            # halves even when pc is only halfword aligned.  (Reading only the low
+            # half here was a bug worth naming: the opcode and rd survive, so every
+            # lui/addi silently decoded with a zero immediate and the run still
+            # "worked" until the values were checked.)
+            insn = self.load(self.pc, 4, False)
+        else:
+            got = expand16(half)
+            if got is None:
+                self.trapped = f"unsupported 16-bit encoding {half:04x} at pc {self.pc:08x}"
+                return
+            insn, size = got
+        self.insn_size = size
         d = decode(insn)
         if d is None:
             self.trapped = f"non-RV32I instruction {insn:08x} at pc {self.pc:08x}"
@@ -296,7 +437,7 @@ class Iss:
         a, b = self.x[d["rs1"]], self.x[d["rs2"]]
         a_s, b_s = sx(a, 32), sx(b, 32)
         pc = self.pc
-        nxt = (pc + 4) & DATA_MASK
+        nxt = (pc + self.insn_size) & DATA_MASK
         res = None
         if op == 0x37:                                       # LUI
             res = d["imm_u"]

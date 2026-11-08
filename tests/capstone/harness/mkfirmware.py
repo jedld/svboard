@@ -92,8 +92,118 @@ def enc_b(f3, rs1, rs2, off):
            (f3 << 12) | (((i >> 1) & 0xF) << 8) | (((i >> 11) & 1) << 7) | 0x63
 
 
+# ------------------------------------------------------- compressed (16-bit) forms
+#
+# These are the RISC-V "C" extension formats.  The bit layouts were read off clang's
+# encodings of single-form probe programs, and every form is re-checked at build time
+# by check E in verify_image.py: that check encodes a matrix of operands with *this*
+# code and asks capstone - a separate decoder - to name the instruction and operands
+# back.  A wrong bit layout is therefore a build failure, not a fixture that passes
+# for the wrong reason.  The *semantics* (what each encoding expands to) live on the
+# oracle side in riscv_iss.py and come from the specification, not from here.
+
+CR_F6_MV, CR_F6_ADD = 0b100001, 0b100100
+
+
+def creg(t, line):
+    """A register in the compressed x8..x15 window, returned as its 3-bit index."""
+    n = reg(t)
+    if not 8 <= n <= 15:
+        raise SystemExit(f"{t} must be x8..x15 for the compressed form in {line!r}")
+    return n - 8
+
+
+def c_addi(rd, imm, line):
+    if rd == 0:
+        raise SystemExit(f"c.addi x0 is a HINT/nop encoding, not a real instruction: {line!r}")
+    chk(imm, 6, "c.addi", line)
+    return (0b000 << 13) | ((((imm >> 5) & 1) << 12)) | (rd << 7) | ((imm & 0x1F) << 2) | 0b01
+
+
+def c_li(rd, imm, line):
+    if rd == 0:
+        raise SystemExit(f"c.li x0 is a HINT encoding: {line!r}")
+    chk(imm, 6, "c.li", line)
+    # funct3 = 010: c.li is `li rd, imm`, i.e. addi rd, x0, imm - a *different*
+    # operation from c.addi (which adds to rd itself), and the encodings differ
+    # only in funct3, so an off-by-one here silently changes what the program does.
+    return (0b010 << 13) | ((((imm >> 5) & 1) << 12)) | (rd << 7) | ((imm & 0x1F) << 2) | 0b01
+
+
+def c_lui(rd, imm, line):
+    # Only the positive 1..31 field is accepted.  The assembler also allows a
+    # negative 6-bit field ([0xfffe0,0xfffff] as it prints the range), and how that
+    # sign interacts with lui's zero-extension is a question this program does not
+    # need to answer; refusing it is cheaper than being wrong about it.
+    chk(imm, 6, "c.lui", line)
+    if not 1 <= imm <= 31:
+        raise SystemExit(f"c.lui immediate {imm} must be 1..31 here (see comment): {line!r}")
+    if rd in (0, 2):
+        raise SystemExit(f"c.lui rd must not be x0 (HINT) or x2 (that slot is c.addi16sp): {line!r}")
+    return (0b011 << 13) | ((((imm >> 5) & 1) << 12)) | (rd << 7) | ((imm & 0x1F) << 2) | 0b01
+
+
+def c_mv(rd, rs2, line):
+    if rd == 0 or rs2 == 0:
+        raise SystemExit(f"c.mv with x0 is a HINT encoding (c.nop is c.addi x0,0): {line!r}")
+    return (CR_F6_MV << 10) | (rd << 7) | (rs2 << 2) | 0b10
+
+
+def c_add(rd, rs2, line):
+    if rs2 == 0:
+        # funct6 = 100101 with rs2 = x0 is c.jalr rd, not an add.  Accepting it would
+        # emit a jump that the source never asked for; check E caught this by asking
+        # capstone what the bytes meant.
+        raise SystemExit(f"c.add with x0 encodes as c.jalr, not an add: {line!r}")
+    return (CR_F6_ADD << 10) | (rd << 7) | (rs2 << 2) | 0b10
+
+
+CFUNCT2 = {"c.xor": 0b01, "c.or": 0b10, "c.and": 0b11}
+
+
+def c_r3(op, rd, rs2, line):
+    """c.xor / c.or / c.and: both operands confined to the x8..x15 window."""
+    return ((0b100 << 13) | (0b011 << 10) | (creg(rd, line) << 7)
+            | (CFUNCT2[op] << 5) | (creg(rs2, line) << 2) | 0b01)
+
+
+def c_lw(rd, off, rs1, line):
+    """CISS format: the 7-bit byte offset is spread over five separate bits."""
+    if not 0 <= off <= 124 or off & 3:
+        raise SystemExit(f"c.lw offset {off} must be a multiple of 4 in 0..124: {line!r}")
+    return ((0b010 << 13) | (((off >> 5) & 1) << 12) | (((off >> 3) & 3) << 10)
+            | (creg(rs1, line) << 7) | (((off >> 2) & 1) << 6) | (((off >> 6) & 1) << 5)
+            | (creg(rd, line) << 2))
+
+
+def c_sw(rs2, off, rs1, line):
+    if not 0 <= off <= 124 or off & 3:
+        raise SystemExit(f"c.sw offset {off} must be a multiple of 4 in 0..124: {line!r}")
+    return ((0b110 << 13) | (((off >> 5) & 1) << 12) | (((off >> 3) & 3) << 10)
+            | (creg(rs1, line) << 7) | (((off >> 2) & 1) << 6) | (((off >> 6) & 1) << 5)
+            | (creg(rs2, line) << 2))
+
+
+def c_j(off, line):
+    """CJ format: the 12-bit signed byte offset is permuted, not reversed."""
+    chk(off, 12, "c.j", line)
+    if off & 1:
+        raise SystemExit(f"c.j offset must be even: {line!r}")
+    f = ((((off >> 11) & 1) << 10) | (((off >> 4) & 1) << 9) | (((off >> 9) & 1) << 8)
+         | (((off >> 8) & 1) << 7) | (((off >> 10) & 1) << 6) | (((off >> 6) & 1) << 5)
+         | (((off >> 7) & 1) << 4) | (((off >> 1) & 7) << 1) | ((off >> 5) & 1))
+    return (0b101 << 13) | (f << 2) | 0b01
+
+
 def assemble(src):
-    out = []  # (addr, word, text)
+    """Returns [(addr, size, value, text)] - one entry per *instruction*, where size
+    is 2 or 4.  A program mixing 16- and 32-bit instructions is not a list of words:
+    a compressed op contributes two bytes, and the following 32-bit op can then begin
+    at an address whose low two bits are 10.  The image words the harness loads are
+    recovered from that byte stream by image_bytes()/image_words() below, so the
+    address of every instruction is the real one and pc-relative offsets are computed
+    against it."""
+    out = []  # (addr, size, value, text)
     labels = {}
     addr = 0
     lines = [(l.split("#")[0]).strip() for l in src.splitlines()]
@@ -104,8 +214,18 @@ def assemble(src):
             if l.endswith(":"):
                 labels[l[:-1]] = addr
                 continue
+            if ":" in l.split()[0] and l.split()[0].endswith(":"):
+                # `L0: c.j L1` on one line, the way clang's assembler takes it.  The
+                # label is defined by the address of the instruction that follows it,
+                # so it is recorded before the instruction is laid out.
+                lab, rest = l.split(":", 1)
+                labels[lab] = addr
+                l = rest.strip()
+                if not l:
+                    continue
             parts = l.replace(",", " ").split()
             op, args = parts[0], parts[1:]
+            w, sz = None, 4
 
             def N(t, pc=None):
                 # first pass: forward labels are not defined yet; use 0 and
@@ -165,15 +285,88 @@ def assemble(src):
                 if not 0 <= csr <= 0xFFF:
                     raise SystemExit(f"csrr csr {hex(csr)} out of range in {l!r}")
                 w = (csr << 20) | (0 << 15) | (0x2 << 12) | (reg(args[0]) << 7) | 0x73
+            elif op == "c.li":
+                w, sz = c_li(reg(args[0]), N(args[1], addr), l), 2
+            elif op == "c.addi":
+                w, sz = c_addi(reg(args[0]), N(args[1], addr), l), 2
+            elif op == "c.lui":
+                w, sz = c_lui(reg(args[0]), N(args[1], addr), l), 2
+            elif op == "c.mv":
+                w, sz = c_mv(reg(args[0]), reg(args[1]), l), 2
+            elif op == "c.add":
+                w, sz = c_add(reg(args[0]), reg(args[1]), l), 2
+            elif op in CFUNCT2:
+                w, sz = c_r3(op, args[0], args[1], l), 2
+            elif op == "c.lw":
+                rest = " ".join(args[1:]).replace("(", " + ").replace(")", "").split("+")
+                w, sz = c_lw(args[0], N(rest[1 - 1]) if len(rest) > 1 else 0,
+                             rest[1].strip(), l), 2
+            elif op == "c.sw":
+                rest = " ".join(args[1:]).replace("(", " + ").replace(")", "").split("+")
+                w, sz = c_sw(args[0], N(rest[0]) if len(rest) > 1 else 0,
+                             rest[1].strip(), l), 2
+            elif op == "c.j":
+                w, sz = c_j(N(args[0], addr) - addr, l), 2
             elif op in IMM3:
                 imm = chk(N(args[2], addr), 12, op, l)
                 w = (imm << 20) | (reg(args[1]) << 15) | (IMM3[op] << 12) | (reg(args[0]) << 7) | 0x13
             else:
                 raise SystemExit(f"unknown op {op!r} in {l!r}")
-            w &= 0xFFFFFFFF
-            out.append((addr, w, l))
-            addr += 4
+            w &= 0xFFFFFFFF if sz == 4 else 0xFFFF
+            if w == 0:
+                raise SystemExit(f"assembled to all-zero encoding, which is not a valid "
+                                 f"instruction: {l!r}")
+            out.append((addr, sz, w, l))
+            addr += sz
     return out
+
+
+def image_bytes(instrs):
+    """The program as bytes, little endian, in address order.  Every instruction must
+    follow the previous one without a gap: this assembler emits no padding, and an
+    address that disagrees with its position in the stream means the layout or a label
+    moved between the two passes."""
+    buf = bytearray()
+    for addr, size, val, text in instrs:
+        if len(buf) != addr:
+            raise SystemExit(f"instruction at {addr:04x} is at byte offset {len(buf):04x}: "
+                             f"the layout is not dense (check labels/passes): {text!r}")
+        buf += val.to_bytes(size, "little")
+    return bytes(buf)
+
+
+def hex_text(instrs):
+    """firmware.hex: one image word per line.  Both the generator and check D call
+    these writers, so the artifacts and the check that they are up to date cannot
+    drift apart (they used to duplicate the format strings, which is how a stale
+    image could survive a format change)."""
+    return "\n".join(f"{w:08x}" for w in image_words(instrs)) + "\n"
+
+
+def svh_text(instrs):
+    return ("// GENERATED by mkfirmware.py — do not edit.\n"
+            + "".join(f"    mem[{i}] = 32'h{w:08x};\n"
+                      for i, w in enumerate(image_words(instrs))))
+
+
+def listing_text(instrs):
+    out = "".join(f"{a:04x}  {v:0{sz * 2}x}  [{sz * 8:02d}-bit]  {t}\n"
+                  for a, sz, v, t in instrs)
+    out += "\n# image words (the byte stream four bytes per word, last word zero-padded)\n"
+    out += "".join(f"{i * 4:04x}  {w:08x}\n" for i, w in enumerate(image_words(instrs)))
+    return out
+
+
+def image_words(instrs):
+    """Image words for the harness memory: the byte stream, four bytes per word,
+    little endian, the final word zero-padded.  With every instruction 32-bit this is
+    exactly the old per-instruction word list; with compressed instructions two
+    instructions share a word and the padding can be non-zero-free only if the program
+    ends on a word boundary, which the callers state explicitly."""
+    data = image_bytes(instrs)
+    if len(data) % 4:
+        data += b"\x00" * (4 - len(data) % 4)
+    return [int.from_bytes(data[i:i + 4], "little") for i in range(0, len(data), 4)]
 
 # ------------------------------------------------------------------ program
 
@@ -861,25 +1054,38 @@ CSR_BUS = CSR_DEAD + """
 # bytes would be illegal instructions, which is exactly why the image and the
 # configuration both belong to the fixture and not to the RTL.
 PROGRAM_RVC = """
-    # the pointer builds stay 32-bit: no 16-bit form reaches a 20-bit immediate
-    lui  x15, 0x1              # RAM window base (0x1000)
-    lui  x14, 0x4000           # trace port / halt port
-    addi x14, x14, 0x10
+    lui  x15, 0x40000          # trace port base 0x4000_0000 (imm > 31: no 16-bit form)
+    lui  x14, 0x80000          # halt port base 0x8000_0000  (same)
+    lui  x12, 0x1
+    addi x12, x12, -0x800      # x12 = 0x0000_0800 data base.  x12 is deliberately in
+                               # the x8..x15 window, which c.lw and c.sw require of a
+                               # base register; x14/x15 are kept outside it on purpose
+                               # so the halt store stays 32-bit.
     c.li   x8, 7               # x8 = 7
     c.addi x8, -3              # x8 = 4, negative 6-bit immediate (sign extension)
     c.mv   x9, x8              # x9 = 4
     c.addi x9, 5               # x9 = 9
-    c.add  x9, x8              # x9 = 13, built entirely from compressed ops
-    c.lui  x10, 0x20           # x10 = 0x00020000 (positive 6-bit field only: the
-                               # sign behaviour of a negative c.lui immediate is
-                               # not something this program wants to bet on)
-    c.lw   x11, 0(x15)         # x11 = word 0 of the RAM window, i.e. the first
-                               # instruction word the fetch extended wrote there
-    c.xor  x11, x9             # compressed xor, both operands in the x8..x15 window
-    sw     x9, 0(x14)          # a 32-bit store of a compressed-only value
+    c.add  x9, x8              # x9 = 13, built entirely from compressed arithmetic
+    c.lui  x10, 0x8            # x10 = 0x0000_8000
+    c.sw   x10, 0(x12)         # RAM[0x800] = 0x00008000, written *by* a compressed store
+    lw     x11, 0(x12)         # read it back with a 32-bit load
+    sw     x11, 0(x15)         # commit 1 = 0x00008000: a compressed store, seen by the
+                               # rest of the ISA rather than only by itself
+    c.lw   x11, 0(x12)         # compressed read of the same word
+    c.xor  x11, x9             # 0x8000 ^ 13 = 0x0000800d
+    sw     x11, 0(x15)         # commit 2 = 0x0000800d: compressed load and compressed
+                               # arithmetic compose; neither result is a constant
+    c.sw   x9, 4(x12)          # RAM[0x804] = 13, a second compressed store
+    c.lw   x11, 4(x12)         # compressed read of it
+    c.add  x11, x10            # 13 + 0x8000 = 0x0000800d, a different route to it
+    sw     x11, 0(x15)         # commit 3 = 0x0000800d
+    c.lw   x11, 0(x12)         # the first compressed store must still be there
+    sw     x11, 0(x15)         # commit 4 = 0x00008000
+    sw     x9, 0(x15)          # commit 5 = 13: the compressed-built value, via 32-bit store
     c.j    end                 # 16-bit unconditional jump
 end:
-    sw   x0, 0(x14)            # halt
+    sw   x0, 0(x14)            # halt: x0 is outside the compressed window, so this
+                               # store has no 16-bit form and stays 32-bit
 loop:
     j    loop                  # a 4-byte jump in the halt loop itself
 """
@@ -907,6 +1113,8 @@ VARIANTS = {
     "capstone-4": (PROGRAM_CSR, "../firmware/capstone-4"),
     # ... and the variant where a counter value does reach the bus.
     "capstone-5": (PROGRAM_CSRBUS, "../firmware/capstone-5"),
+    # compressed instructions: only runs at all with COMPRESSED_ISA=1 in the core.
+    "capstone-6": (PROGRAM_RVC, "../firmware/capstone-6"),
 }
 
 # The instruction set each variant needs, for the external assembler that
@@ -921,6 +1129,8 @@ MARCH = {
     # implementation-defined.
     "capstone-4": "rv32i",
     "capstone-5": "rv32i",
+    # `c` is what lets the assembler accept the 16-bit forms at all.
+    "capstone-6": "rv32ic",
 }
 
 
@@ -944,16 +1154,13 @@ def main():
         raise SystemExit(f"unknown variant {variant!r} (known: {', '.join(VARIANTS)})")
     if outdir is None:
         outdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), VARIANTS[variant][1])
-    words = assemble(VARIANTS[variant][0])
-    hexlines = "\n".join(f"{w:08x}" for _, w, _ in words) + "\n"
-    svh = "".join(f"    mem[{a >> 2}] = 32'h{w:08x}; // {t}\n" for a, w, t in words)
-    listing = "".join(f"{a:04x}  {w:08x}  {t}\n" for a, w, t in words)
+    instrs = assemble(VARIANTS[variant][0])
     os.makedirs(outdir, exist_ok=True)
-    open(os.path.join(outdir, "firmware.hex"), "w").write(hexlines)
-    open(os.path.join(outdir, "cpu_firmware.svh"), "w").write(
-        "// GENERATED by mkfirmware.py — do not edit.\n" + svh)
-    open(os.path.join(outdir, "firmware.listing.txt"), "w").write(listing)
-    print(f"assembled {len(words)} words ({variant}) -> {outdir}/firmware.hex / cpu_firmware.svh")
+    open(os.path.join(outdir, "firmware.hex"), "w").write(hex_text(instrs))
+    open(os.path.join(outdir, "cpu_firmware.svh"), "w").write(svh_text(instrs))
+    open(os.path.join(outdir, "firmware.listing.txt"), "w").write(listing_text(instrs))
+    print(f"assembled {len(image_words(instrs))} words / {len(instrs)} instructions "
+          f"({variant}, {len(image_bytes(instrs))} bytes) -> {outdir}/firmware.hex")
 
 if __name__ == "__main__":
     main()
