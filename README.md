@@ -705,20 +705,21 @@ make parity-list         # fixture inventory
 make parity-random       # seeded random expression search (SEED=, N=, VECTORS=)
 make capstone            # pinned PicoRV32: RTL parity + architectural oracle +
                          # program self-check, reported as three separate layers
-                         # (22 fixtures: RV32I baseline, bus wait states, reset during
+                         # (24 fixtures: RV32I baseline, bus wait states, reset during
                          #  execution, a 276-word program, RV32M x2, RV32M with an idle
                          #  external co-processor, two counter configurations, a counter
                          #  value on the bus, compressed instructions, interrupts x2,
                          #  latched/force-masked interrupt sources x3, a request held or
-                         #  gone by the time the handler returns x2, PCPI x2, and an
-                         #  unimplemented instruction caught or ignored x2 — see
+                         #  gone by the time the handler returns x2, PCPI x4 (plain,
+                         #  delayed, slow, unresponsive), and an unimplemented
+                         #  instruction caught or ignored x2 — see
                          #  tests/capstone/README.md)
 make capstone-list       # manifest, source presence, unknown exclusions, provenance
 make ci                  # the whole required sequence, exactly as CI runs it
 ```
 
 `.github/workflows/ci.yml` runs that same sequence on every push and pull
-Current counts: 314 unit tests, 7 fast + 14 extended differential fixtures, twenty-two
+Current counts: 315 unit tests, 7 fast + 14 extended differential fixtures, twenty-four
 capstone fixtures (an RV32I baseline, bus wait states, reset during execution, a
 276-word program, RV32M twice, RV32M with an idle external co-processor attached, two
 counter configurations, a counter value driven onto the bus, a mostly-16-bit compressed
@@ -726,8 +727,8 @@ program, two interrupt programs - one plain, one with queue registers and the co
 - three fixtures that share one interrupt program and differ only in `LATCHED_IRQ` and
 `MASKED_IRQ`, a pair whose only difference is when the request stops relative to the
 interrupt handler returning, two co-processor programs, and a pair that shows the same
-unimplemented CSR write being caught or ignored depending only on `CATCH_ILLINSN`), and
-the firmware
+unimplemented CSR write being caught or ignored depending only on `CATCH_ILLINSN`, plus a
+co-processor that is merely slow against one that says nothing at all), and the firmware
 image oracle whose checks A-F run the fixed-width variants byte for byte against clang
 and the compressed one as an instruction stream, plus capstone decoding of every program
 byte, a matrix of compressed encodings, and a check that each of the seven

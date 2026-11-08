@@ -79,7 +79,16 @@
 // cpu_rv32m_pcpi fixture, which turns the device on alongside ENABLE_MUL/ENABLE_DIV
 // and still matches the architectural oracle.
 module picorv32_pcpi_demo #(
-    parameter DELAY_CYCLES = 0
+    parameter DELAY_CYCLES = 0,
+    // 0 makes the device say nothing at all: no wait, no ready, no write.  That is the
+    // interesting unresponsive shape, and the core's watchdog is specific about it -
+    // `pcpi_timeout_counter` only counts while `pcpi_valid && !pcpi_int_wait`, so a
+    // device that says "I am still working" (pcpi_wait high) is tolerated indefinitely,
+    // while one that says nothing at all is cut off after 15 cycles by pcpi_timeout,
+    // which - with CATCH_ILLINSN set - sends the core into its trap state.  See
+    // cpu_pcpi_silent against cpu_pcpi_slow: same program, one says nothing, the other
+    // takes 100 cycles to answer, and only the silent one dies.
+    parameter RESPOND      = 1
 )(
     input             clk,
     input             rst,
@@ -114,7 +123,8 @@ module picorv32_pcpi_demo #(
             pcpi_rd    <= 32'd0;
             pcpi_wait  <= 1'b0;
             pcpi_ready <= 1'b0;
-        end else if (!busy && pcpi_valid && !answered && (pcpi_insn[6:0] == 7'b0001100)) begin
+        end else if (RESPOND != 0 && !busy && pcpi_valid && !answered
+                     && (pcpi_insn[6:0] == 7'b0001100)) begin
             // custom-2 only: everything else, including the core's own multiply and
             // divide (which raise pcpi_valid too - see the note above), is left for
             // the units inside the core to answer.
@@ -181,6 +191,7 @@ module picorv32_ez_top #(
     // the core off before answering.  Both are fixture data.
     parameter ENABLE_PCPI    = 0,
     parameter PCPI_DELAY     = 0,
+    parameter PCPI_RESPOND   = 1,
 
     parameter ENABLE_IRQ       = 0,
     parameter ENABLE_IRQ_QREGS = 0,
@@ -257,7 +268,8 @@ module picorv32_ez_top #(
     wire _unused_ok = &{1'b0, eoi, trace_valid, trace_data, 1'b0};
 
     picorv32_pcpi_demo #(
-        .DELAY_CYCLES(PCPI_DELAY)
+        .DELAY_CYCLES(PCPI_DELAY),
+              .RESPOND(PCPI_RESPOND)
     ) pcpi_device (
         .clk       (clk),
         .rst       (rst),

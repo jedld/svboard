@@ -32,14 +32,6 @@
       "width": 32
     }
   ],
-  "input_pulses": [
-    {
-      "signal": "irq_i",
-      "start_cycle": 20,
-      "cycles": 300,
-      "value": 1
-    }
-  ],
   "observe_from_cycle": 3,
   "observations": [
     {

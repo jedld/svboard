@@ -1490,6 +1490,22 @@ end:
     j      end
 """
 
+# capstone-13: capstone-9's self-checking co-processor program with one extra store at
+# the top, so the commit stream shows that the program got as far as the device before
+# anything went wrong.  cpu_pcpi_slow keeps the verdict assertions (the device answers
+# after 100 cycles, so the program finishes normally); cpu_pcpi_silent requires only the
+# marker and forbids both verdict markers, because the core is cut off by its own
+# pcpi_timeout and traps.  Same image, opposite claims, one device parameter.
+MARKER = """
+    addi   x2, x0, 0x11
+    sw     x2, 0(x15)        # commit A: about to talk to the co-processor
+"""
+
+_prog = PROGRAM_PCPI.replace("    pcpi.xor x5, x6, x7", MARKER.rstrip("\n") + "\n    pcpi.xor x5, x6, x7", 1)
+if _prog == PROGRAM_PCPI:
+    raise SystemExit("capstone-13: the marker insertion point was not found in PROGRAM_PCPI")
+PROGRAM_PCPI_MARKED = _prog
+
 VARIANTS = {
     "capstone-1": (PROGRAM, "../firmware/capstone-1"),
     "capstone-2": (PROGRAM_LONG, "../firmware/capstone-2"),
@@ -1510,6 +1526,7 @@ VARIANTS = {
     "capstone-10": (PROGRAM_LATCH, "../firmware/capstone-10"),
     "capstone-11": (PROGRAM_ILLGN, "../firmware/capstone-11"),
     "capstone-12": (PROGRAM_REENTR, "../firmware/capstone-12"),
+    "capstone-13": (PROGRAM_PCPI_MARKED, "../firmware/capstone-13"),
 }
 
 # The instruction set each variant needs, for the external assembler that

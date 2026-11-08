@@ -471,8 +471,24 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
                 .and_then(Value::as_u64)
                 .ok_or_else(|| format!("{id}: observation entry needs a width"))? as usize;
             width_seen(&name, width, "observations")?;
+            let has_path = item.get("path").and_then(Value::as_str).is_some();
             let path = item.get("path").and_then(Value::as_str).unwrap_or(&name).to_string();
-            let port = item.get("port").and_then(Value::as_bool).unwrap_or(true);
+            // `port` defaults to true only for an observation that names no path at all -
+            // that is what a top-level port looks like.  The moment a fixture writes a
+            // path, it must also say whether that path is a port or an internal signal:
+            // a dotted path silently inheriting `port: true` ends up in the generated
+            // bench's port list, where the only symptom is an Icarus elaboration error
+            // ("port `c_pcpi_timeout` is not a port of u_dut") rather than a word about
+            // the fixture that caused it.
+            let port = match item.get("port").and_then(Value::as_bool) {
+                Some(v) => v,
+                None if has_path => {
+                    return Err(format!(
+                        "{id}: observation {name:?} gives a path {path:?} but does not say whether it is a port; add \"port\": true for a top-level port or false for a signal inside the design"
+                    ));
+                }
+                None => true,
+            };
             if out.iter().any(|o| o.name == name) {
                 return Err(format!("{id}: duplicate observation {name:?}"));
             }
@@ -2543,6 +2559,47 @@ mod tests {
         );
         let e = run_cap_svboard(&wrong_input).expect_err("an input wider than the port must not pass");
         assert!(e.contains("elaborated width 1, fixture declares 2"), "{e}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_observation_with_a_path_must_say_whether_it_is_a_port() {
+        // Writing `"path": "core.pcpi_timeout"` and leaving out `port` used to default
+        // to port-true, and the only symptom was an Icarus elaboration error about a
+        // port that does not exist.  The fixture author meant an internal signal; the
+        // manifest should say so instead of the simulator noticing first.
+        let dir = std::env::temp_dir().join(format!("svboard-cap-portflag-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let dut = dir.join("dut.v");
+        fs::write(
+            &dut,
+            "module t(input clk, input rst, output reg [7:0] q);\n  \
+             reg [3:0] nib;\n  \
+             always @(posedge clk) q <= rst ? 8'd0 : q + 8'd1;\nendmodule\n",
+        )
+        .unwrap();
+        let load = |obs: &str| -> Result<CapFixture, String> {
+            let text = format!(
+                r#"{{"schema":"svboard-capstone/1","id":"p","top":"t","files":["{}"],
+                   "inputs":[{{"name":"clk","width":1}},{{"name":"rst","width":1}}],
+                   "observations":[{}],"halt_signal":"q",
+                   "reset_cycles":1,"timeout_cycles":20}}"#,
+                dut.display(),
+                obs
+            );
+            let p = dir.join("p.json");
+            fs::write(&p, &text).unwrap();
+            load_cap_fixture(&p)
+        };
+        load(r#"{"name":"q","width":8}"#).expect("a bare top-level port observation is fine");
+        load(r#"{"name":"q","width":8},{"name":"nib_p","path":"nib","width":4,"port":false}"#)
+            .expect("an explicit internal probe is fine");
+        let e = load(r#"{"name":"q","width":8},{"name":"nib_p","path":"nib","width":4}"#)
+            .expect_err("a path with no port flag must be refused, not defaulted");
+        assert!(
+            e.contains("nib_p") && e.contains("does not say whether it is a port"),
+            "{e}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

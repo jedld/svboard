@@ -379,9 +379,9 @@ window is read from the traces of the failing run, not guessed.
 Reproduce the evidence trail (2026-11-07, Icarus 12.0, clang 18.1.3,
 Python capstone 5.0.7):
 
-Twenty-two fixtures, all with RTL parity green, and the other two layers reported
-separately (9 with an architectural oracle, 13 declaring that layer not applicable with a
-reason, 11 carrying program-level commit assertions):
+Twenty-four fixtures, all with RTL parity green, and the other two layers reported
+separately (9 with an architectural oracle, 15 declaring that layer not applicable with a
+reason, 13 carrying program-level commit assertions):
 
 | fixture | what differs | parity / oracle / self-check |
 | --- | --- | --- |
@@ -403,14 +403,16 @@ reason, 11 carrying program-level commit assertions):
 | `cpu_no_catch_illegal` | the same program with `CATCH_ILLINSN=0` | PASS / n/a (declared) / PASS |
 | `cpu_irq_nested` | request level held across a whole handler visit | PASS / n/a (declared) / PASS |
 | `cpu_irq_pulse_in_handler` | same program, the request is gone before the handler returns | PASS / n/a (declared) / PASS |
+| `cpu_pcpi_silent` | co-processor enabled but says nothing, `CATCH_ILLINSN=1` | PASS / n/a (declared) / PASS |
+| `cpu_pcpi_slow` | same program, the co-processor takes 100 cycles to answer | PASS / n/a (declared) / PASS |
 
 ```bash
 cargo test --release                                    # 314 passed, 0 failed, 25 ignored
 ./target/release/svboard --parity --tier fast           # pass=7  fail=0 skip=0
 ./target/release/svboard --parity --tier extended       # pass=14 fail=0 skip=0
 SVBOARD_CAPSTONE_REQUIRED=1 \
-  ./target/release/svboard --capstone --tier extended   # 22 fixtures, all rtl-parity=PASS
-python3 tests/capstone/harness/verify_image.py          # A-F PASS over 12 image variants
+  ./target/release/svboard --capstone --tier extended   # 24 fixtures, all rtl-parity=PASS
+python3 tests/capstone/harness/verify_image.py          # A-F PASS over 13 image variants
 ```
 
 Out of scope, and stated rather than glossed: misaligned accesses (the base ISA
@@ -431,10 +433,10 @@ while the handler already runs is covered by `cpu_irq_nested` and
 `cpu_irq_pulse_in_handler`, which show it held off by `irq_active` and then taken or
 dropped, rather than nested); `getq`/`setq` slots above 3, which index outside the four
 queue registers and would need undefined-index and four-state semantics in scope first;
-and a PCPI device that never answers.  That last one used to be unreachable, since the
-core's pcpi timeout machinery is gated on `WITH_PCPI && CATCH_ILLINSN` and every fixture
-kept `CATCH_ILLINSN` at 0; `cpu_catch_illegal` turns it on and the PCPI device exists, so
-the combination is now available and simply has not been made into a fixture yet.
+and a PCPI device that holds `pcpi_wait` up forever - the core is built to wait on that
+indefinitely, so the run would reach the harness timeout, and a hang is reported as a
+failure rather than recorded as a result.  A device that answers *nothing at all* is now
+covered, by `cpu_pcpi_silent` measured against `cpu_pcpi_slow`.
 
 ## RV32M: the same pinned RTL, configured as a different machine
 
@@ -1011,6 +1013,79 @@ One caveat the fixture does not claim: the ignored write is architecturally invi
 this program* only because `x5` is never read afterwards.  That is not a statement that
 ignoring CSR writes is generally harmless, and the fixture description says so in those
 terms.
+
+### Silence is watched; waiting is not
+
+The core has a watchdog on the PCPI interface, and what it watches is not what the name
+suggests.  From the pinned RTL:
+
+```verilog
+if (WITH_PCPI && CATCH_ILLINSN) begin
+    if (resetn && pcpi_valid && !pcpi_int_wait) begin
+        if (pcpi_timeout_counter) pcpi_timeout_counter <= pcpi_timeout_counter - 1;
+    end else
+        pcpi_timeout_counter <= ~0;
+    pcpi_timeout <= !pcpi_timeout_counter;
+end
+```
+
+The counter is four bits, so fifteen cycles, and it only moves while the device has said
+*nothing* - `pcpi_valid` up with no `pcpi_wait`.  A device that claims it is still working
+is tolerated for as long as it likes.  Two fixtures on one image (`capstone-13`: the
+self-checking co-processor program with one marker store added at the top) make that the
+whole difference between them:
+
+| fixture | device | `CATCH_ILLINSN` | cycles | commits | run ends on |
+| --- | --- | --- | --- | --- | --- |
+| `cpu_pcpi_silent` | `PCPI_RESPOND=0`: no wait, no ready, no write | 1 | 54 | 1 (the marker) | `o_trap` |
+| `cpu_pcpi_slow` | answers after 100 cycles | 1 | 644 | 4 (verdict `0x5a`, result `0x3f`) | halt port |
+
+`pcpi_timeout_counter` and `pcpi_timeout` are probed directly, which is what makes the
+claim readable rather than inferred:
+
+```
+cpu_pcpi_silent  pcpi_valid 1 at 36, pcpi_wait never 1
+                 counter 1111 -> 1110 at 37 ... -> 0000 by 51   pcpi_timeout 1 at 52
+                 cpu_state = 1000_0000 (trap) at 53   o_trap 1 at 53   run ends at 54
+cpu_pcpi_slow    pcpi_valid 1 at 36, pcpi_wait 1 at 37
+                 counter 1111 -> 1110 at 37, reloaded to 1111 at 38, never counts again
+                 pcpi_timeout stays 0 for all 644 cycles; five transactions ~101 cycles each
+```
+
+The silent run commits only the marker - it reaches no verdict in either direction, and
+both verdict markers are forbidden.  The slow run commits its normal pass verdict, which
+is the point: latency is not a failure, silence is.  Neither has an architectural oracle,
+and both say why - the watchdog, the trap-on-timeout and what the device computes are
+defined by this core and this harness, not by any published ISA.
+
+A device that holds `pcpi_wait` up forever is deliberately not a fixture: the core would
+wait forever, the run would reach the harness timeout watchdog, and the harness reports
+that as a failure rather than recording it as a result.  That is the right behaviour for a
+hang, and the reason hangs are not promoted into passing fixtures.
+
+### An observation with a path has to say whether it is a port
+
+Adding probes for `core.pcpi_timeout` and `core.pcpi_timeout_counter` first produced an
+Icarus elaboration error about a port of `u_dut` that does not exist:
+
+```
+bench.v:100: error: port ``c_pcpi_timeout'' is not a port of u_dut.
+```
+
+The manifest's `port` field defaulted to `true`, so a probe naming an internal path was
+emitted into the generated bench's port list.  Top-level port observations legitimately
+rely on that default, so it was not simply flipped: the rule is now that an observation
+which gives a `path` must also state `port`.  A fixture-authoring slip then reports as a
+fixture error naming the observation, instead of a simulator complaining about a port
+nobody asked for.  Pinned by the unit test
+`an_observation_with_a_path_must_say_whether_it_is_a_port`, next to the existing rule that
+a probe whose declared width disagrees with elaboration is refused.
+
+While adding those probes, the two existing PCPI fixtures were also found to still carry
+an `input_pulses` entry driving `irq_i`, left over from an earlier copy - harmless, since
+they run with `ENABLE_IRQ=0` and the input is ignored, but stale stimulus in a manifest is
+how a later reader ends up wondering what depends on it.  Removed; both fixtures are
+otherwise unchanged and still run 133 and 158 cycles.
 
 ## Bugs this longer fixture found
 
