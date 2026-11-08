@@ -304,6 +304,15 @@ and zooming out costs nothing extra to record.
   in the order they were added, so a reopened design comes back looking the way it
   was left rather than as a wall of decimals. A session written by an older svboard,
   which stored only the names, still loads.
+- **Search a value, and mark every place it happens.** The header's value box takes
+  what a row can be *called* — `1`, `0c`, `8'h0c`, `12`, `00001100` all find the same
+  row, however it happens to be drawn, and `x` / `z` find the rows that went unknown
+  or undriven (`0`/`1` are levels, so they only match a 1-bit row — a counter sitting
+  at 3 is not "1" because its low bit is set). The arrows step the marker to the
+  previous/next place a watched row **became** that value; **mark** ticks every such
+  place along the axis at once, and the arrows then walk the ticks. Searching runs
+  over every watched row, not just the one under the cursor, because the transition
+  worth stopping at is rarely on that row.
 - **Export.** The panel's export button writes the **capture** — the values it drew,
   at the times it stamped them — as a VCD next to the design, and the status names
   the file. It is not a re-simulation, and the file begins where the recording
@@ -328,8 +337,11 @@ and zooming out costs nothing extra to record.
   instead of a row quietly missing.
 
 One caveat worth stating: the panel records what the *stepper* samples, one snapshot
-per half clock cycle (see [Simulator model](#simulator-model)). A pulse that exists
-only between combinational settling and the next clock edge collapses to its
+per half clock cycle (see [Simulator model](#simulator-model)) — both when the design
+is running and when it is stepped by hand, which it does not always: a manual step
+used to sample once per cycle, right after the falling edge, so a watched clock drew
+as a flat line while the same design run at speed drew edges. A pulse that exists
+only between combinational settling and the next clock edge still collapses to its
 end-of-cycle value. That is a sampling limit, not a storage limit.
 
 Not there yet: more than one named view per design, folding rows into named groups

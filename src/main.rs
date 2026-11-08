@@ -538,6 +538,8 @@ struct App {
     /// The "go to time" box in the waveform header, kept on `App` so typing a
     /// time survives the frame it was typed in.
     wave_goto: String,
+    /// The value-search box in the waveform header.
+    wave_search: String,
     /// A row whose short label is being typed (`Some(index)`), and the text box.
     wave_alias_for: Option<usize>,
     wave_alias_buf: String,
@@ -709,6 +711,7 @@ impl App {
             wave_px_per_fs: 0.0,
             wave_plot_w: 0.0,
             wave_goto: String::new(),
+            wave_search: String::new(),
             wave_alias_for: None,
             wave_alias_buf: String::new(),
             focus: usize::MAX,
@@ -1211,6 +1214,7 @@ impl App {
         self.wview.t_right_fs = 0;
         self.wview.marker_fs = None;
         self.wview.ref_fs = None;
+        self.wview.hits.clear();
         self.wview.follow = true;
         self.selected = None;
         self.reset_sim();
@@ -1256,6 +1260,7 @@ impl App {
         self.wview.t_right_fs = 0;
         self.wview.marker_fs = None;
         self.wview.ref_fs = None;
+        self.wview.hits.clear();
         self.node_val.clear();
         self.node_blink.clear();
     }
@@ -1265,7 +1270,14 @@ impl App {
             self.status = message;
             return;
         }
-        self.sim.full_cycle();
+        // Step and sample in halves, not once per cycle: the clock is only high
+        // between the two halves, so a single sample at the end of a cycle left a
+        // watched clock looking like a flat line whenever the user stepped by hand,
+        // even though the same design run at speed showed edges. The panel should
+        // record the same trace whatever way the cycles were walked.
+        self.sim.step_half();
+        self.sample_all();
+        self.sim.step_half();
         self.sample_all();
     }
 
@@ -6137,6 +6149,7 @@ impl eframe::App for App {
                                 self.watches.clear();
                                 self.wview.marker_fs = None;
                                 self.wview.ref_fs = None;
+                                self.wview.hits.clear();
                                 self.status = "waveforms cleared".into();
                             }
                             if let Some(m) = self.wview.marker_fs {
@@ -6259,6 +6272,79 @@ impl eframe::App for App {
                             let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             if enter || ui.small_button("go").clicked() {
                                 self.goto_wave_time();
+                            }
+                            if !self.wview.hits.is_empty() {
+                                let n = self.wview.hits.len();
+                                ui.label(
+                                    egui::RichText::new(format!("{n} marks"))
+                                        .small()
+                                        .color(th.warn),
+                                )
+                                .on_hover_text(
+                                    "Places where a watched row became the searched value, \n\
+                                     ticked along the bottom of the axis. The arrows step \n\
+                                     through them; clear them to search one at a time.",
+                                );
+                                if ui
+                                    .small_button("marks\u{00d7}")
+                                    .on_hover_text("clear the marks")
+                                    .clicked()
+                                {
+                                    self.wview.hits.clear();
+                                    self.status = "marks cleared".into();
+                                }
+                            }
+                            let se = ui.add_sized(
+                                [72.0, 18.0],
+                                egui::TextEdit::singleline(&mut self.wave_search)
+                                    .hint_text("value\u{2026}")
+                                    .font(egui::TextStyle::Monospace),
+                            );
+                            let sent =
+                                se.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let marks = !self.wview.hits.is_empty();
+                            if ui
+                                .small_button("\u{25c0}")
+                                .on_hover_text(if marks {
+                                    "previous marked place"
+                                } else {
+                                    "previous place a watched row became this value"
+                                })
+                                .clicked()
+                            {
+                                if marks {
+                                    self.jump_wave_hit(true);
+                                } else {
+                                    self.search_wave(true);
+                                }
+                            }
+                            if ui
+                                .small_button("\u{25b6}")
+                                .on_hover_text(if marks {
+                                    "next marked place"
+                                } else {
+                                    "next place a watched row became this value"
+                                })
+                                .clicked()
+                            {
+                                if marks {
+                                    self.jump_wave_hit(false);
+                                } else {
+                                    self.search_wave(false);
+                                }
+                            }
+                            if sent
+                                || ui
+                                    .small_button("mark")
+                                    .on_hover_text(
+                                        "tick every place a watched row became this value. \n\
+                                         A value is matched however the row is printed, so \n\
+                                         0c, 8'h0c and 12 all find the same row, and x / z \n\
+                                         find the undefined ones.",
+                                    )
+                                    .clicked()
+                            {
+                                self.mark_wave_hits();
                             }
                             if icon_button(
                                 ui,
@@ -8113,6 +8199,7 @@ impl App {
         self.wave_file = Some(path.clone());
         self.wview.marker_fs = None;
         self.wview.ref_fs = None;
+        self.wview.hits.clear();
         let w = self.wave_plot_w.max(200.0);
         self.wview.fit(&self.watches, w);
         self.show_waves = true;
@@ -8141,6 +8228,7 @@ impl App {
         self.watches = std::mem::take(&mut self.wave_live);
         self.wview.marker_fs = None;
         self.wview.ref_fs = None;
+        self.wview.hits.clear();
         let now = waves::t_fs(self.sim.time_ns);
         self.wview.follow_now(now);
         self.status = format!(
@@ -8314,6 +8402,88 @@ impl App {
                 w.alias = None;
                 self.status = format!("row label cleared ({})", w.name);
             }
+        }
+    }
+
+    /// Search every watched row for the next/previous moment it *became* the
+    /// typed value, and park the marker there. Searching across all watches, like
+    /// edge search: the transition worth stopping at is rarely on the row the
+    /// cursor happens to be over.
+    fn search_wave(&mut self, back: bool) {
+        let want = self.wave_search.trim().to_string();
+        if want.is_empty() {
+            self.status = "type what to search for: 1, 0c, 8'h0c, 12, x, z".into();
+            return;
+        }
+        let from = self.wview.marker_fs.unwrap_or(self.wview.t_right_fs);
+        let best = self
+            .watches
+            .iter()
+            .filter_map(|w| w.find_value(from, &want, back).map(|t| (t, w.name.clone())))
+            .reduce(|a, b| if back { if b.0 > a.0 { b } else { a } } else if b.0 < a.0 { b } else { a });
+        match best {
+            Some((t, name)) => {
+                self.wview.follow = false;
+                self.wview.marker_fs = Some(t);
+                self.wview
+                    .ensure_visible(t, self.wave_px_per_fs, self.wave_plot_w);
+                self.status = format!(
+                    "{} \u{201c}{want}\u{201d} on {name} at {}",
+                    if back { "previous" } else { "next" },
+                    waves::fmt_t(t)
+                );
+            }
+            None => self.status = format!(
+                "no watched row became \u{201c}{want}\u{201d} {} the marker",
+                if back { "before" } else { "after" }
+            ),
+        }
+    }
+
+    /// Mark *every* time any watched row became the typed value, as ticks along
+    /// the axis. One-at-a-time search answers "where is the next one"; this
+    /// answers "how often, and where", which is what makes a burst, a stall or a
+    /// glitch pattern visible without clicking through it.
+    fn mark_wave_hits(&mut self) {
+        let want = self.wave_search.trim().to_string();
+        if want.is_empty() {
+            self.status = "type what to mark: 1, 0c, 8'h0c, 12, x, z".into();
+            return;
+        }
+        let mut hits: Vec<i64> = self
+            .watches
+            .iter()
+            .flat_map(|w| w.hits_for(&want))
+            .collect();
+        hits.sort_unstable();
+        hits.dedup();
+        let n = hits.len();
+        self.wview.hits = hits;
+        self.status = if n == 0 {
+            format!("nothing watched ever became \u{201c}{want}\u{201d}")
+        } else {
+            format!("marked {n} place(s) where a watched row became \u{201c}{want}\u{201d}")
+        };
+    }
+
+    /// Step the marker between the marked places.
+    fn jump_wave_hit(&mut self, back: bool) {
+        let from = self.wview.marker_fs.unwrap_or(self.wview.t_right_fs);
+        let hits = self.wview.hits.clone();
+        let to = if back {
+            hits.iter().rev().find(|t| **t < from).copied()
+        } else {
+            hits.iter().find(|t| **t > from).copied()
+        };
+        match to {
+            Some(t) => {
+                self.wview.follow = false;
+                self.wview.marker_fs = Some(t);
+                self.wview
+                    .ensure_visible(t, self.wave_px_per_fs, self.wave_plot_w);
+                self.status = format!("mark at {}", waves::fmt_t(t));
+            }
+            None => self.status = "no more marks that way".into(),
         }
     }
 
@@ -9519,8 +9689,39 @@ mod wave_panel_tests {
         }
         assert_eq!(app.watches[0].ev.len(), 13, "one per change, plus the initial value");
         assert_eq!(app.watches[1].ev.len(), 1, "a signal that never moved costs one entry");
-        assert_eq!(app.watches[0].last_t(), Some(waves::t_fs(app.sim.time_ns)));
+        // the newest change is the last *posedge*, which falls half a cycle before
+        // the end of the cycle it drove: stepping samples twice per cycle so a
+        // watched clock shows its edges, and a change is stamped when it happens
+        assert_eq!(
+            app.watches[0].last_t(),
+            Some(waves::t_fs(app.sim.time_ns - app.sim.clk_period / 2.0))
+        );
         assert_eq!(app.watches[0].dropped, 0);
+    }
+
+    #[test]
+    fn a_watched_clock_shows_its_edges_when_the_design_is_stepped_by_hand() {
+        // why a manual step samples twice: one sample per cycle landed just after
+        // the falling edge, so a stepped design drew a flat clock while the same
+        // design run at speed drew edges — the same trace should not depend on how
+        // the cycles were walked
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "clk"), "top.clk".into());
+        for _ in 0..4 {
+            app.step_cycle();
+        }
+        let ev: Vec<f64> = app.watches[0].ev.iter().map(|e| e.t_fs as f64 / 1000.0).collect();
+        assert_eq!(
+            app.watches[0].hits_for("1").len(),
+            4,
+            "one rising edge per cycle: {ev:?}"
+        );
+        assert_eq!(app.watches[0].ev.len(), 9, "t=0 plus a change every half cycle: {ev:?}");
+        assert_eq!(
+            app.watches[0].level_now(),
+            Some(waves::Level::Low),
+            "and the cycle still ends with the clock low"
+        );
     }
 
     #[test]
@@ -9639,6 +9840,86 @@ mod wave_panel_tests {
             }
         }
         c
+    }
+
+    #[test]
+    fn a_value_can_be_searched_for_and_every_place_it_happens_marked() {
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "q"), "top.q".into());
+        app.add_watch(loc_of(&app, "clk"), "top.clk".into());
+        for _ in 0..12 {
+            app.step_cycle();
+        }
+        let (_, geo) = painted(&mut app, 900.0, 200.0);
+        app.wave_px_per_fs = geo.px_per_fs;
+        app.wave_plot_w = geo.plot.width();
+        app.wview.marker_fs = Some(0);
+        // q reaches 10 (8'h0a) one cycle before the end: 95 ns, named in hex even
+        // though the row is drawn in decimal
+        app.wave_search = "8'h0a".into();
+        app.search_wave(false);
+        assert_eq!(
+            app.wview.marker_fs,
+            Some(waves::t_fs(95.0)),
+            "{}",
+            app.status
+        );
+        assert!(app.status.contains("top.q"), "the answer says which row: {}", app.status);
+        // and marking puts a tick on the axis at every place it happened
+        app.mark_wave_hits();
+        assert_eq!(app.wview.hits, vec![waves::t_fs(95.0)], "{}", app.status);
+        let (out, _) = painted(&mut app, 900.0, 200.0);
+        assert!(
+            out.shapes.iter().any(|s| {
+                matches!(
+                    &s.shape,
+                    egui::Shape::LineSegment { stroke, .. } if stroke.color == app.th.warn
+                )
+            }),
+            "the mark should be drawn on the axis"
+        );
+        // What "1" means depends on the row: for a 1-bit row it is the level, for
+        // an 8-bit row it is the number 1 — so q became 1 once (at 10 ns), and
+        // q=3, 5, 7 are not hits just because their low bit is set.
+        app.wave_search = "1".into();
+        let q_ones = app.watches[0]
+            .ev
+            .iter()
+            .filter(|e| app.watches[0].value_matches(&e.v, "1"))
+            .count();
+        assert_eq!(q_ones, 1, "only the moment q *became* the number 1");
+        let mut want: Vec<i64> = app.watches.iter().flat_map(|w| w.hits_for("1")).collect();
+        want.sort_unstable();
+        want.dedup();
+        app.mark_wave_hits();
+        assert_eq!(app.wview.hits, want, "{}", app.status);
+        assert!(
+            app.wview.hits.contains(&waves::t_fs(5.0)),
+            "q became 1 at 5 ns: {:?}",
+            app.wview.hits
+        );
+        // stepping between marks, in both directions, off the end saying so
+        app.wview.marker_fs = Some(0);
+        app.jump_wave_hit(false);
+        assert_eq!(
+            app.wview.marker_fs,
+            Some(waves::t_fs(5.0)),
+            "{}",
+            app.status
+        );
+        app.jump_wave_hit(true);
+        assert_eq!(app.wview.marker_fs, Some(waves::t_fs(5.0)), "{}", app.status);
+        assert!(app.status.contains("no more marks"), "{}", app.status);
+
+        // clearing the marks returns the arrows to one-at-a-time searching
+        app.wview.hits.clear();
+        app.wview.marker_fs = Some(waves::t_fs(50.0));
+        app.wave_search = "8'h05".into();
+        app.search_wave(false);
+        assert_eq!(app.wview.marker_fs, Some(waves::t_fs(50.0)), "nothing after 50 ns became 5: {}", app.status);
+        app.wave_search = "8'h0b".into();
+        app.search_wave(false);
+        assert_eq!(app.wview.marker_fs, Some(waves::t_fs(105.0)), "{}", app.status);
     }
 
     #[test]
@@ -9995,10 +10276,11 @@ mod wave_panel_tests {
             events,
             "every recorded change is in the file, and nothing else is:\n{text}"
         );
-        // the file is written in the design's time unit, so the last cycle's stamp
-        // is the simulation time, not an index
+        // the stamps are the times the panel recorded, in the design's own unit:
+        // the newest one is the newest change, not a cycle counter
+        let newest = app.watches.iter().filter_map(|w| w.last_t()).max().unwrap();
         assert!(
-            text.contains(&format!("#{}", waves::t_fs(app.sim.time_ns) / 1_000_000)),
+            text.contains(&format!("#{}", newest / 1_000_000)),
             "{text}"
         );
         assert!(
@@ -10204,7 +10486,9 @@ b1100 \"\n\
         for _ in 0..4 {
             app.step_cycle();
         }
-        // q changes at 10, 20, 30, 40 ns; walk the marker through them
+        // q changes at the posedges — 5, 15, 25, 35 ns, since a posedge sits half a
+        // cycle into the cycle that the half-cycle stepper drives it in; walk the
+        // marker through them
         let mut seen = Vec::new();
         for _ in 0..5 {
             app.jump_edge(false);
@@ -10213,19 +10497,19 @@ b1100 \"\n\
         assert_eq!(
             seen,
             vec![
-                Some("10.000 ns".into()),
-                Some("20.000 ns".into()),
-                Some("30.000 ns".into()),
-                Some("40.000 ns".into()),
+                Some("5.000 ns".into()),
+                Some("15.000 ns".into()),
+                Some("25.000 ns".into()),
+                Some("35.000 ns".into()),
                 // past the last change the marker stays put and says so
-                Some("40.000 ns".into()),
+                Some("35.000 ns".into()),
             ],
             "{}",
             app.status
         );
         assert!(app.status.contains("no later edge"), "{}", app.status);
         app.jump_edge(true);
-        assert_eq!(app.wview.marker_fs, Some(waves::t_fs(30.0)));
+        assert_eq!(app.wview.marker_fs, Some(waves::t_fs(25.0)));
         assert!(!app.wview.follow, "searching for an edge pins the view");
     }
 
@@ -10277,3 +10561,4 @@ b1100 \"\n\
         assert!(w.iter().any(|t| t == "3"), "marker readout: {w:?}");
     }
 }
+

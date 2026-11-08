@@ -63,7 +63,6 @@ pub fn fmt_t(fs: i64) -> String {
     if fs < 0 { format!("-{s}") } else { s }
 }
 
-/// A ruler tick: same units, fewer digits, because ticks crowd each other.
 /// Read a time typed by a person: `287ns`, `287 ns`, `1.5us`, `30 ps`, `-20ps`, or
 /// a bare `287` (nanoseconds, the unit the ruler shows by default). The answer is
 /// femtoseconds, so a typed time lands on exactly the same number the marker
@@ -95,6 +94,7 @@ pub fn parse_time(text: &str) -> Option<i64> {
     Some(if neg { -fs } else { fs })
 }
 
+/// A ruler tick: same units, fewer digits, because ticks crowd each other.
 pub fn fmt_tick(fs: i64) -> String {
     let a = fs.unsigned_abs();
     if a >= 1_000_000_000_000_000 {
@@ -579,6 +579,124 @@ impl Trace {
         }
     }
 
+    /// Does the value printed for `s` answer to what the user typed into the
+    /// search box? A search should take what the panel shows *and* what the user
+    /// means, so a row drawn `8'h0c` answers to `8'h0c`, to `0c`, to `12`, and a
+    /// 1-bit row answers to `1`. Unknown and floating bits answer to `x` and `z`
+    /// — the point of searching is often to find where a net went undefined.
+    pub fn value_matches(&self, s: &Snapshot, want: &str) -> bool {
+        let want = want.trim();
+        if want.is_empty() {
+            return false;
+        }
+        // Match every base the row *could* be drawn in, not just the one it is
+        // drawn in: a search for `8'h0c` should find the row whether or not the
+        // user happens to have that row set to hex, and a search typed from a
+        // log line arrives in whatever base the log wrote it in.
+        for f in [Fmt::Auto, Fmt::Hex, Fmt::Bin, Fmt::Oct, Fmt::Dec, Fmt::Signed] {
+            let shown = Fmt::render(f, self.w, self.signed, s, self.invert);
+            if shown.eq_ignore_ascii_case(want) {
+                return true;
+            }
+            // the digits alone, without the base letter: `0c` finds `8'h0c`,
+            // `0111` finds `4'b0111`
+            if let Some((_, digits)) = shown.split_once('\'') {
+                let digits = digits.trim_start_matches(['b', 'o', 'd', 'h', 'B', 'O', 'D', 'H']);
+                if digits.eq_ignore_ascii_case(want) {
+                    return true;
+                }
+            }
+        }
+        // a plain number finds whatever base the row is drawn in
+        if let Ok(n) = want.parse::<i128>() {
+            if let Some(v) = self.unsigned_value(s) {
+                if v == n {
+                    return true;
+                }
+            }
+            if let Some(v) = self.signed_value(s) {
+                if v == n {
+                    return true;
+                }
+            }
+        }
+        // A single character. `x` and `z` ask "did anything here go undefined",
+        // which is a question about a bus as much as a wire; `0` and `1` ask
+        // about a level, which only means something for a 1-bit row — matching
+        // them against a bus's low bit would find half the counts on a counter.
+        if want.chars().count() == 1 {
+            let c = want.to_ascii_lowercase();
+            let c = c.chars().next().unwrap();
+            if matches!(c, 'x' | 'z') {
+                let bit = if c == 'x' { Bit::X } else { Bit::Z };
+                if (0..self.w).any(|i| s.bit(i) == bit) {
+                    return true;
+                }
+            } else if self.w == 1 && matches!(c, '0' | '1') {
+                let shown = match self.level(s) {
+                    Level::Low => '0',
+                    Level::High => '1',
+                    Level::Unknown => 'x',
+                    Level::Float => 'z',
+                };
+                if shown == c {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// The unsigned number this snapshot holds, or `None` if any bit is unknown
+    /// or floating — an `x` in a value is not a number, and pretending otherwise
+    /// would let a search match something nobody drove.
+    fn unsigned_value(&self, s: &Snapshot) -> Option<i128> {
+        let bits: Vec<Bit> = (0..self.w).rev().map(|i| s.bit(i)).collect();
+        if bits.iter().any(|b| matches!(b, Bit::X | Bit::Z)) {
+            return None;
+        }
+        Some(unsigned_of(&bits) as i128)
+    }
+
+    fn signed_value(&self, s: &Snapshot) -> Option<i128> {
+        if !self.signed {
+            return None;
+        }
+        let bits: Vec<Bit> = (0..self.w).rev().map(|i| s.bit(i)).collect();
+        if bits.iter().any(|b| matches!(b, Bit::X | Bit::Z)) {
+            return None;
+        }
+        Some(signed_of(&bits))
+    }
+
+    /// Every moment this row *became* a value answering to `want`. A plateau is
+    /// one entry, not one per cycle it lasted: these are transitions, which is
+    /// what a search is for — where did it happen, not how long did the panel
+    /// keep drawing it.
+    pub fn hits_for(&self, want: &str) -> Vec<i64> {
+        self.ev
+            .iter()
+            .filter(|e| self.value_matches(&e.v, want))
+            .map(|e| e.t_fs)
+            .collect()
+    }
+
+    /// The next/previous time this row became a value answering to `want`.
+    pub fn find_value(&self, from_fs: i64, want: &str, back: bool) -> Option<i64> {
+        if back {
+            self.ev
+                .iter()
+                .rev()
+                .find(|e| e.t_fs < from_fs && self.value_matches(&e.v, want))
+                .map(|e| e.t_fs)
+        } else {
+            self.ev
+                .iter()
+                .find(|e| e.t_fs > from_fs && self.value_matches(&e.v, want))
+                .map(|e| e.t_fs)
+        }
+    }
+
     /// The transition of this trace closest to `at_fs` — what a right-click on
     /// a trace snaps the marker to, because a marker placed a few pixels off a
     /// transition prints a value that looks wrong but is not.
@@ -696,7 +814,10 @@ pub fn watch_scope(sim: &Sim, scope: usize) -> Vec<Trace> {
 
 /// Panel view state. None of it belongs to a signal: it is one window onto
 /// every trace, which is what a ruler, a zoom and a marker need to exist at all.
-#[derive(Clone, Copy, Debug)]
+/// The panel's window onto the traces. `Clone` but not `Copy`: it owns the search
+/// marks, and a view that is duplicated (parked with a tab) should own its own
+/// list rather than share one behind a `Copy`.
+#[derive(Clone, Debug)]
 pub struct View {
     /// Horizontal zoom in pixels per femtosecond. `<= 0` means "fit every
     /// trace into the plot", resolved per frame in [`paint`] so a run that keeps
@@ -712,6 +833,11 @@ pub struct View {
     /// Row scroll, in pixels down from the first trace.
     pub scroll: f32,
     pub marker_fs: Option<i64>,
+    /// Times the panel has marked in answer to a value search: small ticks on the
+    /// axis. A list rather than a boolean because "where does this happen" is
+    /// usually asked about a value that happens many times, and the answer is the
+    /// set of them, not the next one.
+    pub hits: Vec<i64>,
     /// A second, quieter time bar: the point a duration is measured *from*. The
     /// marker answers "what was the value here"; this answers "how long was it
     /// that way", which is the other half of what a waveform panel is for, and
@@ -737,6 +863,7 @@ impl Default for View {
             val_w: 104.0,
             scroll: 0.0,
             marker_fs: None,
+            hits: Vec::new(),
             ref_fs: None,
         }
     }
@@ -1036,6 +1163,27 @@ pub fn paint(
                     egui::pos2(mx, rect.max.y - 2.0),
                 ],
                 egui::Stroke::new(1.4, th.warn),
+            );
+        }
+    }
+    // search marks: quiet ticks along the bottom of the plot, so "how often does
+    // that happen, and where" is answerable by looking rather than by clicking
+    // through one at a time
+    if !view.hits.is_empty() {
+        for &h in &view.hits {
+            if h > t_right {
+                continue;
+            }
+            let x = geo.x_of(h);
+            if x < plot.min.x - 0.5 || x > plot.max.x + 0.5 {
+                continue;
+            }
+            painter.line_segment(
+                [
+                    egui::pos2(x, plot.max.y - 5.0),
+                    egui::pos2(x, plot.max.y),
+                ],
+                egui::Stroke::new(1.6, th.warn),
             );
         }
     }
@@ -1633,6 +1781,51 @@ mod tests {
         assert_eq!(t.ev.len(), 1);
         assert_eq!(t.w, 12);
         assert_eq!(t.dropped, 0);
+    }
+
+    #[test]
+    fn a_value_search_answers_however_the_row_is_printed() {
+        let mut t = trace("top.q", 8);
+        t.record(t_fs(0.0), &val("8'h00"));
+        t.record(t_fs(10.0), &val("8'h0c"));
+        t.record(t_fs(20.0), &val("8'bzzzzzzzz"));
+        // one row, four ways of naming it
+        for want in ["8'h0c", "0c", "12", "8'b00001100", " 12 "] {
+            assert!(
+                t.value_matches(&t.ev[1].v, want),
+                "{want:?} should find a row drawn 8'h0c"
+            );
+        }
+        for want in ["11", "0d", "c0"] {
+            assert!(!t.value_matches(&t.ev[1].v, want), "{want:?} should not");
+        }
+        // undefined bits are searchable in their own right: half the reason to
+        // search is finding where a net went x or z
+        assert!(t.value_matches(&t.ev[2].v, "z"), "a floating row answers to z");
+        assert!(!t.value_matches(&t.ev[0].v, "z"), "a driven 0 is not floating");
+        assert!(!t.value_matches(&t.ev[1].v, "1"), "a bus is not matched by its low bit");
+        t.record(t_fs(30.0), &val("8'h0x"));
+        assert!(
+            t.value_matches(&t.ev[3].v, "x"),
+            "one unknown bit inside a known-looking bus is findable"
+        );
+        assert!(!t.value_matches(&t.ev[1].v, "x"), "a fully driven bus is not");
+        assert_eq!(t.hits_for("12"), vec![t_fs(10.0)]);
+        assert_eq!(t.hits_for("z"), vec![t_fs(20.0)]);
+        assert_eq!(t.find_value(t_fs(0.0), "0c", false), Some(t_fs(10.0)));
+        assert_eq!(t.find_value(t_fs(15.0), "0c", true), Some(t_fs(10.0)));
+        assert_eq!(
+            t.find_value(t_fs(10.0), "0c", false),
+            None,
+            "a search finds where a row *became* the value, not every moment it held it"
+        );
+        // a scalar row answers to a bare level character
+        let mut c = trace("top.clk", 1);
+        c.record(t_fs(0.0), &val("1'b0"));
+        c.record(t_fs(5.0), &val("1'b1"));
+        assert_eq!(c.hits_for("1"), vec![t_fs(5.0)]);
+        assert_eq!(c.hits_for("0"), vec![t_fs(0.0)]);
+        assert_eq!(c.hits_for(""), Vec::<i64>::new(), "an empty search marks nothing");
     }
 
     #[test]
