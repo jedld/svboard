@@ -72,6 +72,9 @@ accepts it but no differential evidence; **unsupported** = recorded gap.
 | Types | file-level (non-package, non-module) `typedef`, seen by every module incl. instances | **tested** | `parity_type_gaps` |
 | Types | explicit enum-to-enum casts | unverified | Icarus requires them for some patterns; untested |
 | Storage | unpacked arrays sized (`[N]`) and range-bounded (`[0:N-1]`) | tested | `parity_mp_mem`; range-bounds class was a defect |
+| Storage | one net with two continuous drivers, the inactive one at high impedance | **tested** (complementary drivers only) | generated corpus |
+| Storage | blocking write then read of the same element inside one combinational process | **tested** - and the clocked non-blocking form, where the read must see the *old* value, is generated alongside it | generated corpus |
+| Four-state | two drivers that conflict (a 1 against a 0) resolving to `x` | **untested on purpose**: the generated drivers are kept complementary, and four-state resolution is an open item rather than something to sample by accident | — |
 | Storage | multiport memory, packed read ports, RW collision | tested | `parity_mp_mem` |
 | Storage | combinational (lookahead) read of sync memory | tested | `parity_pipe` |
 | Storage | reg/memory initialization state before the first clocked edge | **deviation** | svboard zero-initializes, Icarus leaves X; fixtures start observing after reset and the capstone declares the few pre-reset unknowns with counted exclusions |
@@ -224,12 +227,32 @@ simulation time.  A search is only as trustworthy as the generator, so the
 generator gets regressions too.
 
 Current state of the seeded search: batches of 24 fixtures covering seeds
-100…3000 step 100 and 4000…4700 step 100, plus unseen-seed holdouts at
-3100, 3250, 3400, 3555, 3707, 4800, 4950, 5123, 6007 and 7001 — **1152 generated
-expression designs, all matching Icarus 12.0**, with the original 840-seed corpus
-re-measured after the shape set grew, and no open `expected_fail` fixture in the
+100…3000 step 100, 4000…4700 step 100 and 5000…5800 step 100, plus unseen-seed
+holdouts at 3100, 3250, 3400, 3555, 3707, 4800, 4950, 5123, 6007, 7001, 8007 and
+9013 — **1200 generated designs, all matching Icarus 12.0**, re-measured as a whole
+after the shape set grew again to: an indexed part select with a *variable* base
+(`a[widx +: n]`, both blocking and clocked contexts), **one net with two continuous
+drivers where the inactive one is high impedance** (the only thing in the corpus that
+exercises the engine's net-resolution path), and a **blocking write followed by a read
+of the same array element inside one combinational process** — the clocked
+non-blocking form, where the read has to see the old value, was already generated.
+Conflicting drivers are deliberately *not* generated: they resolve to `x`, and sampling
+four-state semantics by accident is how a corpus starts passing for the wrong reason.
+
+The generator produced two bugs of its own this round, both caught before any engine
+was blamed: it declared the write-then-read output as a plain `output [3:0]`, i.e. a
+net, and a procedural assignment to a net is illegal (Icarus said so, verbatim:
+"mrd is not a valid l-value"); and it guarded the memory write with `if (en)`, which
+leaves an element that was never written, and an unwritten element reads `x` in Icarus
+against zero in svboard — the known storage-model deviation, which would have swamped
+the ordering property under test while contradicting the contract that generated
+fixtures carry no unknown-value allowances at all.  The structural checks were wrong
+twice before they were right: a substring test for ` <= ` matched a comparison inside
+the write's own right-hand side, so the final version reads the operator immediately
+after the select's `]` instead of scanning the line. and no open `expected_fail` fixture in the
 suite.  Earlier counts
-of the same seeds are history, not current results, and they are what rejected
+of the same seeds (840, then 1152 under successively larger shape sets) are history,
+not current results, and they are what rejected
 wrong models: 231/240 before the product-width and operand-conversion fixes;
 207/240 while an incorrect "a cast propagates its type into its argument" model
 was in place; 228/240 when only half of the cast rule landed.  The generator is

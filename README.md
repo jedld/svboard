@@ -740,7 +740,7 @@ explicitly un-ignored so a variant cannot be left out again.  `gh run list`
 reproduces that check.
 
 Alongside the authored fixtures, `make parity-random` generates expression
-designs from a seed and runs both engines on them — 1152 of them currently match
+designs from a seed and runs both engines on them — 1200 of them currently match
 Icarus sample-for-sample, and every rule they exposed is minimized back into
 `tests/parity/fixtures/` as a checked-in regression (see
 `tests/parity/README.md` for the feature matrix, the defect classes, and the
