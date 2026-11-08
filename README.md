@@ -715,13 +715,23 @@ make ci                  # the whole required sequence, exactly as CI runs it
 ```
 
 `.github/workflows/ci.yml` runs that same sequence on every push and pull
-Current counts: 310 unit tests, 7 fast + 14 extended differential fixtures, ten
+Current counts: 311 unit tests, 7 fast + 14 extended differential fixtures, eleven
 capstone fixtures (baseline, wait states, reset during execution, the 276-word long
 program, RV32M, RV32M with wait states, two counter configurations, a counter value
-driven onto the bus, and a mostly-16-bit compressed-instruction program) and the
-firmware image oracle, whose five checks (A-E) run the fixed-width variants byte for
-byte against clang and the compressed one as an instruction stream, plus capstone
-decoding of every program byte and a matrix of compressed encodings.
+driven onto the bus, a mostly-16-bit compressed-instruction program, and an
+interrupt entry/return program) and the firmware image oracle, whose six checks
+(A-F) run the fixed-width variants byte for byte against clang and the compressed
+one as an instruction stream, plus capstone decoding of every program byte, a
+matrix of compressed encodings, and a check that a fixture which enables
+interrupts puts its handler at the vector the core will actually jump to.
+
+A capstone fixture can now drive a level on any declared input for a window of run
+cycles (`input_pulses`), which is what made the interrupt fixture possible: one
+definition feeds both the Rust stepper and the generated Icarus bench, exactly as
+reset pulses do.  The interrupt fixture has no architectural oracle and says so -
+PicoRV32's interrupts are custom-0 instructions and internal state, not the
+machine-mode CSRs any published specification defines - so it is checked at the RTL
+layer only.
 
 The extended tier includes `parity_type_gaps`, which probes packed-struct and enum
 types declared at file scope, inline anonymous `struct`/`enum` declarations, and a

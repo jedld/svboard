@@ -5,7 +5,7 @@
 // The core configuration is fixture data, not RTL: every ENABLE_* below is a
 // parameter of this harness so a fixture can ask for a different machine without
 // touching the pinned picorv32.v.  Defaults keep the original configuration.
-// PCPI, IRQ, trace and compressed ISA are all disabled; REGS_INIT_ZERO=1
+// PCPI, IRQ, trace and compressed ISA are all disabled by default; REGS_INIT_ZERO=1
 // keeps the architectural register file deterministic for the two-state
 // engine (Icarus X vs svboard zero-init) at the register file itself.
 //
@@ -48,6 +48,22 @@ module picorv32_ez_top #(
     parameter ENABLE_FAST_MUL = 0,
     parameter ENABLE_DIV      = 0,
 
+    // Interrupts.  Also fixture data.  PicoRV32's interrupt interface is *not* the
+    // RISC-V machine-mode CSR interface: there is no mstatus.MIE, no mie/mip, no
+    // mtvec/mepc/mcause and no mret anywhere in the pinned RTL.  Instead the core
+    // has custom-0 instructions - maskirq, waitirq, retirq, getq, setq, timer - an
+    // interrupt vector parameter (PROGADDR_IRQ), an unmasked-pending state machine
+    // that stalls instruction launch, and queue registers appended to the register
+    // file (regfile_size grows by 4*ENABLE_IRQ*ENABLE_IRQ_QREGS).  MASKED_IRQ /
+    // LATCHED_IRQ shape how the request inputs behave: with LATCHED_IRQ=0 a request
+    // is level-sensitive, so a fixture has to hold it up until the core takes it.
+    parameter ENABLE_IRQ       = 0,
+    parameter ENABLE_IRQ_QREGS = 0,
+    parameter ENABLE_IRQ_TIMER = 0,
+    parameter [31:0] PROGADDR_IRQ = 32'h0000_0010,
+    parameter [31:0] MASKED_IRQ   = 32'h0000_0000,
+    parameter [31:0] LATCHED_IRQ  = 32'h0000_0000,
+
     // Compressed (16-bit) instructions.  Off by default, so every existing
     // fixture runs exactly as it always did.  Enabling it is the largest
     // configuration change available without touching the RTL: it does not just
@@ -58,6 +74,11 @@ module picorv32_ez_top #(
 ) (
     input         clk,
     input         rst,          // active-high synchronous reset to the core
+    input  [31:0] irq_i,        // interrupt request levels.  A port rather than a
+                                // tied constant, because a fixture has to be able to
+                                // raise a request - and declared in every fixture's
+                                // `inputs`, so both engines drive it identically: an
+                                // undriven input is a difference waiting to happen.
     output reg        o_store,      // 1-cycle pulse: a store committed
     output reg [31:0] o_waddr,
     output reg [31:0] o_wdata,
@@ -117,15 +138,15 @@ module picorv32_ez_top #(
         .ENABLE_MUL          (ENABLE_MUL),
         .ENABLE_FAST_MUL     (ENABLE_FAST_MUL),
         .ENABLE_DIV          (ENABLE_DIV),
-        .ENABLE_IRQ          (0),
-        .ENABLE_IRQ_QREGS    (0),
-        .ENABLE_IRQ_TIMER    (0),
+        .ENABLE_IRQ          (ENABLE_IRQ),
+        .ENABLE_IRQ_QREGS    (ENABLE_IRQ_QREGS),
+        .ENABLE_IRQ_TIMER    (ENABLE_IRQ_TIMER),
         .ENABLE_TRACE        (0),
         .REGS_INIT_ZERO      (1),
-        .MASKED_IRQ          (32'h0000_0000),
-        .LATCHED_IRQ         (32'h0000_0000),
+        .MASKED_IRQ          (MASKED_IRQ),
+        .LATCHED_IRQ         (LATCHED_IRQ),
         .PROGADDR_RESET      (32'h0000_0000),
-        .PROGADDR_IRQ        (32'h0000_0010),
+        .PROGADDR_IRQ        (PROGADDR_IRQ),
         .STACKADDR           (32'h0000_0400)
     ) core (
         .clk        (clk),
@@ -144,7 +165,7 @@ module picorv32_ez_top #(
         .pcpi_rs1   (pcpi_rs1),   .pcpi_rs2  (pcpi_rs2),
         .pcpi_wr    (pcpi_wr),    .pcpi_rd   (pcpi_rd),
         .pcpi_wait  (pcpi_wait),  .pcpi_ready(pcpi_ready),
-        .irq        (32'h0000_0000),
+        .irq        (irq_i),
         .eoi        (eoi),
         .trace_valid(trace_valid),
         .trace_data (trace_data)

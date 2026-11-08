@@ -103,6 +103,9 @@ pub struct CapFixture {
     /// cycle numbers index the same counter that indexes observations, so both
     /// engines see the pulse on exactly the same run cycles.
     pub reset_pulses: Vec<(usize, usize)>,
+    /// Levels driven onto declared inputs during the run (the reset port is not
+    /// one of them: reset has its own, always-present mechanism).
+    pub input_pulses: Vec<InputPulse>,
     pub halt_signal: String,
     pub inputs: Vec<(String, usize)>,
     pub observations: Vec<Observation>,
@@ -119,6 +122,20 @@ pub struct CapFixture {
     pub parser_errors: Vec<String>,
     pub allow_unknown: Vec<UnknownExclusion>,
     pub expected_fail: Option<String>,
+}
+
+/// A level driven onto a declared top-level input for a window of run cycles.
+/// The window indexes the same cycle counter as the observations, so the Rust
+/// stepper and the generated Icarus bench assert the level on the same cycles -
+/// which matters most for stimulus the core reacts to *and consumes*: an
+/// interrupt request that one engine saw and the other did not would be a
+/// difference in what the machine was told, not in how it was modelled.
+#[derive(Debug, Clone)]
+pub struct InputPulse {
+    pub signal: String,
+    pub start: usize,
+    pub cycles: usize,
+    pub value: u64,
 }
 
 /// An explicitly declared unknown-value exclusion: `signal` may read X/Z at
@@ -180,6 +197,48 @@ impl CapFixture {
     }
 
     /// The same condition as Verilog, for the generated testbench.
+    /// The level a declared input carries on `cycle`: the reset port keeps its own
+    /// mechanism, a pulsed input takes the pulse value inside its (half-open) window
+    /// and 0 outside, and any other declared input is simply held at 0.
+    pub fn input_level(&self, name: &str, cycle: usize) -> u64 {
+        if name == self.reset_port {
+            return u64::from(self.reset_active(cycle));
+        }
+        for p in &self.input_pulses {
+            if p.signal == name && cycle >= p.start && cycle < p.start + p.cycles {
+                return p.value;
+            }
+        }
+        0
+    }
+
+    /// The same schedule as an expression for the generated Icarus bench, built from
+    /// the same `input_pulses`/`reset_pulses` data the Rust stepper reads.  Both
+    /// engines therefore stimulus from one definition; a fixture cannot drive one
+    /// simulator earlier or later than the other by editing a string.
+    pub fn input_drive_verilog(&self, name: &str, width: usize) -> String {
+        if name == self.reset_port {
+            return format!(
+                "{} ? {width}'d1 : {width}'d0",
+                self.reset_condition_verilog("c")
+            );
+        }
+        let idle = format!("{width}'d0");
+        let mut expr = idle.clone();
+        for p in self.input_pulses.iter().rev().filter(|p| p.signal == name) {
+            // Parenthesise the nested conditional instead of leaning on Verilog's
+            // right-associative `?:`, so the generated line reads like the fixture.
+            let nested = if expr == idle { idle.clone() } else { format!("({expr})") };
+            expr = format!(
+                "((c >= {}) && (c < {})) ? {width}'d{} : {nested}",
+                p.start,
+                p.start + p.cycles,
+                p.value
+            );
+        }
+        expr
+    }
+
     fn reset_condition_verilog(&self, var: &str) -> String {
         let mut parts = vec![format!("({var} < {})", self.reset_cycles)];
         for (start, len) in &self.reset_pulses {
@@ -413,6 +472,76 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
     if !observations.iter().any(|o| o.name == halt_signal) {
         return Err(format!("{id}: halt_signal {halt_signal:?} is not an observation"));
     }
+    let input_pulses = {
+        // A level driven onto a declared input for a window of run cycles.  The
+        // declared `inputs` list is what makes this meaningful: it is how both
+        // engines know the signal exists and how wide it is, so a pulse cannot be
+        // aimed at a signal one engine has and the other does not.
+        let reset_port = doc
+            .get("reset_port")
+            .and_then(Value::as_str)
+            .unwrap_or("rst")
+            .to_string();
+        let empty = Value::Array(Vec::new());
+        let list = doc.get("input_pulses").unwrap_or(&empty);
+        let arr = list
+            .as_array()
+            .ok_or_else(|| format!("{id}: input_pulses must be an array"))?;
+        let mut v: Vec<InputPulse> = Vec::new();
+        for e in arr {
+            let obj = e
+                .as_object()
+                .ok_or_else(|| format!("{id}: input_pulses entries must be objects"))?;
+            let getf = |k: &str| obj.get(k).and_then(Value::as_str).map(|x| x.to_string());
+            let getu = |k: &str| obj.get(k).and_then(Value::as_u64);
+            let signal = getf("signal").ok_or_else(|| format!("{id}: input_pulses entry needs a signal"))?;
+            let start = getu("start_cycle").ok_or_else(|| format!("{id}: input_pulses entry needs a start_cycle"))? as usize;
+            let cycles = getu("cycles").ok_or_else(|| format!("{id}: input_pulses entry needs a cycle count"))? as usize;
+            let value = getu("value").unwrap_or(1);
+            let width = match inputs.iter().find(|(n, _)| *n == signal) {
+                Some((_, w)) => *w,
+                None => {
+                    return Err(format!(
+                        "{id}: input_pulses drives {signal:?} which is not a declared input; declare it in `inputs` first"
+                    ))
+                }
+            };
+            if signal == reset_port {
+                return Err(format!(
+                    "{id}: {signal:?} is the reset port; reset is driven by reset_cycles/reset_pulses, not input_pulses"
+                ));
+            }
+            if cycles == 0 {
+                return Err(format!("{id}: input_pulses entry for {signal:?} at cycle {start} has a zero length"));
+            }
+            if width >= 64 || value >= (1u64 << width) {
+                return Err(format!(
+                    "{id}: input_pulses value {value} for {signal:?} does not fit {width} bit(s)"
+                ));
+            }
+            if start < reset_cycles {
+                return Err(format!(
+                    "{id}: input_pulses entry for {signal:?} at cycle {start} falls inside the initial reset ({reset_cycles} cycles)"
+                ));
+            }
+            if start + cycles > timeout_cycles {
+                return Err(format!(
+                    "{id}: input_pulses entry for {signal:?} at cycle {start} runs past timeout_cycles ({timeout_cycles})"
+                ));
+            }
+            v.push(InputPulse { signal, start, cycles, value });
+        }
+        v.sort_by_key(|p| (p.signal.clone(), p.start));
+        for w in v.windows(2) {
+            if w[0].signal == w[1].signal && w[1].start < w[0].start + w[0].cycles {
+                return Err(format!(
+                    "{id}: input_pulses for {} overlap at cycles {} and {}",
+                    w[0].signal, w[0].start, w[1].start
+                ));
+            }
+        }
+        v
+    };
     if inputs.iter().any(|(n, _)| observations.iter().any(|o| &o.name == n)) {
         return Err(format!("{id}: a signal cannot be both an input and an observation"));
     }
@@ -519,6 +648,7 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
         reset_cycles,
         timeout_cycles,
         halt_signal,
+        input_pulses,
         inputs,
         observations,
         memsig,
@@ -593,6 +723,7 @@ fn blank_fixture() -> CapFixture {
         oracle: None,
         oracle_skip: None,
         reset_pulses: vec![],
+        input_pulses: vec![],
         tier: "extended".into(),
         tags: vec![],
         profile: vec![],
@@ -780,9 +911,15 @@ pub fn run_cap_svboard(f: &CapFixture) -> Result<(Vec<Obs>, bool), String> {
     let mut trace = Vec::new();
     let mut halted_at = None;
     for cycle in 0..f.timeout_cycles {
-        for (loc, (name, _)) in in_locs.iter().zip(&f.inputs) {
-            let hi = *name == f.reset_port && f.reset_active(cycle);
-            sim.set_val(loc, Val { bits: vec![if hi { Bit::One } else { Bit::Zero }], signed: false });
+        for (loc, (name, width)) in in_locs.iter().zip(&f.inputs) {
+            // The stimulus schedule comes from the fixture (reset windows plus any
+            // declared input pulses), and the same schedule generates the Icarus
+            // bench, so a level is asserted on the same run cycles in both engines.
+            let level = f.input_level(name, cycle);
+            let bits = (0..*width)
+                .map(|i| if (level >> i) & 1 == 1 { Bit::One } else { Bit::Zero })
+                .collect();
+            sim.set_val(loc, Val { bits, signed: false });
         }
         let observed = cycle >= f.observe_from_cycle;
         for (i, o) in f.observations.iter().enumerate() {
@@ -898,9 +1035,10 @@ pub fn gen_cap_bench(f: &CapFixture) -> String {
     tb.push_str(&format!("  initial begin #{watchdog}; $display(\"TRACE TIMEOUT\"); $finish(0); end\n"));
     tb.push_str(&format!("  initial begin\n    for (c = 0; c < {}; c = c + 1) begin\n", f.timeout_cycles));
     for (name, width) in &f.inputs {
-        let active = if name == &f.reset_port { format!("{width}'d1") } else { format!("{width}'d0") };
-        let cond = f.reset_condition_verilog("c");
-        tb.push_str(&format!("      {name} = {cond} ? {active} : {width}'d0;\n"));
+        tb.push_str(&format!(
+            "      {name} = {};\n",
+            f.input_drive_verilog(name, *width)
+        ));
     }
     tb.push_str(&format!("      #{};\n", f.low_ns - 0.001));
     // The clock edge is unconditional: the observation window must never
@@ -2082,6 +2220,79 @@ mod tests {
             with(r#""reset_pulses":[{"start_cycle":1,"cycles":2}]"#),
             with(r#""reset_pulses":[{"start_cycle":48,"cycles":5}]"#),
             with(r#""reset_pulses":"10..12""#),
+        ] {
+            assert!(load(&bad).is_err(), "should reject: {bad}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn input_pulses_drive_both_engines_from_one_definition() {
+        let dir = std::env::temp_dir().join(format!("svboard-cap-inpulses-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let base = r#"{"schema":"svboard-capstone/1","id":"m","top":"t","files":["a.v"],
+            "inputs":[{"name":"rst","width":1},{"name":"irq_i","width":32}],
+            "observations":[{"name":"o_done","width":1}],
+            "halt_signal":"o_done","reset_cycles":2,"timeout_cycles":50}"#;
+        let load = |text: &str| -> Result<CapFixture, String> {
+            let p = dir.join("m.json");
+            fs::write(&p, text).unwrap();
+            load_cap_fixture(&p)
+        };
+        let with = |tail: &str| base.replace(
+            "\"timeout_cycles\":50", &format!("\"timeout_cycles\":50,{tail}"));
+
+        let f = load(&with(
+            r#""input_pulses":[{"signal":"irq_i","start_cycle":10,"cycles":4,"value":1},
+                              {"signal":"irq_i","start_cycle":30,"cycles":2,"value":5}]"#,
+        ))
+        .expect("two disjoint pulses on one declared input should load");
+        // Windows are half-open, in the same cycle numbering that indexes the
+        // observations, so "asserted for 4 cycles" means exactly four run cycles.
+        assert_eq!(f.input_level("irq_i", 9), 0);
+        assert_eq!((10..14).map(|c| f.input_level("irq_i", c)).collect::<Vec<_>>(), vec![1; 4]);
+        assert_eq!(f.input_level("irq_i", 14), 0, "a pulse ends when its length says so");
+        assert_eq!(f.input_level("irq_i", 30), 5);
+        assert_eq!(f.input_level("irq_i", 31), 5);
+        assert_eq!(f.input_level("irq_i", 32), 0);
+        assert_eq!(f.input_level("irq_i", 49), 0);
+        // An input the fixture declares but never pulses stays at 0, and the reset
+        // port is still reset's own business.
+        assert_eq!(f.input_level("rst", 0), 1);
+        assert_eq!(f.input_level("rst", 2), 0);
+        let tb = gen_cap_bench(&f);
+        assert!(
+            tb.contains("irq_i = ((c >= 10) && (c < 14)) ? 32'd1 : (((c >= 30) && (c < 32)) ? 32'd5 : 32'd0);"),
+            "the bench must drive the pulse schedule from the same definition:\n{tb}"
+        );
+        assert!(
+            tb.contains("rst = (c < 2) ? 1'd1 : 1'd0;"),
+            "reset keeps its own shared definition:\n{tb}"
+        );
+
+        // Two different signals may overlap; the same signal may not.
+        assert!(load(&with(
+            r#""input_pulses":[{"signal":"irq_i","start_cycle":10,"cycles":4},
+                              {"signal":"irq_i","start_cycle":12,"cycles":2}]"#
+        ))
+        .is_err());
+
+        for bad in [
+            // not a declared input
+            with(r#""input_pulses":[{"signal":"irq","start_cycle":10,"cycles":4}]"#),
+            // the reset port has its own mechanism
+            with(r#""input_pulses":[{"signal":"rst","start_cycle":10,"cycles":4}]"#),
+            // zero length
+            with(r#""input_pulses":[{"signal":"irq_i","start_cycle":10,"cycles":0}]"#),
+            // value wider than the declared input (32 bits here: 1<<32 does not fit)
+            with(r#""input_pulses":[{"signal":"irq_i","start_cycle":10,"cycles":2,"value":4294967296}]"#),
+            // inside the initial reset window
+            with(r#""input_pulses":[{"signal":"irq_i","start_cycle":1,"cycles":4}]"#),
+            // past the run window
+            with(r#""input_pulses":[{"signal":"irq_i","start_cycle":48,"cycles":4}]"#),
+            // malformed
+            with(r#""input_pulses":"10..12""#),
+            with(r#""input_pulses":[{"start_cycle":10,"cycles":4}]"#),
         ] {
             assert!(load(&bad).is_err(), "should reject: {bad}");
         }

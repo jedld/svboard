@@ -26,6 +26,10 @@
     {
       "name": "rst",
       "width": 1
+    },
+    {
+      "name": "irq_i",
+      "width": 32
     }
   ],
   "observations": [

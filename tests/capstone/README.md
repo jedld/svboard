@@ -106,6 +106,27 @@ The loader rejects zero-length, overlapping, past-timeout and
 inside-the-initial-reset pulses, because a malformed pulse would look exactly
 like a real one in a trace diff.
 
+A fixture can also drive a *level* on any other declared input for a window of run
+cycles.  Until this existed, a fixture could schedule reset and nothing else, so
+there was no way at all to raise an interrupt request - or any other stimulus the
+core reacts to and then consumes - at a chosen cycle:
+
+```json
+"inputs": [{"name": "rst", "width": 1}, {"name": "irq_i", "width": 32}],
+"input_pulses": [{"signal": "irq_i", "start_cycle": 20, "cycles": 300, "value": 1}]
+```
+
+Again there is one definition, used by both engines: `CapFixture::input_level()`
+for the Rust stepper and `input_drive_verilog()` for the generated bench, which
+emits `irq_i = ((c >= 20) && (c < 320)) ? 32'd1 : 32'd0;` for the schedule above.
+Windows are half-open and use the same cycle numbering as the observations.  A
+window must name a declared input (that is what tells both engines the signal
+exists and how wide it is), must not overlap another window on the same signal,
+must not fall inside the initial reset and must fit inside `timeout_cycles`; the
+reset port is refused here because reset already has its own mechanism.  The unit
+test `input_pulses_drive_both_engines_from_one_definition` pins the levels, the
+exact generated text and every rejection.
+
 The wait pattern is a function of the *transaction count*, never of wall-clock
 time or of how fast a simulator runs, which is why the two engines see the same
 schedule; `--capstone` prints the parameter set on the run line (`config |`) and
@@ -194,11 +215,12 @@ would be exactly the wrong place to save time - B and E once overall, and D alwa
 
 | check | what it pins | external witness |
 | --- | --- | --- |
-| A | clang assembles our source into the machine code we claim: byte-for-byte for fixed-width ISAs, instruction-stream equality for a compressed one | clang |
+| A | clang assembles our source into the machine code we claim: byte-for-byte for fixed-width ISAs, instruction-stream equality for a compressed one.  custom-0 lines (see the interrupt section) go through as `.word`, so clang witnesses the layout around them, not the encodings - nothing outside the pinned core defines those | clang |
 | B | the ISS decoder recovers the exact fields of 500 seeded legal RV32I encodings | clang |
-| C | every program byte decodes, with the 16-bit forms enabled only for a compressed march | capstone |
+| C | every program byte decodes, with the 16-bit forms enabled only for a compressed march.  The only allowed gaps are words whose opcode *and* `funct7` match the custom-0 set the harness knows about; everything else must decode | capstone |
 | D | every checked-in generated image, listing and `cpu_firmware.svh` equals what its source assembles to (all variants) | none needed |
 | E | every compressed encoding my assembler emits is named back with the same operands, expands to the specified 32-bit instruction, and the encodings that must be refused are refused | capstone |
+| F | a fixture that enables interrupts vectors to `PROGADDR_IRQ`, and that variant's program must place its `irq_entry` label at exactly that address | none needed (the assembler's own layout pass, already witnessed by A) |
 
 ## The commit contract (what the oracle checks)
 
@@ -533,6 +555,63 @@ Eight defects, all mine, each caught by something outside itself:
 CS_MODE_RISCVC`.  Passing the mode where the architecture belongs made it disassemble
 the same bytes as SPARC, which is a mistake that fails loudly rather than quietly, but
 only if you look at the mnemonic.)
+
+## Interrupts: the core's own interface, not the one any specification defines
+
+`cpu_rv32irq` sets `ENABLE_IRQ=1` and drives a request level into the harness's
+`irq_i` input.  It is the first fixture whose architectural layer is not a published
+ISA at all, so it declares `oracle_skip` rather than pretending otherwise.
+
+PicoRV32 has no machine-mode interrupt interface: there is no `mstatus.MIE`, no
+`mie`/`mip`, no `mtvec`, `mepc` or `mcause`, and no `mret` anywhere in the pinned
+RTL.  What it has instead is a custom-0 opcode (`0b0001011`, `funct7` in
+`insn[31:25]`) with `getq`, `setq`, `retirq`, `maskirq`, `waitirq` and `timer`; a
+`PROGADDR_IRQ` vector; `irq_pending`/`irq_mask`/`irq_state`/`irq_active` state; and a
+register file that grows by four queue registers when `ENABLE_IRQ_QREGS` is set.  An
+instruction-set simulator written from a specification has nothing to model there,
+and writing one that reproduces PicoRV32 exactly would produce a second copy of the
+RTL to check the RTL against - a tautology, not a witness.  So the fixture checks the
+RTL layer, sample for sample, and says out loud that the architectural layer does not
+apply.
+
+With `LATCHED_IRQ = 0` the request is level-sensitive, so the fixture holds it up for
+most of the run and the *program* manages the mask: it starts fully masked, unmasks
+just before `waitirq`, and the handler re-masks before returning so the still-raised
+request cannot immediately force another entry (which would otherwise stall
+instruction launch forever).
+
+The trace is the interesting part - Icarus side shown, svboard matching sample for
+sample:
+
+```
+PC walk (pre-edge):  0@3 32@9 36 40 44 48 52 56 60 64@45 16@48 20@55 24@63 28@65
+                     68@69 72@84 76@91
+commits:  cyc 36 data 00000011 | cyc 60 data 00000021 | cyc 81 data 00000011 |
+          cyc 88 data 00000001 | cyc 95 halt
+irq_pending bit 0 set from cycle 21;  irq_state leaves idle at cycles 47-48
+```
+
+`0x40` is the `waitirq`.  The next fetched PC is `0x10` - `PROGADDR_IRQ` - so the
+handler ran, and its store of `0x21` is a value nothing else in the program produces.
+`retirq` then returns and execution resumes at `0x44`, the instruction after the
+wait, which commits `0x11` again.  The `waitirq`'s `rd` came out as `0x00000001`,
+which is the pending-request mask - what the pinned core places there; that is
+recorded as observed behaviour and is not claimed against any specification.
+`core.irq_pending`, `core.irq_mask`, `core.irq_state` and `core.irq_active` are
+probed as hierarchical observations (`"port": false`), so the comparison covers the
+interrupt state machine itself and not merely its effect on the bus.
+
+Still untested here, deliberately left out rather than quietly half-covered:
+`getq`/`setq`/`timer`, the queue registers (`ENABLE_IRQ_QREGS` stays 0), the
+`MASKED_IRQ` and `LATCHED_IRQ` parameter shapes, and a request that arrives while the
+handler is already running.
+
+```
+cpu_rv32irq rtl-parity=PASS oracle=n/a cycles=96 observations=7812 commits=5
+  config | picorv32_ez_top params: ENABLE_IRQ=1, ENABLE_IRQ_QREGS=0, ENABLE_IRQ_TIMER=0 (identical in both engines)
+  oracle | not applicable: PicoRV32's interrupts are custom-0 instructions and an internal state
+           machine, not the machine-mode CSRs any specification defines ... (full text in the fixture)
+```
 
 ## Bugs this longer fixture found
 

@@ -195,7 +195,7 @@ def c_j(off, line):
     return (0b101 << 13) | (f << 2) | 0b01
 
 
-def assemble(src):
+def assemble(src, labels_out=None):
     """Returns [(addr, size, value, text)] - one entry per *instruction*, where size
     is 2 or 4.  A program mixing 16- and 32-bit instructions is not a list of words:
     a compressed op contributes two bytes, and the following 32-bit op can then begin
@@ -305,6 +305,8 @@ def assemble(src):
                 rest = " ".join(args[1:]).replace("(", " + ").replace(")", "").split("+")
                 w, sz = c_sw(args[0], N(rest[0]) if len(rest) > 1 else 0,
                              rest[1].strip(), l), 2
+            elif op in CUSTOM7:
+                w = custom(op, args)
             elif op == "c.j":
                 w, sz = c_j(N(args[0], addr) - addr, l), 2
             elif op in IMM3:
@@ -318,6 +320,11 @@ def assemble(src):
                                  f"instruction: {l!r}")
             out.append((addr, sz, w, l))
             addr += sz
+    if labels_out is not None:
+        # The label->address table is computed here, as part of the real layout.  A
+        # check that needs a label's address asks for it rather than re-deriving an
+        # address by counting bytes somewhere else.
+        labels_out.update(labels)
     return out
 
 
@@ -1101,6 +1108,79 @@ def before_halt(prog, block):
 PROGRAM_CSR = before_halt(PROGRAM, CSR_DEAD)
 PROGRAM_CSRBUS = before_halt(PROGRAM, CSR_BUS)
 
+# PicoRV32's interrupt instructions live in the custom-0 opcode space (opcode
+# 0x0B, funct7 in insn[31:25]).  NO SPECIFICATION DEFINES THEM: the RISC-V priv
+# spec's machine-mode interface - mstatus/mie/mip/mtvec/mepc/mcause/mret - does
+# not exist anywhere in this core.  The encodings below are read off the pinned
+# decoder, so a fixture that uses them has no architectural oracle: what it can
+# and does check is that Icarus and svboard behave identically.
+CUSTOM0 = 0x0B
+CUSTOM7 = {
+    "getq":    0b0000000,
+    "setq":    0b0000001,
+    "retirq":  0b0000010,
+    "maskirq": 0b0000011,
+    "waitirq": 0b0000100,
+    "timer":   0b0000101,
+}
+
+
+def custom(op, args):
+    """custom-0 interrupt instruction: insn[31:25]=funct7, [11:7]=rd, [19:15]=rs1.
+    Which fields the core uses is the core's business; fields it ignores hold
+    whatever the source asked for, and `retirq` has none (the core supplies its
+    own source register for the saved return address)."""
+    a = [reg(x) for x in args]
+    if op == "retirq":
+        if a:
+            raise SystemExit("retirq takes no registers here")
+        rd = rs1 = 0
+    else:
+        rd = a[0] if a else 0
+        rs1 = a[1] if len(a) > 1 else (a[0] if a else 0)
+    if rd > 31 or rs1 > 31:
+        raise SystemExit("%s: registers must be x0..x31" % op)
+    return (CUSTOM7[op] << 25) | (rs1 << 15) | (rd << 7) | CUSTOM0
+
+
+# capstone-7 exercises PicoRV32's interrupt entry/return path (ENABLE_IRQ=1).
+# `j main` skips over the interrupt vector, whose entry point is PROGADDR_IRQ
+# (0x10, left at its default by the fixture), so the handler sits at exactly that
+# address.  `waitirq` waits for an unmasked pending request; the core vectors to
+# the handler, which commits a store of a value the main flow never produces,
+# then re-masks (so the still-held request cannot immediately re-enter) and
+# `retirq` returns to the instruction after the wait.  The request itself is a
+# level on the harness's irq_i input, scheduled by the fixture.
+PROGRAM_IRQ = r"""
+_start:
+    j      main              # 0x00: branch over the interrupt vector
+    addi   x0, x0, 0         # 0x04 filler, so the handler lands at 0x10
+    addi   x0, x0, 0         # 0x08 filler
+    addi   x0, x0, 0         # 0x0C filler: irq_entry must be at PROGADDR_IRQ
+irq_entry:                   # must sit at PROGADDR_IRQ (0x10) - see the check below
+    addi   x9, x0, 0x21      # a value no other part of this program produces
+    sw     x9, 0(x15)        # commit: the interrupt handler ran
+    maskirq x4               # x4 = -1: mask every request before returning
+    retirq                   # back to the instruction after the wait
+main:
+    lui    x15, 0x40000      # trace port
+    lui    x14, 0x80000      # halt port
+    addi   x4, x0, -1        # 'every request masked'
+    maskirq x4               # start masked, so no request is taken early
+    addi   x2, x0, 0x11
+    sw     x2, 0(x15)        # commit: before the wait
+    addi   x1, x0, 0         # a mask of zero: unmask everything
+    maskirq x1
+    waitirq x3               # vector to 0x10 while a request is pending
+    sw     x2, 0(x15)        # commit: execution resumed after the wait
+    sw     x3, 0(x15)        # commit: whatever the core left in x3 (observed)
+
+    # --- halt: a store to the halt port ends the run
+    sw     x0, 0(x14)
+end:
+    j      end
+"""
+
 VARIANTS = {
     "capstone-1": (PROGRAM, "../firmware/capstone-1"),
     "capstone-2": (PROGRAM_LONG, "../firmware/capstone-2"),
@@ -1115,6 +1195,7 @@ VARIANTS = {
     "capstone-5": (PROGRAM_CSRBUS, "../firmware/capstone-5"),
     # compressed instructions: only runs at all with COMPRESSED_ISA=1 in the core.
     "capstone-6": (PROGRAM_RVC, "../firmware/capstone-6"),
+    "capstone-7": (PROGRAM_IRQ, "../firmware/capstone-7"),
 }
 
 # The instruction set each variant needs, for the external assembler that

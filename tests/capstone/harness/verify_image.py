@@ -24,8 +24,10 @@ Exit codes: 0 all runnable checks passed, 1 a check disagreed,
 2 our own tooling failed, 3 no external oracle available at all.
 """
 import glob
+import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -105,12 +107,32 @@ def check_program(cc, objcopy):
     mine = mkfirmware.image_bytes(instrs)
     listing = [t for _, _, _, t in instrs]
     lines = [l.split("#")[0].rstrip() for l in program_text().splitlines()]
-    asm = [".text", ".globl _start"] + [l for l in lines if l.strip()]
+    # custom-0 has no assembler-level name in clang (it belongs to no published
+    # ISA), so those lines go through as explicit .word directives.  That part is
+    # deliberately circular - nothing outside the pinned core defines these
+    # encodings - but clang still lays out the rest of the program around them,
+    # which is what witnesses the addresses the labels resolve to, including the
+    # interrupt vector landing on PROGADDR_IRQ.
+    ncust = 0
+    asm = [".text", ".globl _start"]
+    for l in lines:
+        if not l.strip() or l.rstrip().endswith(":"):
+            asm.append(l)
+            continue
+        op = l.strip().split()[0]
+        if op in mkfirmware.CUSTOM7:
+            args = l.strip().split(None, 1)[1].split(",") if len(l.split(None, 1)) > 1 else []
+            asm.append("    .word 0x%08x" % mkfirmware.custom(op, [a.strip() for a in args]))
+            ncust += 1
+        else:
+            asm.append(l)
     march = mkfirmware.march_of(VARIANT)
     theirs = clang_encode(asm, cc, objcopy, march=march, raw=True)
     if theirs == mine:
+        extra = (f"; {ncust} custom-0 encoding(s) passed through as .word - no "
+                 f"external tool defines them" if ncust else "")
         print(f"PASS A: clang encodes our program byte for byte "
-              f"({len(mine)} bytes, {len(instrs)} instructions)")
+              f"({len(mine)} bytes, {len(instrs)} instructions{extra})")
         return True
     if "c" not in march:
         # Nothing about a fixed-width RV32I program should differ: report the words.
@@ -339,17 +361,105 @@ def check_capstone(data, rvc=False):
         return None
     mode = CS_MODE_RISCV32 | (CS_MODE_RISCVC if rvc else 0)
     md = Cs(CS_ARCH_RISCV, mode)
-    got = list(md.disasm(data, 0))
-    consumed = sum(i.size for i in got)
-    if consumed != len(data):
-        print(f"FAIL C: capstone decoded {consumed} of {len(data)} program bytes "
-              f"({len(got)} instructions)")
+    # capstone implements the published ISA, and the custom-0 interrupt
+    # instructions are in an opcode no published ISA assigns (0x0B).  Skipping
+    # them is not a free pass: only words whose opcode *and* funct7 match the
+    # custom-0 set the harness knows about may be skipped, and every remaining
+    # byte still has to decode.
+    custom = []
+    off = 0
+    while off + 4 <= len(data):
+        w = int.from_bytes(data[off:off + 4], "little")
+        if (w & 0x7F) == mkfirmware.CUSTOM0 and (w >> 25) in set(mkfirmware.CUSTOM7.values()):
+            custom.append((off, w))
+            off += 4
+        else:
+            off += 2 if rvc and (w & 3) != 3 else 4 if (w & 3) == 3 else 2
+    # Walk the stream the same way the decoder does, cutting it at custom words.
+    spans, start, i = [], 0, 0
+    while i < len(data):
+        w = int.from_bytes(data[i:i + 4], "little") if i + 4 <= len(data) else 0xFFFFFFFF
+        if (w & 0x7F) == mkfirmware.CUSTOM0 and (w >> 25) in set(mkfirmware.CUSTOM7.values()):
+            if i > start:
+                spans.append((start, i))
+            start = i + 4
+            i += 4
+            continue
+        i += 2 if rvc and (w & 3) != 3 else 4
+    if start < len(data):
+        spans.append((start, len(data)))
+    ninstr, n16, consumed = 0, 0, 0
+    for a, b in spans:
+        got = list(md.disasm(data[a:b], a))
+        if sum(x.size for x in got) != b - a:
+            print(f"FAIL C: capstone decoded {sum(x.size for x in got)} of {b - a} "
+                  f"bytes in the run @{a:04x} (custom-0 words are the only allowed gaps)")
+            return False
+        ninstr += len(got)
+        n16 += sum(1 for x in got if x.size == 2)
+    consumed = sum(b - a for a, b in spans)
+    if consumed + 4 * len(custom) != len(data):
+        print(f"FAIL C: {consumed} decoded bytes + {len(custom)} custom word(s) "
+              f"do not account for all {len(data)} program bytes")
         return False
-    n16 = sum(1 for i in got if i.size == 2)
-    print(f"PASS C: capstone decodes all {len(data)} program bytes "
-          f"({len(got)} instructions, {n16} of them 16-bit)")
+    print(f"PASS C: capstone decodes all {consumed} non-custom program bytes "
+          f"({ninstr} instructions, {n16} of them 16-bit) plus {len(custom)} "
+          f"custom-0 word(s) no published decoder defines")
     return True
-    return True
+
+
+def check_irq_vector():
+    """Check F: a fixture that enables interrupts makes the core vector to
+    PROGADDR_IRQ, so the handler in that variant's image must begin at exactly that
+    address.  This is the kind of defect that shows up as a baffling simulation
+    mismatch rather than as a bad image: shift one filler instruction, or move the
+    vector without moving the handler, and the core jumps into the middle of the
+    program's head while every encoding is individually correct.  The label address
+    comes from the assembler's own layout pass, which check A has already compared
+    against clang."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    fdir = os.path.normpath(os.path.join(here, "..", "fixtures"))
+    checked = 0
+    ok = True
+    for fn in sorted(os.listdir(fdir)):
+        if not fn.endswith(".json"):
+            continue
+        doc = json.load(open(os.path.join(fdir, fn)))
+        params = doc.get("params") or {}
+        if not params.get("ENABLE_IRQ"):
+            continue
+        vec = params.get("PROGADDR_IRQ", 0x10)
+        if isinstance(vec, str):
+            vec = int(vec.replace("_", ""), 0)
+        variant = None
+        for d in doc.get("include_dirs", []):
+            m = re.search(r"firmware/(capstone-\d+)$", d.rstrip("/"))
+            if m:
+                variant = m.group(1)
+        if variant not in mkfirmware.VARIANTS:
+            print(f"FAIL F: {fn}: enables interrupts but names no known firmware variant "
+                  f"(include_dirs: {doc.get('include_dirs')})")
+            ok = False
+            continue
+        labels = {}
+        mkfirmware.assemble(mkfirmware.VARIANTS[variant][0], labels_out=labels)
+        entry = labels.get("irq_entry")
+        if entry is None:
+            print(f"FAIL F: {fn}: the handler is not labelled `irq_entry` in {variant}, "
+                  f"so nothing pins it to the vector")
+            ok = False
+            continue
+        if entry != vec:
+            print(f"FAIL F: {fn}: {variant} places irq_entry at {entry:08x} but the core "
+                  f"vectors to PROGADDR_IRQ={vec:08x}")
+            ok = False
+            continue
+        checked += 1
+        print(f"PASS F: {fn}: {variant} puts the interrupt handler at PROGADDR_IRQ={vec:08x}")
+    if not checked:
+        print("FAIL F: no interrupt fixture found - this check went vacuous")
+        ok = False
+    return ok
 
 
 def check_generated_up_to_date():
@@ -608,6 +718,7 @@ def main():
     # Check D runs regardless of which external tools are present: it compares
     # the checked-in generated artifacts against the assembler's output.
     ok &= check_generated_up_to_date()
+    ok &= check_irq_vector()
     ran += 1
     if ran == 0:
         print("no external software oracle available: image and ISS decoder are UNVERIFIED")
