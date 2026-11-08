@@ -107,9 +107,16 @@ install: build
 	install -m 0755 "$(BIN)" "$(BINDIR)/svboard"
 	@echo "installed $(BINDIR)/svboard"
 
+# The launcher is also what puts the right picture in the taskbar: a Wayland
+# session looks up the app id (set by the app to "svboard") in the installed
+# .desktop file, and with none installed it draws its own generic icon no matter
+# what the window asks for. X11 gets the logo from the window icon instead.
+ICONDIRS := 16x16 24x24 32x32 48x48 64x64 128x128 256x256
 desktop: build
 	@mkdir -p "$(APPDIR)" "$(ICONDIR)"
 	install -m 0644 "$(HERE)/svboard.svg" "$(ICONDIR)/svboard.svg"
+	@# rasters too: some desktops only look at a sized hicolor png
+	@python3 "$(HERE)/assets/make-icons.py" "$(PREFIX)/share/icons/hicolor"
 	sed -e 's|__EXEC__|$(HERE)/run.sh|' \
 	    -e 's|__ICON__|$(ICONDIR)/svboard.svg|' \
 	    "$(HERE)/svboard.desktop" > "$(APPDIR)/svboard.desktop"
@@ -117,11 +124,13 @@ desktop: build
 	@command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$(APPDIR)" || true
 	@command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f "$(PREFIX)/share/icons/hicolor" || true
 	@echo "installed $(APPDIR)/svboard.desktop (Exec=$(HERE)/run.sh)"
+	@echo "log in again (or restart the shell) if the taskbar icon does not change"
 
 uninstall:
 	rm -f "$(BINDIR)/svboard"
 	rm -f "$(APPDIR)/svboard.desktop"
 	rm -f "$(ICONDIR)/svboard.svg"
+	@for d in $(ICONDIRS); do rm -f "$(PREFIX)/share/icons/hicolor/$$d/apps/svboard.png"; done
 	@echo "uninstalled svboard"
 
 clean:

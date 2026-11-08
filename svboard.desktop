@@ -4,7 +4,10 @@ Version=1.0
 Name=svboard
 GenericName=SystemVerilog Visualizer & Simulator
 Comment=Interactive SystemVerilog circuit-board visualizer and simulator
-# __EXEC__ is replaced by `make install-desktop` with the absolute path to run.sh
+# This is the template: `make desktop` substitutes the absolute paths into the
+# Exec and Icon lines below. StartupWMClass has to match the app id the window
+# itself sets (with_app_id("svboard")) — that is how a Wayland session matches
+# this entry to the running window, and therefore which icon the taskbar shows.
 Exec=__EXEC__
 Icon=__ICON__
 Terminal=false
