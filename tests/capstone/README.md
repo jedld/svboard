@@ -601,17 +601,85 @@ recorded as observed behaviour and is not claimed against any specification.
 probed as hierarchical observations (`"port": false`), so the comparison covers the
 interrupt state machine itself and not merely its effect on the bus.
 
-Still untested here, deliberately left out rather than quietly half-covered:
-`getq`/`setq`/`timer`, the queue registers (`ENABLE_IRQ_QREGS` stays 0), the
-`MASKED_IRQ` and `LATCHED_IRQ` parameter shapes, and a request that arrives while the
-handler is already running.
-
 ```
 cpu_rv32irq rtl-parity=PASS oracle=n/a cycles=96 observations=7812 commits=5
   config | picorv32_ez_top params: ENABLE_IRQ=1, ENABLE_IRQ_QREGS=0, ENABLE_IRQ_TIMER=0 (identical in both engines)
   oracle | not applicable: PicoRV32's interrupts are custom-0 instructions and an internal state
            machine, not the machine-mode CSRs any specification defines ... (full text in the fixture)
 ```
+
+### Queue registers and the core timer
+
+`cpu_rv32irq_q` (program `capstone-8`) turns on `ENABLE_IRQ_QREGS` and
+`ENABLE_IRQ_TIMER` as well, which probes three things the first fixture could not.
+
+**The register file is wider, and both engines have to know.**  `regfile_size` is
+`32 + 4*ENABLE_IRQ*ENABLE_IRQ_QREGS`, so `cpuregs[32..35]` exist, and the fixture
+probes all four.  If either engine had elaborated the array at a hardcoded 32, those
+probes would not resolve or would disagree.  Related: the same parameter drives
+`regindex_bits` from 5 to 6, so `core.latched_rd`, `core.decoded_rd` and
+`core.decoded_rs1` really are six bits wide here - and the harness refused the fixture
+until it said so:
+
+```
+metadata mismatch for picorv32_ez_top/"c_latched_rd": elaborated width 6, fixture declares 5
+```
+
+That is the manifest check doing its job: a fixture that declares a width
+elaboration disagrees with is describing a different design from the one both engines
+built, and saying so before any values are compared beats arriving as a wall of
+bit-width noise in a trace diff.  The unit test
+`a_probe_or_input_whose_declared_width_lies_about_elaboration_is_refused` pins both
+the probe-width and the input-width forms of that refusal.
+
+**A queue register round-trips.**  The handler does `setq x2, x8` (queue slot 2 :=
+`0x55`), and main later does `getq x5, x2` and stores `x5`.  The committed value is
+`0x55`, so the write went where the read looks.  That is a functional claim at the RTL
+layer, not an architectural one.
+
+**Two request sources, distinguished by value.**  The fixture holds bit 1 of `irq_i`
+(`value: 2`) while the program arms the core timer with `timer x12, x13`, `x13 = 1`,
+which raises bit 0 when the countdown expires.  The traces separate them cleanly:
+
+```
+irq_pending bit 1 from cycle 21 (the held level)
+irq_pending = 3 for exactly one cycle, at 113, then back to 2   (the timer expiry is a pulse)
+cpuregs[32] = 0x0000005c at cycle 48    queue slot 0: the pc the entry saved
+cpuregs[33] = 0x00000002 at cycle 49    queue slot 1: which sources were pending
+cpuregs[34] = 0x00000055 at cycle 91    queue slot 2: what `setq` wrote
+cpuregs[35] = 0                        slot 3: never written, probes the top of the array
+timer: 0 -> 1 at 112, -> 0 at 113
+commits: 0x11 | 0x21 | 0x5c | 0x02 | 0x11 | 0x55 | 0x00 | 0x02 | halt
+```
+
+Two behaviours this fixture observed, stated as observation rather than as
+specification, because the first one refines what I wrote above after reading the
+trace more carefully:
+
+* An entry does **not** require `waitirq`.  Here the mask was cleared at `0x58`, an
+  unmasked request was already pending, and the core vectored at the very next
+  instruction boundary - `0x5c`, `addi x13, x0, 1`, which had not executed yet.  That
+  address is what queue slot 0 holds, and execution resumes at exactly that address.
+  (In the first IRQ fixture the request arrived a boundary later, just after the
+  `waitirq` had run, which is why that trace reads the way it does.)
+* `waitirq` reports `irq_pending` even when every request is masked: the last commit
+  above stores `x3 = 2`, taken from a `waitirq` that ran with `irq_mask = 0xffffffff`,
+  so no second entry happened but the register still received the pending bits.
+
+```
+cpu_rv32irq_q rtl-parity=PASS oracle=n/a cycles=164 observations=15134 commits=9
+  config | picorv32_ez_top params: ENABLE_IRQ=1, ENABLE_IRQ_QREGS=1, ENABLE_IRQ_TIMER=1 (identical in both engines)
+  oracle | not applicable: ... (full text in the fixture)
+```
+
+Still untested here, deliberately left out rather than quietly half-covered: the
+`MASKED_IRQ` and `LATCHED_IRQ` parameter shapes (with `LATCHED_IRQ = 0` the request is
+level-sensitive, which the fixtures lean on), a request that arrives while the handler
+is already running, and `getq`/`setq` with a slot number above 3 - with
+`ENABLE_IRQ_QREGS = 1` the decoder forces the top bit of the rs1 field, so slot
+numbers wider than the four queue registers index outside the array, which is
+undefined in Verilog and therefore a thing to test only when four-state semantics are
+in scope.
 
 ## Bugs this longer fixture found
 

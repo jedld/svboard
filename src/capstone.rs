@@ -2227,6 +2227,59 @@ mod tests {
     }
 
     #[test]
+    fn a_probe_or_input_whose_declared_width_lies_about_elaboration_is_refused() {
+        // The queue-register fixture hit this for real: ENABLE_IRQ_QREGS makes
+        // regindex_bits 6, so core.latched_rd really is six bits wide, and a fixture
+        // that still declares five is describing a different design from the one both
+        // engines built.  Metadata is checked before values on purpose - otherwise a
+        // wrong width arrives as a wall of unrelated bit-width mismatches in a trace
+        // diff, which reads like a simulation bug instead of a manifest bug.
+        let dir = std::env::temp_dir().join(format!("svboard-cap-width-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let dut = dir.join("dut.v");
+        fs::write(
+            &dut,
+            "module t(input clk, input rst, output reg [7:0] q);\n  \
+             reg [3:0] nib;\n  \
+             always @(posedge clk) q <= rst ? 8'd0 : q + 8'd1;\nendmodule\n",
+        )
+        .unwrap();
+        let load = |obs: &str, ins: &str| -> CapFixture {
+            let text = format!(
+                r#"{{"schema":"svboard-capstone/1","id":"w","top":"t","files":["{}"],
+                   "inputs":[{}],"observations":[{}],"halt_signal":"q",
+                   "reset_cycles":1,"timeout_cycles":20}}"#,
+                dut.display(),
+                ins,
+                obs
+            );
+            let p = dir.join("w.json");
+            fs::write(&p, &text).unwrap();
+            load_cap_fixture(&p).expect("fixture should parse")
+        };
+        let good = load(
+            r#"{"name":"q","width":8},{"name":"nib_p","path":"nib","width":4,"port":false}"#,
+            r#"{"name":"clk","width":1},{"name":"rst","width":1}"#,
+        );
+        assert!(run_cap_svboard(&good).is_ok(), "honest widths should run");
+
+        let wrong_probe = load(
+            r#"{"name":"q","width":8},{"name":"nib_p","path":"nib","width":3,"port":false}"#,
+            r#"{"name":"clk","width":1},{"name":"rst","width":1}"#,
+        );
+        let e = run_cap_svboard(&wrong_probe).expect_err("a six-bit signal declared as five must not pass");
+        assert!(e.contains("metadata mismatch") && e.contains("elaborated width 4, fixture declares 3"), "{e}");
+
+        let wrong_input = load(
+            r#"{"name":"q","width":8}"#,
+            r#"{"name":"clk","width":1},{"name":"rst","width":2}"#,
+        );
+        let e = run_cap_svboard(&wrong_input).expect_err("an input wider than the port must not pass");
+        assert!(e.contains("elaborated width 1, fixture declares 2"), "{e}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn input_pulses_drive_both_engines_from_one_definition() {
         let dir = std::env::temp_dir().join(format!("svboard-cap-inpulses-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();

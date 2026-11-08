@@ -1181,6 +1181,69 @@ end:
     j      end
 """
 
+# capstone-8: the same interrupt path with the *queue registers* switched on
+# (ENABLE_IRQ_QREGS=1) and the core's own timer (ENABLE_IRQ_TIMER=1).  Three things
+# are being probed at once:
+#
+#   * the register file is widened - regfile_size becomes 32 + 4*ENABLE_IRQ*
+#     ENABLE_IRQ_QREGS, so cpuregs[32..35] exist.  Both engines are probed at those
+#     indices, which is a direct check that each elaborated the array to the size the
+#     parameter says, not to a hardcoded 32.
+#   * getq/setq: `getq rd, rs1` reads cpuregs[32 + rs1] (the rs1 field's top bit is
+#     forced by the decoder), `setq rd, rs1` writes cpuregs[32 + rd] from the value in
+#     rs1.  The handler writes queue slot 2 and main reads it back, so a queue write
+#     that did not happen, or happened somewhere else, shows up as a wrong commit
+#     value rather than passing unnoticed.
+#   * two independent request sources: the core timer raises request bit 0 when its
+#     countdown expires, while the fixture holds bit 1 on irq_i.  The handler commits
+#     what the core recorded as the pending mask, so the value separates the two.
+#
+# Like capstone-7, the encodings come from the pinned decoder and there is no
+# architectural oracle for any of it.
+PROGRAM_IRQQ = r"""
+_start:
+    j      main              # 0x00: branch over the interrupt vector
+    addi   x0, x0, 0         # 0x04 filler, so the handler lands at 0x10
+    addi   x0, x0, 0         # 0x08 filler
+    addi   x0, x0, 0         # 0x0C filler: irq_entry must be at PROGADDR_IRQ
+irq_entry:                   # must sit at PROGADDR_IRQ (0x10) - see check F
+    addi   x9, x0, 0x21      # a value no other part of this program produces
+    sw     x9, 0(x15)        # commit: the interrupt handler ran
+    getq   x6, x0            # queue slot 0 = cpuregs[32] (what entry saved first)
+    getq   x7, x1            # queue slot 1 = cpuregs[33] (the recorded request mask)
+    sw     x6, 0(x15)        # commit: observed
+    sw     x7, 0(x15)        # commit: observed - which request sources were pending
+    addi   x8, x0, 0x55
+    setq   x2, x8            # queue slot 2 (cpuregs[34]) := 0x55
+    addi   x10, x0, -1
+    maskirq x11, x10         # mask every request again; x11 gets the previous mask
+    retirq                   # back to the instruction after the wait
+main:
+    lui    x15, 0x40000      # trace port
+    lui    x14, 0x80000      # halt port
+    addi   x10, x0, -1       # 'every request masked' - kept in x10, never clobbered
+    maskirq x4, x10          # mask := x10; the core returns the previous mask in x4
+    addi   x2, x0, 0x11
+    sw     x2, 0(x15)        # commit: before the wait
+    addi   x1, x0, 0         # a mask of zero: unmask everything
+    maskirq x5, x1
+    addi   x13, x0, 1
+    timer  x12, x13          # timer := 1 (its expiry raises request bit 0); x12 gets the old value
+    waitirq x3               # take whichever request is pending and unmasked
+    sw     x2, 0(x15)        # commit: execution resumed after the wait
+    getq   x5, x2            # read queue slot 2 back - the handler wrote 0x55 there
+    addi   x13, x0, 0
+    timer  x12, x13          # timer := 0 (stop it); x12 gets whatever was left
+    sw     x5, 0(x15)        # commit: queue-slot read-back
+    sw     x12, 0(x15)       # commit: the timer value the core handed back (observed)
+    sw     x3, 0(x15)        # commit: what the wait's own rd received (observed)
+
+    # --- halt: a store to the halt port ends the run
+    sw     x0, 0(x14)
+end:
+    j      end
+"""
+
 VARIANTS = {
     "capstone-1": (PROGRAM, "../firmware/capstone-1"),
     "capstone-2": (PROGRAM_LONG, "../firmware/capstone-2"),
@@ -1196,6 +1259,7 @@ VARIANTS = {
     # compressed instructions: only runs at all with COMPRESSED_ISA=1 in the core.
     "capstone-6": (PROGRAM_RVC, "../firmware/capstone-6"),
     "capstone-7": (PROGRAM_IRQ, "../firmware/capstone-7"),
+    "capstone-8": (PROGRAM_IRQQ, "../firmware/capstone-8"),
 }
 
 # The instruction set each variant needs, for the external assembler that
