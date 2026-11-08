@@ -185,6 +185,80 @@ impl Net {
     pub fn is_summarized(&self) -> bool {
         self.detail_nodes.is_some()
     }
+
+    /// What one summary box stands for: the signal it drives and how much logic
+    /// was folded into it. The box only has room for a name, so the rest of the
+    /// story — that this one is a bank of registers and that one is arithmetic —
+    /// belongs in the hover text.
+    pub fn summary_note(&self, node_index: usize) -> Option<String> {
+        let target = self.nodes.get(node_index)?.summary_target?;
+        let detail = summary_detail(self, node_index)?;
+        // the box already carries the name it was built with, in one field or
+        // the other depending on how the module was written
+        let name = self
+            .nodes
+            .get(node_index)
+            .map(|n| {
+                n.sig
+                    .clone()
+                    .filter(|x| !x.is_empty())
+                    .unwrap_or_else(|| n.label.clone())
+            })
+            .filter(|x| !x.is_empty())
+            .unwrap_or_else(|| "?".into());
+        let gates = detail.nodes.iter().filter(|n| n.kind.is_gate()).count();
+        let regs = detail.nodes.iter().filter(|n| n.kind == Kind::Dff).count();
+        let blocks = detail
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.kind, Kind::Block | Kind::Mux))
+            .count();
+        let mut parts: Vec<String> = Vec::new();
+        if gates > 0 {
+            parts.push(format!(
+                "{} gate{}",
+                gates,
+                if gates == 1 { "" } else { "s" }
+            ));
+        }
+        if blocks > 0 {
+            parts.push(format!(
+                "{} operation{}",
+                blocks,
+                if blocks == 1 { "" } else { "s" }
+            ));
+        }
+        if regs > 0 {
+            parts.push(format!(
+                "{} register{}",
+                regs,
+                if regs == 1 { "" } else { "s" }
+            ));
+        }
+        // a register that is only wired to its clock has nothing in these buckets
+        let others = detail
+            .nodes
+            .iter()
+            .filter(|n| {
+                matches!(
+                    n.kind,
+                    Kind::Input | Kind::Const | Kind::Tap | Kind::Dummy | Kind::Output
+                )
+            })
+            .count();
+        if parts.is_empty() {
+            parts.push(format!(
+                "{} term{}",
+                others,
+                if others == 1 { "" } else { "s" }
+            ));
+        }
+        let _ = target;
+        Some(format!(
+            "everything that drives {name}: {}. Click to inspect it.",
+            parts.join(", ")
+        ))
+    }
 }
 
 /// Everything the builder needs to know about one module instance.
@@ -268,14 +342,21 @@ fn bind_stmt(s: &Stmt, p: &HashMap<String, i128>) -> Stmt {
         Stmt::Seq(v) => Stmt::Seq(v.iter().map(|x| bind_stmt(x, p)).collect()),
         Stmt::Block(n, v) => Stmt::Block(n.clone(), v.iter().map(|x| bind_stmt(x, p)).collect()),
         Stmt::Assign(l, r, k) => Stmt::Assign(bind_index(l, p), bind_index(r, p), *k),
-        Stmt::DelayedAssign(l, r, k, delay) => Stmt::DelayedAssign(
-            bind_index(l, p), bind_index(r, p), *k, bind_index(delay, p),
-        ),
+        Stmt::DelayedAssign(l, r, k, delay) => {
+            Stmt::DelayedAssign(bind_index(l, p), bind_index(r, p), *k, bind_index(delay, p))
+        }
         Stmt::Delay(delay, body) => Stmt::Delay(bind_index(delay, p), bx(body)),
         Stmt::If(c, t, e) => Stmt::If(bind_index(c, p), bx(t), e.as_ref().map(|x| bx(x))),
-        Stmt::Case { expr, items, default } => Stmt::Case {
+        Stmt::Case {
+            expr,
+            items,
+            default,
+        } => Stmt::Case {
             expr: bind_index(expr, p),
-            items: items.iter().map(|(l, b)| (l.clone(), bind_stmt(b, p))).collect(),
+            items: items
+                .iter()
+                .map(|(l, b)| (l.clone(), bind_stmt(b, p)))
+                .collect(),
             default: default.as_ref().map(|x| bx(x)),
         },
         other => other.clone(),
@@ -303,7 +384,9 @@ fn bind_index(e: &Expr, params: &HashMap<String, i128>) -> Expr {
         Expr::Bin(o, x, y) => Expr::Bin(o, b(x), b(y)),
         Expr::Ternary(c, t, f) => Expr::Ternary(b(c), b(t), b(f)),
         Expr::Cast(w, v) => Expr::Cast(b(w), b(v)),
-        Expr::Call(n, a) => Expr::Call(n.clone(), a.iter().map(|x| bind_index(x, params)).collect()),
+        Expr::Call(n, a) => {
+            Expr::Call(n.clone(), a.iter().map(|x| bind_index(x, params)).collect())
+        }
         Expr::PostOp(o, x) => Expr::PostOp(o, b(x)),
         _ => e.clone(),
     }
@@ -398,9 +481,15 @@ fn summarize(nodes: &[Node], widths: &HashMap<String, usize>) -> Vec<Node> {
                 if matches!(n.kind, Kind::Input | Kind::Const) {
                     result.push(n.clone());
                 } else {
-                    let mut terminal = Node::new(Kind::Input, n.sig.as_deref().unwrap_or(&n.label), vec![]);
+                    let mut terminal =
+                        Node::new(Kind::Input, n.sig.as_deref().unwrap_or(&n.label), vec![]);
                     terminal.sig = n.sig.clone();
-                    terminal.bits = n.sig.as_ref().and_then(|name| widths.get(name)).copied().unwrap_or(n.bits);
+                    terminal.bits = n
+                        .sig
+                        .as_ref()
+                        .and_then(|name| widths.get(name))
+                        .copied()
+                        .unwrap_or(n.bits);
                     result.push(terminal);
                 }
                 id
@@ -409,11 +498,16 @@ fn summarize(nodes: &[Node], widths: &HashMap<String, usize>) -> Vec<Node> {
                 ins.push(id);
             }
         }
-        let mut block = Node::new(
-            Kind::Block,
-            if is_register { "register summary" } else { "logic summary" },
-            ins,
-        );
+        // A box called "logic summary" says nothing about *which* box it is; the
+        // signal it drives does. The register/logic difference moves to the hover
+        // text (`summary_note`), where there is room to say it in words.
+        let name = output
+            .sig
+            .clone()
+            .filter(|x| !x.is_empty())
+            .or_else(|| (!output.label.is_empty()).then(|| output.label.clone()))
+            .unwrap_or(if is_register { "register" } else { "logic" }.to_string());
+        let mut block = Node::new(Kind::Block, short(&name, 15), ins);
         block.sig = output.sig.clone();
         block.bits = output.bits;
         block.summary_target = Some(output_id);
@@ -458,11 +552,7 @@ pub fn summary_detail(net: &Net, node_index: usize) -> Option<Net> {
         }
         remap[i] = detail.len();
         if boundary[i] {
-            let mut input = Node::new(
-                Kind::Input,
-                n.sig.as_deref().unwrap_or(&n.label),
-                vec![],
-            );
+            let mut input = Node::new(Kind::Input, n.sig.as_deref().unwrap_or(&n.label), vec![]);
             input.sig = n.sig.clone();
             input.bits = net
                 .nodes
@@ -707,7 +797,9 @@ impl Builder<'_> {
                 )
             }
             Expr::Cast(_, v) => self.expr(v, env),
-            Expr::Call(n, args) if matches!(n.as_str(), "$signed" | "$unsigned") && args.len() == 1 => {
+            Expr::Call(n, args)
+                if matches!(n.as_str(), "$signed" | "$unsigned") && args.len() == 1 =>
+            {
                 self.expr(&args[0], env)
             }
             Expr::Call(n, args) => {
@@ -865,9 +957,7 @@ impl Builder<'_> {
                     if let Some(b) = base_name(base) {
                         let a = self.expr(idx, env);
                         let v = self.expr(rhs, env);
-                        self.w
-                            .store
-                            .push((b, format!("[{}]", expr_str(idx)), a, v));
+                        self.w.store.push((b, format!("[{}]", expr_str(idx)), a, v));
                     }
                     return;
                 }
@@ -1837,7 +1927,11 @@ mod tests {
         for i in 0..80 {
             src.assigns.push((
                 Expr::Id(format!("y{i}")),
-                Expr::Bin("+", Box::new(Expr::Id("a".into())), Box::new(Expr::Id("b".into()))),
+                Expr::Bin(
+                    "+",
+                    Box::new(Expr::Id("a".into())),
+                    Box::new(Expr::Id("b".into())),
+                ),
             ));
         }
         let n = build(&src).expect("large schematic is summarized, not omitted");
@@ -1845,8 +1939,13 @@ mod tests {
         assert_eq!(count(&n, Kind::Block), 80);
         for output in n.nodes.iter().filter(|node| node.kind == Kind::Output) {
             let block = &n.nodes[output.ins[0]];
-            assert_eq!(block.label, "logic summary");
-            let mut names: Vec<_> = block.ins.iter()
+            assert_eq!(
+                block.label, output.label,
+                "the box is named for the signal it drives"
+            );
+            let mut names: Vec<_> = block
+                .ins
+                .iter()
                 .map(|&i| n.nodes[i].sig.as_deref().unwrap())
                 .collect();
             names.sort_unstable();
@@ -1860,11 +1959,72 @@ mod tests {
         input.sig = Some("clk".into());
         let ff = Node::new(Kind::Dff, "", vec![1, 0]);
         let output = Node::new(Kind::Output, "q", vec![1]);
-        let nodes = summarize(&[input, ff, output], &HashMap::new());
+        let orig = vec![input, ff, output];
+        let nodes = summarize(&orig, &HashMap::new());
         assert_eq!(nodes.len(), 3);
-        assert_eq!(nodes[1].label, "register summary");
+        // the box says which signal it is; the hover text says it is a register
+        assert_eq!(nodes[1].label, "q");
         assert_eq!(nodes[1].ins, [0]);
         assert_eq!(nodes[2].ins, [1]);
+        let mut net = layout(nodes);
+        // what `build` keeps for click-through, and what the note counts
+        net.detail_nodes = Some(orig);
+        let q = net
+            .nodes
+            .iter()
+            .position(|n| n.summary_target.is_some())
+            .unwrap();
+        assert_eq!(
+            net.summary_note(q).as_deref(),
+            Some("everything that drives q: 1 register. Click to inspect it."),
+            "the register/logic difference is not lost, only moved"
+        );
+    }
+
+    /// A board of boxes called "logic summary" is unreadable; a board of boxes
+    /// called `state`, `y`, `carry` is a map of the module.
+    #[test]
+    fn a_summary_box_is_named_for_the_signal_it_drives() {
+        let mut src = Source::default();
+        for i in 0..80 {
+            src.assigns.push((
+                Expr::Id(if i == 0 {
+                    "state".into()
+                } else {
+                    format!("flag_{i}_from_a_longish_name")
+                }),
+                Expr::Bin(
+                    "+",
+                    Box::new(Expr::Id("a".into())),
+                    Box::new(Expr::Id(if i == 0 {
+                        "b".into()
+                    } else {
+                        format!("c{i}").into()
+                    })),
+                ),
+            ));
+        }
+        let n = build(&src).expect("summarized");
+        let blocks: Vec<&str> = n
+            .nodes
+            .iter()
+            .filter(|x| x.kind == Kind::Block)
+            .map(|x| x.label.as_str())
+            .collect();
+        assert!(blocks.contains(&"state"), "{:?}", &blocks[..4]);
+        assert!(
+            !blocks.iter().any(|b| *b == "logic summary"),
+            "no box is left with the generic name"
+        );
+        assert!(
+            blocks.iter().all(|b| b.chars().count() <= 15),
+            "a long signal name is shortened so the box still fits: {blocks:?}"
+        );
+        let at = n.nodes.iter().position(|x| x.label == "state").unwrap();
+        assert_eq!(
+            n.summary_note(at).as_deref(),
+            Some("everything that drives state: 1 operation. Click to inspect it.")
+        );
     }
 
     #[test]
@@ -1890,18 +2050,51 @@ mod tests {
         for i in 0..80 {
             src.assigns.push((
                 Expr::Id(format!("y{i}")),
-                Expr::Bin("+", Box::new(Expr::Id("a".into())), Box::new(Expr::Id("b".into()))),
+                Expr::Bin(
+                    "+",
+                    Box::new(Expr::Id("a".into())),
+                    Box::new(Expr::Id("b".into())),
+                ),
             ));
         }
         let net = build(&src).unwrap();
-        let block = net.nodes.iter().position(|n| n.summary_target.is_some() && n.sig.as_deref() == Some("y42")).unwrap();
+        let block = net
+            .nodes
+            .iter()
+            .position(|n| n.summary_target.is_some() && n.sig.as_deref() == Some("y42"))
+            .unwrap();
         let detail = summary_detail(&net, block).unwrap();
         assert_eq!(count(&detail, Kind::Output), 1);
-        assert!(detail.nodes.iter().any(|n| n.kind == Kind::Output && n.sig.as_deref() == Some("y42")));
-        assert!(detail.nodes.iter().any(|n| n.kind == Kind::Block && n.label == "+"));
-        assert!(detail.nodes.iter().any(|n| n.kind == Kind::Input && n.sig.as_deref() == Some("a")));
-        assert!(detail.nodes.iter().any(|n| n.kind == Kind::Input && n.sig.as_deref() == Some("b")));
-        assert!(detail.nodes.iter().all(|n| n.ins.iter().all(|&i| i < detail.nodes.len())));
+        assert!(
+            detail
+                .nodes
+                .iter()
+                .any(|n| n.kind == Kind::Output && n.sig.as_deref() == Some("y42"))
+        );
+        assert!(
+            detail
+                .nodes
+                .iter()
+                .any(|n| n.kind == Kind::Block && n.label == "+")
+        );
+        assert!(
+            detail
+                .nodes
+                .iter()
+                .any(|n| n.kind == Kind::Input && n.sig.as_deref() == Some("a"))
+        );
+        assert!(
+            detail
+                .nodes
+                .iter()
+                .any(|n| n.kind == Kind::Input && n.sig.as_deref() == Some("b"))
+        );
+        assert!(
+            detail
+                .nodes
+                .iter()
+                .all(|n| n.ins.iter().all(|&i| i < detail.nodes.len()))
+        );
         assert!(summary_detail(&net, net.nodes.len()).is_none());
         assert!(summary_detail(&detail, 0).is_none());
     }
@@ -1918,11 +2111,19 @@ mod tests {
         let nodes = vec![input, boundary, ff, out];
         let mut net = layout(summarize(&nodes, &HashMap::from([("source".into(), 16)])));
         net.detail_nodes = Some(nodes);
-        let block = net.nodes.iter().position(|n| n.summary_target.is_some()).unwrap();
+        let block = net
+            .nodes
+            .iter()
+            .position(|n| n.summary_target.is_some())
+            .unwrap();
         let detail = summary_detail(&net, block).unwrap();
         assert_eq!(count(&detail, Kind::Dff), 1);
         assert_eq!(count(&detail, Kind::Block), 0);
-        let term = detail.nodes.iter().find(|n| n.sig.as_deref() == Some("source")).unwrap();
+        let term = detail
+            .nodes
+            .iter()
+            .find(|n| n.sig.as_deref() == Some("source"))
+            .unwrap();
         assert_eq!((term.kind, term.bits), (Kind::Input, 16));
     }
 
@@ -2335,10 +2536,7 @@ mod board_render_tests {
     fn sim_of(files: &[&str], top: &str, inc: &str) -> Sim {
         let mut src = String::new();
         for f in files {
-            src.push_str(
-                &std::fs::read_to_string(f)
-                    .unwrap_or_else(|e| panic!("{f}: {e}")),
-            );
+            src.push_str(&std::fs::read_to_string(f).unwrap_or_else(|e| panic!("{f}: {e}")));
             src.push('\n');
         }
         let mut pp = crate::preproc::Preproc::new();
@@ -2354,7 +2552,11 @@ mod board_render_tests {
     #[test]
     fn a_memory_booted_by_an_initial_block_is_visible_on_the_board() {
         // The capstone harness loads its program image from an `initial` block.
-        let sim = sim_of(&["tests/capstone/harness/cpu_top.v"], "picorv32_ez_top", "tests/capstone/harness");
+        let sim = sim_of(
+            &["tests/capstone/harness/cpu_top.v"],
+            "picorv32_ez_top",
+            "tests/capstone/harness",
+        );
         let net = from_scope(&sim, sim.top).expect("the capstone harness renders");
         let booted: Vec<&Node> = net
             .nodes
@@ -2374,7 +2576,11 @@ mod board_render_tests {
 
     #[test]
     fn the_parity_lvalue_fixture_boards_render_every_write() {
-        let sim = sim_of(&["tests/parity/duts/parity_lvalue.sv"], "parity_lvalue", ".");
+        let sim = sim_of(
+            &["tests/parity/duts/parity_lvalue.sv"],
+            "parity_lvalue",
+            ".",
+        );
         let net = from_scope(&sim, sim.top).expect("fixture renders");
         let label = |k: Kind| -> Vec<String> {
             net.nodes
@@ -2389,7 +2595,8 @@ mod board_render_tests {
         assert!(outs.iter().any(|l| l == "scat[7:4]"), "outputs: {outs:?}");
         assert!(outs.iter().any(|l| l == "scat[2:0]"), "outputs: {outs:?}");
         assert!(
-            outs.iter().any(|l| l == "scat_q[2:0]" || l.starts_with("scat_q[")),
+            outs.iter()
+                .any(|l| l == "scat_q[2:0]" || l.starts_with("scat_q[")),
             "clocked scatter outputs: {outs:?}"
         );
         // The indexed store keeps its address on a pin.
