@@ -1,0 +1,1553 @@
+//! Waveform traces: what is recorded, how a value is written, and how the
+//! panel lays out and paints.
+//!
+//! The panel used to keep one `VecDeque<bool>` per watched signal, filled once
+//! per half clock cycle. That one choice decided everything the panel could
+//! not do: a 26-bit counter, a contended net and an undriven bus all looked
+//! like "high since it was last zero"; the newest 1600 samples were the entire
+//! history; and with no time coordinate there could be no zoom, no ruler, no
+//! marker, no search and no export. This module replaces it with the model the
+//! simulator already has: one entry per **change** of a **width-aware,
+//! four-state** value, stamped with the **time** it happened.
+//!
+//! Three points are the contract the rest of the panel is built on:
+//!
+//! * An event means "this value became true at this time" and lasts until the
+//!   next event (VCD semantics), so a signal that never changes costs one
+//!   entry, not one entry per cycle. History depth is now bounded by how much
+//!   the design actually moves, not by how long it ran.
+//! * Times are integer **femtoseconds** ([`t_fs`]). `Sim::time_ns` is an `f64`
+//!   and is converted exactly once, when an event is captured; every later
+//!   computation in the panel is integral, so a long run cannot smear the ruler.
+//! * Storage is capped ([`MAX_EV`] per trace), and unlike the old ring buffer
+//!   the cap is not silent: it counts what it dropped and the panel says so.
+//!
+//! The engine already knew which writes were transitions — `Sim::store_bit`
+//! (`sim.rs`) is the single choke point every stored-bit mutation passes
+//! through, and it bumps `change_seq` only when a bit really differs.
+//! [`Trace::record`] applies the same test from the panel side.
+
+use crate::logic4::Bit;
+use crate::sim::{Loc, Sim, Val};
+use crate::{Theme, pal_rgb};
+use eframe::egui;
+
+// --------------------------------------------------------------------- time
+
+/// Femtoseconds per nanosecond. `Sim::time_ns` is ns; `TimeScale::precision_fs`
+/// is fs, so fs is the unit both agree on.
+pub const FS_PER_NS: f64 = 1_000_000.0;
+
+/// The one place simulation time becomes waveform time. Rounding, not
+/// truncating, so a 5 ns half period is exactly 5_000_000 fs.
+pub fn t_fs(ns: f64) -> i64 {
+    (ns * FS_PER_NS).round() as i64
+}
+
+/// A time as a reader would say it: unit chosen by magnitude.
+pub fn fmt_t(fs: i64) -> String {
+    let a = fs.unsigned_abs();
+    let s = if a >= 1_000_000_000_000_000 {
+        format!("{:.3} s", a as f64 / 1e15)
+    } else if a >= 1_000_000_000_000 {
+        format!("{:.3} ms", a as f64 / 1e12)
+    } else if a >= 1_000_000_000 {
+        format!("{:.3} us", a as f64 / 1e9)
+    } else if a >= 1_000_000 {
+        format!("{:.3} ns", a as f64 / 1e6)
+    } else if a >= 1_000 {
+        format!("{:.3} ps", a as f64 / 1e3)
+    } else {
+        format!("{a} fs")
+    };
+    if fs < 0 { format!("-{s}") } else { s }
+}
+
+/// A ruler tick: same units, fewer digits, because ticks crowd each other.
+pub fn fmt_tick(fs: i64) -> String {
+    let a = fs.unsigned_abs();
+    if a >= 1_000_000_000_000_000 {
+        format!("{:.2} s", a as f64 / 1e15)
+    } else if a >= 1_000_000_000_000 {
+        format!("{:.2} ms", a as f64 / 1e12)
+    } else if a >= 1_000_000_000 {
+        format!("{:.2} us", a as f64 / 1e9)
+    } else if a >= 1_000_000 {
+        format!("{:.2} ns", a as f64 / 1e6)
+    } else if a >= 1_000 {
+        format!("{:.2} ps", a as f64 / 1e3)
+    } else {
+        format!("{a} fs")
+    }
+}
+
+/// Ruler spacing in fs: the smallest 1/2/5-of-a-decade step that is at least
+/// `min_px` wide at `px_per_fs`. `i64::MAX` when nothing fits (far too little
+/// zoom), which the ruler reads as "draw no ticks" rather than "draw 10 000".
+pub fn tick_step_fs(px_per_fs: f64, min_px: f32) -> i64 {
+    if !(px_per_fs.is_finite() && px_per_fs > 0.0) {
+        return i64::MAX;
+    }
+    let want = min_px as f64 / px_per_fs;
+    let mut pow = 1_i64;
+    for _ in 0..19 {
+        for m in [1_i64, 2, 5] {
+            if let Some(c) = pow.checked_mul(m)
+                && c as f64 >= want
+            {
+                return c;
+            }
+        }
+        match pow.checked_mul(10) {
+            Some(n) => pow = n,
+            None => break,
+        }
+    }
+    i64::MAX
+}
+
+// ------------------------------------------------------------------- values
+
+/// One recorded value, four-state and width-aware — because the signal is.
+/// `Small` packs up to 64 bits as two bits of *state* per signal bit (bit `i`
+/// of `lo`/`hi`: 00=0, 01=1, 10=x, 11=z); a wider signal keeps the simulator's
+/// own per-bit vector, which is rare and costs the same either way.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Snapshot {
+    Small { lo: u64, hi: u64 },
+    Wide(Vec<Bit>),
+}
+
+impl Snapshot {
+    pub fn of(v: &Val) -> Snapshot {
+        if v.bits.len() <= 64 {
+            let (mut lo, mut hi) = (0u64, 0u64);
+            for (i, b) in v.bits.iter().enumerate() {
+                let (l, h): (u64, u64) = match b {
+                    Bit::Zero => (0, 0),
+                    Bit::One => (1, 0),
+                    Bit::X => (0, 1),
+                    Bit::Z => (1, 1),
+                };
+                lo |= l << i;
+                hi |= h << i;
+            }
+            Snapshot::Small { lo, hi }
+        } else {
+            Snapshot::Wide(v.bits.clone())
+        }
+    }
+
+    /// Bit `i` (0 = LSB). Reading past the value is `0`: a trace's width is
+    /// fixed by its `Loc`, and a snapshot is always at least that wide.
+    pub fn bit(&self, i: usize) -> Bit {
+        match self {
+            Snapshot::Small { lo, hi } => match ((lo >> i) & 1, (hi >> i) & 1) {
+                (0, 0) => Bit::Zero,
+                (1, 0) => Bit::One,
+                (0, 1) => Bit::X,
+                _ => Bit::Z,
+            },
+            Snapshot::Wide(b) => b.get(i).copied().unwrap_or(Bit::Zero),
+        }
+    }
+
+}
+
+/// How a single-bit trace is drawn. `Unknown` and `Float` are deliberately not
+/// levels: drawing `x` or `z` as a high or a low is how a panel hides a bug.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level {
+    High,
+    Low,
+    Unknown,
+    Float,
+}
+
+// ------------------------------------------------------------------- format
+
+/// How a value is written in the value column and inside a bus band.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fmt {
+    /// scalar: one of `0/1/x/z`; ≤16 bits: decimal (signed when the signal
+    /// is); wider: hex; anything carrying an unknown: binary, the only base
+    /// that shows all four states without inventing a digit for them
+    Auto,
+    Bin,
+    Oct,
+    /// unsigned decimal
+    Dec,
+    /// two's-complement decimal
+    Signed,
+    Hex,
+    Ascii,
+}
+
+impl Fmt {
+    pub const ALL: [Fmt; 7] = [
+        Fmt::Auto,
+        Fmt::Bin,
+        Fmt::Oct,
+        Fmt::Dec,
+        Fmt::Signed,
+        Fmt::Hex,
+        Fmt::Ascii,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Fmt::Auto => "auto",
+            Fmt::Bin => "bin",
+            Fmt::Oct => "oct",
+            Fmt::Dec => "dec",
+            Fmt::Signed => "signed",
+            Fmt::Hex => "hex",
+            Fmt::Ascii => "ascii",
+        }
+    }
+
+    /// Format `s` as if it were `w` bits wide. `invert` is applied to the bits
+    /// first, so what is written is what is drawn — GTKWave's invert flag is a
+    /// display property, and a value column that disagreed with the glyph
+    /// would be worse than no value column.
+    ///
+    /// `Bin`/`Oct`/`Hex` keep the `W'b…`/`W'o…`/`W'h…` prefix so width and
+    /// base are never ambiguous (the board's badges write the same form);
+    /// `Dec`/`Signed`/`Ascii` stay bare, because a bare number is what a
+    /// reader wants in a column of numbers.
+    pub fn render(self, w: usize, signed: bool, s: &Snapshot, invert: bool) -> String {
+        let bits: Vec<Bit> = if invert && w <= 64 {
+            (0..w).map(|i| s.bit(i).not()).collect()
+        } else if invert {
+            (0..w).map(|i| s.bit(i).not()).collect()
+        } else {
+            (0..w).map(|i| s.bit(i)).collect()
+        };
+        match self {
+            Fmt::Auto => {
+                if w <= 1 {
+                    return bits[0].as_char().to_string();
+                }
+                if bits.iter().any(|b| matches!(b, Bit::X | Bit::Z)) {
+                    return format!("{w}'b{}", bit_text(&bits));
+                }
+                if w <= 16 {
+                    if signed {
+                        signed_of(&bits).to_string()
+                    } else {
+                        unsigned_of(&bits).to_string()
+                    }
+                } else {
+                    group_text(w, 4, &bits, "h")
+                }
+            }
+            Fmt::Bin => format!("{w}'b{}", bit_text(&bits)),
+            Fmt::Oct => group_text(w, 3, &bits, "o"),
+            Fmt::Dec => unsigned_of(&bits).to_string(),
+            Fmt::Signed => signed_of(&bits).to_string(),
+            Fmt::Hex => group_text(w, 4, &bits, "h"),
+            Fmt::Ascii => ascii_of(w, &bits),
+        }
+    }
+}
+
+fn bit_text(bits: &[Bit]) -> String {
+    bits.iter().rev().map(|b| b.as_char()).collect()
+}
+
+fn unsigned_of(bits: &[Bit]) -> u128 {
+    let mut v: u128 = 0;
+    for (i, b) in bits.iter().enumerate().take(127) {
+        if *b == Bit::One {
+            v |= 1u128 << i;
+        }
+    }
+    v
+}
+
+fn signed_of(bits: &[Bit]) -> i128 {
+    let u = unsigned_of(bits);
+    if bits.len() < 127 && bits.last() == Some(&Bit::One) {
+        (u as i128).wrapping_sub(1i128 << bits.len())
+    } else {
+        u as i128
+    }
+}
+
+/// One digit of a `group`-bits-at-a-time base. A group of nothing but `z` is
+/// `z`; a group carrying an `x`, or carrying `z` together with driven bits, is
+/// `x`, because no octal or hex digit can express half a bit or a contention.
+fn digit(bits: &[Bit], base: usize, at: usize, group: u32) -> char {
+    let mut val = 0u32;
+    let (mut any_x, mut any_z, mut any_k01) = (false, false, false);
+    for k in 0..group {
+        let i = at + k as usize;
+        if i >= bits.len() {
+            break;
+        }
+        match bits[i] {
+            Bit::Zero => {
+                any_k01 = true;
+            }
+            Bit::One => {
+                any_k01 = true;
+                val |= 1 << k;
+            }
+            Bit::X => any_x = true,
+            Bit::Z => any_z = true,
+        }
+    }
+    if any_x || (any_z && any_k01) {
+        'x'
+    } else if any_z {
+        'z'
+    } else if base == 8 {
+        std::char::from_digit(val, 8).unwrap_or('0')
+    } else {
+        std::char::from_digit(val, 16).unwrap_or('0')
+    }
+}
+
+/// A vector in base `group` bits per digit, with the `W'h…`/`W'o…` prefix.
+fn group_text(w: usize, group: u32, bits: &[Bit], base: &str) -> String {
+    let mut s = String::new();
+    let mut at = 0;
+    while at < w {
+        s.push(digit(bits, if group == 3 { 8 } else { 16 }, at, group));
+        at += group as usize;
+    }
+    if s.is_empty() {
+        s.push('0');
+    }
+    let rev: String = s.chars().rev().collect();
+    format!("{w}'{base}{rev}")
+}
+
+fn ascii_of(w: usize, bits: &[Bit]) -> String {
+    // 8-bit groups, most significant group first. Within a group, bit `k`
+    // carries weight `k` — taking them the other way round turns "hi" into
+    // "??" and is exactly the kind of bug a byte-wide display invites.
+    let mut out = String::new();
+    if w == 0 {
+        return out;
+    }
+    let mut top = w - 1;
+    loop {
+        let lo = top.saturating_sub(7);
+        let (mut all_unk, mut v) = (true, 0u32);
+        for i in lo..=top {
+            match bits[i] {
+                Bit::Zero => all_unk = false,
+                Bit::One => {
+                    all_unk = false;
+                    v |= 1 << (i - lo);
+                }
+                Bit::X | Bit::Z => {}
+            }
+        }
+        out.push(if all_unk {
+            'x'
+        } else if (0x20..=0x7e).contains(&v) {
+            char::from(v as u8)
+        } else {
+            '?'
+        });
+        if lo == 0 {
+            break;
+        }
+        top = lo - 1;
+    }
+    out
+}
+
+// ------------------------------------------------------------------ traces
+
+/// Events per trace before the panel starts dropping the oldest **and saying
+/// so** in the panel header. At the 14.6 whole-design value changes per cycle
+/// measured on the capstone harness that is roughly 13 000 cycles per trace and
+/// about 4 MB of events; the ring buffer this replaces held 800 cycles of
+/// anything, silently.
+pub const MAX_EV: usize = 100_000;
+
+/// How far past [`MAX_EV`] a trace may grow before it is trimmed back to it.
+/// Trimming on every change past the cap would memmove the whole event vector
+/// once per change, which is a quadratic way to remember a fixed number of
+/// things; trimming a quarter of the cap at a time makes the amortised cost one
+/// push, and keeps the visible count within a quarter of the stated cap.
+pub const TRIM_SLACK: usize = MAX_EV / 4;
+
+/// One transition: value `v`, from time `t_fs` until the next event.
+#[derive(Clone, PartialEq)]
+pub struct Ev {
+    pub t_fs: i64,
+    pub v: Snapshot,
+}
+
+/// The trace of one watched location.
+#[derive(Clone)]
+pub struct Trace {
+    pub loc: Loc,
+    pub name: String,
+    pub w: usize,
+    pub signed: bool,
+    pub fmt: Fmt,
+    pub invert: bool,
+    /// Oldest first; the first event is the value the signal held when the
+    /// watch was added.
+    pub ev: Vec<Ev>,
+    /// Events discarded by [`MAX_EV`], so a truncated history is visible
+    /// instead of merely shorter.
+    pub dropped: usize,
+}
+
+impl Trace {
+    pub fn new(loc: Loc, name: String, v: &Val, at_fs: i64) -> Trace {
+        let mut t = Trace {
+            loc,
+            name,
+            w: v.bits.len(),
+            signed: v.signed,
+            fmt: Fmt::Auto,
+            invert: false,
+            ev: Vec::new(),
+            dropped: 0,
+        };
+        t.record(at_fs, v);
+        t
+    }
+
+    /// Record `v` at `at_fs`; nothing is stored when nothing changed.
+    pub fn record(&mut self, at_fs: i64, v: &Val) {
+        if self.w != v.bits.len() {
+            // A re-elaborated design can hand back a different width for the
+            // same name. Restart rather than draw a value whose bits no longer
+            // line up with the width everything here is keyed on.
+            self.w = v.bits.len();
+            self.ev.clear();
+            self.dropped = 0;
+        }
+        self.signed = v.signed;
+        let s = Snapshot::of(v);
+        if self.ev.last().is_none_or(|e| e.v != s) {
+            self.ev.push(Ev { t_fs: at_fs, v: s });
+        }
+        if self.ev.len() > MAX_EV + TRIM_SLACK {
+            let n = self.ev.len() - MAX_EV;
+            self.ev.drain(0..n);
+            self.dropped = self.dropped.saturating_add(n);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.ev.clear();
+        self.dropped = 0;
+    }
+
+    /// The value held at `at_fs` — the last event at or before it. `None`
+    /// before the trace begins: the panel draws "no data", it does not guess.
+    pub fn value_at(&self, at_fs: i64) -> Option<&Snapshot> {
+        let i = self.ev.partition_point(|e| e.t_fs <= at_fs);
+        if i == 0 {
+            None
+        } else {
+            Some(&self.ev[i - 1].v)
+        }
+    }
+
+    pub fn first_t(&self) -> Option<i64> {
+        self.ev.first().map(|e| e.t_fs)
+    }
+
+    pub fn last_t(&self) -> Option<i64> {
+        self.ev.last().map(|e| e.t_fs)
+    }
+
+    pub fn current(&self) -> Option<&Snapshot> {
+        self.ev.last().map(|e| &e.v)
+    }
+
+    /// How the newest sample would be drawn. The panel paints this level and a
+    /// test asserts on it, so "a floating net is not drawn as a low level" is a
+    /// claim with something behind it.
+    pub fn level_now(&self) -> Option<Level> {
+        self.current().map(|s| self.level(s))
+    }
+
+    /// The time of the first transition strictly after `at_fs`, if any.
+    pub fn next_edge(&self, at_fs: i64) -> Option<i64> {
+        let i = self.ev.partition_point(|e| e.t_fs <= at_fs);
+        self.ev.get(i).map(|e| e.t_fs)
+    }
+
+    /// The time of the last transition strictly before `at_fs`, if any.
+    pub fn prev_edge(&self, at_fs: i64) -> Option<i64> {
+        let i = self.ev.partition_point(|e| e.t_fs < at_fs);
+        if i == 0 {
+            None
+        } else {
+            Some(self.ev[i - 1].t_fs)
+        }
+    }
+
+    /// The transition of this trace closest to `at_fs` — what a right-click on
+    /// a trace snaps the marker to, because a marker placed a few pixels off a
+    /// transition prints a value that looks wrong but is not.
+    pub fn nearest_edge(&self, at_fs: i64) -> Option<i64> {
+        // the transition *at* at_fs counts as a neighbour with distance zero:
+        // a click that lands on an edge belongs to that edge, so it is the
+        // candidate rather than whatever came before it
+        let i = self.ev.partition_point(|e| e.t_fs <= at_fs);
+        let before = if i > 0 { Some(self.ev[i - 1].t_fs) } else { None };
+        let after = self.ev.get(i).map(|e| e.t_fs);
+        match (before, after) {
+            (None, None) => None,
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (Some(a), Some(b)) => Some(if at_fs - a <= b - at_fs { a } else { b }),
+        }
+    }
+
+    /// The leaf name plus just enough scope to tell two of them apart:
+    /// `top.u_alu.y` shows as `u_alu.y`, top-level `clk` stays `clk`. The full
+    /// path is available on hover and in the inspector, and a bus whose bits
+    /// arrived as separate wires keeps its parent either way.
+    pub fn label(&self) -> String {
+        let mut p: Vec<&str> = self.name.split('.').collect();
+        if p.len() > 2 {
+            p.drain(0..p.len() - 2);
+        }
+        p.join(".")
+    }
+
+    pub fn show(&self, s: &Snapshot) -> String {
+        Fmt::render(self.fmt, self.w, self.signed, s, self.invert)
+    }
+
+    /// How one event of this trace is drawn when the trace is a scalar.
+    pub fn level(&self, s: &Snapshot) -> Level {
+        let b = s.bit(0);
+        match if self.invert { b.not() } else { b } {
+            Bit::Zero => Level::Low,
+            Bit::One => Level::High,
+            Bit::X => Level::Unknown,
+            Bit::Z => Level::Float,
+        }
+    }
+
+    /// A scalar trace is a square wave; anything wider is a bus, drawn as a
+    /// band that carries its value.
+    pub fn is_scalar(&self) -> bool {
+        self.w == 1
+    }
+}
+
+/// Stamp every trace with the value its location holds at `time_ns`.
+///
+/// Two passes on purpose: reading every value first keeps the `&Sim` borrow from
+/// overlapping the `&mut [Trace]`, and it also means the snapshot is taken at one
+/// instant rather than half-way through a walk that could see the design settle
+/// under it.
+pub fn record_all(sim: &Sim, traces: &mut [Trace], time_ns: f64) {
+    if traces.is_empty() {
+        return;
+    }
+    let t = t_fs(time_ns);
+    let vals: Vec<Val> = traces.iter().map(|w| sim.read(&w.loc)).collect();
+    for (w, v) in traces.iter_mut().zip(vals) {
+        w.record(t, &v);
+    }
+}
+
+/// A trace for every signal declared directly in `scope`, seeded with its value
+/// now. This is the "watch everything here" case, used by `--stats` to price
+/// recording on a real design rather than on an example.
+///
+/// Unpacked arrays and structs are skipped: a whole array is several locations,
+/// and the panel watches one packed value per row.
+pub fn watch_scope(sim: &Sim, scope: usize) -> Vec<Trace> {
+    let path = sim.scopes[scope].path.clone();
+    sim.scopes[scope]
+        .sig_order
+        .iter()
+        .filter(|&&sid| sim.sigs[sid].w > 0 && sim.sigs[sid].children.is_empty())
+        .map(|&sid| {
+            let s = &sim.sigs[sid];
+            let loc = Loc {
+                sig: sid,
+                path: vec![],
+                lo: 0,
+                w: s.w,
+            };
+            let v = sim.read(&loc);
+            Trace::new(loc, format!("{path}.{}", s.name), &v, t_fs(sim.time_ns))
+        })
+        .collect()
+}
+
+// -------------------------------------------------------------------- view
+
+/// Panel view state. None of it belongs to a signal: it is one window onto
+/// every trace, which is what a ruler, a zoom and a marker need to exist at all.
+#[derive(Clone, Copy, Debug)]
+pub struct View {
+    /// Horizontal zoom in pixels per femtosecond. `<= 0` means "fit every
+    /// trace into the plot", resolved per frame in [`paint`] so a run that keeps
+    /// going does not silently change a zoom the user set.
+    pub px_per_fs: f64,
+    /// Time pinned to the right edge of the plot.
+    pub t_right_fs: i64,
+    /// While true, the right edge tracks simulation time as it advances.
+    pub follow: bool,
+    pub row_h: f32,
+    pub name_w: f32,
+    pub val_w: f32,
+    /// Row scroll, in pixels down from the first trace.
+    pub scroll: f32,
+    pub marker_fs: Option<i64>,
+}
+
+/// Row height bounds: below `MIN_ROW_H` a row cannot show a level at all.
+pub const MIN_ROW_H: f32 = 12.0;
+pub const MAX_ROW_H: f32 = 48.0;
+/// Default horizontal zoom: pixels per clock period before any zoom input.
+pub const PX_PER_CYCLE: f64 = 24.0;
+
+impl Default for View {
+    fn default() -> View {
+        View {
+            // set from the clock period on load; this is the fallback
+            px_per_fs: PX_PER_CYCLE / 10.0,
+            t_right_fs: 0,
+            follow: true,
+            row_h: 20.0,
+            name_w: 150.0,
+            val_w: 104.0,
+            scroll: 0.0,
+            marker_fs: None,
+        }
+    }
+}
+
+impl View {
+    /// Zoom by a factor about the current right edge. Any zoom input takes the
+    /// panel out of "fit" mode, because a fit that the user then zoomed would
+    /// otherwise snap back next frame.
+    pub fn zoom_by(&mut self, f: f64) {
+        if !f.is_finite() || f <= 0.0 {
+            return;
+        }
+        if self.px_per_fs <= 0.0 {
+            self.px_per_fs = PX_PER_CYCLE / 10.0;
+        }
+        self.px_per_fs = (self.px_per_fs * f).clamp(1e-12, 1e12);
+        self.follow = false;
+    }
+
+    /// Zoom about a screen column: the time under the cursor stays under it.
+    pub fn zoom_about(&mut self, f: f64, x: f32, plot_x1: f32, px_per_fs: f64) {
+        if !f.is_finite() || f <= 0.0 {
+            return;
+        }
+        let px = if self.px_per_fs > 0.0 {
+            self.px_per_fs
+        } else {
+            px_per_fs
+        };
+        if px <= 0.0 || plot_x1 <= x {
+            self.zoom_by(f);
+            return;
+        }
+        let t = self.t_right_fs as f64 - (plot_x1 - x) as f64 / px;
+        self.px_per_fs = (px * f).clamp(1e-12, 1e12);
+        self.t_right_fs =
+            (t + (plot_x1 - x) as f64 / self.px_per_fs).round() as i64;
+        self.follow = false;
+    }
+
+    /// Pan only if `t_fs` is off screen, just enough to bring it into view with
+    /// a little air. Find-edge and marker jumps use this: a marker the user
+    /// cannot see is worse than no marker at all. The geometry is passed in
+    /// because it comes from the frame that was just painted, and `View` must
+    /// not grow its own copy of it.
+    pub fn ensure_visible(&mut self, t_fs: i64, px_per_fs: f64, plot_w: f32) {
+        if px_per_fs <= 0.0 || plot_w <= 8.0 {
+            return;
+        }
+        let win = plot_w as f64 / px_per_fs; // fs across the plot
+        let px = (t_fs as f64 - (self.t_right_fs as f64 - win)) * px_per_fs;
+        let air = (win * 0.05) as i64;
+        if px < 8.0 {
+            // off the left edge: park it a little inside the left edge
+            self.t_right_fs = t_fs + win as i64 - air;
+            self.follow = false;
+        } else if px > plot_w as f64 - 8.0 {
+            // off the right edge: a little inside the right edge
+            self.t_right_fs = t_fs + air;
+            self.follow = false;
+        }
+    }
+
+    /// Horizontal pan in screen pixels. Scrolling back to look at the past
+    /// stops following, so the design can keep running behind the user.
+    pub fn pan_px(&mut self, dx: f32, px_per_fs: f64) {
+        if px_per_fs <= 0.0 || dx == 0.0 {
+            return;
+        }
+        self.t_right_fs = (self.t_right_fs as f64 + dx as f64 / px_per_fs).round() as i64;
+        self.follow = false;
+    }
+
+    /// Jump the right edge to `t` (e.g. `now`, or the end of the run) without
+    /// changing whether the window follows the run: `now` is a look, not a mode.
+    pub fn jump_to(&mut self, t_fs: i64) {
+        self.t_right_fs = t_fs;
+    }
+
+    /// Pin the right edge to simulation time and keep it there.
+    pub fn follow_now(&mut self, now_fs: i64) {
+        self.follow = true;
+        self.t_right_fs = now_fs;
+    }
+
+    pub fn set_row_h(&mut self, h: f32) {
+        self.row_h = h.clamp(MIN_ROW_H, MAX_ROW_H);
+    }
+
+    pub fn set_scroll(&mut self, s: f32, traces_h: f32, plot_h: f32) {
+        self.scroll = s.clamp(0.0, (traces_h - plot_h).max(0.0));
+    }
+
+    /// Zoom so that every recorded event of every trace is visible, with a
+    /// little air on both sides.
+    pub fn fit(&mut self, traces: &[Trace], plot_w: f32) {
+        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+        for t in traces {
+            if let (Some(a), Some(b)) = (t.first_t(), t.last_t()) {
+                lo = lo.min(a);
+                hi = hi.max(b);
+            }
+        }
+        let pw = plot_w as f64;
+        if lo > hi || pw <= 8.0 {
+            return;
+        }
+        let span = (hi - lo).max(1) as f64;
+        self.px_per_fs = ((pw - 16.0).max(1.0) / span).max(1e-12);
+        // 8 px of air each side, so the newest edge is not painted on the axis
+        let extra = 16.0 / self.px_per_fs;
+        self.t_right_fs = hi + (extra / 2.0).round() as i64;
+        self.follow = false;
+    }
+}
+
+// ---------------------------------------------------------------- painting
+
+/// Height of the time ruler drawn at the top of the plot.
+pub const RULER_H: f32 = 13.0;
+/// Approximate width of one glyph in 10.5 pt monospace. A real galley per run
+/// of a 100 000-event trace would cost more than the trace is worth; this only
+/// decides whether a value fits inside a bus segment, and the value column
+/// always shows it regardless.
+const CHAR_W: f32 = 6.4;
+/// Decimation: never draw more than this many segments per pixel of plot
+/// width. The picture coarsens; the stored data does not.
+const SEG_PER_PX: f32 = 3.0;
+
+/// Geometry produced by [`paint`], so that the row overlays drawn from
+/// `main.rs` (the remove button, the format menu) and every later hit test
+/// share one source of truth. The old `paint_waves` and `wave_row_controls`
+/// each recomputed the row arithmetic themselves, which is how they drifted.
+#[derive(Clone, Debug)]
+pub struct Geo {
+    pub plot: egui::Rect,
+    /// Rectangle of every row drawn, in trace order, starting at `first`.
+    pub rows: Vec<egui::Rect>,
+    /// Index of the first row drawn.
+    pub first: usize,
+    pub px_per_fs: f64,
+    pub t_right: i64,
+    /// Row pitch actually used, so a hit test does not re-derive it.
+    pub row_h: f32,
+}
+
+impl Geo {
+    pub fn x_of(&self, t_fs: i64) -> f32 {
+        (self.plot.max.x as f64 - (self.t_right - t_fs) as f64 * self.px_per_fs) as f32
+    }
+
+    pub fn t_of(&self, x: f32) -> i64 {
+        if self.px_per_fs <= 0.0 {
+            return self.t_right;
+        }
+        (self.t_right as f64 - (self.plot.max.x - x) as f64 / self.px_per_fs).round() as i64
+    }
+
+    /// Which trace a screen row belongs to, or `None` in the ruler or below
+    /// the last row.
+    pub fn row_at(&self, y: f32) -> Option<usize> {
+        if y < self.plot.min.y || self.row_h <= 0.0 {
+            return None;
+        }
+        let i = ((y - self.plot.min.y) / (self.row_h + 1.0)).floor() as usize;
+        if i > 4096 {
+            None
+        } else {
+            Some(self.first + i)
+        }
+    }
+}
+
+/// Paint the panel: background, ruler and ticks, one row per trace, the value
+/// column, and the marker line if there is one.
+pub fn paint(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    traces: &[Trace],
+    view: &View,
+    th: &Theme,
+    now_fs: i64,
+) -> Geo {
+    painter.rect_filled(rect, 0.0, th.board);
+    let x0 = rect.min.x + view.name_w + 6.0;
+    let x1 = (rect.max.x - view.val_w - 6.0).max(x0 + 10.0);
+    let plot = egui::Rect::from_min_max(
+        egui::pos2(x0, rect.min.y + RULER_H),
+        egui::pos2(x1, rect.max.y - 2.0),
+    );
+    if traces.is_empty() {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "\u{2301} waveform panel — inspect a port/net and press “add to waveforms”",
+            egui::FontId::proportional(12.0),
+            th.dim,
+        );
+        return Geo {
+            plot,
+            rows: Vec::new(),
+            first: 0,
+            px_per_fs: view.px_per_fs.max(0.0),
+            t_right: view.t_right_fs,
+            row_h: view.row_h,
+        };
+    }
+
+    // Resolve the effective zoom and right edge: a non-positive `px_per_fs`
+    // means fit, and fitting is recomputed every frame rather than stored, so
+    // a run that keeps going grows its own window instead of changing a zoom
+    // the user set.
+    let (px_per_fs, t_right) = if view.px_per_fs > 0.0 {
+        (view.px_per_fs, view.t_right_fs)
+    } else {
+        let (mut lo, mut hi) = (0_i64, now_fs.max(1));
+        for t in traces {
+            if let (Some(a), Some(b)) = (t.first_t(), t.last_t()) {
+                lo = lo.min(a);
+                hi = hi.max(b);
+            }
+        }
+        let span = (hi - lo).max(1) as f64;
+        let px = ((plot.width() as f64 - 16.0).max(1.0) / span).max(1e-12);
+        (px, hi + (8.0 / px).round() as i64)
+    };
+
+    // Row geometry. Rows are clipped by shortening them at the plot edges
+    // rather than by setting a painter clip: the painter handed to `paint` is
+    // shared with the panel around it, and a clip set here would silently
+    // outlive this call.
+    let row_h = view.row_h;
+    let step = (row_h + 1.0).max(1.0);
+    let max_scroll = (traces.len() as f32 * step - plot.height()).max(0.0);
+    let scroll = view.scroll.clamp(0.0, max_scroll);
+    let first = (scroll / step).floor() as usize;
+    let count = (((plot.height() / step).floor() as usize) + 1).min(traces.len() - first);
+    let rows: Vec<egui::Rect> = (0..count)
+        .map(|i| {
+            let y = (plot.min.y + i as f32 * step - scroll).max(plot.min.y);
+            let y1 = (y + row_h).min(plot.max.y);
+            egui::Rect::from_min_max(egui::pos2(rect.min.x, y), egui::pos2(rect.max.x, y1.max(y)))
+        })
+        .collect();
+    let geo = Geo {
+        plot,
+        rows: rows.clone(),
+        first,
+        px_per_fs,
+        t_right,
+        row_h: step,
+    };
+
+    paint_ruler(painter, plot, t_right, px_per_fs, th);
+
+    // Values are read at the marker when there is one, otherwise at the right
+    // edge: the column answers "what was this then?" for any window, which is
+    // the single thing the old panel could not answer at all.
+    let t_ref = view.marker_fs.unwrap_or(t_right);
+    let gutter = view.name_w + 4.0;
+
+    for (i, row) in rows.iter().enumerate() {
+        let ti = first + i;
+        if ti >= traces.len() {
+            break;
+        }
+        let tr = &traces[ti];
+        paint_name(painter, rect.min.x, gutter, *row, tr, th);
+        paint_trace(painter, plot, *row, tr, th, pal_rgb(ti), t_right, px_per_fs);
+        if let Some(v) = tr.value_at(t_ref) {
+            painter.text(
+                egui::pos2(plot.max.x + 5.0, row.center().y),
+                egui::Align2::LEFT_CENTER,
+                tr.show(v),
+                egui::FontId::monospace(10.5),
+                th.text,
+            );
+        }
+        painter.line_segment(
+            [
+                egui::pos2(rect.min.x + gutter, row.max.y + 0.5),
+                egui::pos2(rect.max.x - 2.0, row.max.y + 0.5),
+            ],
+            egui::Stroke::new(0.5, th.border),
+        );
+    }
+
+    if let Some(m) = view.marker_fs
+        && m <= t_right
+    {
+        let mx = geo.x_of(m);
+        if mx >= plot.min.x - 0.5 {
+            painter.line_segment(
+                [
+                    egui::pos2(mx, rect.min.y + 2.0),
+                    egui::pos2(mx, rect.max.y - 2.0),
+                ],
+                egui::Stroke::new(1.4, th.warn),
+            );
+        }
+    }
+    // "now": the right edge is the window, not necessarily the present, so the
+    // present gets its own line whenever it is inside the window.
+    if now_fs <= t_right {
+        let nx = geo.x_of(now_fs);
+        if nx >= plot.min.x - 0.5 {
+            painter.line_segment(
+                [
+                    egui::pos2(nx, rect.min.y + 2.0),
+                    egui::pos2(nx, plot.min.y - 1.0),
+                ],
+                egui::Stroke::new(1.4, th.accent),
+            );
+        }
+    }
+    geo
+}
+
+fn paint_ruler(painter: &egui::Painter, plot: egui::Rect, t_right: i64, px_per_fs: f64, th: &Theme) {
+    let step = tick_step_fs(px_per_fs, 64.0);
+    if step == i64::MAX || step <= 0 {
+        return;
+    }
+    let geo = Geo {
+        plot,
+        rows: Vec::new(),
+        first: 0,
+        px_per_fs,
+        t_right,
+        row_h: 0.0,
+    };
+    let t_left = geo.t_of(plot.min.x);
+    let mut t = t_left.div_euclid(step) * step;
+    let mut guard = 0usize;
+    while t <= t_right && guard < 2000 {
+        let x = geo.x_of(t);
+        if x >= plot.min.x - 0.5 {
+            painter.line_segment(
+                [egui::pos2(x, plot.min.y), egui::pos2(x, plot.max.y)],
+                egui::Stroke::new(1.0, th.border),
+            );
+            painter.text(
+                egui::pos2(x + 2.0, plot.min.y - 2.0),
+                egui::Align2::LEFT_BOTTOM,
+                fmt_tick(t),
+                egui::FontId::proportional(9.0),
+                th.dim,
+            );
+        }
+        t = t.saturating_add(step);
+        guard += 1;
+    }
+}
+
+/// The name gutter: hierarchical tail, left aligned, truncated to fit rather
+/// than run under the plot. Truncation keeps the *tail*, because that is the
+/// part that distinguishes `u_alu.y` from `u_mul.y`.
+fn paint_name(
+    painter: &egui::Painter,
+    x_min: f32,
+    gutter: f32,
+    row: egui::Rect,
+    tr: &Trace,
+    th: &Theme,
+) {
+    let font = egui::FontId::proportional(10.5);
+    let avail = (gutter - 22.0).max(16.0);
+    let label = tr.label();
+    let mut shown = label.as_str().to_string();
+    while shown.chars().count() > 1
+        && painter
+            .layout_no_wrap(shown.clone(), font.clone(), th.text)
+            .rect
+            .width()
+            > avail
+    {
+        shown.pop();
+        shown.push('…');
+    }
+    // A watched net that reads unknown or floating is usually the interesting
+    // one — undriven, contended, or not driven from this scope at all — so its
+    // name is tinted instead of looking like every other row.
+    let col = match tr.level_now() {
+        Some(Level::Unknown) => th.warn,
+        Some(Level::Float) => th.dim,
+        _ => th.text,
+    };
+    painter.text(
+        egui::pos2(x_min + 4.0, row.center().y),
+        egui::Align2::LEFT_CENTER,
+        shown,
+        font,
+        col,
+    );
+}
+
+/// Draw one trace inside the visible window. Events outside it are skipped by
+/// binary search, and a window holding more events than pixels is decimated,
+/// so a 100 000-event trace in a 900 px pane costs the same as a 20-event one.
+fn paint_trace(
+    painter: &egui::Painter,
+    plot: egui::Rect,
+    row: egui::Rect,
+    tr: &Trace,
+    th: &Theme,
+    col: egui::Color32,
+    t_right: i64,
+    px_per_fs: f64,
+) {
+    if tr.ev.is_empty() {
+        return;
+    }
+    let geo = Geo {
+        plot,
+        rows: Vec::new(),
+        first: 0,
+        px_per_fs,
+        t_right,
+        row_h: 0.0,
+    };
+    let t_left = geo.t_of(plot.min.x);
+    let from = tr.ev.partition_point(|e| e.t_fs < t_left).saturating_sub(1);
+    let to = tr.ev.partition_point(|e| e.t_fs <= t_right);
+    let to = to.min(tr.ev.len());
+    let visible = to.saturating_sub(from);
+    if visible == 0 {
+        return;
+    }
+    let cap = (plot.width() * SEG_PER_PX).max(16.0) as usize;
+    let stride = (visible / cap.max(1)).max(1);
+
+    let y_hi = row.min.y + 2.0;
+    let y_lo = (row.max.y - 3.0).max(y_hi);
+    let mid = (y_hi + y_lo) / 2.0;
+
+    if tr.is_scalar() {
+        let mut path: Vec<egui::Pos2> = Vec::new();
+        let mut prev: Option<Level> = None;
+        let mut i = from;
+        while i < to {
+            let e = &tr.ev[i];
+            let x0 = geo.x_of(e.t_fs.max(t_left));
+            let x1 = tr
+                .ev
+                .get(i + 1)
+                .map(|n| geo.x_of(n.t_fs.min(t_right + 1)))
+                .unwrap_or(plot.max.x)
+                .min(plot.max.x);
+            let lv = tr.level(&e.v);
+            match lv {
+                Level::High | Level::Low => {
+                    let y = if lv == Level::High { y_hi } else { y_lo };
+                    if let Some(p) = prev {
+                        let py = match p {
+                            Level::High => y_hi,
+                            Level::Low => y_lo,
+                            _ => mid,
+                        };
+                        if py != y {
+                            path.push(egui::pos2(x0, py));
+                        }
+                    }
+                    path.push(egui::pos2(x0, y));
+                    path.push(egui::pos2(x1, y));
+                }
+                Level::Float => {
+                    paint_float(painter, x0, x1, mid, col);
+                }
+                Level::Unknown => {
+                    paint_unknown(painter, x0, x1, y_hi, y_lo, th.warn);
+                }
+            }
+            prev = Some(lv);
+            i += stride;
+        }
+        if path.len() > 1 {
+            painter.add(egui::Shape::line(path, egui::Stroke::new(1.4, col)));
+        }
+        return;
+    }
+
+    // a bus: a band from low rail to high rail, the value written inside any
+    // segment wide enough to hold it, and a cross marking each transition
+    let fill = col.gamma_multiply(0.28);
+    let mut i = from;
+    while i < to {
+        let e = &tr.ev[i];
+        let x0 = geo.x_of(e.t_fs.max(t_left)).max(plot.min.x);
+        let x1 = tr
+            .ev
+            .get(i + 1)
+            .map(|n| geo.x_of(n.t_fs.min(t_right + 1)))
+            .unwrap_or(plot.max.x)
+            .min(plot.max.x);
+        if x1 > x0 + 0.5 {
+            painter.rect_filled(
+                egui::Rect::from_min_max(egui::pos2(x0, y_hi), egui::pos2(x1, y_lo)),
+                0.0,
+                fill,
+            );
+            for (a, b) in [
+                (egui::pos2(x0, y_hi), egui::pos2(x1, y_hi)),
+                (egui::pos2(x0, y_lo), egui::pos2(x1, y_lo)),
+            ] {
+                painter.line_segment([a, b], egui::Stroke::new(1.0, col));
+            }
+            if x0 > plot.min.x + 1.0 {
+                let s = 5.0f32.min((x1 - x0) / 2.0).min((y_lo - y_hi) / 2.0);
+                painter.line_segment(
+                    [egui::pos2(x0 - s, y_hi), egui::pos2(x0 + s, y_lo)],
+                    egui::Stroke::new(1.0, col),
+                );
+                painter.line_segment(
+                    [egui::pos2(x0 - s, y_lo), egui::pos2(x0 + s, y_hi)],
+                    egui::Stroke::new(1.0, col),
+                );
+            }
+            let txt = tr.show(&e.v);
+            if row.height() > 10.0
+                && (x1 - x0) > txt.chars().count() as f32 * CHAR_W + 6.0
+            {
+                painter.text(
+                    egui::pos2((x0 + x1) / 2.0, row.center().y),
+                    egui::Align2::CENTER_CENTER,
+                    txt,
+                    egui::FontId::monospace(10.5),
+                    th.text,
+                );
+            }
+        }
+        i += stride;
+    }
+}
+
+/// `z`: a mid-rail line drawn in dashes, because a solid mid-rail line looks
+/// like a weak driver, not a floating one.
+fn paint_float(painter: &egui::Painter, x0: f32, x1: f32, y: f32, col: egui::Color32) {
+    let mut x = x0;
+    while x < x1 {
+        let a = egui::pos2(x, y);
+        let b = egui::pos2((x + 4.0).min(x1), y);
+        painter.line_segment([a, b], egui::Stroke::new(1.4, col));
+        x += 8.0;
+    }
+}
+
+/// `x`: a band across the whole row height plus crosses, so it cannot be read
+/// as either level.
+fn paint_unknown(
+    painter: &egui::Painter,
+    x0: f32,
+    x1: f32,
+    y_hi: f32,
+    y_lo: f32,
+    col: egui::Color32,
+) {
+    painter.rect_filled(
+        egui::Rect::from_min_max(egui::pos2(x0, y_hi), egui::pos2(x1, y_lo)),
+        0.0,
+        col.gamma_multiply(0.35),
+    );
+    let mid = (y_hi + y_lo) / 2.0;
+    let s = ((y_lo - y_hi) / 2.0 * 0.7).max(1.0);
+    let mut x = x0 + 3.0;
+    while x < x1 {
+        painter.line_segment(
+            [egui::pos2(x - s, mid - s), egui::pos2(x + s, mid + s)],
+            egui::Stroke::new(1.0, col),
+        );
+        painter.line_segment(
+            [egui::pos2(x - s, mid + s), egui::pos2(x + s, mid - s)],
+            egui::Stroke::new(1.0, col),
+        );
+        x += 9.0;
+    }
+}
+
+// ------------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logic4::Bit;
+    use crate::sim::Val;
+
+    /// A four-state literal for the tests, written the way the board writes
+    /// them: `4'b01xz`, `8'hf0`, `12'd7`, `6'o43`. A bare string is binary.
+    fn val(text: &str) -> Val {
+        let (w, rest) = match text.find('\'') {
+            Some(i) => (text[..i].parse::<usize>().unwrap(), &text[i + 1..]),
+            None => (text.len(), text),
+        };
+        let kind = rest.chars().next().unwrap();
+        let body: String = rest[1..].chars().filter(|c| *c != '_').collect();
+        let mut lsb: Vec<Bit> = Vec::new();
+        if kind == 'd' {
+            let n: u128 = body.parse().unwrap_or(0);
+            for i in 0..w {
+                lsb.push(if (n >> i) & 1 == 1 { Bit::One } else { Bit::Zero });
+            }
+        } else {
+            let base: u32 = match kind { 'b' => 2, 'o' => 8, 'h' => 16, _ => 2 };
+            let group: u32 = if base == 2 { 1 } else if base == 8 { 3 } else { 4 };
+            let mut msb: Vec<Bit> = Vec::new();
+            for c in body.chars() {
+                match c {
+                    'x' | 'X' => msb.extend((0..group).map(|_| Bit::X)),
+                    'z' | 'Z' => msb.extend((0..group).map(|_| Bit::Z)),
+                    c => {
+                        let v = c.to_digit(base).expect("an octal/hex/binary digit");
+                        for k in (0..group).rev() {
+                            msb.push(if (v >> k) & 1 == 1 { Bit::One } else { Bit::Zero });
+                        }
+                    }
+                }
+            }
+            while msb.len() < w {
+                msb.insert(0, Bit::Zero);
+            }
+            if msb.len() > w {
+                // keep the low `w` bits, exactly as an over-wide literal would
+                msb.drain(0..msb.len() - w);
+            }
+            lsb = msb.into_iter().rev().collect();
+        }
+        Val {
+            bits: lsb,
+            signed: false,
+        }
+    }
+
+    fn snap(text: &str) -> Snapshot {
+        Snapshot::of(&val(text))
+    }
+
+    fn loc(w: usize) -> Loc {
+        Loc {
+            sig: 1,
+            path: vec![],
+            lo: 0,
+            w,
+        }
+    }
+
+    fn trace(name: &str, w: usize) -> Trace {
+        Trace {
+            loc: loc(w),
+            name: name.into(),
+            w,
+            signed: false,
+            fmt: Fmt::Auto,
+            invert: false,
+            ev: vec![],
+            dropped: 0,
+        }
+    }
+
+    #[test]
+    fn test_literal_helper_agrees_with_the_simulators_own_literals() {
+        // the tests are only worth as much as this helper; check it against the
+        // parser's own understanding of the same text
+        for (src, want) in [("4'b0101", 5u64), ("8'hf0", 240), ("12'd7", 7), ("6'b100011", 35), ("16'h6869", 0x6869)] {
+            let v = val(src);
+            let w = src[..src.find('\'').unwrap()].parse::<usize>().unwrap();
+            assert_eq!(v.bits.len(), w, "{src} width");
+            assert_eq!(v.as_u64(), want, "{src} value");
+        }
+        assert_eq!(val("4'b0101").binary(), "0101");
+        assert_eq!(val("4'b01xz").binary(), "01xz");
+    }
+
+    #[test]
+    fn time_is_exact_integer_fs() {
+        assert_eq!(t_fs(0.0), 0);
+        assert_eq!(t_fs(5.0), 5_000_000);
+        assert_eq!(t_fs(12.5), 12_500_000);
+        assert_eq!(t_fs(0.000_001), 1);
+        assert_eq!(fmt_t(t_fs(1520.0)), "1.520 us");
+        assert_eq!(fmt_t(t_fs(0.5)), "500.000 ps");
+        assert_eq!(fmt_t(999), "999 fs");
+        assert_eq!(fmt_t(t_fs(2000.0)), "2.000 us");
+        assert_eq!(fmt_t(-t_fs(2.0)), "-2.000 ns");
+        assert_eq!(fmt_tick(t_fs(20.0)), "20.00 ns");
+    }
+
+    #[test]
+    fn ruler_steps_are_decades_of_1_2_5() {
+        // 1 px per ns (1e-6 px/fs): a 64 px gap wants 100 ns
+        assert_eq!(tick_step_fs(1e-6, 64.0), 100_000_000);
+        // 0.1 px per ns: 64 px wants 640 ns, so the next 1/2/5 step up
+        assert_eq!(tick_step_fs(1e-7, 64.0), 1_000_000_000);
+        // absurd zoom: no step fits, and the ruler draws nothing rather than
+        // thousands of lines
+        assert_eq!(tick_step_fs(1e-18, 64.0), i64::MAX);
+    }
+
+    #[test]
+    fn snapshots_keep_every_state_and_width() {
+        for src in ["1'b1", "4'b01xz", "32'hdeadbeef", "70'b1"] {
+            let w = src[..src.find('\'').unwrap()].parse::<usize>().unwrap();
+            let v = val(src);
+            let s = Snapshot::of(&v);
+            for i in 0..w {
+                assert_eq!(s.bit(i), v.bits[i], "{src} bit {i}");
+            }
+        }
+        // Small up to 64 bits, Wide past that; the observable bits are the same
+        assert!(matches!(Snapshot::of(&val("64'h0")), Snapshot::Small { .. }));
+        assert!(matches!(Snapshot::of(&val("65'b0")), Snapshot::Wide(_)));
+        let w65 = Snapshot::of(&val("65'b1"));
+        assert_eq!(w65.bit(0), Bit::One);
+        assert_eq!(w65.bit(64), Bit::Zero);
+    }
+
+    #[test]
+    fn bases_write_the_same_digits_the_board_badges_do() {
+        let a = snap("4'b1010");
+        assert_eq!(Fmt::render(Fmt::Auto, 4, false, &a, false), "10");
+        assert_eq!(Fmt::render(Fmt::Hex, 4, false, &a, false), "4'ha");
+        assert_eq!(Fmt::render(Fmt::Bin, 4, false, &a, false), "4'b1010");
+        assert_eq!(Fmt::render(Fmt::Oct, 6, false, &snap("6'b100011"), false), "6'o43");
+        assert_eq!(Fmt::render(Fmt::Dec, 4, false, &snap("4'b1111"), false), "15");
+        assert_eq!(Fmt::render(Fmt::Signed, 4, true, &snap("4'b1111"), false), "-1");
+        // signedness comes from the signal, not from the format
+        assert_eq!(Fmt::render(Fmt::Auto, 4, true, &snap("4'b1111"), false), "-1");
+        // a 26-bit bus, which is the case the old panel drew as "high"
+        // 26 bits is 7 hex digits, so the top nibble prints as 0 — the same
+        // thing the board's own value badges print (README: "never elided")
+        assert_eq!(
+            Fmt::render(Fmt::Auto, 26, false, &snap("26'h4c4b20"), false),
+            "26'h04c4b20"
+        );
+        // ascii, most significant byte first
+        // Verilog packs a string with the first character in the high byte,
+        // so "hi" is 16'h6869, not 16'h6968
+        assert_eq!(Fmt::render(Fmt::Ascii, 16, false, &snap("16'h6869"), false), "hi");
+        assert_eq!(Fmt::render(Fmt::Ascii, 16, false, &snap("16'h6968"), false), "ih");
+        assert_eq!(Fmt::render(Fmt::Ascii, 8, false, &snap("8'h07"), false), "?");
+    }
+
+    #[test]
+    fn unknowns_never_become_a_digit_that_is_not_there() {
+        // lo bits 1 and 3 driven; bits 4,6 are x and bits 5,7 are z
+        let mix = Snapshot::Small {
+            lo: 0b1010_1010,
+            hi: 0b1111_0000,
+        };
+        assert_eq!(Fmt::render(Fmt::Hex, 8, false, &mix, false), "8'hxa");
+        assert_eq!(Fmt::render(Fmt::Auto, 8, false, &mix, false), "8'bzxzx1010");
+        assert_eq!(Fmt::render(Fmt::Bin, 8, false, &mix, false), "8'bzxzx1010");
+        // an entirely undriven byte is `z`, not 0 and not x
+        // z is the 11 code in both halves of the two-bit state encoding
+        let allz = Snapshot::Small {
+            lo: 0b1111_1111,
+            hi: 0b1111_1111,
+        };
+        assert_eq!(Fmt::render(Fmt::Hex, 8, false, &allz, false), "8'hzz");
+        assert_eq!(Fmt::render(Fmt::Auto, 1, false, &allz, false), "z");
+        // z against driven bits in the same digit is x: no digit can show both
+        let partly = Snapshot::Small { lo: 0b0000_0001, hi: 0b0000_1000 };
+        assert_eq!(Fmt::render(Fmt::Hex, 4, false, &partly, false), "4'hx");
+    }
+
+    #[test]
+    fn invert_changes_what_is_printed_and_how_it_is_drawn() {
+        let a = snap("4'b1010");
+        assert_eq!(Fmt::render(Fmt::Hex, 4, false, &a, false), "4'ha");
+        assert_eq!(Fmt::render(Fmt::Hex, 4, false, &a, true), "4'h5");
+        let one = snap("1'b1");
+        assert_eq!(Fmt::render(Fmt::Auto, 1, false, &one, false), "1");
+        assert_eq!(Fmt::render(Fmt::Auto, 1, false, &one, true), "0");
+        let t = trace("top.clk", 1);
+        assert_eq!(t.level(&one), Level::High);
+        assert_eq!(
+            Trace {
+                invert: true,
+                ..t.clone()
+            }
+            .level(&one),
+            Level::Low
+        );
+        let z = Snapshot::Small { lo: 1, hi: 1 };
+        let x = Snapshot::Small { lo: 0, hi: 1 };
+        assert_eq!(t.level(&z), Level::Float);
+        assert_eq!(t.level(&x), Level::Unknown);
+    }
+
+    #[test]
+    fn a_trace_records_changes_not_cycles() {
+        let mut t = Trace::new(loc(8), "top.cnt".into(), &val("8'd0"), 0);
+        for step in 0..10 {
+            t.record(step * 10, &val("8'd0"));
+        }
+        assert_eq!(t.ev.len(), 1, "an unchanged value costs one entry");
+        t.record(100, &val("8'd1"));
+        t.record(150, &val("8'd2"));
+        assert_eq!(t.ev.len(), 3);
+        assert!(t.value_at(-1).is_none(), "before the trace begins there is no data");
+        assert_eq!(t.value_at(0).map(|s| t.show(s)), Some("0".into()));
+        assert_eq!(t.value_at(120).map(|s| t.show(s)), Some("1".into()));
+        assert_eq!(t.value_at(100_000).map(|s| t.show(s)), Some("2".into()));
+        assert_eq!(t.next_edge(0), Some(100));
+        assert_eq!(t.next_edge(100), Some(150));
+        assert_eq!(t.prev_edge(150), Some(100));
+        assert_eq!(t.prev_edge(0), None);
+        // nearest_edge snaps to whichever side is closer
+        assert_eq!(t.nearest_edge(140), Some(150));
+        assert_eq!(t.nearest_edge(120), Some(100));
+        assert_eq!(t.nearest_edge(100), Some(100));
+    }
+
+    #[test]
+    fn the_cap_drops_the_oldest_and_says_so() {
+        let mut t = Trace::new(loc(1), "top.clk".into(), &val("1'b0"), 0);
+        let changes = (MAX_EV + TRIM_SLACK + 7) as i64;
+        for i in 1..=changes {
+            t.record(i, &val(if i % 2 == 0 { "1'b0" } else { "1'b1" }));
+        }
+        assert!(t.ev.len() <= MAX_EV + TRIM_SLACK, "the cap holds");
+        assert!(t.ev.len() >= MAX_EV, "and it keeps the whole cap");
+        assert!(t.dropped > 0, "truncation must be visible, not silent");
+        assert_eq!(t.dropped + t.ev.len(), changes as usize + 1);
+        assert_eq!(t.first_t(), Some(t.dropped as i64));
+    }
+
+    #[test]
+    fn a_reelaborated_width_restarts_the_trace_instead_of_lying() {
+        let mut t = Trace::new(loc(8), "top.x".into(), &val("8'd3"), 0);
+        t.record(10, &val("12'd3"));
+        assert_eq!(t.ev.len(), 1);
+        assert_eq!(t.w, 12);
+        assert_eq!(t.dropped, 0);
+    }
+
+    #[test]
+    fn labels_keep_the_part_that_tells_signals_apart() {
+        assert_eq!(trace("top.clk", 1).label(), "top.clk");
+        assert_eq!(trace("top.u_core.u_alu.y", 1).label(), "u_alu.y");
+        assert_eq!(trace("top.g_pe[0].q", 1).label(), "g_pe[0].q");
+    }
+
+    #[test]
+    fn zoom_and_pan_stop_following_the_run() {
+        let mut v = View::default();
+        v.follow_now(1000);
+        assert_eq!(v.t_right_fs, 1000);
+        assert!(v.follow);
+        v.pan_px(25.0, 2.5);
+        assert!(!v.follow);
+        assert_eq!(v.t_right_fs, 1010, "25 px at 2.5 px/fs is 10 fs");
+        let before = v.px_per_fs;
+        v.zoom_by(2.0);
+        assert_eq!(v.px_per_fs, before * 2.0);
+        v.zoom_by(0.0); // nonsense input changes nothing
+        v.zoom_by(-3.0);
+        assert_eq!(v.px_per_fs, before * 2.0);
+    }
+
+    #[test]
+    fn zoom_about_keeps_the_time_under_the_cursor() {
+        let mut v = View::default();
+        v.px_per_fs = 1.0;
+        v.t_right_fs = 1000;
+        let geo = |v: &View| Geo {
+            plot: egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(500.0, 10.0)),
+            rows: vec![],
+            first: 0,
+            px_per_fs: v.px_per_fs,
+            t_right: v.t_right_fs,
+            row_h: 0.0,
+        };
+        // the cursor sits at x=400, 100 px inside a right edge of x=500
+        assert_eq!(geo(&v).t_of(400.0), 900);
+        v.zoom_about(4.0, 400.0, 500.0, 1.0);
+        assert_eq!(v.px_per_fs, 4.0);
+        assert_eq!(geo(&v).t_of(400.0), 900, "the time under the cursor is the same");
+    }
+
+    #[test]
+    fn fit_brings_the_whole_recorded_run_into_view() {
+        let mut t = Trace::new(loc(1), "top.a".into(), &val("1'b0"), t_fs(0.0));
+        t.record(t_fs(500.0), &val("1'b1"));
+        let mut v = View::default();
+        v.fit(&[t], 1000.0);
+        let span_px = (t_fs(500.0) - t_fs(0.0)) as f64 * v.px_per_fs;
+        assert!(span_px <= 1000.0, "fit must fit: {span_px} px");
+        assert!(span_px > 800.0, "fit should not leave a huge margin: {span_px} px");
+        assert!(!v.follow);
+    }
+
+    #[test]
+    fn a_jump_only_pans_when_the_target_is_off_screen() {
+        let mut v = View::default();
+        // 1 px per fs, right edge at 1000 fs, 500 px wide => window is 500..1000
+        v.px_per_fs = 1.0;
+        v.t_right_fs = 1000;
+        v.ensure_visible(700, 1.0, 500.0);
+        assert_eq!(v.t_right_fs, 1000, "already visible, so nothing moves");
+        v.ensure_visible(1200, 1.0, 500.0);
+        assert_eq!(v.t_right_fs, 1225, "panned forward, with 25 fs of air");
+        assert!(!v.follow, "a jump out of the window stops following");
+        v.ensure_visible(400, 1.0, 500.0);
+        assert_eq!(v.t_right_fs, 875, "panned back, 400 now 25 fs inside the left edge");
+        // no geometry yet (nothing painted): a jump must not invent a window
+        let before = v.t_right_fs;
+        v.ensure_visible(9_000_000, 0.0, 0.0);
+        assert_eq!(v.t_right_fs, before);
+    }
+
+    #[test]
+    fn row_hit_testing_maps_a_screen_y_to_a_trace() {
+        let g = Geo {
+            plot: egui::Rect::from_min_max(egui::pos2(0.0, 10.0), egui::pos2(100.0, 110.0)),
+            rows: vec![
+                egui::Rect::from_min_max(egui::pos2(0.0, 10.0), egui::pos2(100.0, 30.0)),
+                egui::Rect::from_min_max(egui::pos2(0.0, 31.0), egui::pos2(100.0, 51.0)),
+            ],
+            first: 3,
+            px_per_fs: 1.0,
+            t_right: 0,
+            row_h: 20.0,
+        };
+        assert_eq!(g.row_at(9.0), None, "the ruler is not a row");
+        assert_eq!(g.row_at(10.0), Some(3));
+        assert_eq!(g.row_at(31.0), Some(4));
+    }
+}

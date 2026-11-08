@@ -103,6 +103,11 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
         "iverilog build / build and run (Output panel)",
     ),
     ("Ctrl+F5", "run the compiled simulation (vvp)"),
+    ("Wheel / Ctrl+Wheel over waves", "scroll / zoom the time axis"),
+    ("Drag over waves", "pan time; vertical drag scrolls rows"),
+    ("Right-click a wave", "drop a marker on the nearest transition"),
+    (", / .", "previous / next change of any watch (pointer over the panel)"),
+    ("m / Home", "marker at the right edge / follow the newest edge"),
 ];
 
 /// Which Help window is open.

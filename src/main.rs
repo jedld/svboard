@@ -31,6 +31,7 @@ mod sim;
 mod svbuild;
 mod term;
 mod theme;
+mod waves;
 
 use eframe::egui;
 use egui::{Color32, Context, Pos2, Rect, Sense, Stroke, Vec2};
@@ -40,17 +41,6 @@ use sim::{Loc, Sim, Val};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use theme::{Icon, Theme, activity_button, header, icon_button, list_row, list_row_scroll};
-
-const HIST: usize = 1600;
-
-#[derive(Clone)]
-struct Watch {
-    loc: Loc,
-    name: String,
-    /// Fixed-capacity ring of logic levels, newest at the back; oldest
-    /// samples are dropped from the front, never stretched.
-    trace: std::collections::VecDeque<bool>,
-}
 
 /// Inline Explorer prompt: what the typed name will be used for.
 #[derive(Clone, PartialEq)]
@@ -258,8 +248,7 @@ struct SimSlot {
     acc: f64,
     selected: Option<Loc>,
     sel_name: String,
-    watches: Vec<Watch>,
-    hist_len: usize,
+    watches: Vec<waves::Trace>,
     node_val: std::collections::HashMap<(usize, usize), String>,
     node_blink: std::collections::HashMap<(usize, usize), Instant>,
     focus: usize,
@@ -270,14 +259,7 @@ struct SimSlot {
 
 impl SimSlot {
     fn sample(&mut self) {
-        self.hist_len += 1;
-        for w in &mut self.watches {
-            let v = self.sim.read(&w.loc);
-            w.trace.push_back(v.as_u64() != 0);
-            while w.trace.len() > HIST {
-                w.trace.pop_front();
-            }
-        }
+        waves::record_all(&self.sim, &mut self.watches, self.sim.time_ns);
     }
 
     /// Advance a background simulation by `dt` seconds of wall time.
@@ -304,16 +286,20 @@ impl SimSlot {
     fn reset(&mut self) {
         self.sim.reset();
         self.running = false;
-        self.hist_len = 0;
         self.acc = 0.0;
         for w in &mut self.watches {
-            w.trace.clear();
+            w.clear();
         }
         self.node_val.clear();
         self.node_blink.clear();
     }
 }
 
+/// Append an event to every watched signal whose value moved since the last
+/// commit, and to no other. Two callers used to keep their own copy of this
+/// loop (`App::sample_all` and `SimSlot::sample`), which is how a parked tab's
+/// traces could drift away from what the panel assumes; both now go through
+/// here, and neither stores anything for a value that did not change.
 /// Probe every D flip-flop symbol on the drawn schematics and stamp the instant
 /// its stored value last changed (counters, registers, blinky FFs). The canvas
 /// flashes a ring around those symbols from that instant, so the blink always
@@ -525,8 +511,17 @@ struct App {
     acc: f64,
     selected: Option<Loc>,
     sel_name: String,
-    watches: Vec<Watch>,
-    hist_len: usize,
+    watches: Vec<waves::Trace>,
+    /// The waveform panel's one window onto every trace: zoom, right edge,
+    /// row height, scroll and marker. Kept on `App`, not on a `Watch`, because
+    /// it belongs to the panel rather than to any signal.
+    wview: waves::View,
+    /// The panel's rect and newest recorded time, from the last frame: the key
+    /// scope and the follow/now buttons need them outside the panel closure.
+    wave_hot: egui::Rect,
+    wave_now_fs: i64,
+    wave_px_per_fs: f64,
+    wave_plot_w: f32,
     /// Last sampled drawn value of every gate symbol on the canvas, keyed by
     /// (scope, node) — used to notice when a symbol's value just changed.
     node_val: std::collections::HashMap<(usize, usize), String>,
@@ -687,7 +682,11 @@ impl App {
             selected: None,
             sel_name: String::new(),
             watches: Vec::new(),
-            hist_len: 0,
+            wview: waves::View::default(),
+            wave_hot: egui::Rect::NOTHING,
+            wave_now_fs: 0,
+            wave_px_per_fs: 0.0,
+            wave_plot_w: 0.0,
             focus: usize::MAX,
             path_chain: Vec::new(),
             hover_port: None,
@@ -779,8 +778,28 @@ impl App {
     }
 }
 
+/// Stable identity of one signal location, for de-duplicating the watch list:
+/// two names can address the same bits, and one name can address different bits
+/// in different scopes.
 fn loc_key(l: &Loc) -> String {
     format!("{}:{:?}:{}:{}", l.sig, l.path, l.lo, l.w)
+}
+
+/// One action chosen from a waveform row's menu. Collected during painting and
+/// applied afterwards, because the menu is drawn from a closure holding the
+/// watch list immutably while the action has to change it.
+enum WaveAct {
+    Fmt(usize, waves::Fmt),
+    Invert(usize),
+    Copy(usize),
+    Remove(usize),
+}
+
+/// Do the waveform keys belong to this frame? The pointer has to be over the
+/// panel: `,`, `.` and `m` are ordinary characters to a terminal or a form, so
+/// a global binding would steal them from wherever the user is typing.
+fn wave_key_hot(panel: egui::Rect, pointer: Option<egui::Pos2>) -> bool {
+    pointer.is_some_and(|p| panel.contains(p))
 }
 
 impl App {
@@ -1001,7 +1020,6 @@ impl App {
             selected: self.selected.take(),
             sel_name: std::mem::take(&mut self.sel_name),
             watches: std::mem::take(&mut self.watches),
-            hist_len: std::mem::take(&mut self.hist_len),
             node_val: std::mem::take(&mut self.node_val),
             node_blink: std::mem::take(&mut self.node_blink),
             focus: std::mem::replace(&mut self.focus, usize::MAX),
@@ -1024,7 +1042,6 @@ impl App {
         self.selected = s.selected;
         self.sel_name = s.sel_name;
         self.watches = s.watches;
-        self.hist_len = s.hist_len;
         // a design that stepped while parked kept changing behind the canvas, so
         // its remembered flip-flop values are stale: re-priming the trackers
         // makes the ring flash on the *next* real change, not on a long-past one
@@ -1148,7 +1165,13 @@ impl App {
         );
         self.loaded = true;
         self.watches.clear();
-        self.hist_len = 0;
+        // A fresh design gets a window sized in clock periods, not in the old
+        // fixed 3 px per half-cycle sample: the same zoom now means the same
+        // thing whatever the clock rate slider is doing to simulation time.
+        self.wview.px_per_fs = waves::PX_PER_CYCLE / self.sim.clk_period.max(1e-9);
+        self.wview.t_right_fs = 0;
+        self.wview.marker_fs = None;
+        self.wview.follow = true;
         self.selected = None;
         self.reset_sim();
         self.need_fit = true;
@@ -1186,11 +1209,12 @@ impl App {
     fn reset_sim(&mut self) {
         self.sim.reset();
         self.running = false;
-        self.hist_len = 0;
         self.acc = 0.0;
         for w in &mut self.watches {
-            w.trace.clear();
+            w.clear();
         }
+        self.wview.t_right_fs = 0;
+        self.wview.marker_fs = None;
         self.node_val.clear();
         self.node_blink.clear();
     }
@@ -1225,17 +1249,7 @@ impl App {
     }
 
     fn sample_all(&mut self) {
-        self.hist_len += 1;
-        let vals: Vec<Val> = self.watches.iter().map(|w| self.sim.read(&w.loc)).collect();
-        for (i, w) in self.watches.iter_mut().enumerate() {
-            let v = &vals[i];
-            // circular buffer: append newest, drop oldest — the visible
-            // window stays a fixed number of cycles wide, never compresses
-            w.trace.push_back(v.as_u64() != 0);
-            while w.trace.len() > HIST {
-                w.trace.pop_front();
-            }
-        }
+        waves::record_all(&self.sim, &mut self.watches, self.sim.time_ns);
         self.detect_state_changes();
     }
 
@@ -1259,9 +1273,11 @@ impl App {
             return;
         }
         let v = self.sim.read(&loc);
-        let mut trace = std::collections::VecDeque::with_capacity(HIST);
-        trace.push_back(v.as_u64() != 0);
-        self.watches.push(Watch { loc, name, trace });
+        let t = waves::t_fs(self.sim.time_ns);
+        let tr = waves::Trace::new(loc, name, &v, t);
+        let now = tr.current().map(|s| tr.show(s)).unwrap_or_default();
+        self.status = format!("watching {} = {now}", tr.name);
+        self.watches.push(tr);
     }
 
     fn remove_watch(&mut self, i: usize) {
@@ -5804,11 +5820,37 @@ impl eframe::App for App {
             egui::Panel::bottom("waves")
                 .frame(fr(th.editor, 8, 4).stroke(Stroke::new(1.0, th.border)))
                 .resizable(true)
-                .default_size(120.0)
-                .size_range(60.0..=800.0)
+                .default_size(180.0)
+                .size_range(60.0..=900.0)
                 .show_inside(ui, |ui| {
                     ui.horizontal(|ui| {
                         header(ui, &th, "WAVEFORMS");
+                        if !self.watches.is_empty() {
+                            let ev: usize = self.watches.iter().map(|w| w.ev.len()).sum();
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} traces · {} recorded changes",
+                                    self.watches.len(),
+                                    ev
+                                ))
+                                .small()
+                                .color(th.dim),
+                            );
+                            let dropped: usize = self.watches.iter().map(|w| w.dropped).sum();
+                            if dropped > 0 {
+                                ui.label(
+                                    egui::RichText::new(format!("{dropped} older changes dropped"))
+                                        .small()
+                                        .color(th.warn),
+                                )
+                                .on_hover_text(
+                                    "The panel keeps a fixed number of changes per trace and \
+                                     discards the oldest ones. It says so rather than quietly \
+                                     showing a shorter history: clear signals you are not using, \
+                                     or export what you have (Export VCD) and re-run.",
+                                );
+                            }
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if icon_button(ui, &th, Icon::Close, "Hide Waveforms", 22.0, None)
                                 .clicked()
@@ -5820,24 +5862,152 @@ impl eframe::App for App {
                                     Some(serde_json::json!(false)),
                                 );
                             }
-                            if !self.watches.is_empty()
-                                && ui
-                                    .small_button("clear")
-                                    .on_hover_text("remove every signal from the waveform panel")
-                                    .clicked()
+                            if ui
+                                .small_button("clear")
+                                .on_hover_text("remove every signal from the waveform panel")
+                                .clicked()
                             {
                                 self.watches.clear();
+                                self.wview.marker_fs = None;
                                 self.status = "waveforms cleared".into();
+                            }
+                            if let Some(m) = self.wview.marker_fs {
+                                let now = waves::t_fs(self.sim.time_ns);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "marker {} (Δ {})",
+                                        waves::fmt_t(m),
+                                        waves::fmt_t(m - now)
+                                    ))
+                                    .small()
+                                    .color(th.warn),
+                                )
+                                .on_hover_text(
+                                    "Right-click the waves to drop a marker; it snaps to the \
+                                     nearest transition of the trace you clicked. The value \
+                                     column then reads every trace at the marker. Click clear, \
+                                     or add a marker far to the right, to get rid of it.",
+                                );
+                            }
+                            if ui
+                                .small_button("follow")
+                                .on_hover_text(
+                                    "keep the newest edge of every trace at the right edge",
+                                )
+                                .clicked()
+                            {
+                                let now = waves::t_fs(self.sim.time_ns);
+                                self.wview.follow_now(now);
+                            }
+                            if ui
+                                .small_button("now")
+                                .on_hover_text("jump the window to the current simulation time")
+                                .clicked()
+                            {
+                                let now = waves::t_fs(self.sim.time_ns);
+                                self.wview.jump_to(now);
+                            }
+                            if ui
+                                .small_button("fit")
+                                .on_hover_text(
+                                    "zoom so the whole recorded history of every trace fits",
+                                )
+                                .clicked()
+                            {
+                                let w = ui.available_width();
+                                self.wview.fit(&self.watches, w.max(200.0));
+                            }
+                            if icon_button(
+                                ui,
+                                &th,
+                                Icon::EdgePrev,
+                                "park the marker on the earlier change of any watch (,)",
+                                22.0,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                self.jump_edge(true);
+                            }
+                            if icon_button(
+                                ui,
+                                &th,
+                                Icon::EdgeNext,
+                                "park the marker on the next change of any watch (.)",
+                                22.0,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                self.jump_edge(false);
+                            }
+                            let marker = self.wview.marker_fs.is_some();
+                            if icon_button(
+                                ui,
+                                &th,
+                                Icon::Marker,
+                                "put a marker at the right edge of the window, or clear it (m)",
+                                22.0,
+                                if marker { Some(th.warn) } else { None },
+                            )
+                            .clicked()
+                            {
+                                self.toggle_marker();
+                            }
+                            if icon_button(ui, &th, Icon::ZoomIn, "Zoom in (Ctrl+wheel)", 22.0, None)
+                                .clicked()
+                            {
+                                self.wview.zoom_by(2.0);
+                            }
+                            if icon_button(
+                                ui,
+                                &th,
+                                Icon::ZoomOut,
+                                "Zoom out (Ctrl+wheel)",
+                                22.0,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                self.wview.zoom_by(0.5);
+                            }
+                            if ui
+                                .small_button("row −")
+                                .on_hover_text("shorter rows (more traces visible)")
+                                .clicked()
+                            {
+                                let h = self.wview.row_h;
+                                self.wview.set_row_h(h - 2.0);
+                            }
+                            if ui
+                                .small_button("row +")
+                                .on_hover_text("taller rows (easier to read)")
+                                .clicked()
+                            {
+                                let h = self.wview.row_h;
+                                self.wview.set_row_h(h + 2.0);
                             }
                         });
                     });
-                    // fill the whole panel so the rows scale with its height
+                    // The panel is a real interaction target now: the wheel
+                    // scrolls time, Ctrl+wheel zooms, dragging pans, and the
+                    // name gutter opens each row's menu.
                     let (resp, painter) = ui.allocate_painter(
                         Vec2::new(ui.available_width(), ui.available_height().max(40.0)),
-                        Sense::hover(),
+                        Sense::click_and_drag(),
                     );
-                    self.paint_waves(&resp, &painter);
-                    self.wave_row_controls(&resp, &ctx);
+                    let geo = self.paint_waves(&resp, &painter);
+                    self.wave_hot = resp.rect;
+                    self.wave_px_per_fs = geo.px_per_fs;
+                    self.wave_plot_w = geo.plot.width();
+                    self.wave_now_fs = self
+                        .watches
+                        .iter()
+                        .filter_map(|w| w.last_t())
+                        .max()
+                        .unwrap_or(0);
+                    self.wave_navigate(&resp, &geo);
+                    self.wave_row_controls(&resp, &geo, &ctx);
                 });
         }
 
@@ -6404,6 +6574,24 @@ impl eframe::App for App {
                 }
                 if i.key_pressed(egui::Key::ArrowRight) {
                     self.step_cycle();
+                }
+                // The waveform keys are scoped to the pointer being over the
+                // panel: `,`, `.` and `m` are ordinary characters to a terminal
+                // or a form, so binding them globally would steal them.
+                if wave_key_hot(self.wave_hot, i.pointer.hover_pos()) {
+                    if i.key_pressed(egui::Key::Comma) {
+                        self.jump_edge(true);
+                    }
+                    if i.key_pressed(egui::Key::Period) {
+                        self.jump_edge(false);
+                    }
+                    if i.key_pressed(egui::Key::M) {
+                        self.toggle_marker();
+                    }
+                    if i.key_pressed(egui::Key::Home) {
+                        self.wview.follow_now(self.wave_now_fs);
+                        self.status = format!("following {}", waves::fmt_t(self.wave_now_fs));
+                    }
                 }
             });
         }
@@ -7382,200 +7570,258 @@ impl App {
             });
     }
 
-    /// Samples-per-pixel used when drawing the waveform window. Each sample is
-    /// at least this wide, so a 2-samples/clock-period signal renders as a
-    /// crisp square wave instead of a solid block. Older samples scroll off the
-    /// left edge (newest always pinned to the right = "current time").
-    const PX_PER_SAMPLE: f32 = 3.0;
-
-    fn paint_waves(&mut self, resp: &egui::Response, painter: &egui::Painter) {
-        let th = self.th;
-        let r = resp.rect;
-        painter.rect_filled(r, 0.0, th.board);
-        if self.watches.is_empty() {
-            painter.text(
-                r.center(),
-                egui::Align2::CENTER_CENTER,
-                "⌁ waveform panel — inspect a port/net and press “add to waveforms”",
-                egui::FontId::proportional(12.0),
-                th.dim,
-            );
-            return;
+    /// Paint the waveform panel and hand back the geometry it used, so the row
+    /// overlays and the hit tests below cannot drift from what was drawn. The
+    /// old panel computed the row arithmetic twice — once here and once in
+    /// `wave_row_controls` — which is how the remove buttons ended up off their
+    /// rows in the first place.
+    fn paint_waves(&mut self, resp: &egui::Response, painter: &egui::Painter) -> waves::Geo {
+        let now = waves::t_fs(self.sim.time_ns);
+        if self.wview.follow {
+            self.wview.t_right_fs = now;
         }
-        let x0 = r.min.x + 140.0;
-        let wpx = (r.max.x - x0 - 12.0).max(10.0);
-        // how many samples fit in the window (newest on the right)
-        let vis = (wpx / Self::PX_PER_SAMPLE).floor() as usize;
-        let row_h = (r.height() - 14.0) / self.watches.len().max(1) as f32;
-        let right = r.max.x - 12.0;
-        // label gutter divider + how far back the fixed-width window reaches
-        painter.line_segment(
-            [
-                Pos2::new(x0 - 6.0, r.min.y + 4.0),
-                Pos2::new(x0 - 6.0, r.max.y - 6.0),
-            ],
-            Stroke::new(1.0, th.border),
-        );
-        painter.text(
-            Pos2::new(x0 - 10.0, r.min.y + 2.0),
-            egui::Align2::RIGHT_TOP,
-            format!("last {vis} samples"),
-            egui::FontId::proportional(9.0),
-            th.dim,
-        );
-
-        // vertical time gridlines every ~56px, anchored to the right edge so a
-        // gridline sits exactly on "now"
-        let gstep = ((56.0 / Self::PX_PER_SAMPLE).floor().max(1.0) as usize).max(1);
-        let gpx = gstep as f32 * Self::PX_PER_SAMPLE;
-        let mut gx = r.max.x - 12.0;
-        while gx > x0 {
-            painter.line_segment(
-                [Pos2::new(gx, r.min.y + 6.0), Pos2::new(gx, r.max.y - 8.0)],
-                Stroke::new(1.0, th.border),
-            );
-            gx -= gpx;
-        }
-
-        for (i, w) in self.watches.iter().enumerate() {
-            let y = r.min.y + 6.0 + row_h * i as f32;
-            let y_hi = y + 3.0;
-            let y_lo = y + row_h - 5.0;
-            let col = th.wire(pal_rgb(i));
-            // signal name, clipped to the label gutter so it can't run into
-            // the remove button (the tooltip/hover on the button shows more)
-            let short: String = {
-                let nm = w.name.rsplit('.').next().unwrap_or(&w.name);
-                nm.chars().take(15).collect::<String>()
-            };
-            let short = if short.chars().count()
-                < w.name.rsplit('.').next().unwrap_or("").chars().count()
-            {
-                format!("{short}…")
-            } else {
-                short
-            };
-            painter.text(
-                Pos2::new(r.min.x + 6.0, y + row_h * 0.5),
-                egui::Align2::LEFT_CENTER,
-                short,
-                egui::FontId::proportional(10.5),
-                th.text,
-            );
-            if w.trace.len() < 2 {
-                continue;
-            }
-            let n = w.trace.len();
-            // Fixed sample width: the panel is a sliding window of the newest
-            // `vis` samples. Older samples scroll off the left edge instead of
-            // being squashed into the same pixels (which made the trace
-            // "compress and get smaller over time").
-            let start = n.saturating_sub(vis);
-            let cnt = n - start;
-            let sw = Self::PX_PER_SAMPLE;
-            let x_of = |k: usize| right - (n - start - k) as f32 * sw;
-            let tr = &w.trace;
-            let mut pts: Vec<Pos2> = Vec::with_capacity(cnt * 2 + 2);
-            let mut prev_hi = tr[start];
-            pts.push(Pos2::new(x_of(0), if prev_hi { y_hi } else { y_lo }));
-            for k in 0..cnt {
-                let hi = tr[start + k];
-                let xx = x_of(k);
-                if k > 0 && hi != prev_hi {
-                    pts.push(Pos2::new(xx, if prev_hi { y_hi } else { y_lo }));
-                }
-                pts.push(Pos2::new(xx, if hi { y_hi } else { y_lo }));
-                prev_hi = hi;
-            }
-            // fill high runs so it reads as a digital waveform, not a thin line
-            let fill = col.gamma_multiply(0.35);
-            let mut run_start: Option<usize> = None;
-            for k in 0..=cnt {
-                let hi = if k < cnt { tr[start + k] } else { false };
-                if hi && run_start.is_none() {
-                    run_start = Some(k);
-                } else if !hi && run_start.is_some() {
-                    let s = run_start.take().unwrap();
-                    let x1 = x_of(s);
-                    let x2 = x_of(k).max(x1 + 1.0);
-                    painter.rect_filled(
-                        Rect::from_min_max(Pos2::new(x1, y_hi), Pos2::new(x2, y_lo)),
-                        0.0,
-                        fill,
-                    );
-                }
-            }
-            painter.add(egui::Shape::line(pts, Stroke::new(1.4, col)));
-            // row baseline
-            painter.line_segment(
-                [Pos2::new(x0, y_lo + 3.0), Pos2::new(right, y_lo + 3.0)],
-                Stroke::new(0.5, th.border),
-            );
-        }
-
-        // ---- current-time marker at the right edge of the plot ----
-        let now_x = r.max.x - 12.0;
-        painter.line_segment(
-            [
-                Pos2::new(now_x, r.min.y + 2.0),
-                Pos2::new(now_x, r.max.y - 8.0),
-            ],
-            Stroke::new(1.6, th.accent),
-        );
-        let t = self.sim.time_ns;
-        let lbl = if t >= 1000.0 {
-            format!("{:.2} us", t / 1000.0)
-        } else {
-            format!("{:.0} ns", t)
-        };
-        painter.text(
-            Pos2::new(r.max.x - 12.0, r.min.y + 2.0),
-            egui::Align2::RIGHT_TOP,
-            format!("▸ {lbl}"),
-            egui::FontId::proportional(10.5),
-            th.accent,
-        );
+        waves::paint(
+            painter,
+            resp.rect,
+            &self.watches,
+            &self.wview,
+            &self.th,
+            now,
+        )
     }
 
-    /// Remove (×) buttons over the waveform panel's label gutter, one per
-    /// watched signal. Drawn as real egui widgets on a hover-order layer so
-    /// they are clickable even though the panel itself is a painter.
-    fn wave_row_controls(&mut self, resp: &egui::Response, ctx: &Context) {
+    /// Time scroll, Ctrl+wheel zoom, drag to pan, row scroll. No keys: `Space`
+    /// and `→` drive the simulation from anywhere in the app, and the panel is
+    /// not a text focus, so a bare `,` or `.` here would be a guess about where
+    /// the user meant it. The waveform keys GTKWave-style arrive with the
+    /// marker and edge search, which need a focus target of their own.
+    fn wave_navigate(&mut self, resp: &egui::Response, geo: &waves::Geo) {
+        if self.watches.is_empty() || geo.px_per_fs <= 0.0 {
+            return;
+        }
+        let name_w = self.wview.name_w;
+        let ptr = resp.interact_pointer_pos();
+        let over_plot = ptr.is_some_and(|p| p.x >= resp.rect.min.x + name_w);
+        if resp.hovered() {
+            let (zoom, sc, shift) = resp.ctx.input(|i| {
+                (
+                    i.zoom_delta(),
+                    i.smooth_scroll_delta,
+                    i.modifiers.shift || i.modifiers.command,
+                )
+            });
+            if zoom != 1.0 {
+                match ptr {
+                    Some(p) => {
+                        self.wview
+                            .zoom_about(zoom as f64, p.x, geo.plot.max.x, geo.px_per_fs)
+                    }
+                    None => self.wview.zoom_by(zoom as f64),
+                }
+            } else if sc.y != 0.0 {
+                if over_plot && !shift {
+                    // Wheel over the waves scrolls time: scrolling down moves
+                    // the window towards the past, so the traces slide right,
+                    // the same direction a page scrolls.
+                    self.wview.pan_px(-sc.y, geo.px_per_fs);
+                } else {
+                    let h = self.watches.len() as f32 * (self.wview.row_h + 1.0);
+                    let s = self.wview.scroll + sc.y;
+                    self.wview.set_scroll(s, h, geo.plot.height());
+                }
+            }
+            if sc.x != 0.0 && over_plot {
+                self.wview.pan_px(sc.x, geo.px_per_fs);
+            }
+        }
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            if d.x != 0.0 {
+                self.wview.pan_px(d.x, geo.px_per_fs);
+            }
+            if d.y != 0.0 {
+                let h = self.watches.len() as f32 * (self.wview.row_h + 1.0);
+                let s = self.wview.scroll + d.y;
+                self.wview.set_scroll(s, h, geo.plot.height());
+            }
+        }
+        if resp.secondary_clicked() && ptr.is_some_and(|p| p.x >= resp.rect.min.x + name_w) {
+            // Right-click on the waves drops the marker. If the click landed on
+            // a trace, the marker snaps to that trace's nearest transition:
+            // a marker a few pixels off an edge prints a value that looks
+            // wrong and is technically correct, which is the worst outcome.
+            if let Some(p) = ptr {
+                let t = geo.t_of(p.x);
+                let snapped = match geo.row_at(p.y) {
+                    Some(ti) => self.watches.get(ti).and_then(|w| w.nearest_edge(t)),
+                    None => None,
+                };
+                self.wview.marker_fs = Some(snapped.unwrap_or(t));
+            }
+        }
+    }
+
+    /// Move the marker to the next/previous change of *any* watched trace.
+    ///
+    /// Edge search runs over the whole watch list rather than one row: the
+    /// transition worth stopping at is usually on a different signal than the
+    /// one under the cursor, and the marker is shared.
+    fn jump_edge(&mut self, back: bool) {
+        let from = self.wview.marker_fs.unwrap_or(self.wview.t_right_fs);
+        let to = if back {
+            self.watches.iter().filter_map(|w| w.prev_edge(from)).max()
+        } else {
+            self.watches.iter().filter_map(|w| w.next_edge(from)).min()
+        };
+        match to {
+            Some(t) => {
+                self.wview.follow = false;
+                self.wview.marker_fs = Some(t);
+                self.wview
+                    .ensure_visible(t, self.wave_px_per_fs, self.wave_plot_w);
+                self.status = format!(
+                    "{} edge at {}",
+                    if back { "previous" } else { "next" },
+                    waves::fmt_t(t)
+                );
+            }
+            None => self.status = format!(
+                "no {} edge after {}",
+                if back { "earlier" } else { "later" },
+                waves::fmt_t(from)
+            ),
+        }
+    }
+
+    /// Drop the marker at the right edge of the window, or clear it if one is
+    /// already parked there.
+    fn toggle_marker(&mut self) {
+        match self.wview.marker_fs {
+            Some(t) if (t - self.wview.t_right_fs).abs() < 2 => {
+                self.wview.marker_fs = None;
+                self.status = "marker cleared".into();
+            }
+            _ => {
+                let t = self.wview.t_right_fs;
+                self.wview.marker_fs = Some(t);
+                self.status = format!("marker at {}", waves::fmt_t(t));
+            }
+        }
+    }
+
+    /// The row overlays: a `×` remove button and a right-click menu on the name
+    /// gutter (base, invert, copy name, remove). These are real egui widgets on
+    /// a hover-order layer, because the panel body itself is a painter.
+    fn wave_row_controls(&mut self, resp: &egui::Response, geo: &waves::Geo, ctx: &Context) {
         if self.watches.is_empty() {
             return;
         }
         let th = self.th;
         let r = resp.rect;
-        let row_h = (r.height() - 14.0) / self.watches.len().max(1) as f32;
-        // button sits at the right end of the label gutter (x < plot start)
-        let bx = r.min.x + 140.0 - 18.0;
-        let mut remove: Option<usize> = None;
+        let name_w = self.wview.name_w;
+        let watches = &self.watches;
+        let mut act: Option<WaveAct> = None;
         egui::Area::new(egui::Id::new("svboard-wave-rows"))
             .fixed_pos(r.min)
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
-                for i in 0..self.watches.len() {
-                    let cy = r.min.y + 6.0 + row_h * (i as f32 + 0.5);
-                    let rect = Rect::from_center_size(Pos2::new(bx, cy), Vec2::splat(13.0));
-                    let resp = ui
+                for (i, row) in geo.rows.iter().enumerate() {
+                    let ti = geo.first + i;
+                    if ti >= watches.len() {
+                        break;
+                    }
+                    let cell = Rect::from_min_max(
+                        Pos2::new(r.min.x + 2.0, row.min.y),
+                        Pos2::new(r.min.x + name_w - 18.0, row.max.y),
+                    );
+                    let cr = ui
+                        .interact(cell, ui.id().with(("wave-row", ti)), Sense::click())
+                        .on_hover_text(format!(
+                            "{}\nright-click: base, invert, copy name, remove",
+                            watches[ti].name
+                        ))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let cur = watches[ti].fmt;
+                    let inv = watches[ti].invert;
+                    cr.context_menu(|ui| {
+                        ui.label(egui::RichText::new("value base").small().color(th.dim));
+                        ui.horizontal(|ui| {
+                            for f in waves::Fmt::ALL {
+                                if ui
+                                    .selectable_label(cur == f, f.label())
+                                    .on_hover_text(format!(
+                                        "show {} in {}",
+                                        watches[ti].name,
+                                        f.label()
+                                    ))
+                                    .clicked()
+                                {
+                                    act = Some(WaveAct::Fmt(ti, f));
+                                    ui.close();
+                                }
+                            }
+                        });
+                        if ui
+                            .button(format!("invert: {}", if inv { "on" } else { "off" }))
+                            .on_hover_text("draw and print the complement of this trace")
+                            .clicked()
+                        {
+                            act = Some(WaveAct::Invert(ti));
+                            ui.close();
+                        }
+                        if ui.button("copy full name").clicked() {
+                            act = Some(WaveAct::Copy(ti));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("remove").clicked() {
+                            act = Some(WaveAct::Remove(ti));
+                            ui.close();
+                        }
+                    });
+                    let rect = Rect::from_center_size(
+                        Pos2::new(r.min.x + name_w - 10.0, row.center().y),
+                        Vec2::splat(13.0),
+                    );
+                    let xr = ui
                         .put(
                             rect,
                             egui::Button::new(egui::RichText::new("×").small()).frame(false),
                         )
                         .on_hover_text(format!(
                             "remove {} from the waveform panel",
-                            self.watches[i].name
+                            watches[ti].name
                         ));
-                    if resp.hovered() {
+                    if xr.hovered() {
                         ui.painter().circle_filled(rect.center(), 7.5, th.pill);
                     }
-                    if resp.clicked() {
-                        remove = Some(i);
+                    if xr.clicked() {
+                        act = Some(WaveAct::Remove(ti));
                     }
                 }
             });
-        if let Some(i) = remove {
-            self.remove_watch(i);
+        match act {
+            Some(WaveAct::Fmt(i, f)) => {
+                if i < self.watches.len() {
+                    self.watches[i].fmt = f;
+                    self.status = format!("{}: {} base", self.watches[i].name, f.label());
+                }
+            }
+            Some(WaveAct::Invert(i)) => {
+                if i < self.watches.len() {
+                    self.watches[i].invert = !self.watches[i].invert;
+                    self.status = format!("{}: invert {}", self.watches[i].name, if self.watches[i].invert { "on" } else { "off" });
+                }
+            }
+            Some(WaveAct::Copy(i)) => {
+                if let Some(w) = self.watches.get(i) {
+                    let n = w.name.clone();
+                    ctx.copy_text(n);
+                    self.status = "copied signal name".into();
+                }
+            }
+            Some(WaveAct::Remove(i)) => self.remove_watch(i),
+            None => {}
         }
     }
 }
@@ -8012,24 +8258,24 @@ mod gate_detail_tests {
         app.cur_key = Some("clock".into());
         app.rate_mhz = 100.0;
         app.step_cycle();
-        assert_eq!((app.sim.cycles, app.sim.time_ns, app.hist_len), (1, 10.0, 1));
+        assert_eq!((app.sim.cycles, app.sim.time_ns), (1, 10.0));
         app.running = true;
         app.tick_simulation(0.005);
-        assert_eq!((app.sim.cycles, app.sim.time_ns, app.hist_len), (2, 15.0, 2));
+        assert_eq!((app.sim.cycles, app.sim.time_ns), (2, 15.0));
         app.running = false;
         app.tick_simulation(1.0);
         assert_eq!(app.sim.time_ns, 15.0);
         app.running = true;
         let mut slot = app.take_slot().unwrap();
         slot.tick(0.005);
-        assert_eq!((slot.sim.cycles, slot.sim.time_ns, slot.hist_len), (2, 20.0, 3));
+        assert_eq!((slot.sim.cycles, slot.sim.time_ns), (2, 20.0));
         slot.tick(0.005);
-        assert_eq!((slot.sim.cycles, slot.sim.time_ns, slot.hist_len), (3, 25.0, 4));
+        assert_eq!((slot.sim.cycles, slot.sim.time_ns), (3, 25.0));
         slot.running = false;
         slot.tick(1.0);
         assert_eq!(slot.sim.time_ns, 25.0);
         slot.reset();
-        assert_eq!((slot.sim.cycles, slot.sim.time_ns, slot.hist_len, slot.acc), (0, 0.0, 0, 0.0));
+        assert_eq!((slot.sim.cycles, slot.sim.time_ns, slot.acc), (0, 0.0, 0.0));
         app.put_slot(slot);
         app.acc = 0.2;
         app.reset_sim();
@@ -8428,5 +8674,340 @@ mod gate_detail_tests {
             "New Folder in the menu opens the create prompt"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Waveform panel: the watch list, and what the panel actually draws.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod wave_panel_tests {
+    use super::*;
+
+    const COUNTER: &str = "module top(input clk, input en);\
+         wire floating;\
+         assign floating = 1'bz;\
+         wire unk;\
+         assign unk = 1'bx;\
+         reg [7:0] q;\
+         always @(posedge clk) q <= q + 8'd1;\
+         endmodule";
+
+    /// An `App` with the counter elaborated and no files behind it, the same
+    /// way the clock-stepping tests build one.
+    fn loaded() -> App {
+        let design = parser::Parser::new(lexer::tokenize(COUNTER), "counter.sv").parse_design();
+        let mut app = App::blank();
+        app.sim = Sim::new(design);
+        app.sim.build("top");
+        app.loaded = true;
+        app.cur_key = Some("counter".into());
+        app.rate_mhz = 100.0; // a 10 ns clock period
+        app
+    }
+
+    fn loc_of(app: &App, name: &str) -> Loc {
+        let sid = app.sim.scopes[app.sim.top]
+            .signals
+            .get(name)
+            .copied()
+            .unwrap_or_else(|| panic!("no signal {name} in top"));
+        Loc {
+            sig: sid,
+            path: vec![],
+            lo: 0,
+            w: app.sim.sigs[sid].w,
+        }
+    }
+
+    /// Paint the panel into a headless egui frame and return the frame output
+    /// plus the panel geometry, the way the board hover tests drive painting.
+    fn painted(app: &mut App, w: f32, h: f32) -> (egui::FullOutput, waves::Geo) {
+        let ctx = Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+            ..Default::default()
+        };
+        let mut geo = waves::Geo {
+            plot: Rect::NOTHING,
+            rows: Vec::new(),
+            first: 0,
+            px_per_fs: 0.0,
+            t_right: 0,
+            row_h: 0.0,
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let (resp, painter) = ui.allocate_painter(Vec2::new(w, h), Sense::hover());
+            geo = app.paint_waves(&resp, &painter);
+        });
+        // the font atlas deltas are for a real rendering pass; a headless test
+        // only reads shapes, so they are dropped the way the other UI tests do
+        out.textures_delta.clear();
+        (out, geo)
+    }
+
+    fn words(out: &egui::FullOutput) -> Vec<String> {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_watch_is_added_once_and_the_panel_says_what_it_captured() {
+        let mut app = loaded();
+        let l = loc_of(&app, "q");
+        app.add_watch(l.clone(), "top.q".into());
+        app.add_watch(l.clone(), "top.q".into());
+        assert_eq!(app.watches.len(), 1, "the same location is never watched twice");
+        // adding reports the value it seeded the trace with, because without
+        // that first event the panel has nothing to draw before the first change
+        assert!(app.status.starts_with("watching top.q = "), "{}", app.status);
+        app.remove_watch(0);
+        assert!(app.watches.is_empty());
+        assert!(app.status.contains("removed top.q"), "{}", app.status);
+    }
+
+    #[test]
+    fn changes_are_recorded_not_cycles() {
+        let mut app = loaded();
+        let l = loc_of(&app, "q");
+        app.add_watch(l.clone(), "top.q".into());
+        app.add_watch(loc_of(&app, "en"), "top.en".into());
+        // 12 clock cycles: q moves every cycle, en never moves
+        for _ in 0..12 {
+            app.step_cycle();
+        }
+        assert_eq!(app.watches[0].ev.len(), 13, "one per change, plus the initial value");
+        assert_eq!(app.watches[1].ev.len(), 1, "a signal that never moved costs one entry");
+        assert_eq!(app.watches[0].last_t(), Some(waves::t_fs(app.sim.time_ns)));
+        assert_eq!(app.watches[0].dropped, 0);
+    }
+
+    #[test]
+    fn a_parked_tab_keeps_the_changes_it_recorded() {
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "q"), "top.q".into());
+        app.step_cycle();
+        app.step_cycle();
+        let mut slot = app.take_slot().expect("a loaded design parks");
+        slot.tick(1.0);
+        let parked = slot.watches[0].ev.len();
+        assert!(parked > 1, "a parked design keeps stepping and recording");
+        app.put_slot(slot);
+        assert_eq!(app.watches.len(), 1);
+        assert_eq!(app.watches[0].ev.len(), parked, "switching back loses nothing");
+    }
+
+    #[test]
+    fn reset_clears_every_trace_and_the_marker() {
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "q"), "top.q".into());
+        for _ in 0..4 {
+            app.step_cycle();
+        }
+        assert_eq!(app.watches[0].ev.len(), 5);
+        app.wview.marker_fs = Some(1234);
+        app.reset_sim();
+        assert!(app.watches[0].ev.is_empty());
+        assert_eq!(app.watches[0].dropped, 0);
+        assert_eq!(app.wview.marker_fs, None);
+        // the first sample after a reset re-seeds the trace from the new value
+        app.sample_all();
+        assert_eq!(app.watches[0].ev.len(), 1);
+    }
+
+    #[test]
+    fn the_session_watch_list_comes_back_as_watches() {
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "q"), "top.q".into());
+        let names: Vec<String> = app.watches.iter().map(|w| w.name.clone()).collect();
+        app.watches.clear();
+        app.restore_waveforms(&names);
+        assert_eq!(app.watches.len(), 1);
+        assert_eq!(app.watches[0].name, "top.q");
+    }
+
+    #[test]
+    fn a_bus_is_drawn_with_its_value_not_as_a_level() {
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "q"), "top.q".into());
+        for _ in 0..12 {
+            app.step_cycle();
+        }
+        app.watches[0].fmt = waves::Fmt::Hex;
+        let (out, geo) = painted(&mut app, 900.0, 200.0);
+        assert_eq!(geo.rows.len(), 1, "one row for one trace");
+        let w = words(&out);
+        // 12 cycles at 10 ns is 120 ns of history; q has reached 12
+        assert!(
+            w.iter().any(|t| t == "8'h0c"),
+            "expected the counter's value in the panel, got {w:?}"
+        );
+        assert!(
+            w.iter().any(|t| t == "q" || t == "top.q"),
+            "the name gutter shows the signal, got {w:?}"
+        );
+    }
+
+    #[test]
+    fn the_default_base_prints_a_bus_in_decimal_not_high() {
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "q"), "top.q".into());
+        for _ in 0..7 {
+            app.step_cycle();
+        }
+        let (out, _) = painted(&mut app, 900.0, 200.0);
+        let w = words(&out);
+        assert!(w.iter().any(|t| t == "7"), "auto base reads as decimal: {w:?}");
+        app.watches[0].fmt = waves::Fmt::Bin;
+        let (out, _) = painted(&mut app, 900.0, 200.0);
+        let w = words(&out);
+        assert!(w.iter().any(|t| t == "8'b00000111"), "binary base: {w:?}");
+    }
+
+    #[test]
+    fn an_unknown_net_is_never_printed_as_a_zero() {
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "floating"), "top.floating".into());
+        app.add_watch(loc_of(&app, "unk"), "top.unk".into());
+        for _ in 0..3 {
+            app.step_cycle();
+        }
+        // the panel shows what the engine holds; a net driven only by `1'bz`
+        // and a variable that was never assigned must not look like a clean 0
+        assert_eq!(
+            app.watches[0].level_now(),
+            Some(waves::Level::Float),
+            "a net driven only by `1'bz` must read as floating, not low"
+        );
+        assert_eq!(
+            app.watches[1].level_now(),
+            Some(waves::Level::Unknown),
+            "a net driven by `1'bx` must read as unknown, not low"
+        );
+        let (out, _) = painted(&mut app, 900.0, 200.0);
+        let w = words(&out);
+        let (out, _) = painted(&mut app, 900.0, 200.0);
+        let w = words(&out);
+        assert!(w.iter().any(|t| t == "z"), "a floating net reads as z, got {w:?}");
+        assert!(w.iter().any(|t| t == "x"), "an unknown net reads as x, got {w:?}");
+        assert!(
+            !w.iter().any(|t| t == "0"),
+            "neither unknown may print as a driven zero: {w:?}"
+        );
+    }
+
+    #[test]
+    fn the_ruler_is_a_time_axis_not_a_sample_count() {
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "q"), "top.q".into());
+        for _ in 0..12 {
+            app.step_cycle();
+        }
+        app.wview.fit(&app.watches, 900.0 - app.wview.name_w - app.wview.val_w - 12.0);
+        let (out, geo) = painted(&mut app, 900.0, 200.0);
+        let w = words(&out);
+        let ticks: Vec<&String> = w
+            .iter()
+            .filter(|t| t.ends_with(" ns") || t.ends_with(" us") || t.ends_with(" ps"))
+            .collect();
+        assert!(!ticks.is_empty(), "the ruler prints times, got {w:?}");
+        // 120 ns of history at 100 MHz; the axis has to reach it
+        let reached = geo.t_of(geo.plot.min.x);
+        assert!(
+            reached <= 0 && geo.t_right >= waves::t_fs(110.0),
+            "fit must span the run: {} .. {}",
+            waves::fmt_t(reached),
+            waves::fmt_t(geo.t_right)
+        );
+        // and the old "last N samples" caption is gone
+        assert!(
+            !w.iter().any(|t| t.contains("samples")),
+            "the panel no longer describes itself in samples: {w:?}"
+        );
+    }
+
+    #[test]
+    fn edge_search_walks_the_nearest_change_of_any_watch() {
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "q"), "top.q".into());
+        for _ in 0..4 {
+            app.step_cycle();
+        }
+        // q changes at 10, 20, 30, 40 ns; walk the marker through them
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            app.jump_edge(false);
+            seen.push(app.wview.marker_fs.map(waves::fmt_t));
+        }
+        assert_eq!(
+            seen,
+            vec![
+                Some("10.000 ns".into()),
+                Some("20.000 ns".into()),
+                Some("30.000 ns".into()),
+                Some("40.000 ns".into()),
+                // past the last change the marker stays put and says so
+                Some("40.000 ns".into()),
+            ],
+            "{}",
+            app.status
+        );
+        assert!(app.status.contains("no later edge"), "{}", app.status);
+        app.jump_edge(true);
+        assert_eq!(app.wview.marker_fs, Some(waves::t_fs(30.0)));
+        assert!(!app.wview.follow, "searching for an edge pins the view");
+    }
+
+    #[test]
+    fn the_marker_toggles_at_the_right_edge_and_says_where_it_landed() {
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "q"), "top.q".into());
+        app.step_cycle();
+        app.wview.follow = false;
+        app.wview.t_right_fs = waves::t_fs(25.0);
+        app.toggle_marker();
+        assert_eq!(app.wview.marker_fs, Some(waves::t_fs(25.0)));
+        assert!(app.status.contains("marker at 25.000 ns"), "{}", app.status);
+        app.toggle_marker();
+        assert_eq!(app.wview.marker_fs, None);
+        assert_eq!(app.status, "marker cleared");
+    }
+
+    #[test]
+    fn the_wave_keys_only_fire_with_the_pointer_over_the_panel() {
+        let panel = egui::Rect::from_min_max(egui::pos2(10.0, 400.0), egui::pos2(800.0, 560.0));
+        assert!(wave_key_hot(panel, Some(egui::pos2(400.0, 480.0))));
+        assert!(
+            !wave_key_hot(panel, Some(egui::pos2(400.0, 200.0))),
+            "a key pressed over the board is the board's, not the panel's"
+        );
+        assert!(!wave_key_hot(panel, None), "no pointer, no wave key");
+        assert!(
+            !wave_key_hot(egui::Rect::NOTHING, Some(egui::pos2(0.0, 0.0))),
+            "before the panel has ever painted, no wave key fires"
+        );
+    }
+
+    #[test]
+    fn a_marker_makes_the_value_column_answer_any_window() {
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "q"), "top.q".into());
+        for _ in 0..12 {
+            app.step_cycle();
+        }
+        app.watches[0].fmt = waves::Fmt::Dec;
+        // park the marker at cycle 3 (30 ns): the column must read q = 3 even
+        // though the newest value is 12
+        app.wview.marker_fs = Some(waves::t_fs(30.0));
+        app.wview.follow = false;
+        app.wview.t_right_fs = waves::t_fs(120.0);
+        let (out, _) = painted(&mut app, 900.0, 200.0);
+        let w = words(&out);
+        assert!(w.iter().any(|t| t == "3"), "marker readout: {w:?}");
     }
 }

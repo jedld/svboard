@@ -252,6 +252,9 @@ pub enum Icon {
     Puzzle,
     Wave,
     Image,
+    EdgePrev,
+    EdgeNext,
+    Marker,
 }
 
 /// Draw `icon` centered in `r`.
@@ -282,6 +285,23 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, col: Color32, bg: Colo
             .collect()
     };
     match icon {
+        // a step boundary with an arrow: the time axis, and where to stop on it
+        Icon::EdgePrev | Icon::EdgeNext => {
+            let flip = if icon == Icon::EdgePrev { -1.0 } else { 1.0 };
+            line(pt(-0.7 * flip, -0.75), pt(-0.7 * flip, 0.75));
+            fill_poly(vec![
+                pt(-0.3 * flip, -0.55),
+                pt(0.65 * flip, 0.0),
+                pt(-0.3 * flip, 0.55),
+            ]);
+        }
+        Icon::Marker => {
+            line(pt(-0.35, -0.85), pt(-0.35, 0.85));
+            poly(
+                vec![pt(-0.35, -0.85), pt(0.65, -0.5), pt(-0.35, -0.15)],
+                true,
+            );
+        }
         Icon::Files | Icon::File | Icon::NewFile | Icon::FileOpen => {
             poly(
                 vec![

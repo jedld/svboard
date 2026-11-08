@@ -210,7 +210,7 @@ SVBOARD_TREE=1 cargo run --release -- --check examples/python/alu.sv   # print s
 | **2nd bar** | 🔍 fit · ＋/－ zoom · breadcrumb of the zoom scope chain (`top › u_core › g_pe_rows[0] › …`) |
 | **Canvas** | the circuit board: nested chips, routed wires, live per-port value badges. Hovering a gate symbol, module instance, or generate block shows a tooltip naming its kind (e.g. *D flip-flop — clocked storage*, with its live value); state symbols (FFs such as a counter's) pulse a subtle ring for a moment after they update. Wide-bus values print in full (`26'h04c4b20`, never elided) |
 | **Right panel** | Inspector (selected port/net value, set 0/1, text entry) + clickable signal list of the current scope + "add to waveforms" |
-| **Bottom panel** | digital waveform traces of watched signals — a fixed-width circular buffer (new samples scroll in at a constant pixel width; old ones drop off the left, so the window never compresses), with a per-signal **×** remove button and a **clear** all |
+| **Bottom panel** | **waveform inspector** — watched signals as rows on a real time axis: 1-bit signals draw square waves, wider signals draw bus bands with a printed value, and `x`/`z` are drawn and printed as unknown/floating rather than as a level or a `0`. Records *value changes*, so zooming out costs no extra recording. Wheel zooms/scrolls, drag pans, markers and edge search read exact times. See [Waveform inspector](#waveform-inspector) |
 | **Board panel** | FPGA-board activity-bar icon (chip): board picker, one-click Build/Deploy, constraint + apio.ini scaffolding, and interactive on-board I/O widgets (see [FPGA board support](#fpga-board-support)) |
 
 ### Controls
@@ -221,6 +221,12 @@ SVBOARD_TREE=1 cargo run --release -- --check examples/python/alu.sv   # print s
 - **Double-click a chip** = dive in (zoom to that scope). Use the breadcrumb or
   the `fit`/`－` buttons to zoom back out.
 - **Space** = run/pause, **→** = single full clock cycle, **Ctrl+S** = save, **Ctrl+R** = run the active `.py` testbench (use the ⟲ Reset button to reset the design).
+- Over the waveform panel: **wheel** = scroll time, **Ctrl+wheel** = zoom about the
+  cursor, **drag** = pan time, **vertical drag** = scroll rows, **right-click** = drop
+  a marker on the nearest transition, **,** / **.** = previous / next change of any
+  watch, **m** = marker at the right edge, **Home** = follow the newest edge. Those
+  keys fire only with the pointer over the panel, so a terminal or a form keeps
+  `,`, `.` and `m`.
 - Set a net/port to a constant with the inspector's text box — accepts
   decimal, `0x..` hex, `0b..` binary, or `NN'h..`-style literals.
 
@@ -233,6 +239,45 @@ SVBOARD_TREE=1 cargo run --release -- --check examples/python/alu.sv   # print s
 - Every **net** (a `wire`/`logic` driven by a port output or `assign`, and read
   by other ports) is drawn as a routed, color-coded wire; nets with no driver
   in view get a junction dot.
+
+### Waveform inspector
+
+Signals reach the panel from the inspector (**+ Add to waveforms**) or from a
+Python testbench (`sig.watch()`, `sb.watch(...)`). Each watched signal is a
+**trace of value changes**, not a fixed stream of samples: the first event is the
+value at the moment it was added, then one entry per change. A bus that sits still
+for 10,000 cycles is one entry; a clock that toggles twice a cycle costs what its
+toggles cost. History is therefore bounded by transitions, not by wall-clock time,
+and zooming out costs nothing extra to record.
+
+- **Time is real.** The ruler is labelled in s/ms/µs/ns/ps/fs from the design's own
+  precision, so a marker reads "287.000 ns", not "sample 287". Times are stored as
+  integer femtoseconds, so nothing drifts or jitters at high zoom.
+- **Values keep their width and their four states.** A `q [7:0]` draws as a bus band
+  and reads `8'h0c`; an 8-bit counter that reaches 12 does not become "high". An
+  unknown bit prints `x` and an undriven net prints `z` — in the drawing, in the
+  digits, and in the value column; a floating net is never shown as a low level.
+- **Per-row menu** (right-click the name): base — auto / binary / octal / decimal /
+  signed decimal / hex / ASCII; invert; copy the full hierarchical name; remove.
+- **Navigate:** wheel, drag, **fit**, **follow** (the right edge tracks the run),
+  **now** (look at the current time without leaving follow), zoom in/out, row height.
+  The **value column** answers every row at the marker, or at the right edge when no
+  marker is set — so a window can be showing 30 ns while the readout says 287 ns.
+- **Markers and edge search:** right-click a row and the marker snaps to that row's
+  nearest transition; **,** and **.** step the marker to the previous/next change of
+  any watch, panning the window if the edge was off screen.
+- **History is capped and says so.** Each trace keeps up to 100,000 changes; older
+  ones are dropped and the header reports "*N* older changes dropped" — the panel
+  never silently shows less than it recorded.
+
+One caveat worth stating: the panel records what the *stepper* samples, one snapshot
+per half clock cycle (see [Simulator model](#simulator-model)). A pulse that exists
+only between combinational settling and the next clock edge collapses to its
+end-of-cycle value. That is a sampling limit, not a storage limit.
+
+Not there yet: a hierarchy browser (add signals from the inspector), saved waveform
+views beyond the per-project watch-name list, VCD import/export, groups, colours,
+analog rendering, derived signals, and idle-gap compression.
 
 ## Supported SystemVerilog subset
 Synthesizable-ish subset (typical RTL designs **and** the bundled public examples):
