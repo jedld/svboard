@@ -1,0 +1,407 @@
+{
+  "schema": "svboard-parity/1",
+  "id": "parity_xprop",
+  "tier": "extended",
+  "clocked": true,
+  "description": "Four-state semantics measured against Icarus: how x and z propagate through arithmetic, bitwise, reduction, equality (== and ===), shifts (including a shift by an unknown amount), ternary predicates (unknown predicate with differing branches against identical ones), concatenation, part selects and an indexed part select that runs past the end of a vector; how parallel continuous drivers resolve (matching bits, contention, z against a value, and both drivers z); and what an undriven wire, an unassigned register and an unwritten memory element read as. Nothing here is a declared unknown allowance: x and z are values the two engines are required to agree on bit for bit.",
+  "top": "parity_xprop",
+  "files": [
+    "tests/parity/duts/parity_xprop.sv"
+  ],
+  "inputs": [
+    {
+      "name": "rst",
+      "width": 1
+    },
+    {
+      "name": "en",
+      "width": 1
+    }
+  ],
+  "outputs": [
+    {
+      "name": "n_two",
+      "width": 4
+    },
+    {
+      "name": "n_zpair",
+      "width": 4
+    },
+    {
+      "name": "n_allz",
+      "width": 4
+    },
+    {
+      "name": "n_float",
+      "width": 1
+    },
+    {
+      "name": "r_uninit",
+      "width": 4
+    },
+    {
+      "name": "o_add",
+      "width": 4
+    },
+    {
+      "name": "o_sub",
+      "width": 4
+    },
+    {
+      "name": "o_neg",
+      "width": 4
+    },
+    {
+      "name": "o_not",
+      "width": 4
+    },
+    {
+      "name": "o_and",
+      "width": 4
+    },
+    {
+      "name": "o_or",
+      "width": 4
+    },
+    {
+      "name": "o_xor",
+      "width": 4
+    },
+    {
+      "name": "o_redn",
+      "width": 1
+    },
+    {
+      "name": "o_redo",
+      "width": 1
+    },
+    {
+      "name": "o_redx",
+      "width": 1
+    },
+    {
+      "name": "o_eq",
+      "width": 1
+    },
+    {
+      "name": "o_ne",
+      "width": 1
+    },
+    {
+      "name": "o_ceq",
+      "width": 1
+    },
+    {
+      "name": "o_cne",
+      "width": 1
+    },
+    {
+      "name": "o_shl",
+      "width": 4
+    },
+    {
+      "name": "o_shr",
+      "width": 4
+    },
+    {
+      "name": "o_xsh",
+      "width": 4
+    },
+    {
+      "name": "o_mux",
+      "width": 4
+    },
+    {
+      "name": "o_pmux",
+      "width": 4
+    },
+    {
+      "name": "o_smux",
+      "width": 4
+    },
+    {
+      "name": "o_cat",
+      "width": 8
+    },
+    {
+      "name": "o_slice",
+      "width": 4
+    },
+    {
+      "name": "o_idxp",
+      "width": 4
+    },
+    {
+      "name": "o_mem",
+      "width": 4
+    },
+    {
+      "name": "o_znot",
+      "width": 4
+    },
+    {
+      "name": "o_sign",
+      "width": 4
+    },
+    {
+      "name": "r_xin",
+      "width": 4
+    },
+    {
+      "name": "r_fromx",
+      "width": 4
+    },
+    {
+      "name": "r_zin",
+      "width": 4
+    },
+    {
+      "name": "o_case",
+      "width": 4
+    },
+    {
+      "name": "o_casex",
+      "width": 4
+    }
+  ],
+  "vectors": [
+    {
+      "drive": [
+        "1'b1",
+        "1'b0"
+      ],
+      "observe": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+      ]
+    },
+    {
+      "drive": [
+        "1'b0",
+        "1'b1"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "1'b0",
+        "1'b0"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "1'b0",
+        "1'b1"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    {
+      "drive": [
+        "1'b0",
+        "1'b0"
+      ],
+      "observe": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    }
+  ],
+  "profile": [
+    "four-state",
+    "single-clock",
+    "sync-reset"
+  ],
+  "tags": [
+    "four-state",
+    "x-propagation",
+    "z-resolution",
+    "multi-driver-net",
+    "uninitialized-storage",
+    "casex",
+    "case-equality"
+  ],
+  "note": "The first vector holds reset and observes nothing: the clocked outputs (r_xin, r_fromx, r_zin, o_mem via mem[0]) have not taken their first edge yet. From the second vector on, every output is a required observation and no unknown value in this fixture is excused - agreeing on x is the point of the fixture, so an allow_unknown window would defeat it. NOT of a floating bit is not probed: Icarus answers x for `~z` inside an\n expression and z through a continuous assignment, so the reference simulator is not a\n witness for that shape and no expected value is asserted for it.",
+  "timeout_cycles": 12,
+  "allow_unknown": [],
+  "unknown_policy": "compare"
+}

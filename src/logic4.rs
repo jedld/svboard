@@ -1,5 +1,6 @@
-// Four-state primitives for the future event-driven simulator. The existing
-// cycle simulator still uses its two-state Val and Sig types.
+// Four-state primitives.  The cycle simulator's `Val` and `Sig` store these bits
+// directly, so the operator tables here are not decoration: they decide what a
+// net carrying x or z actually means to every expression that reads it.
 #![allow(dead_code)]
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +61,27 @@ impl Bit {
             (Self::Zero, Self::Zero) => Self::Zero,
             (Self::One, Self::One) => Self::One,
             _ => Self::X,
+        }
+    }
+
+    /// The bitwise merger of LRM 11.4.11 (Table 11-1), which is what a conditional
+    /// operator falls back to when its predicate is unknown: a result bit is known
+    /// only where both branches agree on it.
+    ///
+    /// This is deliberately not `and`.  `and` answers "is every operand asserted"
+    /// and therefore returns 0 as soon as one operand is 0 - correct for a gate and
+    /// wrong for a merger, where x against 0 is x because a branch that might be 1
+    /// is being merged with a branch that is definitely 0.
+    pub fn merge_unknown_pred(self, other: Self) -> Self {
+        // Icarus 12 merges with "agree or it is unknown": `1'bz ? 1'bz : 1'b0`
+        // is x, and `unk ? 4'b00z0 : 4'b0000` is 00x0.  IEEE 1364-2005 Table
+        // 11-1 is a little gentler and merges 0 against z to 0; the reference
+        // simulator this suite is measured against does not, and the suite
+        // follows the reference rather than inventing a third behaviour.
+        if self == other {
+            self
+        } else {
+            Self::X
         }
     }
 
@@ -167,6 +189,25 @@ mod tests {
         assert!(LogicVec::new(vec![]).is_err());
         assert!(v.resize(0, false).is_err());
         assert!(LogicVec::resolve(2, &[v]).is_err());
+    }
+
+    #[test]
+    fn an_unknown_predicate_merges_branches_instead_of_choosing_one() {
+        // LRM 11.4.11 Table 11-1, read as branch-against-branch.
+        assert_eq!(Zero.merge_unknown_pred(Zero), Zero);
+        assert_eq!(One.merge_unknown_pred(One), One);
+        assert_eq!(Zero.merge_unknown_pred(One), X);
+        assert_eq!(One.merge_unknown_pred(Zero), X);
+        // Icarus is stricter than LRM Table 11-1 here: it calls 0 against z a
+        // disagreement, and the suite follows the reference simulator.
+        assert_eq!(Zero.merge_unknown_pred(Z), X);
+        assert_eq!(Z.merge_unknown_pred(Zero), X);
+        assert_eq!(One.merge_unknown_pred(Z), X);
+        assert_eq!(Z.merge_unknown_pred(One), X);
+        assert_eq!(Z.merge_unknown_pred(Z), Z);
+        assert_eq!(X.merge_unknown_pred(Z), X);
+        assert_eq!(X.merge_unknown_pred(Zero), X);
+        assert_eq!(Z.merge_unknown_pred(X), X);
     }
 
     #[test]

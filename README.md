@@ -97,7 +97,10 @@ sample both simulators with the clock high, after the rising edge; a fixture
 also checks the preceding falling edge. The simulator still has no timed event
 scheduler, so this is not an absolute-time comparison. The board blink test
 expects a parser diagnostic for its ignored `initial` block and relies on
-svboard's zero-initialized state. The regular `cargo test`
+svboard's cycle-stepped model of it; because that `initial` block is ignored
+rather than executed, its counters now start unknown, reset no longer filling
+storage with zero. That check is one of the cases `cargo test` reports as
+ignored, so it is not re-validated against Icarus here. The regular `cargo test`
 does not require Icarus and reports these checks as ignored.
 An additional clock-only differential fixture compares femtosecond timestamps,
 signal widths and values before clock edges and after updates settle. This
@@ -719,7 +722,7 @@ make ci                  # the whole required sequence, exactly as CI runs it
 ```
 
 `.github/workflows/ci.yml` runs that same sequence on every push and pull
-Current counts: 315 unit tests, 7 fast + 14 extended differential fixtures, twenty-four
+Current counts: 321 unit tests, 7 fast + 15 extended differential fixtures, twenty-four
 capstone fixtures (an RV32I baseline, bus wait states, reset during execution, a
 276-word program, RV32M twice, RV32M with an idle external co-processor attached, two
 counter configurations, a counter value driven onto the bus, a mostly-16-bit compressed

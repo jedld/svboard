@@ -1091,9 +1091,22 @@ impl<'a> Parser<'a> {
             && matches!(self.peek(), Some(Tok::Word(w)) if !KEYWORDS.contains(&w.as_str()))
             && matches!(self.toks.get(self.pos + 1), Some(Tok::P("," | ";")));
         let mut ty = if bare_port { PType::new_logic() } else { self.parse_type() };
+        if bare_port {
+            // An untyped ANSI port is an implicit *net*, not a variable: LRM 23.2
+            // makes it a 1-bit wire, so it starts at z rather than x.
+            ty.stor = 1;
+        }
         // `output reg y` etc. — parse_type may leave a trailing reg/wire when the
         // type keyword came after the direction.
         if self.is_kw("reg") || self.is_kw("wire") || self.is_kw("var") {
+            // The keyword after a port direction is a storage kind, and the
+            // simulator has to know it: `output reg q` is a variable (x until it is
+            // written) while a bare `output q` is a net (z until it is driven).
+            ty.stor = match self.peek() {
+                Some(Tok::Word(w)) if w == "wire" => 1,
+                Some(Tok::Word(_)) => 2,
+                _ => ty.stor,
+            };
             self.pos += 1;
         }
         if self.eat_kw("signed") {
@@ -1350,6 +1363,7 @@ impl<'a> Parser<'a> {
                 .contains(&w.as_str()) =>
             {
                 self.pos += 1;
+                ty.stor = if w == "wire" { 1 } else { 2 };
                 match w.as_str() {
                     "int" | "integer" => ty.is_int = true,
                     "real" | "realtime" => ty.is_real = true,

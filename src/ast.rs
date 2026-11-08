@@ -14,6 +14,12 @@ pub struct PType {
     pub enum_base: Option<Box<PType>>,
     pub struct_fields: Vec<(String, PType)>, // packed struct fields, first = MSB side
     pub enum_members: Vec<(String, i128)>,
+    /// Which keyword introduced this type, because it decides what an
+    /// *uninitialized* instance of it holds: 0 = unspecified (an implicit net is a
+    /// net), 1 = net (wire/tri/...), 2 = variable (reg/logic/bit/int/struct/enum).
+    /// Icarus leaves a net at z and a variable at x; a simulator that zeroes both
+    /// turns every uninitialized cell into a false 0.
+    pub stor: u8,
 }
 
 impl PType {
@@ -24,6 +30,7 @@ impl PType {
             is_logic: true,
             is_string: false,
             is_real: false,
+            stor: 2, // `logic` is a variable
             dims: Vec::new(),
             unpacked: Vec::new(),
             pkg_path: Vec::new(),

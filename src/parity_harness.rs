@@ -187,6 +187,12 @@ pub struct Fixture {
     pub expected_warnings: Vec<String>,
     pub parser_errors: Vec<String>,
     pub allow_unknown: Vec<String>,
+    /// "reject" (the default) refuses an unknown value in a required observation
+    /// unless the fixture declares that signal in `allow_unknown`.  "compare" says
+    /// something different: unknowns in this fixture are the thing under test, so
+    /// they are compared value-for-value against Icarus instead of being excused.
+    /// A four-state fixture that declared its x's away would assert nothing.
+    pub unknown_policy: String,
     pub expected_fail: Option<String>,
 }
 
@@ -362,6 +368,19 @@ pub fn load_fixture(path: &Path) -> Result<Fixture, String> {
         }
         Some(_) => return Err(format!("{id}: params must be an object")),
     };
+    let unknown_policy = {
+        let p = doc
+            .get("unknown_policy")
+            .and_then(Value::as_str)
+            .unwrap_or("reject")
+            .to_string();
+        if p != "reject" && p != "compare" {
+            return Err(format!(
+                "{id}: unknown_policy {p:?} is not a recognised policy; use \"reject\" (the default) or \"compare\""
+            ));
+        }
+        p
+    };
     Ok(Fixture {
         path: path.to_path_buf(),
         id,
@@ -390,6 +409,7 @@ pub fn load_fixture(path: &Path) -> Result<Fixture, String> {
             e
         },
         allow_unknown: str_list(&doc, "allow_unknown", vec![])?,
+        unknown_policy,
         expected_fail: doc.get("expected_fail").and_then(Value::as_str).map(str::to_string),
     })
 }
@@ -445,6 +465,7 @@ fn invalid_placeholder(path: PathBuf) -> Fixture {
         expected_warnings: vec![],
         parser_errors: vec![],
         allow_unknown: vec![],
+        unknown_policy: "reject".into(),
         expected_fail: None,
     }
 }
@@ -560,8 +581,17 @@ pub fn compare_traces(expected: &[Obs], actual: &[Obs]) -> Result<(), String> {
 /// declares that signal in `allow_unknown` (and then the exclusion is
 /// reported, never hidden).
 pub fn check_unknowns(f: &Fixture, icarus: &[Obs]) -> Result<Vec<String>, String> {
+    let compare = f.unknown_policy == "compare";
     let mut notes = Vec::new();
+    let mut counted: Vec<(String, usize, usize)> = Vec::new(); // signal, samples, first cycle
     for o in icarus {
+        if compare && (o.bits.contains('x') || o.bits.contains('z')) {
+            match counted.iter_mut().find(|e| e.0 == o.signal) {
+                Some(e) => e.1 += 1,
+                None => counted.push((o.signal.clone(), 1, o.cycle as usize)),
+            }
+            continue;
+        }
         if o.bits.contains('x') || o.bits.contains('z') {
             if !f.allow_unknown.contains(&o.signal) {
                 return Err(format!(
@@ -577,6 +607,16 @@ pub fn check_unknowns(f: &Fixture, icarus: &[Obs]) -> Result<Vec<String>, String
                 notes.push(note);
             }
         }
+    }
+    if !counted.is_empty() {
+        let samples: usize = counted.iter().map(|e| e.1).sum();
+        notes.push(format!(
+            "unknown_policy=compare: {} signal(s) carry x/z in {} sample(s) and are compared as values rather than excused (first: {} at cycle {})",
+            counted.len(),
+            samples,
+            counted[0].0,
+            counted[0].2
+        ));
     }
     Ok(notes)
 }
@@ -1852,6 +1892,7 @@ mod tests {
             expected_warnings: vec![],
             parser_errors: vec![],
             allow_unknown: vec![],
+            unknown_policy: "reject".into(),
             expected_fail: None,
         }
     }

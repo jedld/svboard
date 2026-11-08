@@ -110,10 +110,13 @@ Clock pattern, per cycle, identical in both engines:
 5. apply the falling edge.
 
 Observations start at `observe_from_cycle` (3 for this fixture).  Reset and
-initialization are deliberately *not* observations: Icarus regs read X before
-the first committed edge while svboard zero-initializes, so "before reset" is
-not a comparable state.  The excluded region is stated in the manifest and
-printed with the result; it is not hidden.
+initialization are deliberately *not* observations: before the first committed
+edge the core's registers hold whatever the RTL puts there, and PicoRV32 drives
+X into several of them on decode paths it does not implement.  Both engines now
+agree on that state - reset leaves a variable at x and an undriven net at z,
+the way Icarus does - but the region is still excluded from comparison because
+no architectural claim depends on it.  The excluded region is stated in the
+manifest and printed with the result; it is not hidden.
 
 Reset during the run is part of the stimulus contract too.  A fixture may
 declare extra pulses on the reset port:
@@ -1136,8 +1139,11 @@ parity fixture (`tests/parity/fixtures/parity_lvalue.json`).
 
 Known deviations that remain, recorded rather than papered over:
 
-- svboard zero-initializes regs/memory where Icarus leaves them X; the fixture
-  therefore starts observing after reset and declares the few pre-reset unknowns.
+- ~~svboard zero-initializes regs/memory where Icarus leaves them X~~ - **closed**:
+  reset now leaves a variable at x and an undriven net at z, and the capstone's
+  unknown counts became symmetric across the two engines as a result (the
+  fixtures still declare their unknown windows, and the declared regions now
+  cover the same samples on both sides).
 - `step_half()` drives the top module's `clk` **port** (with a fallback to a
   top-level signal named `clk`); a DUT whose clock is an internal `reg` is not
   clocked by the engine's own stepper, so the clocked harness exposes `clk` as

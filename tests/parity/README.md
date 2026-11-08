@@ -30,9 +30,13 @@ Clock fixtures drive inputs while the clock is low, optionally sample
 sample `post` values, then advance the falling edge. Icarus benches emit the
 identical `TRACE <cycle> <pre|post> <signal> <width> <bits>` records from
 race-free sampling points. Every vector lists an explicit per-output
-`observe` mask; exclusions exist only for documented X-initialization
-regions (Icarus regs read X until the synchronous reset edge commits while
-svboard zero-initializes) and are reported, never hidden.
+`observe` mask. A required observation may not rest on an unknown value unless
+the fixture says so explicitly: either it names that signal in `allow_unknown`
+(the exclusion is then reported with its sample count and cycle span, never
+hidden), or it sets `"unknown_policy": "compare"` to declare that unknowns are
+what the fixture is testing and must match the reference bit for bit. Storage
+that has never been written is no longer a reason for either: reset leaves a
+variable at x and an undriven net at z, the same as Icarus.
 
 ## Feature matrix
 
@@ -77,7 +81,14 @@ accepts it but no differential evidence; **unsupported** = recorded gap.
 | Four-state | two drivers that conflict (a 1 against a 0) resolving to `x` | **untested on purpose**: the generated drivers are kept complementary, and four-state resolution is an open item rather than something to sample by accident | — |
 | Storage | multiport memory, packed read ports, RW collision | tested | `parity_mp_mem` |
 | Storage | combinational (lookahead) read of sync memory | tested | `parity_pipe` |
-| Storage | reg/memory initialization state before the first clocked edge | **deviation** | svboard zero-initializes, Icarus leaves X; fixtures start observing after reset and the capstone declares the few pre-reset unknowns with counted exclusions |
+| Storage | reset leaves a variable x, an undriven net z; unwritten memory reads x | tested | `parity_xprop` (was a deviation until this round) |
+| Four state | unknown digits in sized and unsized literals; short literals pad with zeros unless the leftmost digit is x/z | tested | `parity_xprop`, `Sim::four_state_val` regression |
+| Four state | unknown conditional predicate merges branches; unknown arithmetic operand; unknown shift amount | tested | `parity_xprop` |
+| Four state | equality where a definite disagreement dominates unknowns; `===`/`!==` compare x and z exactly | tested | `parity_xprop` |
+| Four state | out-of-range bit, range and indexed part selects read x | tested | `parity_xprop` |
+| Four state | multi-driver net resolution, including z against a driven value and both drivers z | tested | `parity_xprop` |
+| Four state | drive strengths, `wor`/`triand`/`pullup`, weak contention | unverified | equal-strength resolution only; strengths are not modelled |
+| Four state | `~z` through a continuous assignment | **not asserted** | Icarus answers x inside an expression and z through an assign; see the four-state section |
 | Sequential | counters, FSMs, registered accumulators, valid chains | tested | `parity_fsm`, `parity_pipe` |
 | Sequential | FIFO: occupancy flags, push-while-full gating, same-cycle pointer update | tested | `parity_pipe` |
 | Statements | procedural `for` with `i++`, `i--`, and `i = i + 1` steps | tested | step-assignment class was a defect |
@@ -183,6 +194,61 @@ correctly. It did make me re-check a matrix row I had written the previous day, 
 claimed an "output port connected to an expression" was unsupported without qualifying
 that only a *non-assignable* actual is illegal - the row is corrected above, and the
 engine's warning now states the rule instead of just the refusal.
+
+## Four state, measured (`parity_xprop`)
+
+`parity_xprop` is a 36-output fixture whose entire subject is unknown values: 26
+signals carry x or z in 195 samples, and every one of those samples is a *required*
+observation. The manifest sets `"unknown_policy": "compare"`, which tells the harness
+that unknowns in this fixture are the thing under test and have to match Icarus bit
+for bit rather than be excused. The default policy, `"reject"`, is what every other
+fixture uses: a required observation carrying x or z is an error unless the fixture
+names that signal in `allow_unknown`. A four-state fixture that declared its x's away
+would assert nothing at all, which is why the policy is declared explicitly rather
+than inferred.
+
+Each row below was a defect until this round; the expected column is Icarus's answer,
+measured, not reasoned out:
+
+| Shape | Icarus | svboard used to |
+|---|---|---|
+| `4'bz`, `4'hx`, `4'dx`, `5'b1z` | unknown digits are values: `4'bz` is `zzzz`; a short literal pads with zeros unless its leftmost digit is x or z, so `5'b1z` is `0001z` | unknown digits were skipped while accumulating, so `4'bz` came out `000z` and `4'bx` came out `000x` |
+| `cond ? t : f` with an unknown predicate | merge the two branches bit by bit; identical branches stay known | selected on one of the *branch* bits, so `xa[1] ? xa : xb` with `xa[1] = x` quietly returned `xb` |
+| unassigned `reg`, never-written memory element, undriven `wire` | x, x, z | 0, 0, 0 |
+| `-4'b01xz` | `xxxx` (an arithmetic operator with an unknown operand is unknown) | bitwise complement with the +1 carry dropped at the first unknown: `10xx` |
+| `4'b01xz == 4'b1010` | 0 — bit 3 alone settles it | x |
+| `xa << xa[0]` with `xa[0] = z` | `xxxx` (11.4.10: an unknown amount is unknown distance *and* direction) | read the amount as 0 and returned `xa` unchanged |
+| `xa[1 +: 4]` on a four-bit vector | `x01x` — the bit past the end is unknown, the bits inside it are real | `001x`; and a plain out-of-range `Range` returned a 32-bit zero vector, wrong in both width and value |
+| `v[k]` with `k` outside the value | x | returned the whole value |
+| two `assign` driving one net | per-bit equal-strength resolution: matching bits keep their value, disagreement gives x, z against a driven value gives that value, both z stays z | already right; this fixture is the first differential evidence for it |
+
+Storage initialization is no longer a deviation. Reset now leaves a variable at x and
+an undriven net at z, which is what Icarus does; the parser had been discarding the
+`reg`/`wire` keyword entirely, so the simulator could not tell the two apart. Six
+engine unit tests had been reading a counter, an FSM state register or an accumulator
+before anything wrote one and treating the absence of a value as 0; each now says where
+its state starts, which is what a real design and Icarus both require. One of them,
+`signed_product_sign_extends_and_accumulates`, is worth naming: with an honest reset, an
+accumulator that starts adding before its product register has ever been clocked
+genuinely becomes x, and the correct fix was to say where the product begins rather
+than to keep the engine's flattering zero.
+
+The capstone suite is the check that this did not disturb anything real: all 24
+fixtures are unchanged number for number (616, 3194, 725, 2383, 140, ... cycles; the
+same commit counts and the same oracle signatures), and the unknown counts the two
+engines now report are symmetric - `c_reg_out` carries 4921 unknown samples in Icarus
+and 4921 in svboard, where previously only one side had them.
+
+One shape is deliberately **not** asserted, because the reference simulator is not a
+witness for it. Icarus disagrees with itself about NOT of a floating bit:
+
+    $display("%b", ~xz4[3]);         // x    (LRM Table 5-1: NOT of z is x)
+    wire w = ~xz4[3];                // z    (a gate-level inverter with a floating input)
+    assign o_znot = {2{~xz4[3]}};    // zz   (same expression, continuous assignment)
+
+svboard implements the operator rule, `~z` = x. Copying the second answer would mean
+imitating an artifact of how the reference compiler lowers continuous assignments, so
+the shape is left out of the fixture and written down here instead.
 
 ## Seeded random differential fixtures
 

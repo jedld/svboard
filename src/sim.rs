@@ -190,6 +190,10 @@ pub struct Sig {
     /// connection drives; the settle loop resolves its parallel drivers with
     /// equal-strength wire resolution instead of last-write-wins.
     pub resolved: bool,
+    /// A variable (`reg`, `logic`, `int`, a struct, an enum, a memory) as opposed
+    /// to a net.  The two start reset differently: Icarus leaves a variable at x
+    /// and an undriven net at z, and both of those are values that propagate.
+    pub is_var: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -594,6 +598,7 @@ impl Sim {
             children: Vec::new(),
             fields: Vec::new(),
             resolved: false,
+            is_var: false,
         });
         self.sigs.len() - 1
     }
@@ -756,6 +761,10 @@ impl Sim {
         self.sigs[id].signed = signed;
         self.sigs[id].bits = vec![Bit::Zero; w];
         self.sigs[id].fields = fields.clone();
+        // A struct or enum declaration is a variable whatever keyword wrote it; an
+        // unspecified kind stays a net, which is what an implicit net is.
+        self.sigs[id].is_var =
+            t.stor == 2 || !t.struct_fields.is_empty() || !t.enum_members.is_empty();
         if !extra_dims.is_empty() {
             let mut count: usize = 1;
             for d in extra_dims {
@@ -775,6 +784,7 @@ impl Sim {
                     self.sigs[cid].signed = signed;
                     self.sigs[cid].bits = vec![Bit::Zero; w];
                     self.sigs[cid].fields = fields.clone();
+                    self.sigs[cid].is_var = self.sigs[id].is_var;
                     cid
                 } else {
                     self.declare_sig(t, &sub, name, sid)
@@ -1579,7 +1589,11 @@ impl Sim {
         }
         let off = self.bit_off(leaf, &l.path);
         let base = off + l.lo;
-        let mut bits = vec![Bit::Zero; l.w.max(1)];
+        // Bits the Loc asks for but the signal does not have are unknown, not
+        // zero: `wire [3:0] xa; ... xa[1 +: 4]` selects bit 4 as well, and Icarus
+        // reads that as x.  Zero-filling here quietly made an out-of-range select
+        // look like a defined value.
+        let mut bits = vec![Bit::X; l.w.max(1)];
         for k in 0..l.w {
             if base + k < sig.bits.len() {
                 bits[k] = sig.bits[base + k];
@@ -1729,10 +1743,19 @@ impl Sim {
                         Expr::Index(inner, idx) => {
                             let v = self.eval_expr(inner, env)?;
                             let k = self.eval_expr(idx, env)?.to_int().max(0) as usize;
-                            if k < v.width() && v.width() > 1 {
-                                Ok(Val { bits: vec![v.bits[k]], signed: false })
+                            if k < v.bits.len() {
+                                Ok(Val {
+                                    bits: vec![v.bits[k]],
+                                    signed: false,
+                                })
                             } else {
-                                Ok(v)
+                                // A bit index outside the value reads unknown (LRM
+                                // 5.9, and Icarus): returning the whole value made
+                                // an out-of-range read look like a defined result.
+                                Ok(Val {
+                                    bits: vec![Bit::X],
+                                    signed: false,
+                                })
                             }
                         }
                         Expr::Range(inner, a, b) => {
@@ -1740,20 +1763,38 @@ impl Sim {
                             let x = self.eval_expr(a, env)?.to_int();
                             let y = self.eval_expr(b, env)?.to_int();
                             let (hi, lo) = if x >= y { (x, y) } else { (y, x) };
-                            if lo < 0 || hi as usize >= v.width() {
-                                return Ok(Val::zero(32));
-                            }
-                            let bits = v.bits[lo as usize..=hi as usize].to_vec();
+                            // Bits of the requested range that fall outside the
+                            // vector are unknown, the rest still come from it; a
+                            // whole-vector zero answer was both too wide and wrong.
+                            let bits: Vec<Bit> = (lo..=hi)
+                                .map(|j| {
+                                    if j >= 0 && (j as usize) < v.bits.len() {
+                                        v.bits[j as usize]
+                                    } else {
+                                        Bit::X
+                                    }
+                                })
+                                .collect();
                             Ok(Val { bits, signed: false })
                         }
                         Expr::Part(inner, base, w) => {
                             let v = self.eval_expr(inner, env)?;
                             let b = self.eval_expr(base, env)?.to_int().max(0) as usize;
                             let ww = self.eval_expr(w, env)?.to_int().max(1) as usize;
-                            if b + ww > v.width() {
-                                return Ok(Val::zero(ww));
-                            }
-                            let bits = v.bits[b..b + ww].to_vec();
+                            // LRM 11.5.1: `xa[1 +: 4]` on a four-bit vector selects
+                            // bits 4 downto 1; bit 4 does not exist and reads x, but
+                            // bits 3..1 are still real.  Refusing the whole select
+                            // with a zero vector turned x01x into 001x.
+                            let bits: Vec<Bit> = (0..ww)
+                                .map(|i| {
+                                    let k = b + i;
+                                    if k < v.bits.len() {
+                                        v.bits[k]
+                                    } else {
+                                        Bit::X
+                                    }
+                                })
+                                .collect();
                             Ok(Val { bits, signed: false })
                         }
                         // Unreachable: the outer arm only matches the four
@@ -1828,6 +1869,18 @@ impl Sim {
                     "+" => v,
                     "-" => {
                         let w = v.width();
+                        // LRM 11.4.5: an arithmetic operator with an unknown operand
+                        // yields an unknown result - which is also how the binary
+                        // arithmetic path in this engine behaves.  Carrying the
+                        // negate bit by bit and dropping the carry at the first
+                        // unknown left the bits above it reading as plain complements,
+                        // so `-4'b01xz` came out 10xx where Icarus says xxxx.
+                        if v.has_unknown() {
+                            Val {
+                                bits: vec![Bit::X; w],
+                                signed: v.signed,
+                            }
+                        } else {
                         let inv: Vec<Bit> = v.bits.iter().map(|b| b.not()).collect();
                         let mut iv = Val {
                             bits: inv,
@@ -1857,6 +1910,7 @@ impl Sim {
                         iv.signed = v.signed;
                         let _ = w;
                         iv
+                        }
                     }
                     _ => Val::zero(1),
                 })
@@ -1897,9 +1951,16 @@ impl Sim {
                 if let Some(pick) = cv.predicate() {
                     return Ok(if pick { ts } else { fs });
                 }
+                // The condition itself is unknown, so the result is the bitwise
+                // merger of the two branches (LRM 11.4.11): a bit only becomes
+                // known when both branches agree on it, and z merging with 0 is 0
+                // while two unknowns that differ stay unknown.  Selecting on one
+                // of the branch bits instead of merging them silently turns
+                // `xa[1] ? xa : xb` into the false branch whenever the predicate
+                // bit is x, which is a different function entirely.
                 Ok(Val {
                     bits: ts.bits.iter().zip(fs.bits.iter())
-                        .map(|(a, b)| a.conditional(*b, *b))
+                        .map(|(a, b)| Bit::merge_unknown_pred(*a, *b))
                         .collect(),
                     signed: ps,
                 })
@@ -2128,6 +2189,9 @@ impl Sim {
         // bitwise ops keep LRM bit-level rules where possible.
         let ux_unknown = xs.has_unknown();
         let uy_unknown = ys.has_unknown();
+        // LRM 11.4.10: a shift whose amount carries x or z is unknown in both
+        // distance and direction, so every result bit is unknown.
+        let sh_unknown = y.has_unknown();
         let bit_op = |f: fn(Bit, Bit) -> Bit| Val {
             bits: xs
                 .bits
@@ -2138,14 +2202,37 @@ impl Sim {
             signed,
         };
         Ok(match op {
-            "==" | "===" => cmp_val(
-                xs.bits == ys.bits,
-                (op == "==") && (ux_unknown || uy_unknown),
-            ),
-            "!=" | "!==" => cmp_val(
-                xs.bits != ys.bits,
-                (op == "!=") && (ux_unknown || uy_unknown),
-            ),
+            "==" | "===" => {
+                // `===` compares the two four-state vectors exactly, x and z
+                // included.  `==` follows LRM 11.4.5 and Icarus: one definite
+                // 0-against-1 bit answers 0 whatever the remaining bits hold, so
+                // 4'b01xz == 4'b1010 is 0 and not x; only a comparison that
+                // cannot be settled from the known bits answers x.
+                let settled = xs.bits.iter().zip(ys.bits.iter()).any(|(a, b)| {
+                    matches!((a, b), (Bit::Zero, Bit::One) | (Bit::One, Bit::Zero))
+                });
+                if op == "===" {
+                    cmp_val(xs.bits == ys.bits, false)
+                } else if settled {
+                    cmp_val(false, false)
+                } else {
+                    cmp_val(!ux_unknown && !uy_unknown, ux_unknown || uy_unknown)
+                }
+            }
+            "!=" | "!==" => {
+                let settled = xs.bits.iter().zip(ys.bits.iter()).any(|(a, b)| {
+                    matches!((a, b), (Bit::Zero, Bit::One) | (Bit::One, Bit::Zero))
+                });
+                if op == "!==" {
+                    cmp_val(xs.bits != ys.bits, false)
+                } else if settled {
+                    cmp_val(true, false)
+                } else {
+                    // No bit disagrees, so the vectors are equal and `/=` answers
+                    // 0 - the `==` arm's answer is the one that would be 1 here.
+                    cmp_val(false, ux_unknown || uy_unknown)
+                }
+            }
             "<" => cmp_val(
                 if signed { sx < sy } else { ux < uy },
                 ux_unknown || uy_unknown,
@@ -2202,6 +2289,12 @@ impl Sim {
             "|" => bit_op(|a, b| a.or(b)).with_signed(signed),
             "^" => bit_op(|a, b| a.xor(b)).with_signed(signed),
             "<<" => {
+                if sh_unknown {
+                    Val {
+                        bits: vec![Bit::X; w],
+                        signed,
+                    }
+                } else {
                 // The amount is self-determined and unsigned (LRM 11.4.10):
                 // take it from the operand's own bits, not from a copy resized
                 // to the result, and clamp — any amount at or beyond the width
@@ -2214,8 +2307,15 @@ impl Sim {
                     }
                 }
                 Val { bits, signed }
+                }
             }
             ">>" | ">>>" => {
+                if sh_unknown {
+                    Val {
+                        bits: vec![Bit::X; w],
+                        signed,
+                    }
+                } else {
                 let sh = (y.as_u64().min(w as u64)) as usize;
                 // `>>` is a logic shift: it never fills with the sign bit, even
                 // for a signed left operand (`s = 4'hf; s >> 1` is 4'b0111).
@@ -2234,9 +2334,56 @@ impl Sim {
                     }
                 }
                 Val { bits, signed }
+                }
             }
             _ => Val::zero(w),
         })
+    }
+
+    /// Build a value from digits that may include x and z, in any radix.  Each
+    /// digit contributes log2(radix) bits (LSB first), unknown digits expand to
+    /// all-x or all-z, and a literal with fewer digits than the width pads on the
+    /// left with its own most significant digit - which is why `4'bz` is `zzzz`
+    /// and `4'hx` is `xxxx` rather than `000z` and `000x`.
+    fn four_state_val(radix: u32, digits: &str, w: usize, signed: bool) -> Val {
+        let w = w.max(1);
+        let has_x = digits.chars().any(|c| matches!(c, 'x' | 'X'));
+        let has_z = digits.chars().any(|c| matches!(c, 'z' | 'Z'));
+        if radix == 10 {
+            // A decimal constant with an unknown digit has no binary conversion at
+            // all, so the whole value is unknown rather than partly digit-shaped.
+            let b = if has_x { Bit::X } else { Bit::Z };
+            return Val { bits: vec![b; w], signed };
+        }
+        let per: usize = match radix { 2 => 1, 8 => 3, _ => 4 };
+        let mut bits: Vec<Bit> = Vec::new();
+        for c in digits.chars().rev() {
+            match c {
+                'x' | 'X' => bits.extend(std::iter::repeat(Bit::X).take(per)),
+                'z' | 'Z' => bits.extend(std::iter::repeat(Bit::Z).take(per)),
+                d => {
+                    let v = d.to_digit(radix).unwrap_or(0);
+                    for i in 0..per {
+                        bits.push(if (v >> i) & 1 == 1 { Bit::One } else { Bit::Zero });
+                    }
+                }
+            }
+        }
+        // LRM 4.1: a sized constant with fewer digits than its width is padded on the
+        // left with zeros, *except* when its leftmost digit is x or z, in which case
+        // the padding takes that unknown value.  So `4'b1z` is 001z but `4'bz` is
+        // zzzz and `12'hx` is twelve x bits.
+        let fill = match digits.chars().next() {
+            Some('x') | Some('X') => Bit::X,
+            Some('z') | Some('Z') => Bit::Z,
+            _ => Bit::Zero,
+        };
+        if bits.len() < w {
+            bits.resize(w, fill);
+        } else if bits.len() > w {
+            bits.truncate(w); // the digits beyond the width are dropped from the top
+        }
+        Val { bits, signed }
     }
 
     fn parse_num(&self, s: &str) -> Val {
@@ -2253,21 +2400,20 @@ impl Sim {
                 Some('1') => return Val::from_i128(1, 1),
                 _ => (10, &rest[1..]),
             };
-            // Unsized single-bit x/z literals keep their unknown state.
-            match digits.chars().next() {
-                Some('x') | Some('X') => {
-                    return Val { bits: vec![Bit::X], signed: false }
-                }
-                Some('z') | Some('Z') => {
-                    return Val { bits: vec![Bit::Z], signed: false }
-                }
-                _ => {}
+            // An unsized unknown literal is 32 bits wide, not one (LRM 4.1:
+            // "'x and 'z are unsized 32-bit unknowns").
+            if digits.chars().all(|c| matches!(c, 'x' | 'X' | 'z' | 'Z')) && !digits.is_empty()
+            {
+                let b = if matches!(digits.chars().next(), Some('x') | Some('X')) { Bit::X } else { Bit::Z };
+                return Val { bits: vec![b; 32], signed: false };
+            }
+            // Any unknown digit at all goes through the four-state path below, so
+            // the arithmetic path here only ever sees real digits.
+            if digits.chars().any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z')) {
+                return Self::four_state_val(radix, digits, 32, false);
             }
             let mut v: u128 = 0;
             for c in digits.chars() {
-                if c == 'x' || c == 'z' {
-                    continue;
-                }
                 v = v * radix as u128 + c.to_digit(radix).unwrap_or(0) as u128;
             }
             return Val::from_i128(v as i128, 32);
@@ -2287,21 +2433,12 @@ impl Sim {
                 Some('o') => (8, &rest[1..]),
                 _ => (10, rest),
             };
-            // Four-state binary literals (`W'b01xz`) keep their X and Z digits.
-            if radix == 2 && digits.chars().any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z')) {
-                // `?` stays outside this path: it is a casez don't-care marker,
-                // not a stored four-state digit.
-                let bits: Vec<Bit> = digits
-                    .chars()
-                    .rev()
-                    .map(|c| match c {
-                        '0' => Bit::Zero,
-                        '1' => Bit::One,
-                        'x' | 'X' => Bit::X,
-                        _ => Bit::Z,
-                    })
-                    .collect();
-                return Val { bits, signed: sgn }.resize(w, sgn);
+            // Unknown digits are values in every radix, not holes to skip out of an
+            // arithmetic accumulator: the old path turned `4'bz` into 3'b000 plus a
+            // stray z, which is how a net driven by two `assign ... = 4'bz;` ended up
+            // reading 000z instead of zzzz.
+            if digits.chars().any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z')) {
+                return Self::four_state_val(radix, digits, w, sgn);
             }
             let mut v: u128 = 0;
             for c in digits.chars() {
@@ -3238,9 +3375,15 @@ impl Sim {
     }
 
     pub fn reset(&mut self) {
+        // Reset leaves storage *unknown*, the way Icarus does: a variable goes to
+        // x and an undriven net to z.  Zeroing both was a silent deviation - it
+        // made an unassigned register read 0, an undriven wire read 0, and then
+        // any expression that touched one of them agreed with Icarus by accident
+        // or diverged for reasons that looked like the expression's fault.
         for sig in &mut self.sigs {
+            let fill = if sig.is_var { Bit::X } else { Bit::Z };
             for b in &mut sig.bits {
-                *b = Bit::Zero;
+                *b = fill;
             }
         }
         self.clk_high = false;
@@ -3259,7 +3402,7 @@ impl Sim {
     /// Execute every elaborated `initial` block once, in elaboration order
     /// (parent scope before its children, declaration order inside a scope).
     ///
-    /// This engine is cycle-based and two-state-with-X, so an initial block
+    /// This engine is cycle-based with four-state storage, so an initial block
     /// is an *initialization* construct: its blocking assignments are applied
     /// at time 0, before the first clock edge. Statements that would suspend
     /// (`#delay`, `@`, `wait`) are rejected at parse time rather than being
@@ -3716,7 +3859,11 @@ mod tests {
     #[test]
     fn edge_triggered_always_fires_once_per_cycle() {
         let mut s = sim_for(
-            "module main (input clk); reg [7:0] c; always @(posedge clk) c <= c + 1; endmodule",
+            "module main (input clk);
+ reg [7:0] c;
+ initial c = 0;
+ always @(posedge clk) c <= c + 1;
+ endmodule",
         );
         s.reset();
         assert_eq!(
@@ -3753,6 +3900,7 @@ mod tests {
                  if (!rst_n) begin a <= 0; b <= 0; end
                  else begin a <= 1; b <= a; end
              always @(negedge other) neg <= ~neg;
+             initial begin a = 1'b0; b = 1'b0; neg = 1'b0; end
              endmodule"
         );
         s.reset();
@@ -3777,6 +3925,7 @@ mod tests {
     #[test]
     fn local_task_calls_execute_in_order_and_reject_recursion() {
         let source = "module main(input clk, output reg [7:0] q);
+             initial q = 0;
              always @(posedge clk) begin inc(); twice; end
              task inc; q <= q + 1; endtask
              task twice(); inc(); endtask
@@ -4032,6 +4181,7 @@ mod tests {
             "module main (input clk, output wire [1:0] leds, output wire b3);\n\
              localparam BLINK_BIT = 3;\n\
              reg [25:0] counter;\n\
+             initial counter = 26'd0;\n\
              always @(posedge clk) counter <= counter + 1;\n\
              assign b3 = counter[BLINK_BIT];\n\
              assign leds[0] = ~counter[BLINK_BIT];\n\
@@ -4076,6 +4226,7 @@ mod tests {
         let mut s = sim_for(
             "module main (input clk, output wire [3:0] nib);\n\
              reg [7:0] v;\n\
+             initial v = 0;\n\
              always @(posedge clk) v <= v + 1;\n\
              assign nib = v[7:4];\n\
              endmodule",
@@ -4245,6 +4396,10 @@ mod tests {
              logic signed [15:0] prod;\n\
              wire signed [31:0] ext = { {(32-16){prod[15]}}, prod };\n\
              logic signed [31:0] acc;\n\
+             // Every one of these is state, so under an honest reset they start unknown.
+             // A design that accumulates from the first edge has to say where its
+             // product register begins; leaving it unstated used to read as 0.
+             initial begin f = 8'sd0; g = 8'sd0; prod = 16'sd0; acc = 32'sd0; end\n\
              always_ff @(posedge clk) if (start) begin f <= -8'sd3; g <= 8'sd7; end\n\
              always_ff @(posedge clk) prod <= $signed(f) * $signed(g);\n\
              always_ff @(posedge clk) acc <= acc + ext;\n\
@@ -4409,6 +4564,7 @@ mod tests {
             "module main (input clk, input logic start);\n\
              typedef enum logic [2:0] { S_IDLE, S_RUN } state_e;\n\
              state_e state;\n\
+             initial state = S_IDLE;\n\
              always_ff @(posedge clk) begin\n\
                case (state)\n\
                  S_IDLE: if (start) state <= S_RUN;\n\
@@ -4569,6 +4725,107 @@ mod semantics_regressions {
         assert_eq!(sim.sigs[s_sig].w, 5, "split_t is big + bit0, not a plain logic");
         assert_eq!(bits(&sim, "sf"), "11001", "the submodule reads the same kind of type");
         assert_eq!(bits(&sim, "sb"), "1");
+    }
+
+    #[test]
+    fn reset_leaves_a_variable_x_and_an_undriven_net_z() {
+        // What reset leaves behind is a value, not a hole.  Icarus answers x for a
+        // register nothing has written and z for a net nothing drives, and both
+        // propagate into anything that reads them.  svboard used to fill both with
+        // zero, which made uninitialized state look defined.
+        let src = "module t; reg [3:0] r; reg [3:0] mem [0:1]; \
+             wire [3:0] w; wire s; \
+             endmodule";
+        let sim = build_top("t", src);
+        assert_eq!(bits(&sim, "r"), "xxxx", "an unassigned register is unknown");
+        assert_eq!(bits(&sim, "w"), "zzzz", "an undriven net is floating");
+        assert_eq!(bits(&sim, "s"), "z", "so is a one-bit net");
+        let m = &sim.sigs[sim.scopes[sim.top].signals["mem"]];
+        let c0: String = sim.sigs[m.children[0]]
+            .bits
+            .iter()
+            .rev()
+            .map(|b| b.as_char())
+            .collect();
+        assert_eq!(c0, "xxxx", "a memory element that was never written reads unknown");
+    }
+
+    #[test]
+    fn an_unknown_digit_in_a_sized_literal_pads_with_its_own_value() {
+        // LRM 4.1: a sized constant shorter than its width is padded with zeros,
+        // except when its leftmost digit is x or z.  `4'bz` is four z bits, not
+        // 000z; `4'hx` is four x bits; `5'b1z` is 0001z; a decimal constant with an
+        // unknown digit has no binary reading at all, so it is all-unknown.
+        let show = |v: Val| v.bits.iter().rev().map(|b| b.as_char()).collect::<String>();
+        assert_eq!(show(Sim::four_state_val(2, "z", 4, false)), "zzzz");
+        assert_eq!(show(Sim::four_state_val(16, "x", 4, false)), "xxxx");
+        assert_eq!(show(Sim::four_state_val(2, "1z", 5, false)), "0001z");
+        assert_eq!(show(Sim::four_state_val(2, "01xz", 6, false)), "0001xz");
+        assert_eq!(show(Sim::four_state_val(16, "0x", 4, false)), "xxxx");
+        assert_eq!(show(Sim::four_state_val(10, "x", 4, false)), "xxxx");
+        assert_eq!(show(Sim::four_state_val(2, "01xz", 4, false)), "01xz");
+    }
+
+    #[test]
+    fn an_unknown_conditional_predicate_merges_the_branches() {
+        // A condition that cannot be settled does not pick a branch.  Each result
+        // bit is the merger of the two branch bits, so a bit only comes out known
+        // when both branches agree on it - and equal branches stay known even
+        // though the predicate is unknown (LRM 11.4.11, as Icarus applies it).
+        let src = "module t; wire [3:0] xa = 4'b01xz; wire [3:0] xb = 4'b1010; \
+             wire [3:0] m = xa[1] ? xa : xb; \
+             wire [3:0] s = xa[1] ? 4'b1010 : 4'b1010; \
+             wire [3:0] n = 1'bz ? 4'b00z0 : 4'b0000; \
+             endmodule";
+        let sim = build_top("t", src);
+        assert_eq!(bits(&sim, "m"), "xxxx", "no branch bit survives a disagreement");
+        assert_eq!(bits(&sim, "s"), "1010", "identical branches merge to themselves");
+        assert_eq!(bits(&sim, "n"), "00x0", "z merged against 0 is x for Icarus");
+    }
+
+    #[test]
+    fn equality_is_decided_by_the_bits_that_do_disagree() {
+        // `==` is not "anything unknown means unknown": one definite 0-against-1 bit
+        // answers 0 whatever the rest hold, and `!==`/`===` compare x and z exactly.
+        let src = "module t; wire [3:0] xa = 4'b01xz; wire [3:0] xb = 4'b1010; \
+             wire [3:0] xc = 4'b01x0; wire [3:0] xd = 4'b0100; \
+             wire e = (xa == xb); wire ne = (xa != xb); \
+             wire ce = (xa === 4'b01xz); wire cne = (xa !== 4'b0101); \
+             wire ep = (xc == xd); wire exp = (xc === xd); \
+             wire [3:0] k = 4'b0100 & 4'b1011; \
+             wire ne0 = (k != 4'h0); wire eq0 = (k == 4'h0); \
+             endmodule";
+        let sim = build_top("t", src);
+        assert_eq!(bits(&sim, "e"), "0", "bit 3 alone settles the comparison");
+        assert_eq!(bits(&sim, "ne"), "1");
+        assert_eq!(bits(&sim, "ce"), "1", "case equality on the same vector is true");
+        assert_eq!(bits(&sim, "cne"), "1");
+        assert_eq!(bits(&sim, "ep"), "x", "no definite disagreement, so unknown");
+        assert_eq!(bits(&sim, "exp"), "0", "x does not match 0 under ===");
+        assert_eq!(bits(&sim, "k"), "0000");
+        assert_eq!(bits(&sim, "ne0"), "0", "equal vectors answer 0 to !=");
+        assert_eq!(bits(&sim, "eq0"), "1", "and 1 to ==");
+    }
+
+    #[test]
+    fn arithmetic_and_shifts_with_unknown_operands_stay_unknown() {
+        // LRM 11.4.5 / 11.4.10: an arithmetic operator with an unknown operand is
+        // unknown, and so is any shift whose amount carries x or z.  A bit-accurate
+        // negate that drops its carry at the first unknown, or a shift that treats
+        // an unknown amount as zero, leaves high bits looking defined.
+        let src = "module t; wire [3:0] xa = 4'b01xz; \
+             wire [3:0] neg = -xa; \
+             wire [3:0] sh = xa << xa[0]; \
+             wire [3:0] sr = xa >> 1; \
+             wire [3:0] ok = xa & 4'b1111; \
+             endmodule";
+        let sim = build_top("t", src);
+        assert_eq!(bits(&sim, "neg"), "xxxx", "negation of an unknown is unknown");
+        assert_eq!(bits(&sim, "sh"), "xxxx", "a shift by z is unknown everywhere");
+        assert_eq!(bits(&sim, "sr"), "001x", "a known shift keeps the bits it can");
+        // AND with all-ones keeps the defined bits but turns a floating bit into x
+        // (LRM AND table: z & 1 is x), which is why the z does not come through.
+        assert_eq!(bits(&sim, "ok"), "01xx", "bitwise operators keep the LRM tables");
     }
 
     #[test]
@@ -5001,4 +5258,3 @@ mod semantics_regressions {
         assert_eq!(hex(&sim, "jn"), "ff");
     }
 }
-
