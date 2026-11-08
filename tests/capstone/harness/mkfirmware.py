@@ -838,6 +838,53 @@ CSR_BUS = CSR_DEAD + """
 """
 
 
+# Compressed instructions.  NOT WIRED INTO VARIANTS YET, and that is the honest
+# state rather than an oversight: this assembler models the program as a sequence
+# of 32-bit words, which is only true while every instruction is 4 bytes.  A mixed
+# 16/32-bit program needs a byte-addressed instruction stream (a compressed op
+# contributes 2 bytes, the next 32-bit op may then begin at an address whose low
+# two bits are 10, and the image words are that byte stream repacked four at a
+# time).  The check-A cross-check against clang has the same assumption and would
+# need the same change.  The core side is ready: `cpu_top.v` now takes
+# COMPRESSED_ISA as a parameter, and the pinned RTL has no parameter-consistency
+# assertion that would force anything else on.  What is missing is on our side of
+# the fence, so the program below sits here until the assembler can lay it out -
+# writing half-word encodings by hand and calling it done would be exactly the
+# kind of unchecked shortcut this suite exists to avoid.
+#
+# The arithmetic here is trivial on purpose: what is
+# under test is where an instruction *begins*.  A 16-bit instruction sits at an
+# address whose low two bits are not 11, a 32-bit instruction can straddle two
+# fetched words, and the core must produce the next fetch address from the length
+# of the instruction it just decoded.  capstone-6 is assembled for rv32ic; the
+# fixture turns COMPRESSED_ISA on in the core.  With the parameter off these same
+# bytes would be illegal instructions, which is exactly why the image and the
+# configuration both belong to the fixture and not to the RTL.
+PROGRAM_RVC = """
+    # the pointer builds stay 32-bit: no 16-bit form reaches a 20-bit immediate
+    lui  x15, 0x1              # RAM window base (0x1000)
+    lui  x14, 0x4000           # trace port / halt port
+    addi x14, x14, 0x10
+    c.li   x8, 7               # x8 = 7
+    c.addi x8, -3              # x8 = 4, negative 6-bit immediate (sign extension)
+    c.mv   x9, x8              # x9 = 4
+    c.addi x9, 5               # x9 = 9
+    c.add  x9, x8              # x9 = 13, built entirely from compressed ops
+    c.lui  x10, 0x20           # x10 = 0x00020000 (positive 6-bit field only: the
+                               # sign behaviour of a negative c.lui immediate is
+                               # not something this program wants to bet on)
+    c.lw   x11, 0(x15)         # x11 = word 0 of the RAM window, i.e. the first
+                               # instruction word the fetch extended wrote there
+    c.xor  x11, x9             # compressed xor, both operands in the x8..x15 window
+    sw     x9, 0(x14)          # a 32-bit store of a compressed-only value
+    c.j    end                 # 16-bit unconditional jump
+end:
+    sw   x0, 0(x14)            # halt
+loop:
+    j    loop                  # a 4-byte jump in the halt loop itself
+"""
+
+
 def before_halt(prog, block):
     marker = "    # --- halt"
     if marker not in prog:

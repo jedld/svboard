@@ -46,7 +46,15 @@ module picorv32_ez_top #(
     parameter ENABLE_COUNTERS64 = 0,
     parameter ENABLE_MUL      = 0,
     parameter ENABLE_FAST_MUL = 0,
-    parameter ENABLE_DIV      = 0
+    parameter ENABLE_DIV      = 0,
+
+    // Compressed (16-bit) instructions.  Off by default, so every existing
+    // fixture runs exactly as it always did.  Enabling it is the largest
+    // configuration change available without touching the RTL: it does not just
+    // add decodes, it changes what an instruction boundary *is*, and the core has
+    // machinery purely for that - the `extension` register, `mem_rdata_latched`,
+    // the `is_cpress_q` latch, and the two half-word instruction paths.
+    parameter COMPRESSED_ISA  = 0
 ) (
     input         clk,
     input         rst,          // active-high synchronous reset to the core
@@ -102,7 +110,7 @@ module picorv32_ez_top #(
         .BARREL_SHIFTER      (0),
         .TWO_CYCLE_COMPARE   (0),
         .TWO_CYCLE_ALU       (0),
-        .COMPRESSED_ISA      (0),
+        .COMPRESSED_ISA(COMPRESSED_ISA),   // was hardcoded 0; now fixture data
         .CATCH_MISALIGN      (0),
         .CATCH_ILLINSN       (0),
         .ENABLE_PCPI         (0),
