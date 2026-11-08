@@ -58,6 +58,26 @@
 // Every path has to finish.  The core's pcpi timeout machinery is only live when
 // CATCH_ILLINSN is set and this harness keeps that clear, so a device that held
 // pcpi_valid off would simply hang the run.
+//
+// The device answers ONLY custom-2.  That is not a detail: the core's own
+// multiply/divide units are themselves PCPI devices, and `instr_trap` (the signal
+// that raises the external pcpi_valid) is defined as "not one of the instructions
+// the core lists as recognised" - a list that does not include instr_mul*/instr_div*.
+// So with ENABLE_PCPI on, pcpi_valid is asserted for a multiply as well, and the
+// core's write-back mux is priority-ordered:
+//
+//     case (1'b1)
+//       ENABLE_PCPI && pcpi_ready:        int_wr  = pcpi_wr;  int_rd  = pcpi_rd;
+//       (ENABLE_MUL || ENABLE_FAST_MUL) && pcpi_mul_ready: ...
+//
+// A device that answers everything therefore steals the multiply's result.  That is
+// not hypothetical - the first version of this module did exactly that, and a fixture
+// with the device merely attached and never used by the program stored 0 where the
+// ISS expected 1 for `mulhu x4, x8, x8` (x8 = 0x10000, high half = 1), then walked off
+// the end of the program into a data word and hung.  Opcode-decoding silence for
+// anything else is what makes an external device safe to attach at all: see the
+// cpu_rv32m_pcpi fixture, which turns the device on alongside ENABLE_MUL/ENABLE_DIV
+// and still matches the architectural oracle.
 module picorv32_pcpi_demo #(
     parameter DELAY_CYCLES = 0
 )(
@@ -94,7 +114,10 @@ module picorv32_pcpi_demo #(
             pcpi_rd    <= 32'd0;
             pcpi_wait  <= 1'b0;
             pcpi_ready <= 1'b0;
-        end else if (!busy && pcpi_valid && !answered) begin
+        end else if (!busy && pcpi_valid && !answered && (pcpi_insn[6:0] == 7'b0001100)) begin
+            // custom-2 only: everything else, including the core's own multiply and
+            // divide (which raise pcpi_valid too - see the note above), is left for
+            // the units inside the core to answer.
             // Latch the transaction: the core may move on from the operand
             // registers while the device is still working on this one.
             busy      <= 1'b1;

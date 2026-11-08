@@ -1330,6 +1330,54 @@ wrong:
     j      end
 """
 
+# capstone-10: one program, three fixtures, and the only difference between them is
+# core *parameters* - which is exactly what makes the comparison interesting.  The
+# fixture drives a request level on irq_i; whether the core remembers a request that
+# has already gone away is decided by LATCHED_IRQ, and whether a request can exist at
+# all is decided by MASKED_IRQ:
+#
+#   irq_pending <= (irq_pending & LATCHED_IRQ) | irq,  then masked by ~MASKED_IRQ
+#
+# so a bit inside LATCHED_IRQ is sticky across cycles and a bit outside it simply
+# mirrors the input level.  A one-cycle pulse therefore leaves a pending request behind
+# in one configuration and nothing at all in the other.  The program never waits: it
+# unmasks after the pulse window, keeps committing, and the handler - if it ever runs -
+# commits a word nothing else produces.  That makes "did the core remember?" observable
+# in the commit stream, and each fixture states its expected answer with commit
+# assertions: the latched fixture requires the handler marker, the level fixture
+# forbids it.
+PROGRAM_LATCH = r"""
+_start:
+    j      main              # 0x00: branch over the interrupt vector
+    addi   x0, x0, 0         # 0x04 filler, so the handler lands at 0x10
+    addi   x0, x0, 0         # 0x08 filler
+    addi   x0, x0, 0         # 0x0C filler: irq_entry must be at PROGADDR_IRQ
+irq_entry:                   # must sit at PROGADDR_IRQ (0x10) - see check F
+    addi   x9, x0, 0x21      # the handler ran: no other part of this program writes this
+    sw     x9, 0(x15)
+    addi   x10, x0, -1
+    maskirq x11, x10         # re-mask before returning
+    retirq
+main:
+    lui    x15, 0x40000      # trace port
+    lui    x14, 0x80000      # halt port
+    addi   x10, x0, -1
+    maskirq x4, x10          # everything masked while the pulse is driven
+    addi   x2, x0, 0x11
+    sw     x2, 0(x15)        # commit A: before the unmask
+    addi   x1, x0, 0         # a mask of zero: unmask everything
+    maskirq x5, x1
+    addi   x12, x0, 0x33
+    sw     x12, 0(x15)       # commit B: reached here with or without an interrupt entry
+    addi   x2, x0, 0x12
+    sw     x2, 0(x15)        # commit C: still going
+
+    # --- halt: a store to the halt port ends the run
+    sw     x0, 0(x14)
+end:
+    j      end
+"""
+
 VARIANTS = {
     "capstone-1": (PROGRAM, "../firmware/capstone-1"),
     "capstone-2": (PROGRAM_LONG, "../firmware/capstone-2"),
@@ -1347,6 +1395,7 @@ VARIANTS = {
     "capstone-7": (PROGRAM_IRQ, "../firmware/capstone-7"),
     "capstone-8": (PROGRAM_IRQQ, "../firmware/capstone-8"),
     "capstone-9": (PROGRAM_PCPI, "../firmware/capstone-9"),
+    "capstone-10": (PROGRAM_LATCH, "../firmware/capstone-10"),
 }
 
 # The instruction set each variant needs, for the external assembler that

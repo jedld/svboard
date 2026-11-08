@@ -232,7 +232,7 @@ engine: an engine change should shrink or clear unknown regions, so a fixture
 that suddenly needs wider windows after an engine edit deserves a look rather
 than a rewrite.
 
-### The image self-checks (A-E)
+### The image self-checks (A-F)
 
 `verify_image.py` runs without touching either simulator; it checks the *program image*
 and the oracle's own decoder against external software.  Checks A and C run once per
@@ -379,27 +379,51 @@ window is read from the traces of the failing run, not guessed.
 Reproduce the evidence trail (2026-11-07, Icarus 12.0, clang 18.1.3,
 Python capstone 5.0.7):
 
+Eighteen fixtures, all with RTL parity green, and the other two layers reported
+separately:
+
+| fixture | what differs | parity / oracle / self-check |
+| --- | --- | --- |
+| `cpu_rv32i` | baseline RV32I | PASS / PASS (`deef47df`) / - |
+| `cpu_rv32i_ws` | + bus wait states (transaction-count based) | PASS / PASS (`deef47df`) / - |
+| `cpu_rv32i_rst` | + reset pulses mid-run | PASS / n/a (declared) / - |
+| `cpu_rv32i_long` | 276-word program | PASS / PASS (`15a86bf3`) / - |
+| `cpu_rv32m`, `cpu_rv32m_ws` | `ENABLE_MUL=1 ENABLE_DIV=1` | PASS / PASS (`976d1b66`) / - |
+| `cpu_rv32m_pcpi` | the above with an idle external PCPI device attached | PASS / PASS (`976d1b66`) / - |
+| `cpu_rv32i_ctr`, `cpu_rv32i_ctr32` | `ENABLE_COUNTERS` 64-bit and 32-bit | PASS / PASS (`f8cb9de7`) / - |
+| `cpu_ctr_bus` | counter values driven onto the bus | PASS / n/a (declared) / - |
+| `cpu_rv32ic` | `COMPRESSED_ISA=1`, mixed 16/32-bit program | PASS / PASS (`2281bcac`) / - |
+| `cpu_rv32irq` | `ENABLE_IRQ=1`, driven by `input_pulses` | PASS / n/a (declared) / PASS |
+| `cpu_rv32irq_q` | + queue registers and the core timer | PASS / n/a (declared) / PASS |
+| `cpu_irq_latched`, `cpu_irq_level` | one program/pulse, `LATCHED_IRQ` set vs clear | PASS / n/a (declared) / PASS, assertions inverted between the pair |
+| `cpu_irq_fmask` | `MASKED_IRQ=1` with the request held | PASS / n/a (declared) / PASS |
+| `cpu_pcpi`, `cpu_pcpi_wait` | `ENABLE_PCPI=1`, `PCPI_DELAY=0`/`5` | PASS / n/a (declared) / PASS |
+
 ```bash
-cargo test --release                                    # 276 passed, 0 failed, 25 ignored
+cargo test --release                                    # 314 passed, 0 failed, 25 ignored
 ./target/release/svboard --parity --tier fast           # pass=7  fail=0 skip=0
-./target/release/svboard --parity --tier extended       # pass=12 fail=0 skip=0
+./target/release/svboard --parity --tier extended       # pass=14 fail=0 skip=0
 SVBOARD_CAPSTONE_REQUIRED=1 \
-  ./target/release/svboard --capstone --tier extended   # rtl-parity=PASS oracle=PASS
-python3 tests/capstone/harness/verify_image.py          # A/B/C all PASS
+  ./target/release/svboard --capstone --tier extended   # 18 fixtures, all rtl-parity=PASS
+python3 tests/capstone/harness/verify_image.py          # A-F PASS over 10 image variants
 ```
 
-Out of scope for these fixtures, and stated rather than glossed: interrupts and
-the `ENABLE_IRQ*` configurations, `COMPRESSED_ISA`, and misaligned accesses -
-the base ISA leaves those implementation-defined and this core *catches* them
-(`CATCH_MISALIGN`), which is a real difference rather than a simulator quirk: see
-the misaligned note below.  `ENABLE_MUL`/`ENABLE_DIV` (the PCPI multiply/divide
-units) are no longer out of scope; `cpu_rv32m` and `cpu_rv32m_ws` turn them on.
-Longer programs, bus wait states and reset during execution are what
-`cpu_rv32i_long`, `cpu_rv32i_ws` and `cpu_rv32i_rst` cover.  Still open: an
-architectural test suite beyond this hand-authored RV32I+RV32M subset (riscv-tests
-and friends need an ELF/toolchain path this harness does not have), and the
-configurations nobody has turned on yet (IRQ, a custom PCPI device); counters and
-compressed instructions are covered below.
+Out of scope, and stated rather than glossed: misaligned accesses (the base ISA
+leaves them implementation-defined and this core *catches* them with
+`CATCH_MISALIGN`, which is a real difference rather than a simulator quirk - see the
+misaligned note below), and the `CATCH_ILLEGAL`/`CATCH_ILLINSN`/`CATCH_MISALIGN`
+parameters, which stay 0 in every fixture so the trap paths - including
+`RESET_PC`-on-trap - are untested.  Interrupts (`ENABLE_IRQ`, queue registers, the core
+timer, `LATCHED_IRQ`, `MASKED_IRQ`), compressed instructions, counters, multiply/divide
+and a custom PCPI device are all covered now, each in its own section below.  Still
+open: an architectural test suite beyond this hand-authored RV32I/RV32M/RV32IC/custom
+subset (riscv-tests and friends need an ELF/toolchain path this harness does not
+have); a request arriving *while* the handler already runs (re-entrancy, which
+`irq_active`/`irq_state` decide and `retirq` does not stack); `getq`/`setq` slots above
+3, which index outside the four queue registers and would need undefined-index and
+four-state semantics in scope first; and a PCPI device that never answers, which cannot
+be exercised without turning on `CATCH_ILLINSN` and so changing what unimplemented
+instructions mean in every other fixture.
 
 ## RV32M: the same pinned RTL, configured as a different machine
 
@@ -707,6 +731,52 @@ numbers wider than the four queue registers index outside the array, which is
 undefined in Verilog and therefore a thing to test only when four-state semantics are
 in scope.
 
+### What the core *remembers*: `LATCHED_IRQ` and `MASKED_IRQ`
+
+Three fixtures share one program (`capstone-10`), one image and one piece of stimulus,
+and differ only in core parameters.  The pending-request register is updated as
+
+```verilog
+next_irq_pending = irq_pending & LATCHED_IRQ;        // bits outside LATCHED_IRQ are re-taken
+next_irq_pending = next_irq_pending | irq;           // ...from the current input level
+irq_pending      <= next_irq_pending & ~MASKED_IRQ;  // force-masked sources never become pending
+```
+
+so a bit inside `LATCHED_IRQ` is sticky across cycles while a bit outside it merely
+mirrors the input, and a bit inside `MASKED_IRQ` can never be pending at all.  The
+fixture drives bit 0 of `irq_i` for exactly **one cycle** - the shortest window a
+cycle-stepping simulator can be asked to sample - at a cycle read off the trace rather
+than guessed (cycle 22), while the program still has every source masked:
+
+| fixture | parameters | cycles | handler marker |
+| --- | --- | --- | --- |
+| `cpu_irq_latched` | `LATCHED_IRQ=1` | 104 | required by the assertions |
+| `cpu_irq_level` | `LATCHED_IRQ=0` | 74 | **forbidden** by the assertions |
+| `cpu_irq_fmask` | `MASKED_IRQ=1`, level held for 200 cycles | 74 | **forbidden** by the assertions |
+
+The traces show the difference directly.  In the latched run, `irq_pending` bit 0 rises
+at cycle 23 and stays set until interrupt entry clears it at 49 - so the request is
+taken long after the input went away (the program's first store is at 36, and it clears
+its mask just before that entry), the handler commits its marker at 60, and `retirq`
+returns the program to its next marker at 85.  In the level run the same bit rises at
+23 and falls again at 24, exactly mirroring the one-cycle level, and no entry happens
+anywhere in the run.  In the force-masked run the bit never rises even though the input
+is held for 200 cycles, and the run still ends normally, because a force-masked request
+never blocks instruction launch.
+
+The commit assertions of the first two fixtures are deliberately the reverse of each
+other, from the same binary and the same stimulus.  That inversion is also what makes
+the pair a test of the *engines*: if svboard's stepper and Icarus' generated bench
+drove that one-cycle window even a cycle apart, the two fixtures would not merely
+disagree with each other, they would disagree between engines.
+
+`MASKED_IRQ` is worth separating from the mask register, because they are not the same
+mechanism.  The program's `maskirq` writes `irq_mask`, which the core consults when
+deciding whether an entry may happen; `MASKED_IRQ` is applied to `irq_pending` itself,
+so a force-masked source is invisible to `irq_pending`, to `waitirq`'s read-back and to
+the entry test, and no instruction can re-enable it.  The force-masked fixture shows
+`irq_pending` never setting.
+
 ## The co-processor interface: a device the harness authors
 
 `cpu_pcpi` and `cpu_pcpi_wait` (program `capstone-9`) turn on `ENABLE_PCPI`, after
@@ -770,6 +840,42 @@ escape for that needs `CATCH_ILLINSN`, which this harness keeps clear, so the ru
 simply hit the timeout), a device that drives `pcpi_wr` without `pcpi_ready`, and
 `ENABLE_PCPI` combined with the internal multiply/divide units competing for the same
 write-back mux.
+
+### An attached device has to decode, or it hijacks the core's own arithmetic
+
+`cpu_rv32m_pcpi` runs the RV32M program with the external device attached *and enabled*
+(`ENABLE_PCPI=1` alongside `ENABLE_MUL=1 ENABLE_DIV=1`) while the program itself never
+issues a custom-2 instruction.  It reports numbers identical to `cpu_rv32m` - 2383
+cycles, 180912 observations, 52 commits, RAM signature `976d1b66` - with the
+architectural oracle passing on both engines.  That equality is the assertion: an
+attached, switched-on device that decodes its own opcode changes nothing anywhere.
+
+It was not the starting behaviour.  The first version of the device answered every
+request it was shown, and that configuration stored `00000000` where the ISS expects
+`00000001` for `mulhu x4, x8, x8` with `x8 = 0x10000` (the high half of
+0x1_0000_0000); the program then ran off the end of its code into a data word and hung
+at the watchdog.  The reason is structural in the pinned core, and it is the opposite of
+what "just attach an unused device" suggests:
+
+* the core's own multiply and divide units *are* PCPI devices, on the far side of the
+  same handshake;
+* `instr_trap` - the signal that raises the external `pcpi_valid` - means "not one of the
+  instructions in the recognised list", and that list does not contain
+  `instr_mul*`/`instr_div*`.  So with `ENABLE_PCPI=1`, a multiply raises `pcpi_valid`
+  externally as well;
+* the write-back mux is priority-ordered, with the external interface first:
+
+  ```verilog
+  case (1'b1)
+    ENABLE_PCPI && pcpi_ready:                          int_wr = pcpi_wr;  int_rd = pcpi_rd;
+    (ENABLE_MUL || ENABLE_FAST_MUL) && pcpi_mul_ready:  ...
+  ```
+
+so a device that answers everything wins the multiply's write-back slot and replaces its
+result with whatever it happened to drive.  The device now checks
+`pcpi_insn[6:0] == 7'b0001100` before responding and stays silent for anything else.
+`cpu_rv32m_pcpi` is the guard for that rule: if the opcode check is ever removed, the
+architectural oracle in that fixture goes red rather than quietly storing zeroes.
 
 ## Bugs this longer fixture found
 
