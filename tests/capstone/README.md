@@ -379,8 +379,9 @@ window is read from the traces of the failing run, not guessed.
 Reproduce the evidence trail (2026-11-07, Icarus 12.0, clang 18.1.3,
 Python capstone 5.0.7):
 
-Eighteen fixtures, all with RTL parity green, and the other two layers reported
-separately:
+Twenty fixtures, all with RTL parity green, and the other two layers reported separately
+(9 with an architectural oracle, 11 declaring that layer not applicable with a reason, 9
+carrying program-level commit assertions):
 
 | fixture | what differs | parity / oracle / self-check |
 | --- | --- | --- |
@@ -398,22 +399,27 @@ separately:
 | `cpu_irq_latched`, `cpu_irq_level` | one program/pulse, `LATCHED_IRQ` set vs clear | PASS / n/a (declared) / PASS, assertions inverted between the pair |
 | `cpu_irq_fmask` | `MASKED_IRQ=1` with the request held | PASS / n/a (declared) / PASS |
 | `cpu_pcpi`, `cpu_pcpi_wait` | `ENABLE_PCPI=1`, `PCPI_DELAY=0`/`5` | PASS / n/a (declared) / PASS |
+| `cpu_catch_illegal` | `CATCH_ILLINSN=1`, unimplemented CSR write caught | PASS / n/a (declared) / PASS |
+| `cpu_no_catch_illegal` | the same program with `CATCH_ILLINSN=0` | PASS / n/a (declared) / PASS |
 
 ```bash
 cargo test --release                                    # 314 passed, 0 failed, 25 ignored
 ./target/release/svboard --parity --tier fast           # pass=7  fail=0 skip=0
 ./target/release/svboard --parity --tier extended       # pass=14 fail=0 skip=0
 SVBOARD_CAPSTONE_REQUIRED=1 \
-  ./target/release/svboard --capstone --tier extended   # 18 fixtures, all rtl-parity=PASS
-python3 tests/capstone/harness/verify_image.py          # A-F PASS over 10 image variants
+  ./target/release/svboard --capstone --tier extended   # 20 fixtures, all rtl-parity=PASS
+python3 tests/capstone/harness/verify_image.py          # A-F PASS over 11 image variants
 ```
 
 Out of scope, and stated rather than glossed: misaligned accesses (the base ISA
 leaves them implementation-defined and this core *catches* them with
 `CATCH_MISALIGN`, which is a real difference rather than a simulator quirk - see the
-misaligned note below), and the `CATCH_ILLEGAL`/`CATCH_ILLINSN`/`CATCH_MISALIGN`
-parameters, which stay 0 in every fixture so the trap paths - including
-`RESET_PC`-on-trap - are untested.  Interrupts (`ENABLE_IRQ`, queue registers, the core
+misaligned note below), and `CATCH_MISALIGN`, which stays 0 in
+every fixture: misaligned behaviour is implementation-defined, and this core catching it
+is a real difference rather than a simulator quirk.  `CATCH_ILLINSN` is now tested from
+both sides by `cpu_catch_illegal` and `cpu_no_catch_illegal`.  There is no resume-after-
+trap behaviour to test, incidentally: the pinned core has none, and a caught core stays
+caught until reset.  Interrupts (`ENABLE_IRQ`, queue registers, the core
 timer, `LATCHED_IRQ`, `MASKED_IRQ`), compressed instructions, counters, multiply/divide
 and a custom PCPI device are all covered now, each in its own section below.  Still
 open: an architectural test suite beyond this hand-authored RV32I/RV32M/RV32IC/custom
@@ -876,6 +882,62 @@ result with whatever it happened to drive.  The device now checks
 `pcpi_insn[6:0] == 7'b0001100` before responding and stays silent for anything else.
 `cpu_rv32m_pcpi` is the guard for that rule: if the opcode check is ever removed, the
 architectural oracle in that fixture goes red rather than quietly storing zeroes.
+
+## Catching an instruction the core does not implement
+
+Two fixtures run one program (`capstone-11`) whose only interesting instruction is
+`csrrw x5, 0x300, x0` - a write to `mstatus`.  That encoding is legal RV32I/Zicsr: clang
+assembles it and capstone names it back, so "unimplemented here" is a property of this
+core, not a malformed word.  The core implements no CSR writes at all; its only CSRs are
+read-only counters.  What the pair tests is the `CATCH_ILLINSN` parameter, which every
+earlier fixture deliberately left at 0:
+
+| fixture | `CATCH_ILLINSN` | cycles | commits | run ends on | marker `0x33` |
+| --- | --- | --- | --- | --- | --- |
+| `cpu_catch_illegal` | 1 | 33 | 1 | `o_trap` asserting | forbidden |
+| `cpu_no_catch_illegal` | 0 | 51 | 3 | the halt port | **required** |
+
+The traces settle what happened rather than leaving it to inference.  In the catching
+run `core.cpu_state` becomes `1000_0000` - `cpu_state_trap` - at cycle 31 and stays
+there, `o_trap` samples 1 at cycle 32, and the only commit is the marker before the
+instruction.  In the other run `o_trap` never samples 1 anywhere, and the program commits
+both markers plus the halt.  The catching fixture also forbids the halt-port commit at
+`0x80000000`, so its run is required to have ended by trapping rather than by halting,
+and had it done neither, the timeout watchdog would have reported it.
+
+Both directions are discriminating, which was checked rather than assumed.  Forcing the
+no-catch fixture's parameter to 1 makes it hang, because it waits on `o_done`, which
+never asserts once the core is parked in the trap state, so the watchdog fires.  Forcing
+the catching fixture's parameter to 0 makes its self-check fail with `forbidden commit
+00000033 appeared (address 40000000, data 00000033)`.  Running that experiment also
+caught a stale release binary: the new message text only appeared after a rebuild.
+
+Reading the RTL first changed the program.  My first instinct was to end it with
+`ebreak`, which every decoder names.  The pinned core would not have discriminated that
+way: `ebreak`/`ecall` enter the trap state *even with `CATCH_ILLINSN` clear*
+
+```verilog
+if (!CATCH_ILLINSN && decoder_trigger_q && !decoder_pseudo_trigger_q && instr_ecall_ebreak)
+    cpu_state <= cpu_state_trap;
+```
+
+so both configurations would trap and the pair would have passed for no reason.  `csrrw`
+separates them because it is an unrecognised instruction rather than a
+recognised-but-trapping one.
+
+Neither outcome has an architectural oracle, and the fixtures say why at length.  The
+privileged specification answers an illegal instruction with an exception: `pc` goes to
+`mtvec`, `mcause` and `mepc` are written.  This core has no `mtvec`, no `mepc`, no
+`mcause` and no exception mechanism; on a catch it parks in an internal state and raises
+an output pin until reset, vectoring nowhere.  With `CATCH_ILLINSN` clear it does
+something else no specification allows - treating a legal Zicsr write as a no-op and
+carrying on.  An ISS written from a specification cannot assert either behaviour, and an
+oracle written to match this core would be a second copy of the RTL.
+
+One caveat the fixture does not claim: the ignored write is architecturally invisible *in
+this program* only because `x5` is never read afterwards.  That is not a statement that
+ignoring CSR writes is generally harmless, and the fixture description says so in those
+terms.
 
 ## Bugs this longer fixture found
 

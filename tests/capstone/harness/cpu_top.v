@@ -195,7 +195,18 @@ module picorv32_ez_top #(
     // add decodes, it changes what an instruction boundary *is*, and the core has
     // machinery purely for that - the `extension` register, `mem_rdata_latched`,
     // the `is_cpress_q` latch, and the two half-word instruction paths.
-    parameter COMPRESSED_ISA  = 0
+    parameter COMPRESSED_ISA  = 0,
+
+    // Whether the core catches instructions it does not implement.  Its response is not
+    // the architectural one: there is no mtvec, mepc or mcause anywhere in this core.  On
+    // a catch it enters cpu_state_trap and raises its `trap` output until reset - it does
+    // not vector anywhere.  cpu_catch_illegal turns this on and cpu_no_catch_illegal
+    // turns it off with the same program, so the difference shows up in the commit
+    // stream rather than only in a waveform.  The sibling parameter CATCH_MISALIGN stays
+    // 0 in every fixture: misaligned behaviour is implementation-defined, and this core
+    // catching it is a real difference rather than a simulator quirk (see
+    // tests/capstone/README.md).
+    parameter CATCH_ILLINSN   = 0
 ) (
     input         clk,
     input         rst,          // active-high synchronous reset to the core
@@ -211,7 +222,9 @@ module picorv32_ez_top #(
     output reg [31:0] o_trace,      // last value written to the trace port
     output reg        o_trace_stb,  // 1-cycle pulse on a trace-port store
     output reg        o_done,       // sticky after a halt-port store
-    output            o_trap        // wired to the core trap (must stay 0)
+    output            o_trap        // low in every fixture except
+                                    // cpu_catch_illegal, which ends its run by trapping
+                                    // rather than by the halt port
 );
     localparam WORDS = 1024;            // 4 KiB RAM
     localparam [31:0] PORT_TRACE = 32'h4000_0000;
@@ -272,7 +285,7 @@ module picorv32_ez_top #(
         .TWO_CYCLE_ALU       (0),
         .COMPRESSED_ISA(COMPRESSED_ISA),   // was hardcoded 0; now fixture data
         .CATCH_MISALIGN      (0),
-        .CATCH_ILLINSN       (0),
+        .CATCH_ILLINSN       (CATCH_ILLINSN),
         .ENABLE_PCPI         (ENABLE_PCPI),
         .ENABLE_MUL          (ENABLE_MUL),
         .ENABLE_FAST_MUL     (ENABLE_FAST_MUL),

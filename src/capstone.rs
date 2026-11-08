@@ -1389,7 +1389,7 @@ fn check_commit_asserts(who: &str, f: &CapFixture, commits: &[Commit]) -> Result
             .find(|c| c.data == bad.data && bad.addr.map_or(true, |a| c.addr == a))
         {
             return Err(format!(
-                "{}: forbidden commit {} appeared (address {:08x}, data {:08x}) - the program took its failure branch",
+                "{}: forbidden commit {} appeared (address {:08x}, data {:08x}) - the fixture declares this commit must never happen",
                 who, show(bad), c.addr, c.data
             ));
         }

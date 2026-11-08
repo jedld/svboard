@@ -276,6 +276,16 @@ def assemble(src, labels_out=None):
                 if not 0 <= sh <= 31:
                     raise SystemExit(f"{op} shift amount {sh} out of range [0,31] in {l!r}")
                 w = (f7 << 25) | (sh << 20) | (reg(args[1]) << 15) | (f3 << 12) | (reg(args[0]) << 7) | 0x13
+            elif op == "csrrw":
+                # csrrw rd, csr, rs1 (funct3=1).  This core implements no CSR writes at
+                # all - only the read-only counter CSRs - which is what the CATCH_ILLINSN
+                # pair is about.  It is still a legal RV32I/Zicsr encoding, so clang
+                # assembles it and capstone names it: "unimplemented here" is a property
+                # of this core, not a malformed word.
+                csr = N(args[1], addr)
+                if not 0 <= csr <= 0xFFF:
+                    raise SystemExit(f"csrrw csr {hex(csr)} out of range in {l!r}")
+                w = (csr << 20) | (reg(args[2]) << 15) | (1 << 12) | (reg(args[0]) << 7) | 0x73
             elif op == "csrr":
                 # `csrr rd, csr` is the read-only form: CSRRS with rs1=x0.  The
                 # csr operand is the 12-bit number, not a name, because the
@@ -1378,6 +1388,45 @@ end:
     j      end
 """
 
+# capstone-11: one program whose only interesting instruction is a CSR write that the
+# pinned core does not implement at all.  `csrrw x5, 0x300, x0` (0x300 is mstatus in
+# the privileged specification) is a legal RV32I/Zicsr encoding, so clang assembles
+# it and capstone names it back, and "unimplemented
+# here" is a property of this core rather than a broken word.  With CATCH_ILLINSN=1 the
+# core catches it, enters cpu_state_trap and raises its trap output, ending the run
+# there; with CATCH_ILLINSN=0 the instruction is quietly ignored and the program runs on
+# to the halt port.  The two fixtures state opposite things about one marker, 0x33,
+# which the program can only commit if execution continued past the instruction.
+# Neither outcome has an architectural reading: this core has no mtvec/mepc/mcause and
+# no CSR write path, so both fixtures declare the architectural layer not applicable and
+# let the program's own markers carry the claim.
+PROGRAM_ILLGN = r"""
+_start:
+    j      main              # 0x00
+    addi   x0, x0, 0         # 0x04
+    addi   x0, x0, 0         # 0x08
+    addi   x0, x0, 0         # 0x0C
+    addi   x0, x0, 0         # 0x10 - no interrupt vector here; filler keeps the
+                             # layout the same shape as the other programs
+main:
+    lui    x15, 0x40000      # trace port
+    lui    x14, 0x80000      # halt port
+    addi   x2, x0, 0x11
+    sw     x2, 0(x15)        # commit A: reached the unimplemented instruction
+
+    csrrw  x5, 0x300, x0     # a write to mstatus: legal RV32I/Zicsr (clang and
+                             # capstone both name it), unimplemented by this core - it
+                             # has read-only counter CSRs and no write path at all
+
+    addi   x12, x0, 0x33
+    sw     x12, 0(x15)       # commit B: reachable only if the instruction was ignored
+
+    # --- halt: a store to the halt port ends the run
+    sw     x0, 0(x14)
+end:
+    j      end
+"""
+
 VARIANTS = {
     "capstone-1": (PROGRAM, "../firmware/capstone-1"),
     "capstone-2": (PROGRAM_LONG, "../firmware/capstone-2"),
@@ -1396,6 +1445,7 @@ VARIANTS = {
     "capstone-8": (PROGRAM_IRQQ, "../firmware/capstone-8"),
     "capstone-9": (PROGRAM_PCPI, "../firmware/capstone-9"),
     "capstone-10": (PROGRAM_LATCH, "../firmware/capstone-10"),
+    "capstone-11": (PROGRAM_ILLGN, "../firmware/capstone-11"),
 }
 
 # The instruction set each variant needs, for the external assembler that
