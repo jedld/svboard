@@ -205,7 +205,10 @@ impl Layout {
         let own_group: Vec<_> = self.ports.iter().map(|p| group(&p.loc)).collect();
         let mut anchors: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
         for (i, p) in self.ports.iter().enumerate() {
-            anchors.entry((p.pos.x.to_bits(), p.pos.y.to_bits())).or_default().push(i);
+            anchors
+                .entry((p.pos.x.to_bits(), p.pos.y.to_bits()))
+                .or_default()
+                .push(i);
         }
         let mut port_groups: Vec<Vec<usize>> = own_group.iter().map(|g| vec![*g]).collect();
         for (i, w) in self.wires.iter().enumerate() {
@@ -231,11 +234,25 @@ impl Layout {
         }
         // A whole-width, unambiguous port connection aliases its parent net
         // to the local port signal. Do not merge unrelated slices at a pin.
-        let bridge_port = port_groups.iter().enumerate().map(|(p, groups)| {
-            let external: Vec<_> = groups.iter().copied().filter(|&g| g != own_group[p]).collect();
-            external.len() == 1 && group_width[external[0]] == self.ports[p].loc.w
-        }).collect();
-        self.connections = Connections { wire_group, dot_group, port_groups, group_ports, bridge_port };
+        let bridge_port = port_groups
+            .iter()
+            .enumerate()
+            .map(|(p, groups)| {
+                let external: Vec<_> = groups
+                    .iter()
+                    .copied()
+                    .filter(|&g| g != own_group[p])
+                    .collect();
+                external.len() == 1 && group_width[external[0]] == self.ports[p].loc.w
+            })
+            .collect();
+        self.connections = Connections {
+            wire_group,
+            dot_group,
+            port_groups,
+            group_ports,
+            bridge_port,
+        };
     }
 
     pub fn highlight(&self, wire: Option<usize>, port: Option<usize>) -> Highlight {
@@ -250,12 +267,19 @@ impl Layout {
         }
         let mut ports = vec![false; self.ports.len()];
         while let Some(g) = pending.pop() {
-            if groups[g] { continue; }
+            if groups[g] {
+                continue;
+            }
             groups[g] = true;
             for &p in &c.group_ports[g] {
                 ports[p] = true;
                 if c.bridge_port[p] {
-                    pending.extend(c.port_groups[p].iter().copied().filter(|&next| !groups[next]));
+                    pending.extend(
+                        c.port_groups[p]
+                            .iter()
+                            .copied()
+                            .filter(|&next| !groups[next]),
+                    );
                 }
             }
         }
@@ -344,7 +368,14 @@ fn leaf_size(sim: &Sim, sid: usize, p: &Params, net: Option<&crate::gates::Net>)
     }
 }
 
-fn grid_size(sizes: &[(f32, f32)], cells: &[(usize, usize)], n: usize, gx: f32, edge: f32, p: &Params) -> (f32, f32) {
+fn grid_size(
+    sizes: &[(f32, f32)],
+    cells: &[(usize, usize)],
+    n: usize,
+    gx: f32,
+    edge: f32,
+    p: &Params,
+) -> (f32, f32) {
     if n == 0 {
         return (120.0, 60.0);
     }
@@ -413,7 +444,10 @@ fn flanked(
             _ => groups.push((b, vec![i])),
         }
     }
-    if groups.len() < 2 || groups[0].1.len() != n_nested || groups[groups.len() - 1].1.len() != n_nested {
+    if groups.len() < 2
+        || groups[0].1.len() != n_nested
+        || groups[groups.len() - 1].1.len() != n_nested
+    {
         return None;
     }
     let top: usize = groups[1..groups.len() - 1].iter().map(|g| g.1.len()).sum();
@@ -452,7 +486,14 @@ fn cells(sim: &Sim, sid: usize, sizes: &[(f32, f32)]) -> Vec<(usize, usize)> {
     if !kids.iter().all(|&k| sim.scopes[k].is_gen) {
         return anchored(sizes).unwrap_or_else(default);
     }
-    let base = |k: usize| sim.scopes[k].name.split('[').next().unwrap_or("").to_string();
+    let base = |k: usize| {
+        sim.scopes[k]
+            .name
+            .split('[')
+            .next()
+            .unwrap_or("")
+            .to_string()
+    };
     let nested = |k: usize| {
         let c = &sim.scopes[k].children;
         !c.is_empty() && c.iter().all(|&x| sim.scopes[x].is_gen)
@@ -551,13 +592,18 @@ fn place(sim: &Sim, sid: usize, x: f32, y: f32, lay: &mut Layout, depth: usize, 
 /// signals without port connections; give them synthetic ports on the box edge.
 fn glue_ports(sim: &Sim, lay: &mut Layout, sid: usize, rect: [f32; 4], p: &Params) {
     let sc = &sim.scopes[sid];
-    let env = crate::sim::Env { scope: sid, locals: sc.params.clone() };
+    let env = crate::sim::Env {
+        scope: sid,
+        locals: sc.params.clone(),
+    };
     let own: Vec<usize> = sc.ports.iter().map(|x| x.1).collect();
     let [x0, y0, x1, _] = rect;
     let mut k = sc.ports.len();
     for (i, (l, r)) in sc.assigns.iter().enumerate() {
         for (e, out, tag) in [(l, true, "o"), (r, false, "i")] {
-            let Some(loc) = sim.try_resolve(e, &env) else { continue };
+            let Some(loc) = sim.try_resolve(e, &env) else {
+                continue;
+            };
             if own.contains(&loc.sig) {
                 continue;
             }
@@ -711,7 +757,7 @@ fn stub_wire(sim: &Sim, loc: Loc, sig: usize, pts: Vec<Pos>) -> WireNode {
         color: hash_color(&loc_key(&loc)),
         label: pname_net(sim, &loc),
         net_sig: sig,
- bold: false,
+        bold: false,
         pts,
         loc,
     }
@@ -763,7 +809,11 @@ fn cross_nets(sim: &Sim, lay: &Layout) -> HashMap<String, (Loc, Vec<usize>, Vec<
         }
     }
     m.retain(|_, (_, d, t)| {
-        !d.is_empty() && t.iter().any(|&ti| d.iter().any(|&di| lay.ports[di].scope != lay.ports[ti].scope))
+        !d.is_empty()
+            && t.iter().any(|&ti| {
+                d.iter()
+                    .any(|&di| lay.ports[di].scope != lay.ports[ti].scope)
+            })
     });
     m
 }
@@ -778,7 +828,11 @@ fn cross_wires(sim: &Sim, lay: &mut Layout, nets: &HashMap<String, (Loc, Vec<usi
         let sscope = lay.ports[d[0]].scope;
         let srect = lay.rect[&sscope];
         let lane = 6.0 + (n % 5) as f32 * 3.0;
-        lay.dots.push(Dot { pos: src, loc: l.clone(), color });
+        lay.dots.push(Dot {
+            pos: src,
+            loc: l.clone(),
+            color,
+        });
         for &ti in t {
             let tp = &lay.ports[ti];
             if tp.scope == sscope {
@@ -810,7 +864,7 @@ fn cross_wires(sim: &Sim, lay: &mut Layout, nets: &HashMap<String, (Loc, Vec<usi
                 color,
                 label: pname_net(sim, l),
                 net_sig: l.sig,
- bold: true,
+                bold: true,
             });
         }
     }
@@ -880,7 +934,14 @@ fn wires(sim: &Sim, lay: &mut Layout, p: &Params) {
                     .map(|(_, s, _)| *s);
                 if let Some(s) = psig {
                     if s == l.sig && l.path.is_empty() {
-                        if *pdir == "output" {
+                        // Which way does the value flow *in this scope* — not what
+                        // the port is called on the module's edge. A parent output
+                        // port wired straight to a child's output port (very common:
+                        // `.y (y)`) is that child's load; counting it as a second
+                        // driver left the pair with two sources and no target, so no
+                        // wire was ever drawn between the child's pin and the top's.
+                        // A parent input port is a source for the child pins it feeds.
+                        if *pdir == "input" {
                             d.push(*pi);
                         } else {
                             t.push(*pi);
@@ -906,7 +967,7 @@ fn wires(sim: &Sim, lay: &mut Layout, p: &Params) {
                     color,
                     label: pname_net(sim, &l),
                     net_sig: l.sig,
- bold: false,
+                    bold: false,
                 });
             }
             if d.is_empty() && !t.is_empty() && !nets.contains_key(&k) {
@@ -932,7 +993,7 @@ fn wires(sim: &Sim, lay: &mut Layout, p: &Params) {
                         color,
                         label: pname_net(sim, &l),
                         net_sig: l.sig,
- bold: false,
+                        bold: false,
                     });
                 }
             }
@@ -997,17 +1058,116 @@ mod tests {
         (sim, lay)
     }
 
+    /// The teaching design in `ai362/crash_course/simple_logic_unit.sv`: three
+    /// children (one instantiated with ordered ports, Verilog-2001 style) and a
+    /// mux whose output pin is hooked straight to the parent's own output port.
+    const CHAIN: &str = r"
+module bitwise_and(input  [7:0] a, input [7:0] b, output [7:0] y);
+  assign y = a & b;
+endmodule
+module bitwise_or(input  [7:0] a, input [7:0] b, output [7:0] y);
+  assign y = a | b;
+endmodule
+module mux2(input  [7:0] d0, input [7:0] d1, input sel, output [7:0] y);
+  assign y = sel ? d1 : d0;
+endmodule
+module simple_logic_unit(
+    input  [7:0] input1,
+    input  [7:0] input2,
+    input        sel,
+    output [7:0] y
+);
+    wire [7:0] and_bus;
+    wire [7:0] or_bus;
+    bitwise_and local_and(input1, input2, and_bus);
+    bitwise_or  local_or(.a(input1), .b(input2), .y(or_bus));
+    mux2        local_mux(.d0(and_bus), .d1(or_bus), .sel(sel), .y(y));
+endmodule
+";
+
+    /// `.y (y)` — a parent output port driven straight by a child's output port —
+    /// has to read as connected on the board: a wire between the two pins, and
+    /// hovering one names the other. Labelling the parent's output port as a
+    /// *driver* of that net (rather than its load) left the pair with two sources
+    /// and no target, so no wire was ever drawn.
+    #[test]
+    fn a_parent_output_port_wired_to_a_child_output_port_is_connected() {
+        let design = Parser::new(lexer::tokenize(CHAIN), "simple_logic_unit.sv").parse_design();
+        let mut sim = Sim::new(design);
+        sim.build("simple_logic_unit");
+        let lay = build_layout(&sim, &Params::default());
+        let mux = sim
+            .scopes
+            .iter()
+            .position(|s| s.name == "local_mux")
+            .expect("the mux is instantiated");
+        let top_y = lay.port_idx[&(sim.top, "y".to_string())];
+        let mux_y = lay.port_idx[&(mux, "y".to_string())];
+        let joined = |a: usize, b: usize| -> bool {
+            let (pa, pb) = (lay.ports[a].pos, lay.ports[b].pos);
+            lay.wires.iter().any(|w| {
+                let ends = [w.pts[0], w.pts[w.pts.len() - 1]];
+                ends == [pa, pb] || ends == [pb, pa]
+            })
+        };
+        assert!(
+            joined(mux_y, top_y),
+            "local_mux.y must reach the top's y pin: {:?}",
+            lay.wires
+                .iter()
+                .map(|w| (
+                    w.label.clone(),
+                    w.pts.first().copied(),
+                    w.pts.last().copied()
+                ))
+                .collect::<Vec<_>>()
+        );
+        // the wire leaves the driver (the child's pin), it does not arrive at it
+        let out_of_child = lay.wires.iter().any(|w| w.pts[0] == lay.ports[mux_y].pos);
+        assert!(out_of_child, "the mux pin drives the net");
+        // what the board highlights on hover: each pin lights the other
+        assert!(
+            lay.highlight(None, Some(mux_y)).ports[top_y],
+            "hovering local_mux.y highlights the top's y"
+        );
+        assert!(
+            lay.highlight(None, Some(top_y)).ports[mux_y],
+            "and the other way round"
+        );
+        // and the parent's own input pin is a source for the child pin it feeds,
+        // not a second load of it
+        let top_sel = lay.port_idx[&(sim.top, "sel".to_string())];
+        assert!(
+            lay.wires.iter().any(|w| w.pts[0] == lay.ports[top_sel].pos),
+            "the top's sel pin feeds the mux, so a wire starts there"
+        );
+    }
+
     #[test]
     fn hover_connectivity_follows_fanout_and_port_aliases_not_crossings() {
-        let loc = |sig, w| Loc { sig, path: vec![], lo: 0, w };
+        let loc = |sig, w| Loc {
+            sig,
+            path: vec![],
+            lo: 0,
+            w,
+        };
         let pos = |x, y| Pos { x, y };
         let wire = |sig, a, b| WireNode {
-            pts: vec![a, b], loc: loc(sig, 1), color: 0, label: String::new(),
-            net_sig: sig, bold: false,
+            pts: vec![a, b],
+            loc: loc(sig, 1),
+            color: 0,
+            label: String::new(),
+            net_sig: sig,
+            bold: false,
         };
         let port = |sig, x, y| PortNode {
-            scope: sig, name: format!("p{sig}"), dir: "input".into(),
-            pos: pos(x, y), loc: loc(sig, 1), sig, side: -1,
+            scope: sig,
+            name: format!("p{sig}"),
+            dir: "input".into(),
+            pos: pos(x, y),
+            loc: loc(sig, 1),
+            sig,
+            side: -1,
         };
         let mut lay = Layout::default();
         lay.ports = vec![port(1, 0.0, 0.0), port(2, 20.0, 0.0), port(3, 20.0, 10.0)];
@@ -1028,14 +1188,32 @@ mod tests {
 
     #[test]
     fn ambiguous_port_slices_do_not_join_unrelated_nets() {
-        let loc = |sig, lo, w| Loc { sig, path: vec![], lo, w };
+        let loc = |sig, lo, w| Loc {
+            sig,
+            path: vec![],
+            lo,
+            w,
+        };
         let p = Pos { x: 0.0, y: 0.0 };
         let mut lay = Layout::default();
-        lay.ports.push(PortNode { scope: 0, name: "bus".into(), dir: "input".into(),
-            pos: p, loc: loc(1, 0, 8), sig: 1, side: -1 });
+        lay.ports.push(PortNode {
+            scope: 0,
+            name: "bus".into(),
+            dir: "input".into(),
+            pos: p,
+            loc: loc(1, 0, 8),
+            sig: 1,
+            side: -1,
+        });
         for (lo, y) in [(0, 10.0), (4, 20.0)] {
-            lay.wires.push(WireNode { pts: vec![p, Pos { x: 10.0, y }],
-                loc: loc(2, lo, 4), color: 0, label: String::new(), net_sig: 2, bold: false });
+            lay.wires.push(WireNode {
+                pts: vec![p, Pos { x: 10.0, y }],
+                loc: loc(2, lo, 4),
+                color: 0,
+                label: String::new(),
+                net_sig: 2,
+                bold: false,
+            });
         }
         lay.index_connections();
         assert_eq!(lay.highlight(Some(0), None).wires, vec![true, false]);
@@ -1056,12 +1234,16 @@ mod tests {
         let top_port = lay.port_idx[&(sim.top, "a".into())];
         let highlight = lay.highlight(None, Some(top_port));
         for name in ["one", "two"] {
-            let sid = sim.scopes.iter().position(|scope| scope.name == name).unwrap();
+            let sid = sim
+                .scopes
+                .iter()
+                .position(|scope| scope.name == name)
+                .unwrap();
             let port = lay.port_idx[&(sid, "a".into())];
             assert!(highlight.ports[port], "{name} input is connected");
-            assert!(lay.wires.iter().enumerate().any(|(i, w)|
-                highlight.wires[i] && (w.pts.first() == Some(&lay.ports[port].pos) ||
-                    w.pts.last() == Some(&lay.ports[port].pos))));
+            assert!(lay.wires.iter().enumerate().any(|(i, w)| highlight.wires[i]
+                && (w.pts.first() == Some(&lay.ports[port].pos)
+                    || w.pts.last() == Some(&lay.ports[port].pos))));
         }
         let output = lay.port_idx[&(sim.top, "y".into())];
         assert!(!highlight.ports[output]);
@@ -1198,7 +1380,11 @@ mod tests {
         xs.dedup();
         assert_eq!((ys.len(), xs.len()), (3, 3), "3x3 grid");
         // PE(0,0).y feeds PE(0,1).a across scopes, so a wire links the two ports
-        assert!(lay.wires.iter().any(|w| w.pts.len() >= 2 && !w.label.is_empty()));
+        assert!(
+            lay.wires
+                .iter()
+                .any(|w| w.pts.len() >= 2 && !w.label.is_empty())
+        );
     }
 
     #[test]
@@ -1234,7 +1420,12 @@ mod tests {
 
     #[test]
     fn dominant_child_is_anchored_with_siblings_beside_it() {
-        let sizes = [(100.0, 100.0), (1000.0, 1000.0), (100.0, 100.0), (100.0, 100.0)];
+        let sizes = [
+            (100.0, 100.0),
+            (1000.0, 1000.0),
+            (100.0, 100.0),
+            (100.0, 100.0),
+        ];
         let c = super::anchored(&sizes).unwrap();
         assert_eq!(c, vec![(0, 0), (0, 1), (0, 2), (1, 2)]);
         assert!(super::anchored(&[(10.0, 10.0); 4]).is_none());
@@ -1261,10 +1452,24 @@ mod tests {
         let parent = lay.rect[&sim.top];
         let kids: Vec<usize> = sim.scopes[sim.top].children.clone();
         assert_eq!(kids.len(), 4);
-        let right = kids.iter().map(|&k| lay.rect[&k][2]).fold(f32::MIN, f32::max);
-        let left = kids.iter().map(|&k| lay.rect[&k][0]).fold(f32::MAX, f32::min);
-        let out = lay.ports.iter().find(|p| p.scope == sim.top && p.name == "outBus").unwrap();
-        let inp = lay.ports.iter().find(|p| p.scope == sim.top && p.name == "clk").unwrap();
+        let right = kids
+            .iter()
+            .map(|&k| lay.rect[&k][2])
+            .fold(f32::MIN, f32::max);
+        let left = kids
+            .iter()
+            .map(|&k| lay.rect[&k][0])
+            .fold(f32::MAX, f32::min);
+        let out = lay
+            .ports
+            .iter()
+            .find(|p| p.scope == sim.top && p.name == "outBus")
+            .unwrap();
+        let inp = lay
+            .ports
+            .iter()
+            .find(|p| p.scope == sim.top && p.name == "clk")
+            .unwrap();
         assert_eq!((out.pos.x, inp.pos.x), (parent[2], parent[0]));
         assert!(
             out.pos.x - right >= pill_w("outBus", 4),
