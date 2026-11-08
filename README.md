@@ -864,8 +864,39 @@ read.
 Verification that the speed came free: 283 unit tests, 7 fast + 12 extended
 parity fixtures, and the four capstone fixtures with *identical* cycles,
 observation counts, commit counts and oracle signatures to the run before the
-change, plus 192 seeded random fixtures.  The remaining gap to `vvp` (which did
-the same 620 cycles in 20 ms) is about 15x, down from about 38x, and is still an
-open item.  What it costs is the per-bit value representation and the whole-design
-fixed-point structure of combinational settling, not the event table that this
-pass removed.
+change, plus 192 seeded random fixtures.
+
+#### Measuring before optimizing again, and what the measurement ruled out
+
+The next throughput round started by counting instead of guessing, with temporary
+counters over the settle loop of the pinned-capstone design.  Per clock cycle the
+engine calls `settle_combinational` four times (two half steps, plus the settling
+around the non-blocking update), and each call converges in **1.5 passes on
+average** - so the dependency-ordering idea that had been on the list would have
+bought very little, because the fixed-point loop was never iterating many times.
+What it found instead was that roughly half of those settles happened when *no
+stored bit in the design had moved at all*, most often the settle attached to the
+falling-edge half step.
+
+So the engine now remembers the change clock at which the combinational network
+last reached its fixed point, and a settle that sees the clock unchanged returns
+immediately.  That is sound precisely because every write that changes a stored
+bit goes through `store_bit` and bumps the clock - the same invariant the previous
+round had to establish - and it is pinned directly by
+`a_settled_network_recomputes_only_after_a_bit_really_moves`, which asserts both
+that a redundant settle is idempotent and that a real change still walks a
+three-deep assign chain in a single settle.
+
+Measured on the pinned design, output-for-output identical everywhere:
+
+    616 cycles    312 ms -> 214 ms   (1,974 -> 2,879 cycles/s)
+    2,383 cycles                     3,055 cycles/s
+    3,194 cycles  1,512 ms -> 1,022 ms (2,112 -> 3,125 cycles/s)
+
+The gap to `vvp`, which does the same 616 cycles in about 20 ms, is now roughly
+11x rather than 15x.  The remaining cost is not the settle structure any more - it
+is the per-evaluation cost itself: every intermediate in an expression allocates a
+`Vec<Bit>` of one byte per bit.  Closing the rest means changing the value
+representation to packed words, which is a much larger and much more invasive
+change than the two constant-factor rounds so far, and is recorded here as the
+known open item rather than as something a further cleanup will deliver.

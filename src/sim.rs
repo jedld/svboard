@@ -338,6 +338,9 @@ pub struct Sim {
     /// tie-offs means walking every connection of every scope, so the walk is
     /// skipped entirely unless some design actually asked for one.
     has_const_ports: bool,
+    /// The change clock at which the combinational network last reached its
+    /// fixed point.  `None` means it has to be run again.
+    comb_settled_at: Option<u64>,
     delayed_updates: Vec<(f64, Loc, Val)>,
     suspended_processes: Vec<SuspendedProcess>,
     /// Union-find over signal ids: continuous-assign and bidirectional
@@ -577,6 +580,7 @@ impl Sim {
             suspended_processes: Vec::new(),
             net_parent: Vec::new(),
             has_const_ports: false,
+            comb_settled_at: None,
         }
     }
 
@@ -3009,6 +3013,17 @@ impl Sim {
 
     // ---------------- simulation ----------------
     fn settle_combinational(&mut self) {
+        // Nothing in the design has moved since the last time the combinational
+        // network reached its fixed point, so re-running it would recompute the
+        // same values from the same inputs.  The engine settles four times per
+        // clock cycle and several of those settles see no change at all (the
+        // falling-edge half step in particular), so this test is where a large
+        // part of the cycle cost is saved.  `change_seq` is bumped by every
+        // stored bit that actually differs, which makes it an exact witness for
+        // "no input to any driver moved".
+        if self.comb_settled_at == Some(self.change_seq) {
+            return;
+        }
         const MAX_SETTLE_PASSES: usize = 1024;
         // Fixed-point detection uses `change_seq`: "no stored bit changed during
         // this pass" is the same condition as "the whole-design bit snapshot is
@@ -3116,6 +3131,7 @@ impl Sim {
                 self.scopes[s].combs = combs;
             }
             if self.change_seq == seq_before {
+                self.comb_settled_at = Some(self.change_seq);
                 return;
             }
             if pass >= SNAPSHOT_FROM_PASS {
@@ -3386,6 +3402,7 @@ impl Sim {
                 *b = fill;
             }
         }
+        self.comb_settled_at = None;
         self.clk_high = false;
         self.cycles = 0;
         self.time_ns = 0.0;
@@ -4826,6 +4843,41 @@ mod semantics_regressions {
         // AND with all-ones keeps the defined bits but turns a floating bit into x
         // (LRM AND table: z & 1 is x), which is why the z does not come through.
         assert_eq!(bits(&sim, "ok"), "01xx", "bitwise operators keep the LRM tables");
+    }
+
+    #[test]
+    fn a_settled_network_recomputes_only_after_a_bit_really_moves() {
+        // The combinational fixed point is remembered, and `change_seq` is the
+        // witness that nothing has moved.  That is only sound because every write
+        // that changes a stored bit bumps the clock, so a new input can never be
+        // swallowed by the skip.  Both halves are asserted here: a redundant
+        // settle leaves the network alone, and the next real change propagates
+        // through two dependent assigns in one settle.
+        let src = "module t(input [3:0] a, output wire [3:0] y, output wire [3:0] z); \
+             wire [3:0] b; \
+             assign b = a + 4'd1; \
+             assign y = b << 1; \
+             assign z = y ^ a; \
+             endmodule";
+        let mut sim = build_top("t", src);
+        let set_a = |sim: &mut Sim, v: i128| {
+            let id = sim.scopes[sim.top].signals["a"];
+            sim.write_loc(&Loc { sig: id, path: vec![], lo: 0, w: 4 }, Val::from_i128(v, 4));
+            sim.settle();
+        };
+        set_a(&mut sim, 1);
+        assert_eq!(bits(&sim, "b"), "0010", "a + 1");
+        assert_eq!(bits(&sim, "y"), "0100", "one more assign down the chain");
+        assert_eq!(bits(&sim, "z"), "0101");
+        // A second settle with nothing changed must not disturb the settled state.
+        sim.settle();
+        sim.settle();
+        assert_eq!(bits(&sim, "z"), "0101", "settling twice is idempotent");
+        // And a real change must still walk the whole chain in one settle.
+        set_a(&mut sim, 5);
+        assert_eq!(bits(&sim, "b"), "0110");
+        assert_eq!(bits(&sim, "y"), "1100");
+        assert_eq!(bits(&sim, "z"), "1001", "a change must not be hidden by the skip");
     }
 
     #[test]
