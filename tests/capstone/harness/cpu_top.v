@@ -2,7 +2,9 @@
 // parity capstone. Independently authored (2026); ISC-compatible patterns
 // from the documented PicoRV32 valid/ready interface.
 //
-// Fixed RV32I configuration (no optional extensions): counters, mul/div,
+// The core configuration is fixture data, not RTL: every ENABLE_* below is a
+// parameter of this harness so a fixture can ask for a different machine without
+// touching the pinned picorv32.v.  Defaults keep the original configuration.
 // PCPI, IRQ, trace and compressed ISA are all disabled; REGS_INIT_ZERO=1
 // keeps the architectural register file deterministic for the two-state
 // engine (Icarus X vs svboard zero-init) at the register file itself.
@@ -40,6 +42,8 @@ module picorv32_ez_top #(
     // which pulls the core's PCPI units in (WITH_PCPI is derived inside the core
     // from these very parameters) and adds multi-cycle PCPI handshakes to the
     // timing picture.
+    parameter ENABLE_COUNTERS = 0,
+    parameter ENABLE_COUNTERS64 = 0,
     parameter ENABLE_MUL      = 0,
     parameter ENABLE_FAST_MUL = 0,
     parameter ENABLE_DIV      = 0
@@ -89,8 +93,8 @@ module picorv32_ez_top #(
     wire resetn = ~rst;
 
     picorv32 #(
-        .ENABLE_COUNTERS     (0),
-        .ENABLE_COUNTERS64   (0),
+        .ENABLE_COUNTERS     (ENABLE_COUNTERS),
+        .ENABLE_COUNTERS64   (ENABLE_COUNTERS64),
         .ENABLE_REGS_16_31   (1),
         .ENABLE_REGS_DUALPORT(1),
         .LATCHED_MEM_RDATA   (0),

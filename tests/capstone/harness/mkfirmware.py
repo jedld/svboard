@@ -156,6 +156,15 @@ def assemble(src):
                 if not 0 <= sh <= 31:
                     raise SystemExit(f"{op} shift amount {sh} out of range [0,31] in {l!r}")
                 w = (f7 << 25) | (sh << 20) | (reg(args[1]) << 15) | (f3 << 12) | (reg(args[0]) << 7) | 0x13
+            elif op == "csrr":
+                # `csrr rd, csr` is the read-only form: CSRRS with rs1=x0.  The
+                # csr operand is the 12-bit number, not a name, because the
+                # counter numbers below are PicoRV32's own and a name would
+                # invite the reader to think the base ISA defines their value.
+                csr = N(args[1], addr)
+                if not 0 <= csr <= 0xFFF:
+                    raise SystemExit(f"csrr csr {hex(csr)} out of range in {l!r}")
+                w = (csr << 20) | (0 << 15) | (0x2 << 12) | (reg(args[0]) << 7) | 0x73
             elif op in IMM3:
                 imm = chk(N(args[2], addr), 12, op, l)
                 w = (imm << 20) | (reg(args[1]) << 15) | (IMM3[op] << 12) | (reg(args[0]) << 7) | 0x13
@@ -799,6 +808,46 @@ end:
 # sit next to harness/cpu_top.v: an `include` is resolved relative to the
 # including file first, so a sibling image would win over the fixture's
 # include_dirs and the selection would silently be ignored.
+# Counter reads.  PicoRV32 answers `csrr rd, 0xc00` (cycles) and `csrr rd,
+# 0xc02` (retired instructions) from counters *inside the core*: they are not bus
+# transactions, so the harness memory never sees them.  What the base ISA defines
+# is the instruction, not the number it returns - the value is a property of this
+# implementation - which is exactly the difference the two variants below keep
+# apart.
+CSR_DEAD = """
+    # --- counter reads, deliberately dead ends.  Nothing derived from a counter
+    # may reach the bus in this variant: not as data, not as an address, not as a
+    # branch condition.  That keeps the commit stream and the memory signature
+    # identical to capstone-1, so the only thing this program changes about the
+    # architecture is that these encodings must be legal rather than traps.
+    csrr x28, 0xc00            # cycles
+    csrr x29, 0xc02            # retired instructions
+    xor  x30, x28, x29
+    addi x30, x30, 3
+    and  x31, x30, x29         # x28..x31 are never stored and never branched on
+"""
+
+# The same program plus the one thing the previous variant forbids: a counter
+# value onto the bus.  Both engines must still agree instruction for instruction
+# and cycle for cycle - this is a hard parity test of cycle counting - but the
+# architectural oracle has to decline: it models instructions, not this core's
+# free-running counters.
+CSR_BUS = CSR_DEAD + """
+    sw   x28, 0(x15)           # a counter value, on the bus
+    sw   x31, 0(x15)           # derived from one
+"""
+
+
+def before_halt(prog, block):
+    marker = "    # --- halt"
+    if marker not in prog:
+        raise SystemExit("program has no halt marker to insert the block before")
+    return prog.replace(marker, block + marker, 1)
+
+
+PROGRAM_CSR = before_halt(PROGRAM, CSR_DEAD)
+PROGRAM_CSRBUS = before_halt(PROGRAM, CSR_BUS)
+
 VARIANTS = {
     "capstone-1": (PROGRAM, "../firmware/capstone-1"),
     "capstone-2": (PROGRAM_LONG, "../firmware/capstone-2"),
@@ -806,6 +855,11 @@ VARIANTS = {
     # encodings reach its PCPI multiply/divide units instead of trapping.  The
     # program is short and pointed rather than broad: its job is the M extension.
     "capstone-3": (PROGRAM_M, "../firmware/capstone-3"),
+    # capstone-1 with counter reads appended; the reads are dead ends, so the
+    # commit stream is the one the oracle already validates.
+    "capstone-4": (PROGRAM_CSR, "../firmware/capstone-4"),
+    # ... and the variant where a counter value does reach the bus.
+    "capstone-5": (PROGRAM_CSRBUS, "../firmware/capstone-5"),
 }
 
 # The instruction set each variant needs, for the external assembler that
@@ -816,6 +870,10 @@ MARCH = {
     "capstone-1": "rv32i",
     "capstone-2": "rv32i",
     "capstone-3": "rv32im",
+    # CSR instructions are base RV32I; only the *numbers* these variants read are
+    # implementation-defined.
+    "capstone-4": "rv32i",
+    "capstone-5": "rv32i",
 }
 
 

@@ -715,9 +715,10 @@ make ci                  # the whole required sequence, exactly as CI runs it
 ```
 
 `.github/workflows/ci.yml` runs that same sequence on every push and pull
-Current counts: 310 unit tests, 7 fast + 14 extended differential fixtures, six
+Current counts: 310 unit tests, 7 fast + 14 extended differential fixtures, nine
 capstone fixtures (baseline, wait states, reset during execution, the 276-word long
-program, RV32M, RV32M with wait states) and the firmware image oracle.
+program, RV32M, RV32M with wait states, two counter configurations, and a counter value
+driven onto the bus) and the firmware image oracle.
 
 The extended tier includes `parity_type_gaps`, which probes packed-struct and enum
 types declared at file scope, inline anonymous `struct`/`enum` declarations, and a

@@ -36,6 +36,23 @@ DATA_MASK = 0xFFFFFFFF
 # (S-type) and a branch (B-type) reuse bits 11:7 for immediate bits, so an
 # opcode test - not `rd != 0` - is what decides whether write-back happens.
 WRITES_RD = frozenset((0x33, 0x13, 0x03, 0x67, 0x6F, 0x37, 0x17))
+
+# Read-only unprivileged CSRs the pinned core answers from counters of its own.
+# The numbers here are the ones the privileged specification defines: `cycle` is
+# 0xC00, `instret` is 0xC02, and the *h forms are the high halves of the same
+# 64-bit quantities on RV32.  PicoRV32 additionally accepts 0xC01/0xC81 as extra
+# spellings of the cycle counters; that aliasing is an implementation choice, so
+# the oracle does not carry it - a program that reads 0xC01 is not something this
+# oracle will vouch for.
+#
+# What the specification defines is the instruction and the CSR's identity.  It
+# pointedly does not define the number: `cycle` counts execution-time on this
+# platform, and this platform is a core with free-running counters.  The oracle
+# therefore executes the read, records that it did so, and returns a quantity of
+# the right shape (steps executed, and instructions retired) that is *not*
+# claimed to equal what the RTL returns.  A fixture may only let these values
+# reach the bus when it also declares the architectural layer not applicable.
+CSR_COUNTERS = {0xC00: "cycle", 0xC02: "instret", 0xC80: "cycleh", 0xC82: "instreth"}
 X0_MASK = 0                    # x0 is hard-wired zero (Vol II §2.3)
 RAM_BASE, RAM_SIZE = 0x00000000, 4096
 TRACE_PORT = 0x4000_0000
@@ -178,6 +195,16 @@ def decode(insn):
             return None
     elif op == 0x73 and f3 == 0 and rd == 0 and rs1 == 0 and imm_i == 1:
         d["mnemonic"] = "ecall"                      # legal encoding, no trap handler
+    elif op == 0x73 and f3 == 2 and rs1 == 0 and ((insn >> 20) & 0xFFF) in CSR_COUNTERS:
+        # A CSR number is the raw 12-bit field, not the sign-extended I-type
+        # immediate the rest of this decoder uses: 0xC00 read as a signed
+        # immediate is -1024, and comparing that against a CSR table is how this
+        # fixture first failed with "non-RV32I instruction c0002e73".
+        # f3 = 2 with rs1 = x0 is CSRRS with a zero source, i.e. the read-only
+        # `csrr rd, csr` pseudo-op.  Legal on any RV32I machine that implements
+        # the CSR; whether the value means anything is a platform question.
+        d["mnemonic"] = "csrr"
+        d["csr"] = (insn >> 20) & 0xFFF
     elif op in (0x73, 0x0F, 0x2F, 0x7F, 0x3F, 0x1F, 0x53, 0x5B, 0x57):
         return None                                  # non-RV32I / reserved
     else:
@@ -198,6 +225,10 @@ class Iss:
         self.commits = []                    # (addr, wdata, wstrb), program order
         self.retires = []                    # (pc, insn) in program order
         self.halted = False
+        # Counter reads the machine executed: a fixture whose commit stream depends
+        # on one of these has no comparable architectural result, and this count is
+        # how that shows up in the report instead of being invisible.
+        self.impl_reads = 0
         self.trapped = None
         self.cycles = 0
 
@@ -326,7 +357,22 @@ class Iss:
             else:
                 res = a & imm
             res &= DATA_MASK
-        elif op == 0x73:                                     # ecall
+        elif op == 0x73:
+            csr = d.get("csr")
+            if csr in CSR_COUNTERS:
+                # The instruction is architectural; the number is not.  Both
+                # engines must agree on the *instruction* (that it retires, that
+                # it writes rd, that the run continues) - that is what the RTL
+                # layer of a fixture checks.  A counter *value* that reaches the
+                # bus is only comparable between the two engines, never against
+                # this oracle, so the read is counted and reported.
+                self.impl_reads += 1
+                n = self.cycles if csr in (0xC00, 0xC80) else len(self.retires)
+                self.x[rd] = (n >> 32) & DATA_MASK if csr in (0xC80, 0xC82) else n & DATA_MASK
+                self.x[0] = 0
+                self.pc = nxt
+                self.retires.append((pc, insn))
+                return
             self.trapped = f"ecall at pc {pc:08x} (no trap handler)"
             return
         # Write back only for the opcodes that really have an rd destination.
@@ -363,6 +409,8 @@ class Iss:
         if self.trapped:
             out.append(f"TRAP {self.trapped}")
         out.append(f"HALTED {int(self.halted)} steps={self.cycles} signature={self.signature():08x}")
+        if self.impl_reads:
+            out.append(f"IMPL_DEFINED_READS {self.impl_reads}")
         for k in range(dump_lo_word, dump_lo_word + dump_count):
             a = k * 4
             w = self.mem.get(a, 0) | (self.mem.get(a + 1, 0) << 8) | \

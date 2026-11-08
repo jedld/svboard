@@ -335,7 +335,8 @@ Longer programs, bus wait states and reset during execution are what
 `cpu_rv32i_long`, `cpu_rv32i_ws` and `cpu_rv32i_rst` cover.  Still open: an
 architectural test suite beyond this hand-authored RV32I+RV32M subset (riscv-tests
 and friends need an ELF/toolchain path this harness does not have), and the
-configurations nobody has turned on yet (counters, IRQ, compressed ISA).
+configurations nobody has turned on yet (IRQ, compressed ISA, a custom PCPI
+device); counters are covered below.
 
 ## RV32M: the same pinned RTL, configured as a different machine
 
@@ -384,6 +385,64 @@ to move the store to a halfword-aligned address and record the case as out of
 scope above, rather than to teach the oracle whatever the core happens to do -
 which would have made the architectural layer check the RTL instead of the
 specification.
+
+## Counters: the same pinned RTL asked to report how long it ran
+
+Three fixtures enable the core's counters through harness parameters — again the
+configuration is fixture data, never an edit to `picorv32.v`:
+
+```
+cpu_rv32i_ctr   rtl-parity=PASS oracle=PASS  cycles=636 observations=48140 commits=31
+  config | ENABLE_COUNTERS=1, ENABLE_COUNTERS64=1
+  oracle | 31 commits match the ISS on both engines; RAM window matches; 117 steps
+cpu_rv32i_ctr32 rtl-parity=PASS oracle=PASS  cycles=636 observations=48140 commits=31
+  config | ENABLE_COUNTERS=1, ENABLE_COUNTERS64=0
+cpu_ctr_bus     rtl-parity=PASS oracle=n/a   cycles=650 observations=49204 commits=33
+  config | ENABLE_COUNTERS=1, ENABLE_COUNTERS64=1
+```
+
+`capstone-4` is the original 95-word program with five instructions appended before
+the halt: `csrr x28, 0xc00` (cycle), `csrr x29, 0xc02` (instret) and three mixing
+ops whose results are thrown away.  Nothing derived from a counter reaches the bus —
+not as data, not as an address, not as a branch condition — so the commit stream is
+capstone-1's exactly (31 commits) and the compared RAM window matches.  What the
+fixture actually establishes is that with `ENABLE_COUNTERS=1` those encodings are
+legal instructions rather than traps, on both engines.
+
+`cpu_rv32i_ctr32` runs the identical image with `ENABLE_COUNTERS64=0`.  Same cycle
+count, same 31 commits, same RAM window: 64-bit counters are internal state this
+program cannot observe through the bus, and the claim is made by *comparing two
+separately verified fixtures*, not by asserting one.
+
+`cpu_ctr_bus` does the thing the other two forbid: `sw x28, 0(x15)` puts a cycle
+count on the bus.  The RTL layer passes — Icarus and svboard agree on the stored
+value, which makes this one of the stricter cycle-accuracy checks in the suite.  The
+architectural layer is declared not applicable, and the reason is the
+spec/implementation boundary itself: the base specification defines the instruction
+and the CSR number, and pointedly does not define what `cycle` *returns* — that is a
+property of a core with free-running counters — and an instruction simulator has no
+notion of how many cycles the RTL took.  Declining is not skipping: the fixture still
+carries a full RTL-parity obligation, and the ISS reports `IMPL_DEFINED_READS 2` so
+the reason is visible in its own output as well as in the manifest.
+
+How far the oracle goes, and where it stops deliberately: it implements `cycle`,
+`cycleh`, `instret` and `instreth` at the numbers the privileged specification uses,
+executes the read, and returns a quantity of the right shape (steps executed,
+instructions retired) that is *not* claimed to equal what the RTL returns.  It does
+**not** carry PicoRV32's extra spellings — the core also accepts 0xC01 and 0xC81 as
+the cycle counters — because that aliasing is an implementation choice, and an oracle
+that absorbs implementation choices stops being a check of the specification.
+
+Two things this round corrected rather than confirmed:
+
+* a CSR number is the raw 12-bit field, not the sign-extended I-type immediate this
+  decoder uses for everything else.  `0xC00` read as a signed immediate is `-1024`,
+  and the fixture first failed as `non-RV32I instruction c0002e73`.
+* the ISS's `signature` value is an FNV-1a fingerprint of **every RAM byte**, program
+  text included, so it changes when the instructions change even when no architectural
+  result does — capstone-1 and capstone-4 differ there (`deef47df` against
+  `f8cb9de7`) while agreeing on all 31 commits and on the compared window.  What the
+  harness compares is the commit stream and the RAM window, not that fingerprint.
 
 ## Bugs this longer fixture found
 
