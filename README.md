@@ -281,9 +281,15 @@ and zooming out costs nothing extra to record.
   **now** (look at the current time without leaving follow), zoom in/out, row height.
   The **value column** answers every row at the marker, or at the right edge when no
   marker is set — so a window can be showing 30 ns while the readout says 287 ns.
-- **Markers and edge search:** right-click a row and the marker snaps to that row's
-  nearest transition; **,** and **.** step the marker to the previous/next change of
-  any watch, panning the window if the edge was off screen.
+- **Markers, edge search and durations:** right-click a row and the marker snaps to
+  that row's nearest transition; **,** and **.** step the marker to the
+  previous/next change of any watch, panning the window if the edge was off screen.
+  **Shift+right-click** puts a second, quieter bar down as the point to measure
+  *from*, and the panel writes the duration between the two (`Δ 275.000 ns`) where
+  the bars are — a measurement the user should not have to subtract from two ruler
+  labels. The header's **go to time** box takes `287ns`, `1.5us`, `30ps` or a bare
+  number (ns) and parks the marker there, which is how you reach the instant a log
+  line named.
 - **History is capped and says so.** Each trace keeps up to 100,000 changes; older
   ones are dropped and the header reports "*N* older changes dropped" — the panel
   never silently shows less than it recorded.

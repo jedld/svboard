@@ -535,6 +535,9 @@ struct App {
     wave_now_fs: i64,
     wave_px_per_fs: f64,
     wave_plot_w: f32,
+    /// The "go to time" box in the waveform header, kept on `App` so typing a
+    /// time survives the frame it was typed in.
+    wave_goto: String,
     /// Last sampled drawn value of every gate symbol on the canvas, keyed by
     /// (scope, node) — used to notice when a symbol's value just changed.
     node_val: std::collections::HashMap<(usize, usize), String>,
@@ -702,6 +705,7 @@ impl App {
             wave_now_fs: 0,
             wave_px_per_fs: 0.0,
             wave_plot_w: 0.0,
+            wave_goto: String::new(),
             focus: usize::MAX,
             path_chain: Vec::new(),
             hover_port: None,
@@ -1198,6 +1202,7 @@ impl App {
         self.wview.px_per_fs = waves::PX_PER_CYCLE / self.sim.clk_period.max(1e-9);
         self.wview.t_right_fs = 0;
         self.wview.marker_fs = None;
+        self.wview.ref_fs = None;
         self.wview.follow = true;
         self.selected = None;
         self.reset_sim();
@@ -1242,6 +1247,7 @@ impl App {
         }
         self.wview.t_right_fs = 0;
         self.wview.marker_fs = None;
+        self.wview.ref_fs = None;
         self.node_val.clear();
         self.node_blink.clear();
     }
@@ -6115,6 +6121,7 @@ impl eframe::App for App {
                             {
                                 self.watches.clear();
                                 self.wview.marker_fs = None;
+                                self.wview.ref_fs = None;
                                 self.status = "waveforms cleared".into();
                             }
                             if let Some(m) = self.wview.marker_fs {
@@ -6201,6 +6208,42 @@ impl eframe::App for App {
                             .clicked()
                             {
                                 self.toggle_marker();
+                            }
+                            if let Some(r) = self.wview.ref_fs {
+                                // the duration the two bars enclose, spelled out
+                                let (txt, tip) = match self.wview.marker_fs {
+                                    Some(m) => (
+                                        format!("\u{394} {}", waves::fmt_t(m - r)),
+                                        "Shift+right-click the waves to put a second, quieter bar down: \n\
+                                         the marker then measures from there to here, and the panel \n\
+                                         writes the duration between the two."
+                                            .to_string(),
+                                    ),
+                                    None => (
+                                        format!("measuring from {}", waves::fmt_t(r)),
+                                        "No marker yet: put one (m or right-click) to read the \n\
+                                         duration from this bar to the marker.".to_string(),
+                                    ),
+                                };
+                                ui.label(egui::RichText::new(txt).small().color(th.warn))
+                                    .on_hover_text(tip);
+                                if ui
+                                    .small_button("\u{394}\u{00d7}")
+                                    .on_hover_text("clear the measure-from bar")
+                                    .clicked()
+                                {
+                                    self.wview.ref_fs = None;
+                                }
+                            }
+                            let te = ui.add_sized(
+                                [78.0, 18.0],
+                                egui::TextEdit::singleline(&mut self.wave_goto)
+                                    .hint_text("time\u{2026}")
+                                    .font(egui::TextStyle::Monospace),
+                            );
+                            let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if enter || ui.small_button("go").clicked() {
+                                self.goto_wave_time();
                             }
                             if icon_button(
                                 ui,
@@ -7929,13 +7972,20 @@ impl App {
                     Some(ti) => self.watches.get(ti).and_then(|w| w.nearest_edge(t)),
                     None => None,
                 };
-                self.wview.marker_fs = Some(snapped.unwrap_or(t));
+                let shift = resp.ctx.input(|i| i.modifiers.shift);
+                if shift {
+                    // Shift+right-click: the point a duration is measured from.
+                    // It snaps like the marker, because a pair of bars that are
+                    // each a few pixels off an edge measures a wrong-looking
+                    // duration that is technically correct.
+                    self.wview.ref_fs = Some(snapped.unwrap_or(t));
+                } else {
+                    self.wview.marker_fs = Some(snapped.unwrap_or(t));
+                }
             }
         }
     }
 
-    /// Write the panel's recording out as a VCD.
-    ///
     /// True while the panel's rows came from a VCD rather than from the running
     /// design. Everything that would put an engine row on screen asks this.
     fn reading_file(&self) -> bool {
@@ -7990,6 +8040,7 @@ impl App {
         self.watches = f.traces;
         self.wave_file = Some(path.clone());
         self.wview.marker_fs = None;
+        self.wview.ref_fs = None;
         let w = self.wave_plot_w.max(200.0);
         self.wview.fit(&self.watches, w);
         self.show_waves = true;
@@ -8017,6 +8068,7 @@ impl App {
         self.wave_file = None;
         self.watches = std::mem::take(&mut self.wave_live);
         self.wview.marker_fs = None;
+        self.wview.ref_fs = None;
         let now = waves::t_fs(self.sim.time_ns);
         self.wview.follow_now(now);
         self.status = format!(
@@ -8025,6 +8077,8 @@ impl App {
         );
     }
 
+    /// Write the panel's recording out as a VCD.
+    ///
     /// The file lands next to the design and the status says where, because the
     /// useful question after "exported" is "which file". It is the capture the
     /// panel drew, not a fresh run of the design, so it begins where the recording
@@ -8132,6 +8186,30 @@ impl App {
                 self.wview.marker_fs = Some(t);
                 self.status = format!("marker at {}", waves::fmt_t(t));
             }
+        }
+    }
+
+    /// Park the marker on a typed time (`287ns`, `1.5 us`, `30ps`, or a bare
+    /// `287` in ns) and pan the window if it was off screen. This is how a user
+    /// gets to the moment another tool named: the log says 1432 ns and the panel
+    /// is showing 300–400 ns.
+    fn goto_wave_time(&mut self) {
+        let raw = self.wave_goto.trim().to_string();
+        if raw.is_empty() {
+            self.status =
+                "type a time to go to: 287ns, 1.5us, 30ps (a bare number is ns)".into();
+            return;
+        }
+        match waves::parse_time(&raw) {
+            Some(t) => {
+                self.wview.marker_fs = Some(t);
+                self.wview
+                    .ensure_visible(t, self.wave_px_per_fs, self.wave_plot_w);
+                self.status = format!("marker at {}", waves::fmt_t(t));
+            }
+            None => self.status = format!(
+                "{raw:?} is not a time: try 287ns, 1.5us, 30ps, or 287 for ns"
+            ),
         }
     }
 
@@ -9276,6 +9354,52 @@ mod wave_panel_tests {
         app.restore_waveforms(&names);
         assert_eq!(app.watches.len(), 1);
         assert_eq!(app.watches[0].name, "top.q");
+    }
+
+    #[test]
+    fn a_typed_time_moves_the_marker_and_a_second_bar_measures_a_duration() {
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "q"), "top.q".into());
+        for _ in 0..20 {
+            app.step_cycle();
+        }
+        // a log elsewhere named 120 ns; the window happens to be somewhere else
+        app.wview.fit(&app.watches, 600.0);
+        let (_, geo) = painted(&mut app, 900.0, 200.0);
+        app.wave_px_per_fs = geo.px_per_fs;
+        app.wave_plot_w = geo.plot.width();
+        app.wview.jump_to(waves::t_fs(20.0));
+        app.wave_goto = "120ns".into();
+        app.goto_wave_time();
+        assert_eq!(
+            app.wview.marker_fs,
+            Some(waves::t_fs(120.0)),
+            "{}",
+            app.status
+        );
+        assert!(app.status.contains("120.000 ns"), "{}", app.status);
+        // the window moved with it, or the marker would be invisible
+        let (_, geo) = painted(&mut app, 900.0, 200.0);
+        let x = geo.x_of(waves::t_fs(120.0));
+        assert!(
+            x >= geo.plot.min.x && x <= geo.plot.max.x,
+            "a marker the panel just moved to must be on screen"
+        );
+
+        // a time that is not a time is answered in the shape of a time
+        app.wave_goto = "soon".into();
+        app.goto_wave_time();
+        assert!(app.status.contains("not a time"), "{}", app.status);
+        assert_eq!(app.wview.marker_fs, Some(waves::t_fs(120.0)));
+
+        // the measure-from bar, and the duration the panel writes between the two
+        app.wview.ref_fs = Some(waves::t_fs(100.0));
+        let (out, _) = painted(&mut app, 900.0, 200.0);
+        let w = words(&out);
+        assert!(
+            w.iter().any(|s| s.contains('\u{394}') && s.contains("20.000 ns")),
+            "the panel writes the measured duration, not two numbers to subtract: {w:?}"
+        );
     }
 
     #[test]

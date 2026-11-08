@@ -64,6 +64,37 @@ pub fn fmt_t(fs: i64) -> String {
 }
 
 /// A ruler tick: same units, fewer digits, because ticks crowd each other.
+/// Read a time typed by a person: `287ns`, `287 ns`, `1.5us`, `30 ps`, `-20ps`, or
+/// a bare `287` (nanoseconds, the unit the ruler shows by default). The answer is
+/// femtoseconds, so a typed time lands on exactly the same number the marker
+/// stores from a click.
+pub fn parse_time(text: &str) -> Option<i64> {
+    let t: String = text.trim().chars().filter(|c| !c.is_whitespace() && *c != ',').collect();
+    let neg = t.starts_with('-');
+    let digits = t.trim_start_matches(['-', '+']);
+    // a bare number has no unit at all, which is the common case: the panel's
+    // ruler is in ns, so that is what a bare number means
+    let cut = digits
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(digits.len());
+    let (num, unit) = digits.split_at(cut);
+    if num.is_empty() || num.matches('.').count() > 1 {
+        return None;
+    }
+    let v: f64 = num.parse().ok()?;
+    let mult: f64 = match unit.to_ascii_lowercase().as_str() {
+        "" | "ns" => 1e6,
+        "s" => 1e15,
+        "ms" => 1e12,
+        "us" | "\u{b5}s" | "\u{3bc}s" => 1e9,
+        "ps" => 1e3,
+        "fs" => 1.0,
+        _ => return None,
+    };
+    let fs = (v * mult).round() as i64;
+    Some(if neg { -fs } else { fs })
+}
+
 pub fn fmt_tick(fs: i64) -> String {
     let a = fs.unsigned_abs();
     if a >= 1_000_000_000_000_000 {
@@ -662,6 +693,11 @@ pub struct View {
     /// Row scroll, in pixels down from the first trace.
     pub scroll: f32,
     pub marker_fs: Option<i64>,
+    /// A second, quieter time bar: the point a duration is measured *from*. The
+    /// marker answers "what was the value here"; this answers "how long was it
+    /// that way", which is the other half of what a waveform panel is for, and
+    /// without it the user is subtracting two ruler readings in their head.
+    pub ref_fs: Option<i64>,
 }
 
 /// Row height bounds: below `MIN_ROW_H` a row cannot show a level at all.
@@ -682,6 +718,7 @@ impl Default for View {
             val_w: 104.0,
             scroll: 0.0,
             marker_fs: None,
+            ref_fs: None,
         }
     }
 }
@@ -983,6 +1020,32 @@ pub fn paint(
             );
         }
     }
+    if let Some(r) = view.ref_fs
+        && r <= t_right
+    {
+        let rx = geo.x_of(r);
+        if rx >= plot.min.x - 0.5 {
+            painter.line_segment(
+                [
+                    egui::pos2(rx, rect.min.y + 2.0),
+                    egui::pos2(rx, rect.max.y - 2.0),
+                ],
+                egui::Stroke::new(1.0, th.dim),
+            );
+            // The duration, written where the two bars are: a measurement the
+            // user has to compute from two ruler labels is not a measurement.
+            if let Some(m) = view.marker_fs {
+                let x = ((rx + geo.x_of(m)) / 2.0).clamp(plot.min.x + 30.0, plot.max.x - 30.0);
+                painter.text(
+                    egui::pos2(x, plot.min.y + 3.0),
+                    egui::Align2::CENTER_TOP,
+                    format!("\u{394} {}", fmt_t(m - r)),
+                    egui::FontId::monospace(10.0),
+                    th.warn,
+                );
+            }
+        }
+    }
     // "now": the right edge is the window, not necessarily the present, so the
     // present gets its own line whenever it is inside the window.
     if now_fs <= t_right {
@@ -1264,6 +1327,31 @@ fn paint_unknown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typed_time_becomes_the_same_integer_the_panel_stores() {
+        assert_eq!(parse_time("287ns"), Some(t_fs(287.0)));
+        assert_eq!(parse_time("287 ns"), Some(t_fs(287.0)));
+        assert_eq!(
+            parse_time("287"),
+            Some(t_fs(287.0)),
+            "a bare number is ns, the unit the ruler shows by default"
+        );
+        assert_eq!(parse_time("1.5us"), Some(t_fs(1500.0)));
+        assert_eq!(parse_time("30 ps"), Some(30_000));
+        assert_eq!(parse_time("-20ps"), Some(-20_000));
+        // the micro sign is what a person pastes out of a log or a PDF
+        assert_eq!(parse_time("1\u{b5}s"), Some(t_fs(1000.0)));
+        assert_eq!(parse_time("1\u{3bc}s"), Some(t_fs(1000.0)));
+        assert_eq!(parse_time("1s"), Some(1_000_000_000_000_000));
+        // not times, said plainly rather than parsed into something close
+        assert_eq!(parse_time(""), None);
+        assert_eq!(parse_time("ns"), None, "a unit with no number");
+        assert_eq!(parse_time("287x"), None);
+        assert_eq!(parse_time("1.2.3ns"), None);
+        assert_eq!(parse_time("soon"), None);
+    }
+
     use crate::logic4::Bit;
     use crate::sim::Val;
 

@@ -106,6 +106,8 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Wheel / Ctrl+Wheel over waves", "scroll / zoom the time axis"),
     ("Drag over waves", "pan time; vertical drag scrolls rows"),
     ("Right-click a wave", "drop a marker on the nearest transition"),
+    ("Shift+right-click a wave", "drop the measure-from bar; the panel writes the duration"),
+    ("go to time box (wave header)", "park the marker on a typed time: 287ns, 1.5us, 30ps"),
     (", / .", "previous / next change of any watch (pointer over the panel)"),
     ("m / Home", "marker at the right edge / follow the newest edge"),
 ];
