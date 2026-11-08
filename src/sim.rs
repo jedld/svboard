@@ -456,7 +456,8 @@ fn expr_is_static(e: &Expr) -> bool {
             .filter_map(|(l, v)| {
                 let leaf = self.leaf_of(&l)?;
                 let root = self.net_find(leaf);
-                let off = self.bit_off(leaf, &l.path) + l.lo;
+                let (_, used) = self.walk_loc(l.sig, &l.path)?;
+                let off = self.bit_off(leaf, &l.path[used..]) + l.lo;
                 Some((root, off, l, v))
             })
             .collect();
@@ -1532,10 +1533,27 @@ impl Sim {
 
     // element offset (in bits) for path within packed dims, or child navigation
     fn leaf_of(&self, l: &Loc) -> Option<usize> {
-        let mut s = l.sig;
-        for &p in &l.path {
+        self.walk_loc(l.sig, &l.path).map(|(s, _)| s)
+    }
+
+    /// Walk a `Loc` path down the **unpacked** children it selects, reporting
+    /// the leaf reached and how many path entries that consumed.
+    ///
+    /// The count is the point. An unpacked array's cell signals copy the
+    /// parent's *packed* `dims` — they are the same declaration one level down —
+    /// so an entry that already picked a cell must not also be handed to
+    /// `bit_off`: doing so shifted everything written through a parent handle by
+    /// its own index, so `tbl[3]` ended up holding `tbl[3] << 3`. The engine's
+    /// own index resolution dodged this by returning the cell's signal with an
+    /// empty path, which is why memories driven from Verilog code were right
+    /// while anything naming a cell through its parent was not.
+    fn walk_loc(&self, sig: usize, path: &[usize]) -> Option<(usize, usize)> {
+        let mut s = sig;
+        let mut used = 0usize;
+        for &p in path {
             if p < self.sigs[s].children.len() {
                 s = self.sigs[s].children[p];
+                used += 1;
             } else if self.sigs[s].children.is_empty() {
                 // remaining path entries index packed dims; bit_off() converts
                 // them to a bit offset, so the leaf signal is the current one
@@ -1544,7 +1562,7 @@ impl Sim {
                 return None;
             }
         }
-        Some(s)
+        Some((s, used))
     }
 
     fn bit_off(&self, sig: usize, path: &[usize]) -> usize {
@@ -1591,7 +1609,10 @@ impl Sim {
                 signed: false,
             };
         }
-        let off = self.bit_off(leaf, &l.path);
+        // `leaf_of` above already refused an unwalkable path, so this only
+        // re-walks it to learn which entries the children consumed.
+        let (_, used) = self.walk_loc(l.sig, &l.path).unwrap_or((leaf, 0));
+        let off = self.bit_off(leaf, &l.path[used..]);
         let base = off + l.lo;
         // Bits the Loc asks for but the signal does not have are unknown, not
         // zero: `wire [3:0] xa; ... xa[1 +: 4]` selects bit 4 as well, and Icarus
@@ -1615,9 +1636,10 @@ impl Sim {
             Some(s) => self.net_root(s),
             None => return false,
         };
-        if l.sig != leaf {
-            // parent handle with children selected? not used; guard
-        }
+        // A parent handle whose path selects a cell works now that `walk_loc`
+        // reports which path entries were consumed by descending into children;
+        // the empty guard that used to sit here was the note that it did not, and
+        // nothing built such a Loc often enough to find out.
         let full = l.path.is_empty() && l.lo == 0 && l.w == self.sigs[leaf].w;
         if full && !self.sigs[leaf].children.is_empty() && l.w != 0 {
             let nch = self.sigs[leaf].children.len();
@@ -1660,7 +1682,11 @@ impl Sim {
         // 32'hffff_ff00, not 32'h0000_0f00: the unsigned destination does not
         // reinterpret a signed source.
         let rv = v.resize(l.w.max(1), v.signed);
-        let off = self.bit_off(leaf, &l.path);
+        let (_, used) = match self.walk_loc(l.sig, &l.path) {
+            Some(t) => t,
+            None => return false,
+        };
+        let off = self.bit_off(leaf, &l.path[used..]);
         let base = off + l.lo;
         // Written in place, and only the bits that actually differ are touched:
         // copying the signal's whole storage here used to allocate on every one
@@ -3473,6 +3499,84 @@ mod tests {
 
     fn sig_id(s: &Sim, name: &str) -> usize {
         s.scopes[s.top].signals[name]
+    }
+
+    /// An element of an unpacked array can be named two ways: the engine's own
+    /// index resolution hands back the cell's signal with an empty path, and a
+    /// caller — inspector, state file, wave row — names the parent and puts the
+    /// index in the path. Both have to mean the same cell.
+    #[test]
+    fn an_array_element_named_through_its_parent_names_the_same_cell() {
+        let src = "module main(input logic clk); logic [7:0] tbl [0:3]; initial tbl[0] = 8'h01; endmodule";
+        let mut sim = sim_for(src);
+        let mem = sim.scopes[sim.top].signals["tbl"];
+        for (i, v) in [0x11i128, 0x22, 0x33, 0x44].iter().enumerate() {
+            sim.set_val(
+                &Loc {
+                    sig: mem,
+                    path: vec![i],
+                    lo: 0,
+                    w: 8,
+                },
+                Val::from_i128(*v, 8),
+            );
+        }
+        for (i, &cell) in sim.sigs[mem].children.iter().enumerate() {
+            let via_child = sim.read(&Loc {
+                sig: cell,
+                path: vec![],
+                lo: 0,
+                w: 8,
+            });
+            let via_parent = sim.read(&Loc {
+                sig: mem,
+                path: vec![i],
+                lo: 0,
+                w: 8,
+            });
+            assert_eq!(via_child.as_i128(), [0x11, 0x22, 0x33, 0x44][i], "cell {i}");
+            assert_eq!(
+                via_parent.as_i128(),
+                via_child.as_i128(),
+                "cell {i} named two ways"
+            );
+        }
+        // what Verilog code itself writes has to agree with both
+        let via_code = "module main(input logic clk); logic [7:0] tbl [0:3]; initial begin tbl[0] = 8'h11; tbl[1] = 8'h22; tbl[2] = 8'h33; tbl[3] = 8'h44; end endmodule";
+        let mut sim = sim_for(via_code);
+        sim.reset(); // `initial` blocks run at time zero, on reset
+        let mem = sim.scopes[sim.top].signals["tbl"];
+        for (i, &cell) in sim.sigs[mem].children.iter().enumerate() {
+            assert_eq!(
+                sim.read(&Loc { sig: cell, path: vec![], lo: 0, w: 8 }).as_i128(),
+                [0x11, 0x22, 0x33, 0x44][i],
+                "cell {i} written by an initial block"
+            );
+        }
+        // a packed index stays a bit offset: no children to descend into
+        let packed = "module main(input logic clk); logic [3:0][7:0] p; endmodule";
+        let mut sim = sim_for(packed);
+        let p = sim.scopes[sim.top].signals["p"];
+        sim.set_val(
+            &Loc {
+                sig: p,
+                path: vec![2],
+                lo: 0,
+                w: 8,
+            },
+            Val::from_i128(0xAB, 8),
+        );
+        assert_eq!(
+            sim.read(&Loc {
+                sig: p,
+                path: vec![2],
+                lo: 0,
+                w: 8
+            })
+            .as_i128(),
+            0xAB,
+            "a packed lane reads back what was written into it"
+        );
     }
 
     #[test]
