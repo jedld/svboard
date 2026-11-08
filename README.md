@@ -731,6 +731,12 @@ request (unit tests, both parity tiers, the capstone and its image oracle, the
 measurement rows, and upload of the failure artifacts), and
 `.github/workflows/random-parity.yml` runs a scheduled seeded expression sweep on
 seeds it has never used before — exploratory, so it reports rather than gates.
+Do not block a day of work on a hosted run: a round is done when the local gates are
+green (unit tests, both parity tiers, the capstone tier and its image oracle, `make ci`
+exit 0).  Push and move on; read the hosted result later, since it is the only view of a
+fresh checkout.  That is not a suggestion to ignore it - hosted CI is what caught a
+generated firmware image that had never been committed.
+
 Both have been observed on GitHub Actions (job "unit tests + Icarus differential
 parity + CPU capstone"): green for runs 42362935386, 42363729195, 42365593578 and
 42370313428 on `main`, and red for 42368151174 - not a tool difference but a
