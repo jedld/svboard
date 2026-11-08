@@ -434,6 +434,16 @@ pub struct Ev {
 pub struct Trace {
     pub loc: Loc,
     pub name: String,
+    /// A shorter name for this row, chosen by the user. The real hierarchical
+    /// name stays in `name` and is what the inspector, the hover text, the copy
+    /// action and an export use; the label only decides what the narrow gutter
+    /// has room to say.
+    pub alias: Option<String>,
+    /// Index into the schematic palette for this row's colour, or `None` for
+    /// "whatever the next row gets", which is what makes a wall of traces
+    /// readable. Colour is a display property and lives on the row, not on the
+    /// signal.
+    pub color: Option<usize>,
     pub w: usize,
     pub signed: bool,
     pub fmt: Fmt,
@@ -451,6 +461,8 @@ impl Trace {
         let mut t = Trace {
             loc,
             name,
+            alias: None,
+            color: None,
             w: v.bits.len(),
             signed: v.signed,
             fmt: Fmt::Auto,
@@ -469,6 +481,8 @@ impl Trace {
         Trace {
             loc,
             name,
+            alias: None,
+            color: None,
             w,
             signed: false,
             fmt: Fmt::Auto,
@@ -588,6 +602,11 @@ impl Trace {
     /// path is available on hover and in the inspector, and a bus whose bits
     /// arrived as separate wires keeps its parent either way.
     pub fn label(&self) -> String {
+        if let Some(a) = &self.alias {
+            if !a.trim().is_empty() {
+                return a.clone();
+            }
+        }
         let mut p: Vec<&str> = self.name.split('.').collect();
         if p.len() > 2 {
             p.drain(0..p.len() - 2);
@@ -987,7 +1006,7 @@ pub fn paint(
         }
         let tr = &traces[ti];
         paint_name(painter, rect.min.x, gutter, *row, tr, th);
-        paint_trace(painter, plot, *row, tr, th, pal_rgb(ti), t_right, px_per_fs);
+        paint_trace(painter, plot, *row, tr, th, row_color(tr, ti), t_right, px_per_fs);
         if let Some(v) = tr.value_at(t_ref) {
             painter.text(
                 egui::pos2(plot.max.x + 5.0, row.center().y),
@@ -1102,6 +1121,16 @@ fn paint_ruler(painter: &egui::Painter, plot: egui::Rect, t_right: i64, px_per_f
 /// The name gutter: hierarchical tail, left aligned, truncated to fit rather
 /// than run under the plot. Truncation keeps the *tail*, because that is the
 /// part that distinguishes `u_alu.y` from `u_mul.y`.
+/// The colour a row is drawn in: its own if it was given one, otherwise the
+/// palette slot for its position, which is what keeps a stack of traces apart
+/// without the user having to name every colour.
+fn row_color(tr: &Trace, ti: usize) -> egui::Color32 {
+    match tr.color {
+        Some(c) => pal_rgb(c),
+        None => pal_rgb(ti),
+    }
+}
+
 fn paint_name(
     painter: &egui::Painter,
     x_min: f32,
@@ -1418,6 +1447,8 @@ mod tests {
         Trace {
             loc: loc(w),
             name: name.into(),
+            alias: None,
+            color: None,
             w,
             signed: false,
             fmt: Fmt::Auto,
@@ -1602,6 +1633,24 @@ mod tests {
         assert_eq!(t.ev.len(), 1);
         assert_eq!(t.w, 12);
         assert_eq!(t.dropped, 0);
+    }
+
+    #[test]
+    fn a_labeled_row_shows_the_label_and_keeps_the_name_it_was_found_by() {
+        let mut t = trace("top.u_core.mem_axi_awaddr", 32);
+        assert_eq!(t.label(), "u_core.mem_axi_awaddr");
+        t.alias = Some("awaddr".into());
+        assert_eq!(t.label(), "awaddr", "the gutter shows what the user typed");
+        assert_eq!(
+            t.name, "top.u_core.mem_axi_awaddr",
+            "identity stays the signal: hover, copy, the inspector and an export all use it"
+        );
+        // colour is a display property of the row, not of the signal
+        assert_eq!(row_color(&t, 3), pal_rgb(3), "auto colour follows position");
+        t.color = Some(7);
+        assert_eq!(row_color(&t, 3), pal_rgb(7), "a chosen slot is honoured");
+        t.color = None;
+        assert_eq!(row_color(&t, 3), pal_rgb(3), "and giving it back puts it back");
     }
 
     #[test]

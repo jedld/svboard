@@ -60,6 +60,12 @@ pub struct WaveView {
     /// means "whatever the panel picks".
     pub base: Option<String>,
     pub invert: bool,
+    /// A short name for the gutter. The row is still *found* by `name`: a label
+    /// is display, not identity, so renaming a row cannot orphan it.
+    pub alias: Option<String>,
+    /// Palette slot the row was drawn in. An index rather than a colour value,
+    /// so the row matches the board's palette after a theme change too.
+    pub color: Option<usize>,
 }
 
 impl From<&str> for WaveView {
@@ -82,6 +88,8 @@ fn wave_views(v: Option<&Value>) -> Vec<WaveView> {
                         name: name.to_string(),
                         base: o.get("base").and_then(Value::as_str).map(String::from),
                         invert: o.get("invert").and_then(Value::as_bool).unwrap_or(false),
+                        alias: o.get("alias").and_then(Value::as_str).map(String::from),
+                        color: o.get("color").and_then(Value::as_u64).map(|c| c as usize),
                     }),
                     _ => None,
                 })
@@ -136,6 +144,8 @@ impl Session {
                         "name": w.name,
                         "base": w.base,
                         "invert": w.invert,
+                        "alias": w.alias,
+                        "color": w.color,
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -332,6 +342,8 @@ mod tests {
                     name: "u_sub.q".into(),
                     base: Some("signed".into()),
                     invert: true,
+                    alias: Some("dout".into()),
+                    color: Some(3),
                 },
             ],
             ..Default::default()

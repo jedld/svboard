@@ -538,6 +538,9 @@ struct App {
     /// The "go to time" box in the waveform header, kept on `App` so typing a
     /// time survives the frame it was typed in.
     wave_goto: String,
+    /// A row whose short label is being typed (`Some(index)`), and the text box.
+    wave_alias_for: Option<usize>,
+    wave_alias_buf: String,
     /// Last sampled drawn value of every gate symbol on the canvas, keyed by
     /// (scope, node) — used to notice when a symbol's value just changed.
     node_val: std::collections::HashMap<(usize, usize), String>,
@@ -706,6 +709,8 @@ impl App {
             wave_px_per_fs: 0.0,
             wave_plot_w: 0.0,
             wave_goto: String::new(),
+            wave_alias_for: None,
+            wave_alias_buf: String::new(),
             focus: usize::MAX,
             path_chain: Vec::new(),
             hover_port: None,
@@ -812,6 +817,9 @@ enum WaveAct {
     Invert(usize),
     Copy(usize),
     Remove(usize),
+    Color(usize, Option<usize>),
+    Move(usize, isize),
+    Label(usize),
 }
 
 /// Do the waveform keys belong to this frame? The pointer has to be over the
@@ -2617,6 +2625,8 @@ impl App {
                     Some(w.fmt.label().to_string())
                 },
                 invert: w.invert,
+                alias: w.alias.clone(),
+                color: w.color,
             })
             .collect()
     }
@@ -2668,6 +2678,11 @@ impl App {
                         .map(waves::Fmt::from_label)
                         .unwrap_or(waves::Fmt::Auto);
                     w.invert = view.invert;
+                    w.alias = view
+                        .alias
+                        .clone()
+                        .filter(|a| !a.trim().is_empty() && a != &name);
+                    w.color = view.color;
                 }
             }
         }
@@ -6327,6 +6342,63 @@ impl eframe::App for App {
                 });
         }
 
+        // ---- the row-label editor, opened from a row's menu ----
+        if let Some(ti) = self.wave_alias_for {
+            let real = self.watches.get(ti).map(|w| w.name.clone());
+            if real.is_none() {
+                // the row went away (removed, or a design was reloaded) while the
+                // box was open: close it rather than label a row that is not there
+                self.wave_alias_for = None;
+            } else if let Some(real) = real {
+                let mut open = true;
+                egui::Window::new("Shorten this row's label")
+                    .id(egui::Id::new(("wave-alias", ti)))
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(&ctx, |ui| {
+                        ui.label(
+                            egui::RichText::new(real)
+                                .small()
+                                .monospace()
+                                .color(th.dim),
+                        );
+                        let re = ui.add_sized(
+                            [230.0, 20.0],
+                            egui::TextEdit::singleline(&mut self.wave_alias_buf)
+                                .hint_text("awaddr")
+                                .desired_width(230.0),
+                        );
+                        let enter = re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        ui.horizontal(|ui| {
+                            if ui.button("apply").clicked() || enter {
+                                let a = self.wave_alias_buf.clone();
+                                self.set_row_alias(ti, Some(&a));
+                                self.wave_alias_for = None;
+                            }
+                            if ui.button("clear").clicked() {
+                                self.set_row_alias(ti, None);
+                                self.wave_alias_for = None;
+                            }
+                            if ui.button("cancel").clicked() {
+                                self.wave_alias_for = None;
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new(
+                                "The gutter shows this instead of the truncated path. Hover, \n\
+                                 copy and a VCD export still use the signal's real name.",
+                            )
+                            .small()
+                            .color(th.dim),
+                        );
+                    });
+                if !open {
+                    self.wave_alias_for = None;
+                }
+            }
+        }
+
         // ---- integrated terminal panel (with tabs) ----
         if self.show_term {
             egui::Panel::bottom("terminal")
@@ -8189,6 +8261,62 @@ impl App {
         }
     }
 
+    /// Give a row a colour of its own. `None` returns it to the palette slot its
+    /// position earns, which is what makes this reversible rather than sticky.
+    fn set_row_color(&mut self, i: usize, c: Option<usize>) {
+        let Some(w) = self.watches.get_mut(i) else {
+            return;
+        };
+        w.color = c;
+        self.status = format!(
+            "{}: {}",
+            w.name,
+            c.map(|k| format!("palette slot {}", k + 1))
+                .unwrap_or_else(|| "auto colour".into())
+        );
+    }
+
+    /// Move a row up/down in the panel. Order is part of a view: a bus grouped
+    /// with its strobe reads as one thing, and the order is what the session
+    /// restores, so arranging rows once should not have to happen again tomorrow.
+    fn move_row(&mut self, i: usize, delta: isize) {
+        let n = self.watches.len();
+        if i >= n {
+            return;
+        }
+        let j = if delta < 0 {
+            i as isize - delta.abs() as isize
+        } else {
+            i as isize + delta
+        };
+        if j < 0 || j as usize >= n {
+            return;
+        }
+        let item = self.watches.remove(i);
+        self.watches.insert(j as usize, item);
+        self.status = format!("moved {} to row {}", self.watches[j as usize].name, j + 1);
+    }
+
+    /// Name a row. An empty label clears it back to the shortened hierarchical
+    /// name; the real name is never touched, because it is what the inspector,
+    /// the copy action and a VCD export use.
+    fn set_row_alias(&mut self, i: usize, alias: Option<&str>) {
+        let Some(w) = self.watches.get_mut(i) else {
+            return;
+        };
+        let clean = alias.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+        match clean {
+            Some(a) => {
+                w.alias = Some(a.clone());
+                self.status = format!("row labeled {a} ({})", w.name);
+            }
+            None => {
+                w.alias = None;
+                self.status = format!("row label cleared ({})", w.name);
+            }
+        }
+    }
+
     /// Park the marker on a typed time (`287ns`, `1.5 us`, `30ps`, or a bare
     /// `287` in ns) and pan the window if it was off screen. This is how a user
     /// gets to the moment another tool named: the log says 1432 ns and the panel
@@ -8241,8 +8369,13 @@ impl App {
                     let cr = ui
                         .interact(cell, ui.id().with(("wave-row", ti)), Sense::click())
                         .on_hover_text(format!(
-                            "{}\nright-click: base, invert, copy name, remove",
-                            watches[ti].name
+                            "{}{}\nright-click: base, invert, colour, label, order, remove",
+                            watches[ti].name,
+                            watches[ti]
+                                .alias
+                                .as_ref()
+                                .map(|a| format!("  (shown as \u{201c}{a}\u{201d})"))
+                                .unwrap_or_default()
                         ))
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     let cur = watches[ti].fmt;
@@ -8277,6 +8410,74 @@ impl App {
                             act = Some(WaveAct::Copy(ti));
                             ui.close();
                         }
+                        ui.separator();
+                        ui.label(egui::RichText::new("this row").small().color(th.dim));
+                        ui.horizontal(|ui| {
+                            // the palette the schematic already uses, so a row
+                            // coloured here matches the same wire on the board
+                            if ui
+                                .selectable_label(watches[ti].color.is_none(), "auto")
+                                .on_hover_text("colour by position in the panel, as now")
+                                .clicked()
+                            {
+                                act = Some(WaveAct::Color(ti, None));
+                                ui.close();
+                            }
+                            for k in 0..PALETTE.len() {
+                                let on = watches[ti].color == Some(k);
+                                let sb = ui
+                                    .add(
+                                        egui::Button::new("")
+                                            .min_size(Vec2::splat(13.0))
+                                            .fill(pal_rgb(k)),
+                                    )
+                                    .on_hover_text(format!(
+                                        "draw this row in palette slot {}{}",
+                                        k + 1,
+                                        if on { " (now)" } else { "" }
+                                    ));
+                                if on {
+                                    ui.painter().rect_stroke(
+                                        sb.rect.expand(1.5),
+                                        2.0,
+                                        egui::Stroke::new(1.5, th.warn),
+                                        egui::StrokeKind::Outside,
+                                    );
+                                }
+                                if sb.clicked() {
+                                    act = Some(WaveAct::Color(ti, Some(k)));
+                                    ui.close();
+                                }
+                            }
+                        });
+                        if ui
+                            .button(format!(
+                                "label: {}",
+                                watches[ti]
+                                    .alias
+                                    .clone()
+                                    .unwrap_or_else(|| "none".to_string())
+                            ))
+                            .on_hover_text(
+                                "give this row a shorter name in the gutter. The real \n\
+                                 hierarchical name is unchanged: hover, copy and export \n\
+                                 still use it.",
+                            )
+                            .clicked()
+                        {
+                            act = Some(WaveAct::Label(ti));
+                            ui.close();
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("\u{2191}").on_hover_text("move this row up").clicked() {
+                                act = Some(WaveAct::Move(ti, -1));
+                                ui.close();
+                            }
+                            if ui.button("\u{2193}").on_hover_text("move this row down").clicked() {
+                                act = Some(WaveAct::Move(ti, 1));
+                                ui.close();
+                            }
+                        });
                         ui.separator();
                         if ui.button("remove").clicked() {
                             act = Some(WaveAct::Remove(ti));
@@ -8325,6 +8526,16 @@ impl App {
                 }
             }
             Some(WaveAct::Remove(i)) => self.remove_watch(i),
+            Some(WaveAct::Color(i, c)) => self.set_row_color(i, c),
+            Some(WaveAct::Move(i, d)) => self.move_row(i, d),
+            Some(WaveAct::Label(i)) => {
+                self.wave_alias_for = Some(i);
+                self.wave_alias_buf = self
+                    .watches
+                    .get(i)
+                    .and_then(|w| w.alias.clone())
+                    .unwrap_or_default();
+            }
             None => {}
         }
     }
@@ -9399,6 +9610,123 @@ mod wave_panel_tests {
         assert!(
             w.iter().any(|s| s.contains('\u{394}') && s.contains("20.000 ns")),
             "the panel writes the measured duration, not two numbers to subtract: {w:?}"
+        );
+    }
+
+    /// Every colour the panel painted, so a test can ask "did this row change
+    /// colour?" instead of trusting that a field was assigned.
+    fn painted_colors(app: &mut App, w: f32, h: f32) -> Vec<egui::Color32> {
+        let (out, _) = painted(app, w, h);
+        let mut c = Vec::new();
+        for s in &out.shapes {
+            match &s.shape {
+                egui::Shape::Rect(r) => {
+                    c.push(r.fill);
+                    c.push(r.stroke.color);
+                }
+                egui::Shape::LineSegment { stroke, .. } => c.push(stroke.color),
+                egui::Shape::Path(p) => {
+                    c.push(p.fill);
+                    if let egui::epaint::ColorMode::Solid(cc) = p.stroke.color {
+                        c.push(cc);
+                    }
+                }
+                egui::Shape::Circle(ci) => {
+                    c.push(ci.fill);
+                    c.push(ci.stroke.color);
+                }
+                _ => {}
+            }
+        }
+        c
+    }
+
+    #[test]
+    fn a_row_can_be_labeled_and_coloured_without_losing_its_real_name() {
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "q"), "top.q".into());
+        app.add_watch(loc_of(&app, "clk"), "top.clk".into());
+        for _ in 0..6 {
+            app.step_cycle();
+        }
+        app.set_row_alias(0, Some("counter"));
+        let w = words(&painted(&mut app, 900.0, 200.0).0);
+        assert!(
+            w.iter().any(|s| s == "counter"),
+            "the gutter shows the label: {w:?}"
+        );
+        assert_eq!(
+            app.watches[0].name, "top.q",
+            "the signal's real name is untouched: hover, copy and export use it"
+        );
+        app.set_row_alias(0, Some("  "));
+        assert_eq!(
+            app.watches[0].alias,
+            None,
+            "an empty label clears back to the shortened path rather than painting blank"
+        );
+        app.set_row_alias(0, Some("counter"));
+
+        // colour: the user's palette slot appears in the drawing, and `auto`
+        // puts the row back on the palette position it earns
+        let before = painted_colors(&mut app, 900.0, 200.0);
+        assert!(
+            !before.contains(&pal_rgb(5)),
+            "slot 6 is not in use by these two rows"
+        );
+        app.set_row_color(0, Some(5));
+        let after = painted_colors(&mut app, 900.0, 200.0);
+        assert!(
+            after.contains(&pal_rgb(5)),
+            "the row should be drawn in the chosen palette slot"
+        );
+        app.set_row_color(0, None);
+        let auto = painted_colors(&mut app, 900.0, 200.0);
+        assert!(
+            !auto.contains(&pal_rgb(5)),
+            "auto colour gives it back"
+        );
+
+        // order: the row the user put next to its partner stays there
+        let names: Vec<String> = app.watches.iter().map(|t| t.name.clone()).collect();
+        assert_eq!(names, vec!["top.q", "top.clk"]);
+        app.move_row(0, 1);
+        let names: Vec<String> = app.watches.iter().map(|t| t.name.clone()).collect();
+        assert_eq!(names, vec!["top.clk", "top.q"], "moved down");
+        app.move_row(1, -1);
+        let names: Vec<String> = app.watches.iter().map(|t| t.name.clone()).collect();
+        assert_eq!(names, vec!["top.q", "top.clk"], "and back up");
+        // moving off either end is a no-op, not a panic or a wrapped row
+        app.move_row(0, -1);
+        app.move_row(1, 1);
+        let names: Vec<String> = app.watches.iter().map(|t| t.name.clone()).collect();
+        assert_eq!(names, vec!["top.q", "top.clk"]);
+        // the painted order follows the list: first row is the first name
+        let (out, geo) = painted(&mut app, 900.0, 200.0);
+        assert_eq!(geo.rows.len(), 2);
+        assert!(geo.rows[0].min.y < geo.rows[1].min.y);
+    }
+
+    #[test]
+    fn a_label_and_a_colour_come_back_with_the_row() {
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "q"), "top.q".into());
+        app.set_row_alias(0, Some("counter"));
+        app.set_row_color(0, Some(4));
+        let saved = app.remembered_wave_views();
+        assert_eq!(saved[0].alias.as_deref(), Some("counter"));
+        assert_eq!(saved[0].color, Some(4));
+        app.watches.clear();
+        app.restore_waveforms(&saved);
+        assert_eq!(app.watches[0].alias.as_deref(), Some("counter"));
+        assert_eq!(
+            app.watches[0].color,
+            Some(4),
+            "the row is drawn in the slot it was left in"
+        );
+        assert_eq!(
+            app.watches[0].name, "top.q",
+            "a row is found by its real name, never by its label"
         );
     }
 

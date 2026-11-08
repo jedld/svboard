@@ -276,7 +276,13 @@ and zooming out costs nothing extra to record.
   unknown bit prints `x` and an undriven net prints `z` — in the drawing, in the
   digits, and in the value column; a floating net is never shown as a low level.
 - **Per-row menu** (right-click the name): base — auto / binary / octal / decimal /
-  signed decimal / hex / ASCII; invert; copy the full hierarchical name; remove.
+  signed decimal / hex / ASCII; invert; **colour** (the same 14-slot palette the
+  schematic uses, so a row coloured here matches the same wire on the board, with
+  `auto` returning it to the slot its position earns); **label**, a short name for
+  the gutter (`awaddr` instead of `picorv32_axi.mem_axi_awaddr`) — the signal's real
+  name is untouched, and hover, copy-full-name and a VCD export still use it; **↑ / ↓**
+  to order rows, since a bus next to its strobe reads as one thing; copy the full
+  hierarchical name; remove. Labels, colours and order are saved with the design.
 - **Navigate:** wheel, drag, **fit**, **follow** (the right edge tracks the run),
   **now** (look at the current time without leaving follow), zoom in/out, row height.
   The **value column** answers every row at the marker, or at the right edge when no
@@ -326,8 +332,9 @@ per half clock cycle (see [Simulator model](#simulator-model)). A pulse that exi
 only between combinational settling and the next clock edge collapses to its
 end-of-cycle value. That is a sampling limit, not a storage limit.
 
-Not there yet: more than one named view per design, row groups/aliases/colours,
-dragging rows into a new order, analog rendering, derived signals, and idle-gap
+Not there yet: more than one named view per design, folding rows into named groups
+(rows can be labelled, coloured and ordered, but not bracketed as a bus), dragging
+rows instead of clicking ↑/↓, analog rendering, derived signals, and idle-gap
 compression; `--read-vcd` and the panel reader cover VCDs, but not the
 `.gtkw` save format, and FST/LXT2 are out of scope.
 The export is checked against Icarus: `svboards_vcd_reads_as_icaruss_vcd_of_the_same_run`
