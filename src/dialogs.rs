@@ -33,6 +33,13 @@ pub enum Kind {
     /// Pick a waveform file to read (`.vcd`): a dump this program wrote, or one
     /// another tool wrote.
     Wave,
+    /// Choose where to write the state of the design (`*.state.json`).
+    SaveState,
+    /// Pick a saved state file to load back into the design on screen.
+    OpenState,
+    /// Pick a waveform file whose values are to be driven *into* the design —
+    /// a different thing from reading one to look at it, so a different kind.
+    StateVcd,
 }
 
 /// What a dialog came back with.

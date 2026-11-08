@@ -64,6 +64,7 @@ preproc.rs → lexer.rs → parser.rs → ast.rs → sim.rs → layout.rs → pa
 | `git.rs`     | VS Code-style "changed lines": read git baseline (`git show :file`/`HEAD:file`), line diff via `similar`, classify Added/Modified + deletion runs |
 | `term.rs`    | embedded OS terminal: portable-pty PTY + vte parser, VT100 emulator (`Screen`), key encoding, egui grid paint; `Book` = tab book |
 | `session.rs` | per-project session (`<root>/.svboard/session.json`) + global "Open Recent" (`recent.json`); plain `serde_json::Value` (no derive) |
+| `state.rs`  | the state of the design: `capture`/`apply` (JSON, one entry per storage element, hierarchical names), `from_vcd` (drive the design from a dump at one time), and the research note on why no standard save format exists |
 | `theme.rs`   | Dark+/Light+ `Theme`, vector `Icon`s, tabs/rows/activity buttons |
 | `files.rs`   | Explorer file ops (new/rename/delete) + starter templates |
 | `config.rs`  | VS Code-style JSON settings (see below) |
@@ -318,6 +319,37 @@ automatically.
   rebuild must leave the old board standing (`load_files` returns whether the
   design was replaced), and a save while the design is running or while another
   of its sources is unsaved must not rebuild anything.
+- Saving the state of the design is `state.rs`; the session file is *not* that
+  (`session.json` is what the workspace looked like, a state file is what the
+  design *holds*). Three rules:
+  - Entries are keyed by **hierarchical name** and resolved with
+    `vcd::resolve`, never by an index into `sims.sigs`: an index is an artefact
+    of the elaboration that made it, and a state file outlives edits to the
+    code. A name the design no longer has is reported per entry
+    (`Report::skipped`) and a file whose `top` is another module is refused
+    before anything is written — half-applying under a guess is the failure mode
+    to avoid.
+  - Values are text in the shape a person writes a Verilog literal (MSB first,
+    `01xz`, one cell per leaf), so a state file can be hand-edited; an
+    unrecognised bit is an error, not a quiet `x`.
+  - Restoring is refused while `running` or a testbench owns the design
+    (`App::driving_refused`) — the same reason `save_refresh` will not rebuild a
+    running board — and it calls `Trace::rewind_to` on every live row, because
+    events recorded after the restored instant did not happen and would put the
+    trace's timestamps out of order.
+  There is no shared checkpoint format to target (`vvp` has none; IEEE 1364's
+  `$save`/`$restart` are unimplemented there and standardised nowhere; Questa
+  and VCS write private kernel images), so the file is svboard's own and the
+  interchange that *is* standard — VCD — goes in through `state::from_vcd`.
+- A `Loc` path may select an unpacked array's cell *and* address bits inside it.
+  `Sim::walk_loc` returns the leaf **and how many path entries the children
+  consumed**, and `read_loc`/`write_loc`/`apply_net_updates` hand only the
+  remaining entries to `bit_off`. Feeding the whole path to `bit_off` also
+  applies the cell index as a bit offset — the cell signals copy the parent's
+  packed `dims` — so every value written through a parent handle was shifted by
+  its own index (`tbl[3]` holding `tbl[3] << 3`). The engine's own index
+  resolution hid this by returning the cell's signal with an empty path.
+  `an_array_element_named_through_its_parent_names_the_same_cell` pins it.
 - A gate-schematic summary box is labelled with the **signal it drives**, never
   with a generic word: a board of boxes called `q`, `state`, `carry` is readable
   and a board of boxes called "logic summary" is not. The combinational/register

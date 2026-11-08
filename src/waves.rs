@@ -531,6 +531,21 @@ impl Trace {
         }
     }
 
+    /// Forget what was recorded **after** `at_fs`.
+    ///
+    /// This is what restoring saved state does to the waveforms. The design went
+    /// back to `at_fs`, so everything after it did not happen; keeping those
+    /// events would leave a row whose timestamps run backwards the moment the
+    /// clock runs forward again, and a trace that draws the future as history is
+    /// the kind of wrong that gets believed.
+    pub fn rewind_to(&mut self, at_fs: i64) {
+        if self.is_file_trace() {
+            // a file's rows are what the file says; there is nothing here to forget
+            return;
+        }
+        self.ev.retain(|e| e.t_fs <= at_fs);
+    }
+
     pub fn clear(&mut self) {
         self.ev.clear();
         self.dropped = 0;
@@ -1530,6 +1545,53 @@ fn paint_unknown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A restored design is taken back in time, so the rows watching it have to
+    /// forget what came after. Keeping those events would leave a trace whose
+    /// timestamps run backwards as soon as the clock moves forward again.
+    #[test]
+    fn a_row_forgets_what_was_recorded_after_the_design_was_taken_back() {
+        let loc = Loc {
+            sig: 3,
+            path: vec![],
+            lo: 0,
+            w: 4,
+        };
+        let mut t = Trace::new(loc, "tb.d".into(), &val("4'b0000"), 0);
+        for (ns, v) in [(10.0, "4'b0001"), (20.0, "4'b0011"), (30.0, "4'b0111")] {
+            t.record(t_fs(ns), &val(v));
+        }
+        assert_eq!(t.ev.len(), 4, "the first value plus three changes");
+        t.rewind_to(t_fs(15.0));
+        assert_eq!(
+            t.ev.iter().map(|e| e.t_fs).collect::<Vec<_>>(),
+            vec![0, t_fs(10.0)],
+            "what happened after 15 ns did not happen"
+        );
+        // and running forward from there appends, in order, as it always did
+        t.record(t_fs(18.0), &val("4'b1111"));
+        assert_eq!(t.ev.last().unwrap().t_fs, t_fs(18.0));
+        assert!(
+            t.ev.windows(2).all(|w| w[0].t_fs <= w[1].t_fs),
+            "the row is still oldest first"
+        );
+
+        // A file's rows are what the file says: there is nothing here to forget.
+        let mut f = Trace::new(
+            Loc {
+                sig: usize::MAX,
+                path: vec![],
+                lo: 0,
+                w: 4,
+            },
+            "file.d".into(),
+            &val("4'b0000"),
+            0,
+        );
+        f.record(t_fs(10.0), &val("4'b1111"));
+        f.rewind_to(0);
+        assert_eq!(f.ev.len(), 2, "a file row keeps what the file recorded");
+    }
 
     #[test]
     fn a_typed_time_becomes_the_same_integer_the_panel_stores() {

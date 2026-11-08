@@ -27,6 +27,7 @@ mod pytb;
 mod session;
 mod sim;
 mod source_resolve;
+mod state;
 mod stats;
 mod svbuild;
 mod term;
@@ -714,6 +715,11 @@ struct App {
     settings_json_stale: bool,
     show_inspector: bool,
     edit_modal: Option<EditModal>,
+    /// What the design on screen looked like the last time it was checkpointed:
+    /// the same document `Save Simulation State…` writes, held in memory. This is
+    /// the quick way back — the program has no rewind, so a checkpoint is the
+    /// only way to return a run to where it was.
+    checkpoint: Option<serde_json::Value>,
     show_waves: bool,
     pref_light: bool,
     theme_dirty: bool,
@@ -868,6 +874,7 @@ impl App {
             settings_json_stale: true,
             show_inspector: true,
             edit_modal: None,
+            checkpoint: None,
             show_waves: true,
             pref_light: false,
             theme_dirty: false,
@@ -1373,6 +1380,221 @@ impl App {
         self.wview.hits.clear();
         self.node_val.clear();
         self.node_blink.clear();
+    }
+
+    // ---------- the state of the design: take it, and come back to it ----------
+
+    /// Where the state of the design on screen belongs: beside the source it was
+    /// elaborated from, named after the top module, so `counter.sv` suggests
+    /// `counter.state.json`. A run's state sitting next to the code it belongs to
+    /// is what makes it findable a week later.
+    fn state_suggestion(&self, ext: &str) -> String {
+        let top = self.sim.scopes[self.sim.top].module.clone();
+        let dir = self
+            .files
+            .first()
+            .and_then(|f| Path::new(f).parent())
+            .map(|d| d.to_path_buf())
+            .or_else(|| self.project_root.clone())
+            .unwrap_or_default();
+        dir.join(format!("{top}.{ext}")).display().to_string()
+    }
+
+    /// Remember the design exactly as it stands: every register, the top's input
+    /// ports, and where the clock has got to. In memory, not on disk — the disk
+    /// route is `Save Simulation State…`.
+    fn take_checkpoint(&mut self) {
+        if !self.loaded {
+            self.status = "there is no design on screen to remember".into();
+            return;
+        }
+        let doc = state::capture(&self.sim);
+        let n = doc["signals"].as_array().map_or(0, |a| a.len());
+        let top = self.sim.scopes[self.sim.top].module.clone();
+        self.checkpoint = Some(doc);
+        self.status = format!(
+            "checkpoint of {top}: {n} storage elements at {}",
+            waves::fmt_t(waves::t_fs(self.sim.time_ns))
+        );
+    }
+
+    /// Put the remembered state back.
+    fn restore_checkpoint(&mut self) {
+        let Some(doc) = self.checkpoint.clone() else {
+            self.status = "no checkpoint has been taken since this design was loaded".into();
+            return;
+        };
+        if self.driving_refused("restoring saved state") {
+            return;
+        }
+        match state::apply(&mut self.sim, &doc) {
+            Ok(rep) => self.state_landed(rep, "the checkpoint"),
+            Err(e) => self.state_failed(&e),
+        }
+    }
+
+    /// True — and said out loud — while something else owns the design. A run or
+    /// a testbench keeps driving, so state written underneath it is stamped on
+    /// its way past: the same reason a save does not redraw the board mid-run.
+    fn driving_refused(&mut self, what: &str) -> bool {
+        if !self.running && !self.script_running() {
+            return false;
+        }
+        self.status = format!(
+            "{what} would be driven straight past by the run — pause the clock (Space) or stop the testbench first"
+        );
+        true
+    }
+
+    /// Where a loaded state ended up: the status bar and the console carry the
+    /// count and every entry that could not be applied; the board drops its
+    /// cached values so it re-reads them; and the waveform rows forget what
+    /// happened after the instant the design arrived at, because it did not.
+    fn state_landed(&mut self, rep: state::Report, source: &str) {
+        let line = state::summary(&rep, source);
+        self.console_push(pytb::Kind::Good, line.clone());
+        self.status = line;
+        if !rep.skipped.is_empty() {
+            let shown = rep.skipped.len().min(6);
+            for sk in &rep.skipped[..shown] {
+                self.console_push(pytb::Kind::Info, format!("state: {sk}"));
+            }
+            if rep.skipped.len() > shown {
+                self.console_push(
+                    pytb::Kind::Info,
+                    format!("state: …and {} more not applied", rep.skipped.len() - shown),
+                );
+            }
+        }
+        // The clock's half-cycle carry-over belongs to the position being left.
+        self.acc = 0.0;
+        self.node_val.clear();
+        self.node_blink.clear();
+        for w in &mut self.watches {
+            w.rewind_to(rep.time_fs);
+        }
+    }
+
+    fn state_failed(&mut self, e: &str) {
+        self.console_push(pytb::Kind::Bad, format!("state: {e}"));
+        self.status = e.to_string();
+    }
+
+    fn save_state_dialog(&mut self) {
+        let (suggest, root) = (
+            self.state_suggestion("state.json"),
+            self.project_root.clone(),
+        );
+        self.start_dialog(dialogs::Kind::SaveState, move || {
+            let mut dlg = rfd::FileDialog::new()
+                .set_title("Save the state of the design")
+                .set_file_name(&suggest)
+                .add_filter("svboard state", &["json"]);
+            if let Some(r) = &root {
+                dlg = dlg.set_directory(r);
+            }
+            dialogs::picked(dlg.save_file())
+        });
+    }
+
+    fn load_state_dialog(&mut self) {
+        let root = self.project_root.clone();
+        self.start_dialog(dialogs::Kind::OpenState, move || {
+            let mut dlg = rfd::FileDialog::new()
+                .set_title("Load a saved state into the design on screen")
+                .add_filter("svboard state", &["json"])
+                .add_filter("All files", &["*"]);
+            if let Some(r) = &root {
+                dlg = dlg.set_directory(r);
+            }
+            dialogs::picked(dlg.pick_file())
+        });
+    }
+
+    /// A waveform file used as a starting state rather than as something to read.
+    /// Offered in the same place the waveform picker is, with the difference said
+    /// in the title: this one writes into the design.
+    fn load_state_vcd_dialog(&mut self) {
+        let root = self.project_root.clone();
+        self.start_dialog(dialogs::Kind::StateVcd, move || {
+            let mut dlg = rfd::FileDialog::new()
+                .set_title("Drive the design from a waveform file")
+                .add_filter("VCD", &["vcd"])
+                .add_filter("All files", &["*"]);
+            if let Some(r) = &root {
+                dlg = dlg.set_directory(r);
+            }
+            dialogs::picked(dlg.pick_file())
+        });
+    }
+
+    fn save_state_to(&mut self, p: &std::path::Path) {
+        if !self.loaded {
+            self.status = "there is no design on screen to save".into();
+            return;
+        }
+        let doc = state::capture(&self.sim);
+        let n = doc["signals"].as_array().map_or(0, |a| a.len());
+        let top = self.sim.scopes[self.sim.top].module.clone();
+        match state::write_file(p, &doc) {
+            Ok(()) => {
+                let t = waves::fmt_t(waves::t_fs(self.sim.time_ns));
+                self.status = format!("saved {n} values of {top} at {t} to {}", p.display());
+                self.console_push(pytb::Kind::Good, self.status.clone());
+            }
+            Err(e) => self.state_failed(&e),
+        }
+    }
+
+    fn load_state_path(&mut self, p: &std::path::Path) {
+        if !self.loaded {
+            self.status = "load a design before loading state into one".into();
+            return;
+        }
+        if self.driving_refused("loading saved state") {
+            return;
+        }
+        let doc = match state::read_file(p) {
+            Ok(d) => d,
+            Err(e) => {
+                self.state_failed(&e);
+                return;
+            }
+        };
+        let name = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| p.display().to_string());
+        match state::apply(&mut self.sim, &doc) {
+            Ok(rep) => self.state_landed(rep, &name),
+            Err(e) => self.state_failed(&e),
+        }
+    }
+
+    /// Drive the design from a VCD at one instant: the marker if one is set,
+    /// otherwise the end of the file. This is the standards-based way in — every
+    /// simulator writes VCD, including the Icarus this program is measured
+    /// against — and it is limited by the same thing: only what a file dumped can
+    /// be loaded, which the report says rather than hides.
+    fn load_state_vcd(&mut self, p: &std::path::Path) {
+        if !self.loaded {
+            self.status = "load a design before loading a waveform file into it".into();
+            return;
+        }
+        if self.driving_refused("loading state from a waveform file") {
+            return;
+        }
+        let path = p.to_string_lossy().to_string();
+        let file = match vcd::read(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                self.status = format!("cannot read {path}: {e}");
+                return;
+            }
+        };
+        let at = self.wview.marker_fs.unwrap_or(file.t1_fs);
+        let rep = state::from_vcd(&mut self.sim, &file, at);
+        self.state_landed(rep, &format!("{path} at {}", waves::fmt_t(at)));
     }
 
     fn step_cycle(&mut self) {
@@ -2938,6 +3160,9 @@ impl App {
             dialogs::Kind::Folder => "waiting for project folder…",
             dialogs::Kind::Export => "waiting for export target…",
             dialogs::Kind::Wave => "waiting for waveform file…",
+            dialogs::Kind::SaveState => "waiting for a place to write the state…",
+            dialogs::Kind::OpenState => "waiting for a state file…",
+            dialogs::Kind::StateVcd => "waiting for a waveform file to load from…",
         }
         .to_string();
     }
@@ -2970,6 +3195,9 @@ impl App {
                 };
             }
             (dialogs::Kind::Wave, Some(p)) => self.load_waves_vcd(&p),
+            (dialogs::Kind::SaveState, Some(p)) => self.save_state_to(&p),
+            (dialogs::Kind::OpenState, Some(p)) => self.load_state_path(&p),
+            (dialogs::Kind::StateVcd, Some(p)) => self.load_state_vcd(&p),
             // cancelled (or failed): leave the workspace as it was
             _ => {}
         }
@@ -6204,6 +6432,45 @@ impl eframe::App for App {
                             self.export_dialog();
                             ui.close();
                         }
+                        ui.separator();
+                        // The design's own state, and the one format every
+                        // simulator agrees on for getting it in from somewhere
+                        // else. All three need a design on screen: a state file
+                        // is meaningless without the design it names.
+                        let has_design = self.loaded;
+                        if ui
+                            .add_enabled_ui(!dlg_busy && has_design, |ui| {
+                                ui.button("Save Simulation State…")
+                            })
+                            .inner
+                            .on_hover_text("write what every register, memory and driven input port holds right now, plus where the clock stands, to a text file next to the design")
+                            .clicked()
+                        {
+                            self.save_state_dialog();
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled_ui(!dlg_busy && has_design, |ui| {
+                                ui.button("Load Simulation State…")
+                            })
+                            .inner
+                            .on_hover_text("put those values back into the design on screen; the state file names its top module, so a file from a different design is refused rather than half-applied")
+                            .clicked()
+                        {
+                            self.load_state_dialog();
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled_ui(!dlg_busy && has_design, |ui| {
+                                ui.button("Load State from VCD…")
+                            })
+                            .inner
+                            .on_hover_text("drive the design from a waveform file at the marker, or at its end if there is no marker: the values a run wrote over time become the starting state here")
+                            .clicked()
+                        {
+                            self.load_state_vcd_dialog();
+                            ui.close();
+                        }
                         if ui.button("Quit").clicked() {
                             self.save_session();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -6467,6 +6734,36 @@ impl eframe::App for App {
                             .clicked()
                         {
                             self.reset_sim();
+                            ui.close();
+                        }
+                        ui.separator();
+                        // No rewind: the clock only goes forward here, so a
+                        // checkpoint is the only way back to a previous state of
+                        // the run. It is worth saying on the button.
+                        let ck_at = self
+                            .checkpoint
+                            .as_ref()
+                            .and_then(|d| d.get("time_fs"))
+                            .and_then(|v| v.as_i64());
+                        if ui
+                            .button("Take Checkpoint")
+                            .on_hover_text("remember every register, memory cell and driven input, and where the clock stands; this is the only way back — there is no rewind")
+                            .clicked()
+                        {
+                            self.take_checkpoint();
+                            ui.close();
+                        }
+                        let restore_lbl = match ck_at {
+                            Some(fs) => format!("  Restore Checkpoint — {}", waves::fmt_t(fs)),
+                            None => "  Restore Checkpoint (none taken)".to_string(),
+                        };
+                        if ui
+                            .add_enabled_ui(self.checkpoint.is_some(), |ui| ui.button(restore_lbl))
+                            .inner
+                            .on_hover_text("put the design back to the checkpoint: values, clock time and cycle count. The waveforms forget what was recorded after it, because that did not happen")
+                            .clicked()
+                        {
+                            self.restore_checkpoint();
                             ui.close();
                         }
                         ui.separator();
@@ -11740,6 +12037,278 @@ mod gate_detail_tests {
     /// `Config::set` persists on the spot — a test that let that through would
     /// edit the developer's own settings. Pinning the base also keeps the test
     /// from being moved by whatever the developer happens to have set.
+    // ---------- saving and restoring the state of the design ----------
+
+    #[test]
+    fn a_checkpoint_takes_the_run_back_to_the_cycle_it_was_taken_at() {
+        let (mut a, _dir) = design_in_a_folder("ckpt");
+        let q = a.sim.scopes[a.sim.top].signals["q"];
+        a.sim.set_val(
+            &Loc {
+                sig: q,
+                path: vec![],
+                lo: 0,
+                w: 8,
+            },
+            Val::from_i128(40, 8),
+        );
+        a.sim.cycles = 11;
+        a.sim.time_ns = 11_000.0;
+        a.take_checkpoint();
+        assert!(a.checkpoint.is_some(), "{}", a.status);
+        assert!(
+            a.status.contains("counter") && a.status.contains("checkpoint"),
+            "the status names what was remembered: {}",
+            a.status
+        );
+        for _ in 0..5 {
+            a.step_cycle();
+        }
+        assert_eq!(a.sim.cycles, 16, "the run moved on");
+        a.restore_checkpoint();
+        assert!(a.status.contains("restored"), "{}", a.status);
+        assert_eq!(a.sim.cycles, 11, "the cycle count is part of the state");
+        assert_eq!(a.sim.time_ns, 11_000.0, "and so is where the clock stood");
+        assert_eq!(
+            a.sim
+                .read(&Loc {
+                    sig: q,
+                    path: vec![],
+                    lo: 0,
+                    w: 8
+                })
+                .as_i128(),
+            40,
+            "and the register"
+        );
+    }
+
+    #[test]
+    fn a_waveform_row_that_the_restore_ran_past_is_forgotten() {
+        // No rewind anywhere else in this program, so a restore is the one place
+        // the clock goes back — and the wave panel has to go back with it.
+        let (mut a, _dir) = design_in_a_folder("ckptwave");
+        let q = a.sim.scopes[a.sim.top].signals["q"];
+        a.watches.push(waves::Trace::new(
+            Loc {
+                sig: q,
+                path: vec![],
+                lo: 0,
+                w: 8,
+            },
+            "counter.q".into(),
+            &a.sim.read(&Loc {
+                sig: q,
+                path: vec![],
+                lo: 0,
+                w: 8,
+            }),
+            waves::t_fs(a.sim.time_ns),
+        ));
+        a.sim.set_val(
+            &Loc {
+                sig: q,
+                path: vec![],
+                lo: 0,
+                w: 8,
+            },
+            Val::from_i128(9, 8),
+        );
+        a.take_checkpoint();
+        for _ in 0..3 {
+            a.step_cycle();
+            a.sample_all();
+        }
+        assert!(
+            a.watches[0].ev.len() > 2,
+            "the row recorded the run: {:?}",
+            a.watches[0].ev.len()
+        );
+        let before = a.watches[0].ev.len();
+        a.restore_checkpoint();
+        assert!(
+            a.watches[0].ev.len() < before,
+            "the events after the checkpoint are gone: {before} -> {:?}",
+            a.watches[0].ev.len()
+        );
+        assert!(
+            a.watches[0]
+                .ev
+                .iter()
+                .all(|e| e.t_fs <= waves::t_fs(a.sim.time_ns)),
+            "nothing in the row is later than where the design now is"
+        );
+    }
+
+    #[test]
+    fn a_state_file_written_by_the_app_loads_back_into_the_same_design() {
+        let (mut a, dir) = design_in_a_folder("statefile");
+        let q = a.sim.scopes[a.sim.top].signals["q"];
+        a.sim.set_val(
+            &Loc {
+                sig: q,
+                path: vec![],
+                lo: 0,
+                w: 8,
+            },
+            Val::from_i128(61, 8),
+        );
+        a.sim.cycles = 4;
+        a.sim.time_ns = 4_000.0;
+        // where the File menu would have suggested putting it
+        assert_eq!(
+            a.state_suggestion("state.json"),
+            dir.join("counter.state.json").display().to_string(),
+            "named after the top module, beside the source"
+        );
+        let path = dir.join("counter.state.json");
+        a.save_state_to(&path);
+        assert!(path.is_file(), "{}", a.status);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"counter.q\""), "{text}");
+        assert!(
+            text.contains("00111101"),
+            "values as a person writes them: {text}"
+        );
+
+        for _ in 0..9 {
+            a.step_cycle();
+        }
+        assert_eq!(a.sim.cycles, 13, "the design moved on before loading");
+        a.load_state_path(&path);
+        assert!(a.status.contains("restored"), "{}", a.status);
+        assert_eq!(a.sim.cycles, 4);
+        assert_eq!(
+            a.sim
+                .read(&Loc {
+                    sig: q,
+                    path: vec![],
+                    lo: 0,
+                    w: 8
+                })
+                .as_i128(),
+            61
+        );
+    }
+
+    #[test]
+    fn state_is_not_restored_while_a_run_owns_the_design() {
+        let (mut a, _dir) = design_in_a_folder("staterun");
+        let q = a.sim.scopes[a.sim.top].signals["q"];
+        a.sim.set_val(
+            &Loc {
+                sig: q,
+                path: vec![],
+                lo: 0,
+                w: 8,
+            },
+            Val::from_i128(77, 8),
+        );
+        a.sim.cycles = 3;
+        a.take_checkpoint();
+        for _ in 0..4 {
+            a.step_cycle();
+        }
+        a.running = true;
+        a.restore_checkpoint();
+        assert_eq!(a.sim.cycles, 7, "the run keeps where it is: {}", a.status);
+        assert!(
+            a.status.contains("pause") && a.status.contains("testbench"),
+            "the way out is said with the refusal: {}",
+            a.status
+        );
+        a.running = false;
+        a.restore_checkpoint();
+        assert_eq!(a.sim.cycles, 3, "paused, the state lands");
+    }
+
+    #[test]
+    fn a_state_file_from_another_design_is_refused_by_name() {
+        let (mut a, dir) = design_in_a_folder("stateother");
+        let path = dir.join("other.state.json");
+        std::fs::write(
+            &path,
+            r#"{"format":"svboard-state-1","top":"something_else","time_fs":0,"signals":[]}"#,
+        )
+        .unwrap();
+        a.load_state_path(&path);
+        assert!(
+            a.status.contains("saved from something_else") && a.status.contains("is counter"),
+            "both names are in the refusal: {}",
+            a.status
+        );
+        assert_eq!(a.sim.cycles, 0, "nothing was applied");
+    }
+
+    #[test]
+    fn a_waveform_file_drives_the_design_at_the_marker() {
+        let (mut a, dir) = design_in_a_folder("statevcd");
+        // A dump as another tool writes it: a memory element named by index, and
+        // values that changed at 5 ns.
+        let vcd = dir.join("counter.vcd");
+        std::fs::write(
+            &vcd,
+            "$version Icarus Verilog $end
+$timescale 1ns $end
+$scope module counter $end
+$var wire 1 ! clk $end
+$var reg 8 \" q [7:0] $end
+$upscope $end
+$enddefinitions $end
+#0
+$dumpvars
+0!
+b00000000 \"
+$end
+#5
+1!
+b00001100 \"
+#10
+0!
+b11111111 \"
+",
+        )
+        .unwrap();
+        let file = vcd::read(&vcd.to_string_lossy()).expect("the dump reads");
+        a.wview.marker_fs = Some(5_000_000);
+        a.load_state_vcd(&vcd);
+        let q = a.sim.scopes[a.sim.top].signals["q"];
+        assert_eq!(
+            a.sim
+                .read(&Loc {
+                    sig: q,
+                    path: vec![],
+                    lo: 0,
+                    w: 8
+                })
+                .as_i128(),
+            12,
+            "the state at the marker: {}",
+            a.status
+        );
+        assert!(a.status.contains("5.000 ns"), "{}", a.status);
+        // the marker did not move, and moving it and loading again is a different
+        // state of the same file
+        a.wview.marker_fs = Some(10_000_000);
+        a.load_state_vcd(&vcd);
+        assert_eq!(
+            a.sim
+                .read(&Loc {
+                    sig: q,
+                    path: vec![],
+                    lo: 0,
+                    w: 8
+                })
+                .as_i128(),
+            255
+        );
+        // with no marker, the end of the file is the state that gets loaded
+        a.wview.marker_fs = None;
+        a.load_state_vcd(&vcd);
+        assert!(a.status.contains("10.000 ns"), "{}", a.status);
+        let _ = file;
+    }
+
     fn design_for_values(tag: &str) -> (App, std::path::PathBuf) {
         let (mut a, dir) = design_in_a_folder(tag);
         a.cfg.user_path = dir.join("settings.json");

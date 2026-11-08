@@ -412,6 +412,53 @@ at once: a row nobody has typed in is redrawn from the wire in the new base, a r
 typed in is converted, because the number they wrote is theirs. Which base the Inspector uses is
 the setting `inspector.numberBase`, so the next session starts in the base you work in.
 
+### Saving and restoring the state of the design
+
+The clock in svboard only goes forward, so a run has one way back: **Simulate → Take
+Checkpoint**, and **Simulate → Restore Checkpoint — 12.500 us**, which names the instant it
+returns to. A checkpoint holds every storage element in every scope — registers, `logic`,
+memories cell by cell — plus the top module's input ports (what the testbench or you were driving
+is part of the state) and the clock's position: time, cycle count and phase. Restoring also rolls
+the wave panel back with the design: events recorded after the checkpoint are dropped, because
+leaving them would draw a future that no longer happened.
+
+The durable version is **File → Save Simulation State…**, which writes a text file beside the
+design named after its top module (`counter.sv` suggests `counter.state.json`), and **File → Load
+Simulation State…** reads one back:
+
+```json
+{ "format": "svboard-state-1", "top": "counter", "time_fs": 1000000000, "cycles": 1,
+  "signals": [ { "name": "counter.q", "w": 8, "cells": ["00001010"] },
+               { "name": "counter.tbl", "w": 8,
+                 "cells": ["00010001", "00100010", "00110011", "01000100"] },
+               { "name": "counter.din", "w": 8, "cells": ["xxxxxxxx"], "port": "input" } ] }
+```
+
+Values are written the way you would write a Verilog literal — most significant bit first, `01xz`
+— so a state file can be opened in an editor and one register changed by hand, then loaded. Names
+are hierarchical paths, not indexes, because an index only means something to the elaboration that
+produced it: a file whose names no longer match the edited design has each entry reported by name
+(*"main.q: the design on screen has no such signal"*) rather than half-applied under a guess, and
+a file whose `top` is a different module is refused outright. Restoring is refused while a run or
+a testbench owns the design, because it would be driven straight past.
+
+**File → Load State from VCD…** is the standards-based door in: pick a waveform file — one
+`vvp` wrote, a colleague's dump, one svboard exported — and the values at the marker (or at the end
+of the file if there is no marker) become the design's starting state, memories included if the
+dump held them. Only what a file *dumped* can come back, and the report says how much landed.
+
+There is no shared checkpoint format to write into, which is why this file is svboard's own:
+`vvp` has no state-save at all (its debug mode can inspect and step the scheduler, not snapshot
+it), IEEE 1364 leaves `$save`/`$restart` to the implementation and Icarus does not implement them,
+and the simulators that do checkpoint (Questa, VCS) write private kernel images no other tool can
+read. VCD is the one record every simulator agrees on, so that is the interchange that is
+supported. [`src/state.rs`](src/state.rs) records the whole comparison.
+
+What a state file cannot hold, it does not pretend to: pending `#` delays and suspended
+`initial`/task processes (a Python testbench parked in `wait_until` is not restorable), and
+combinational nets, which are recomputed from the storage that was restored instead of remembered.
+A state file is a **starting** state — load it and the next half clock continues from there.
+
 ## Supported SystemVerilog subset
 Synthesizable-ish subset (typical RTL designs **and** the bundled public examples):
 - **Preprocessor**: `` `define `` (object & function-like), `` `undef ``,
@@ -892,6 +939,8 @@ src/
   ast.rs     AST types (ModuleDef, GenItem, Stmt, Expr, PType)
   sim.rs     elaborator + cycle simulator (scopes, signals, Loc = signal+range,
              value model Val, expr/statement eval, settle/step_half)
+  state.rs   the state of the design: capture/apply of every storage element, and
+             driving the design from a VCD at one instant
   layout.rs  circuit-board placement, port anchors, wire routing
   board.rs   board JSON parsing, discovery, port matching, xdc/apio.ini generation
   flow.rs    one-click compile/deploy runner (streams toolchain output)
