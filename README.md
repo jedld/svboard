@@ -228,8 +228,8 @@ Icarus's dump of the same design, and the reader is tested on a file Icarus wrot
 | Region | What it does |
 |---|---|
 | **Top bar** | 📂 Open design · 🗂 Project (toggle browser) · ⟲ Reload · ▶ Run / ⏸ Pause · ⏭ Step · ⟲ Reset · 🔨 Build / 🚀 Deploy (FPGA board) · clock-rate slider (MHz) · cycle + time counters · warnings |
-| **Left panel** | **Project browser** (📂 native folder/file dialogs, drag-and-drop, or paste a path; **New file / New folder** buttons): browse `.sv`/`.v` files, ▶ Load project (all sources). Clicking a file opens it in a source tab. |
-| **Center tabs** | tabbed editor strip (double-click / ✕ to close) with a **⚡ Board / Source** toggle; Source view is a full code editor (see below), ▶ load compiles it. Lines the front end could not parse are squiggled, dotted in the gutter and ticked on the overview rail; the status bar counts them |
+| **Left panel** | **Project browser** (📂 native folder/file dialogs, drag-and-drop, or paste a path; **New file / New folder** buttons): browse `.sv`/`.v` files, ▶ Load project (all sources). Clicking a file opens it in a source tab; a clicked row can be **cut / copied / pasted** (**Ctrl+X / Ctrl+C / Ctrl+V**), and **↑** takes the tree one level up — out of the project folder if need be — without changing the project. |
+| **Center tabs** | tabbed editor strip (double-click / ✕ to close, **drag a tab** to reorder it or drop it into another split) with a **⚡ Board / Source** toggle; Source view is a full code editor (see below), ▶ load compiles it. Lines the front end could not parse are squiggled, dotted in the gutter and ticked on the overview rail; the status bar counts them |
 | **2nd bar** | 🔍 fit · ＋/－ zoom · breadcrumb of the zoom scope chain (`top › u_core › g_pe_rows[0] › …`) |
 | **Canvas** | the circuit board: nested chips, routed wires, live per-port value badges. Hovering a gate symbol, module instance, or generate block shows a tooltip naming its kind (e.g. *D flip-flop — clocked storage*, with its live value); state symbols (FFs such as a counter's) pulse a subtle ring for a moment after they update. Wide-bus values print in full (`26'h04c4b20`, never elided) |
 | **Right panel** | Inspector (selected port/net value with **base buttons** — auto/bin/oct/dec/signed/hex/ascii — set 0/1, text entry) + a filterable **signal browser** of any scope in the design (scope chooser, **double-click** a row to watch/unwatch, a wave button that watches everything the filter matches) |
@@ -243,6 +243,10 @@ Icarus's dump of the same design, and the reader is tested on a file Icarus wrot
 - **Hover a trace or edge connector** = highlight its connected routed branches and pins; the tooltip lists connected ports. Inside logic schematics, hover a trace to highlight its branches and connected symbols.
 - **Double-click a chip** = dive in (zoom to that scope). Use the breadcrumb or
   the `fit`/`－` buttons to zoom back out.
+- **Ctrl+Click a chip** = the other way out: open the source that **declares** the module
+  the chip instantiates, scrolled to the declaration, with the board kept on screen
+  (the code opens beside it). Hovering a chip with Ctrl held underlines its title and the
+  hover text names the file and line it will open.
 - **Space** = run/pause, **→** = single full clock cycle, **Ctrl+S** = save, **Ctrl+R** = run the active `.py` testbench (use the ⟲ Reset button to reset the design).
 - **Saving a Verilog/SystemVerilog source redraws the board.** The board is a
   picture of that code, so the render is re-elaborated from disk: the drill-in
@@ -553,6 +557,17 @@ no gutter. Markers refresh when you reopen a tab or save the file.
 - Right-click the empty space in the tree for **New File…**, **New Folder…** and **Open Containing
   Folder**; the menu names the folder it would create in, and a right-click that lands on a row keeps
   that row's own menu.
+- **Cut** and **Copy** are in every row's menu, and a folder that has something held offers
+  **Paste Into**. Clicking a row selects it, after which **Ctrl+X / Ctrl+C / Ctrl+V** do the same
+  thing, pasting into the folder the tree is looking at. A copy takes the name `notes (2).md` if the
+  name is taken rather than replacing what is there; a move reopens the file under its new path,
+  keeping an unsaved buffer, its tab and its diff baseline. These keys belong to the tree only while
+  nothing else has the keyboard, so the editor keeps Ctrl+C in a text box.
+- The **↑** button at the top of the tree goes up one level, and the tree follows: standing above the
+  project folder shows the folders it sits among, with the project itself as one of the rows. Nothing
+  about the project changes — the status bar says *above the project folder*, and **Project** jumps
+  back down to it (**Alt+↑ / Alt+↓** do both, when nothing has the keyboard; in the editor those keys
+  move lines).
 - The filter box is hidden until the **search button** in the Explorer header is clicked; clicking it
   again closes the box and clears the filter (as does Escape inside it). Typing filters the tree by
   name — folders stay open while filtered, and a folder matching the filter shows everything inside
@@ -566,10 +581,14 @@ no gutter. Markers refresh when you reopen a tab or save the file.
 |---|---|
 | Ctrl+F / Ctrl+H | find / find & replace (Aa = match case, Enter = next) |
 | Ctrl+G | go to line |
+| Ctrl+Click a name | follow it to its **declaration** (module, signal, port, parameter, function) |
+| F12 | follow the declaration of the name the caret is in |
 | Ctrl+/ | toggle line comment (`//` or `#`) |
 | Tab / Shift+Tab | indent / outdent (multi-line aware) |
 | Ctrl+D | duplicate line |
-| Alt+↑ / Alt+↓ | move line up / down |
+| Alt+↑ / Alt+↓ | move line up / down (editor); Explorer up one level / back to the project, when nothing has the keyboard |
+| Ctrl+X / Ctrl+C / Ctrl+V | cut / copy / paste the selected Explorer row (when nothing has the keyboard) |
+| Drag an editor tab | reorder it in the strip, or drop it into the other pane |
 | Ctrl+= / Ctrl+- / Ctrl+0 | editor font size |
 | Ctrl+\ | split the focused pane **right** (side by side) |
 | Ctrl+Alt+\ | split the focused pane **down** (stacked) |
@@ -617,6 +636,23 @@ authority for anything subtler). For anything else the status bar says
 identical. Adding a language is one `Checker` implementation plus one line in
 the registry — see `src/diag.rs` and `AGENTS.md`.
 
+### Folding, and the pair the caret is on
+A foldable header — a `begin`, a `module`, a `case`, a Python block — has a ▾ beside its
+line number; clicking it (or **Ctrl+Shift+[** / **Ctrl+Shift+]** at the caret) hides the body.
+The collapsed line then says what it is hiding, at the point the body used to start:
+**`... 3 lines hidden`**. Clicking that mark opens the fold again, so hidden text is never
+something the reader has to go looking for. Nothing is hidden that the mark does not name.
+
+Put the caret on `(`, `[`, `{`, `begin`, `end`, `case`, `endcase`, `module`, `endmodule`,
+`function`/`endfunction`, `task`/`endtask`, `generate`/`endgenerate`, `class`/`endclass`,
+`fork`/`join`, or `` `ifdef ``/`` `endif `` and **both that token and the one it belongs to
+are boxed in place**, so a block's extent is visible without scrolling to find its other
+half. Nesting is respected — the `end` of an inner `begin` is not matched to an outer one —
+and a bracket inside a comment or a string literal is text, not a pair, so it is left alone.
+A pair with one half inside a collapsed body marks only the half that is on screen; a `begin`
+with no `end` marks nothing rather than something wrong, which is the honest answer to
+unbalanced code.
+
 ### Pane splitting
 The source editor can be split into multiple panes, like VS Code editor groups.
 **Ctrl+\** splits the focused pane side-by-side; **Ctrl+Alt+\** splits it stacked; the
@@ -625,6 +661,35 @@ has its own tab strip and editor state, so different files (or the same file at 
 different scroll/cursor) can be open side by side. Drag the divider between panes
 to resize; **Ctrl+1…Ctrl+4** focuses a pane. The focused pane is outlined in accent
 blue. Closing the last tab in a pane collapses the split automatically.
+
+Tabs move by **dragging** them: a copy of the tab follows the pointer, a thin marker shows where it
+will land in the strip, and the space past the last tab means "last". Drop it on a tab in the **other**
+pane and it moves there — the pane it came from shows its neighbour (and closes if that was its last
+tab, as it does when you close one), and the pane it landed in becomes the focused one. A tab dropped
+on a pane that already lists that file focuses it instead of listing it twice. Reordering tabs is
+session state, so the order comes back when the folder is reopened.
+
+### Following a declaration (Ctrl+Click)
+Hold **Ctrl** in the editor and the names that can be followed get a **subtle
+underline** (and the pointer turns into a hand): a module being instantiated, a signal
+being read, a parameter, a function call. **Ctrl+Click** one — or press **F12** with the
+caret in it — and the editor jumps to where that name is **declared**: the same file moves
+the caret and selects the name; another file opens in a tab, is scrolled to the
+declaration, and the status bar reads `→ counter.sv:2 (module counter)`. A module
+instantiated in `top.sv` and declared in a `counter.sv` you never opened is found: the
+design's sources and the project's own HDL folders are indexed in the background
+(build output, dependencies and hidden folders are skipped, and the walk is capped, so a
+vendor checkout cannot stall the app). Underlines appear only for names the index really
+has a declaration for, and a declaration's own name is never underlined — following it
+would just move the caret to where it already is, so an underlined name always jumps.
+
+**The circuit board follows too.** Hold **Ctrl** over a module chip and its title gets the
+same underline; **Ctrl+Click** opens the source that declares the module it instantiates —
+the opposite direction from a double-click, which dives into the instance. The board is not
+thrown away to do it: the code opens beside it (Alt+B splits, Alt+Shift+B puts the board at
+the bottom). A chip whose module has no declaration in the index stays plain, because a jump
+that goes nowhere is worse than no underline, and the status bar says so rather than
+inventing a file.
 
 ### Opening PDFs (and other file types) — the extension framework
 Some files aren't text and need a dedicated viewer. **PDFs open rendered inside an
@@ -948,7 +1013,9 @@ src/
              structural Python syntax checker registered with diag.rs
   theme.rs   Dark+/Light+ themes, vector icons, tabs
   editor.rs  code editor: tokenizer/highlighting, auto-indent, find/replace, line ops
-  files.rs   Explorer file operations (new/rename/delete) and file templates
+  files.rs   Explorer file operations (new/rename/delete, cut/copy/paste) and file templates
+  index.rs   declaration index over the sources: definitions, references, fold regions,
+             follow-a-declaration (Ctrl+Click) across files
   config.rs  VS Code-style JSON settings (user + workspace scopes, merge,
              autosave modes, grouped settings UI widgets)
   gates.rs   gate-level schematic: expression → gates, layout, symbol drawing

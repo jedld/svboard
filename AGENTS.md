@@ -66,7 +66,9 @@ preproc.rs → lexer.rs → parser.rs → ast.rs → sim.rs → layout.rs → pa
 | `session.rs` | per-project session (`<root>/.svboard/session.json`) + global "Open Recent" (`recent.json`); plain `serde_json::Value` (no derive) |
 | `state.rs`  | the state of the design: `capture`/`apply` (JSON, one entry per storage element, hierarchical names), `from_vcd` (drive the design from a dump at one time), and the research note on why no standard save format exists |
 | `theme.rs`   | Dark+/Light+ `Theme`, vector `Icon`s, tabs/rows/activity buttons |
-| `files.rs`   | Explorer file ops (new/rename/delete) + starter templates |
+| `files.rs`   | Explorer file ops (new/rename/delete, cut/copy/paste) + starter templates, `is_hdl`, `hdls_under` (the project's own sources) |
+| `index.rs`   | per-file declaration index: definitions, identifier occurrences, fold regions, cross-file `goto`, the `followable` underline list, and `find_module` (a board chip's module type by name) |
+| `fold.rs`    | code folding: `project`/`write_back` (the shown-buffer projection that keeps hidden bodies verbatim), `toggle`, and `match_pair` (the bracket/block-keyword pair the caret is on) |
 | `config.rs`  | VS Code-style JSON settings (see below) |
 | `dialogs.rs` | native file/folder dialogs queued off the UI thread (`dialogs::Runner`; `App::start_dialog` / `App::apply_dialog`) |
 | `pytb.rs`    | Python testbench bridge (line protocol, subprocess, SDK export); also the `diag::Checker` for `.py` (structural: brackets, quotes, block-header colons) |
@@ -280,6 +282,24 @@ automatically.
   menu. Allocating it before the `ScrollArea` (as an outer-Ui sibling) makes the
   scroll viewport swallow the click and the menu never opens — the headless
   harness does not reproduce that, so it needs the real window to notice.
+- Cut/copy/paste in the Explorer is **svboard's own clipboard** (`files::Clip`,
+  `files::paste`), not the desktop clipboard: pasting into a folder that already
+  holds the name takes `notes (2).md` (`files::unique_name`) instead of
+  overwriting, and `files::paste` refuses a folder moved inside itself and a file
+  moved where it already is. `App::paste_files` then calls `App::retarget` **only
+  for a cut** — a copy leaves the original in place, so re-targeting its tab to
+  the copy would move the unsaved buffer out from under the person editing it.
+  `files::moved_to` is the pure subtree helper; the tests pin both halves.
+- The Explorer's keyboard shortcuts (`Ctrl+X/C/V` on the clicked row, `Alt+↑/↓` to
+  browse) are gated on `ctx.memory(|m| m.focused().is_none())`: the editor and any
+  text box own those keys, and their pass consumes them first. Never move that gate
+  after the editor's pass or the tree will steal Ctrl+C from a caret.
+- The tree is drawn from `App::explorer_root()` — the browse position when it is an
+  ancestor of the project, otherwise the project root — so `tree_up()` can walk
+  **above** the project and show the folders it sits among without touching
+  `project_root`, the design, or the session. `browser_path` alone is not the root
+  of what is drawn; anything that walks `expanded` or reveals a path must follow
+  `explorer_root()` too.
 - Tree names are never cut to fit the Explorer: rows are `theme::list_row_scroll`
   (icon + whole name + the row's buttons, wide enough to keep its open/close
   triangle clickable) inside `ScrollArea::both()`, so a long path is scrolled to,
@@ -386,11 +406,91 @@ Key points when editing this area:
   children are all empty after tabs close. Shortcuts: Ctrl+\ (columns),
   Ctrl+Alt+\ (rows).
 - Because `draw_leaf` runs under a disjoint borrow of App fields, it cannot call
-  `self` methods; closing tabs is deferred into a `to_close` list handled after
-  the borrow ends. Keep that pattern if you add interactions there.
-- Renames must update tabs in every leaf (`retitle` helper in `commit_entry`).
+  `self` methods; closing tabs is deferred into a `to_close` / `to_ops` list
+  handled after the borrow ends. Keep that pattern if you add interactions there.
+- Tabs move by drag and drop carrying `TabDrag { pane, path }` (a drop in another
+  pane has to know where the tab came from); the release is read with
+  `dnd_release_payload::<TabDrag>()` on the tab under the pointer and on the space
+  past the last tab, and the action is deferred to `TabOp::MoveTab` → `App::move_tab`
+  because `draw_leaf` is under a disjoint borrow.
+- **Do not use `ui.dnd_drag_source` for tabs.** Its response senses drags only and,
+  being created after the tab's own widgets, it takes their clicks: with it the tab's
+  right-click menu never opened and its ✕ stopped answering. Instead the rectangle is
+  allocated first (`theme::tab_size` + `ui.allocate_exact_size(.., Sense::click_and_drag())`),
+  the tab is painted into it (`theme::tab_at`, which layers the ✕ afterwards so the
+  child keeps its clicks), and the payload is set by hand while `dnd.dragged()`. egui
+  then tells a click from a drag by whether the pointer moved. `theme::paint_tab` is
+  the paint-only half, used to draw the copy that follows the pointer.
+- The drop index `at` counts the strip **as it was painted**, with the dragged tab
+  still in it, which is what the caret the person aimed at means. When the tab lands
+  in the pane it came from, `move_tab` subtracts one for indices past its old
+  position; forgetting that sends a tab two places for a drag of one.
+- `App.move_tab` ends with `sync_active_tab()` and `sync_open_files()`: the pane
+  tree is not saved (panes are rebuilt lazily), so `open_files` — the flat list the
+  session writes — has to follow the order the strips draw or a reorder is lost on
+  restart.
+- A name that changes on disk goes through `App::retarget(old, new)`, which
+  rewrites everything keyed by path: `open_files`, each leaf's tab strip and
+  active tab, `src_cache`, `dirty`/`dirty_since`, gutter/git-baseline/diagnostic/
+  fold caches, `expanded`, `browser_path`, `tree_sel`, a pending delete and an
+  inline rename. A move that updates only the clicked row leaves a tab pointing
+  at a file that no longer exists.
 - `examples/` are third-party Verilog for interop testing; don't "fix" them —
   fix the parser/elaborator so they load.
+
+## Following a declaration (Ctrl+Click / F12)
+
+`index::ProjectIndex` indexes text: `set(path, text, lang)` (hash-guarded) records
+definitions (`module`/`function`/`task`/`class`, ports, nets, params, Python `def`s)
+and every identifier occurrence.
+
+- `goto` (the jump) and `followable` (the underline) both go through
+  `ProjectIndex::candidates`, which orders the same way every time: definitions in the
+  file being edited nearest the reference line, then other indexed files by path and
+  line. If those two ever disagree, an underlined name would not jump — the honesty of
+  the affordance depends on sharing that function.
+- A declaration's **own name token** (`is_def_site`) is not a follow: clicking it moves
+  the caret to where it already is. A name nothing declares is not a follow either.
+- Coverage is what makes cross-file following work: `App::index_project_files` indexes
+  the design's sources plus `files::hdls_under(root, 400)`, guarded by mtime+size in
+  `App::disk_indexed`, and drops entries whose file is gone. It runs about twice a
+  second from `App::ui` (`App::hdl_index_at`, reset to 0 by opening a folder, loading a
+  design or saving). Keep the caps (400 files, 1 MiB): walking a vendor tree per frame
+  is how an editor like this becomes unresponsive.
+- The underline list is cached per buffer by `(text hash, index generation)`. The index
+  **generation** matters: indexing a *different* file changes whether a name here is
+  known, so a cache keyed on the buffer text alone goes stale. Computing it is gated on
+  Ctrl being held (`editor::show` receives `follow: &[Follow]` and draws whatever it is
+  given; the caller decides when).
+- `editor::text_runs` maps real char ranges to shown ones (`fold::caret_real_to_shown`
+  — a name inside a folded region has none) and emits one rect per visual row the range
+  spans, because word wrap can break a line inside a name or between a pair. `Some(t)`
+  gives a thin baseline rule (the follow underline), `None` a full-row box (a matched
+  pair). The follow code and the pair code share it for that reason.
+
+## Following a declaration off the circuit board
+
+A chip on the board knows its module **type**, which is not a name written in any buffer,
+so `ProjectIndex::find_module(name, from)` answers by name (declaration in `from` first,
+otherwise first by sorted path — never HashMap order, or the same chip would jump to a
+different file between runs).
+
+- `App::board_follow: Option<(scope, GotoTarget)>` is worked out **once per paint, before
+  anything is drawn**, from `App::box_at(pointer)` (the deepest non-generate box under the
+  point). The chip's underline, its hover text and the Ctrl+Click all read that one value,
+  so an underlined chip is always a chip the click lands on.
+- Only the chip a click would act on is underlined — not every followable chip — and only
+  while Ctrl is held. Top scope and generate blocks are never offered; neither is a module
+  the index has never seen (the status bar says so instead of inventing a file).
+- A Ctrl+held click follows instead of poking a port, selecting a wire, or diving in; a
+  plain double-click still dives (`box_at` is shared, so dive and follow agree on the chip).
+- `App::reveal(ctx, path, def)` is the single way a jump lands — editor Ctrl+Click, F12 and
+  a board chip all end up there: open the tab if needed, focus the pane that shows it,
+  `editor::jump` the caret onto the name token, say `→ file:line (kind name)` in the status
+  bar. A follow from the board sets `Center::Both` first, so the code opens **beside** the
+  board rather than replacing the view the click came from.
+- egui decides hover against the **previous** frame's widgets, so a headless board test must
+  paint twice before the canvas (or a chip) is known to be under the pointer.
 
 ## Releasing / packaging bits
 
