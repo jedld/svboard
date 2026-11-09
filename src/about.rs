@@ -96,21 +96,66 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Alt+↑ / Alt+↓", "move line up / down"),
     ("Ctrl+= / Ctrl+-", "editor font size (Ctrl+0 resets)"),
     ("Alt+Z", "toggle word wrap"),
+    (
+        "Drag an editor tab",
+        "reorder it, or drop it in the other pane",
+    ),
+    (
+        "Click a tree row, then Ctrl+X / C / V",
+        "cut / copy / paste that file or folder (Explorer)",
+    ),
+    (
+        "Alt+↑ / Alt+↓ with nothing focused",
+        "Explorer up one level / back to the project folder",
+    ),
     ("Ctrl+Shift+[ / ]", "fold / unfold the block at the caret"),
-    ("Ctrl+Click a symbol", "go to its definition"),
+    (
+        "Ctrl+Click a name / F12",
+        "follow it to its declaration (followable names underline while Ctrl is held)",
+    ),
+    (
+        "Ctrl+Click a board chip",
+        "open the source that declares the module it instantiates",
+    ),
+    (
+        "Caret on ( ) [ ] begin end case …",
+        "the token and its partner are both boxed",
+    ),
+    ("Click a “… n lines hidden” mark", "open that fold again"),
     (
         "Ctrl+Shift+B / Ctrl+B",
         "iverilog build / build and run (Output panel)",
     ),
     ("Ctrl+F5", "run the compiled simulation (vvp)"),
-    ("Wheel / Ctrl+Wheel over waves", "scroll / zoom the time axis"),
+    (
+        "Wheel / Ctrl+Wheel over waves",
+        "scroll / zoom the time axis",
+    ),
     ("Drag over waves", "pan time; vertical drag scrolls rows"),
-    ("Right-click a wave", "drop a marker on the nearest transition"),
-    ("Shift+right-click a wave", "drop the measure-from bar; the panel writes the duration"),
-    ("go to time box (wave header)", "park the marker on a typed time: 287ns, 1.5us, 30ps"),
-    ("value box (wave header)", "search every watch for a value; mark ticks every place it happens"),
-    (", / .", "previous / next change of any watch (pointer over the panel)"),
-    ("m / Home", "marker at the right edge / follow the newest edge"),
+    (
+        "Right-click a wave",
+        "drop a marker on the nearest transition",
+    ),
+    (
+        "Shift+right-click a wave",
+        "drop the measure-from bar; the panel writes the duration",
+    ),
+    (
+        "go to time box (wave header)",
+        "park the marker on a typed time: 287ns, 1.5us, 30ps",
+    ),
+    (
+        "value box (wave header)",
+        "search every watch for a value; mark ticks every place it happens",
+    ),
+    (
+        ", / .",
+        "previous / next change of any watch (pointer over the panel)",
+    ),
+    (
+        "m / Home",
+        "marker at the right edge / follow the newest edge",
+    ),
 ];
 
 /// Which Help window is open.

@@ -533,6 +533,19 @@ struct App {
     // cross-file source index for editor navigation (go-to-definition) and the
     // per-declaration list used to draw simulation value hints.
     index: index::ProjectIndex,
+    /// The underline list for "Ctrl makes this name followable": path -> (buffer
+    /// text hash, index stamp, the names). Computed only while the key is held, and
+    /// cached so holding it down costs nothing per frame. The index stamp is in the
+    /// key because indexing a *different* file can add an answer here: `counter`
+    /// stops being unknown the moment counter.sv is indexed.
+    follow_cache: std::collections::HashMap<String, (u64, u64, Vec<index::Follow>)>,
+    /// Which on-disk files the index is warm for, with the mtime and size their text
+    /// was read at. This is what lets a declaration in a file that was never opened
+    /// be followed; the guard keeps it to a few `stat` calls per load or save.
+    disk_indexed: std::collections::HashMap<String, (std::time::SystemTime, u64)>,
+    /// When that disk index last ran (app time). Reset to 0 by opening a folder,
+    /// loading a design or saving, so the next frame does it again.
+    hdl_index_at: f64,
     // per-path git gutter cache: path -> (text hash, computed markers). The
     // pristine baseline is re-fetched only when the file is (re)opened or saved;
     // the line diff is recomputed only when the buffer text changes.
@@ -610,6 +623,12 @@ struct App {
     /// (scope, node index) or a module/gen box (scope).
     hover_gate: Option<(usize, usize)>,
     hover_box: Option<usize>,
+    /// The chip on the circuit board that a Ctrl+Click would follow, with the source
+    /// declaration it points at: `(scope, target)`. Worked out once per paint, before
+    /// anything is drawn, so the underline on the chip, the hover text and the click
+    /// itself are all about the same chip — an underline that jumps nowhere is worse
+    /// than no underline at all.
+    board_follow: Option<(usize, index::GotoTarget)>,
     warnings_open: bool,
     settings_open: bool,
     help: about::HelpWindow,
@@ -637,6 +656,14 @@ struct App {
     browser_path: String,
     /// Folders expanded in the Explorer tree, and the filter / reveal state.
     expanded: std::collections::HashSet<std::path::PathBuf>,
+    /// The row of the Explorer tree most recently clicked. `browser_path` says
+    /// which folder operations are aimed *at*; this says which row the person is
+    /// *holding* — what Ctrl+X / Ctrl+C acts on, and what the status bar names
+    /// when a paste has nothing to say for itself.
+    tree_sel: Option<std::path::PathBuf>,
+    /// What the Explorer's Cut / Copy put down for a Paste: svboard's own
+    /// clipboard rather than the system's (see `files::Clip`).
+    file_clip: Option<files::Clip>,
     tree_filter: String,
     /// The Explorer's filter box is hidden until the search button asks for it.
     tree_filter_open: bool,
@@ -756,6 +783,9 @@ impl App {
             parked: Vec::new(),
             show_sims: false,
             index: index::ProjectIndex::default(),
+            follow_cache: Default::default(),
+            disk_indexed: Default::default(),
+            hdl_index_at: 0.0,
             lay: Layout::default(),
             gate_detail: None,
             gutter_cache: Default::default(),
@@ -795,6 +825,7 @@ impl App {
             hover_gate_wire: None,
             hover_gate: None,
             hover_box: None,
+            board_follow: None,
             node_val: Default::default(),
             node_blink: Default::default(),
             warnings_open: false,
@@ -818,6 +849,8 @@ impl App {
             active_tab: None,
             browser_path: String::new(),
             expanded: Default::default(),
+            tree_sel: None,
+            file_clip: None,
             tree_filter: String::new(),
             tree_filter_open: false,
             filter_focus: false,
@@ -1051,6 +1084,8 @@ impl App {
     /// the design on screen is the new one — false means the old board is still
     /// there, with the failure in `load_error`.
     fn load_files(&mut self, files_in: &[String], path: &str) -> bool {
+        // the design's source list just changed: re-index next frame
+        self.hdl_index_at = 0.0;
         let files: Vec<String> = files_in.to_vec();
         let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             Self::build_design(&files, path)
@@ -1998,6 +2033,94 @@ impl App {
         }
     }
 
+    /// Reorder one tab, and move it between panes if it was dropped in another
+    /// one. `at` is an index into the strip as it was drawn — the caret position —
+    /// so when the tab lands in the pane it came from, taking it out first shifts
+    /// every index after it left by one, and the target has to follow. Without
+    /// that adjustment a tab dragged one place right ends up two places right.
+    fn move_tab(&mut self, from: u32, path: &str, to: u32, at: usize) {
+        let idx = match self.root.find_leaf(from) {
+            Some(l) => l.tabs.iter().position(|f| f == path),
+            None => None,
+        };
+        let Some(idx) = idx else {
+            // the tab closed under the drag: nothing to put down
+            return;
+        };
+        let in_dest = self
+            .root
+            .find_leaf(to)
+            .is_some_and(|l| l.tabs.iter().any(|f| f == path));
+        if from != to {
+            if let Some(l) = self.root.find_leaf_mut(from) {
+                l.tabs.remove(idx);
+                if l.active_tab.as_deref() == Some(path) {
+                    // the pane being left keeps a tab open: its neighbour, not the
+                    // one being carried away
+                    l.active_tab = if l.tabs.is_empty() {
+                        None
+                    } else {
+                        Some(l.tabs[idx.min(l.tabs.len() - 1)].clone())
+                    };
+                }
+            }
+            if let Some(l) = self.root.find_leaf_mut(to) {
+                if !in_dest {
+                    let at = at.min(l.tabs.len());
+                    l.tabs.insert(at, path.to_string());
+                }
+                l.active_tab = Some(path.to_string());
+            }
+        } else {
+            let mut at = at;
+            if at > idx {
+                at -= 1;
+            }
+            if let Some(l) = self.root.find_leaf_mut(from) {
+                l.tabs.remove(idx);
+                let at = at.min(l.tabs.len());
+                l.tabs.insert(at, path.to_string());
+                l.active_tab = Some(path.to_string());
+            }
+        }
+        // the pane the tab was dropped into is the one being worked in
+        self.active_pane = to;
+        self.root.prune();
+        let mut ids = Vec::new();
+        self.root.leaf_ids(&mut ids);
+        if !ids.contains(&self.active_pane) {
+            self.active_pane = ids.first().copied().unwrap_or(self.root.id());
+        }
+        self.sync_active_tab();
+        self.sync_open_files();
+    }
+
+    /// Make the flat list of open files follow the order the strips actually draw.
+    /// The session saves that list, not the pane tree (panes are rebuilt lazily), so
+    /// it is the only tab order that outlives a restart — and a tab dragged to a new
+    /// place should come back in the place it was left.
+    fn sync_open_files(&mut self) {
+        let mut ids = Vec::new();
+        self.root.leaf_ids(&mut ids);
+        let mut order: Vec<String> = Vec::new();
+        for id in ids {
+            if let Some(l) = self.root.find_leaf(id) {
+                for t in &l.tabs {
+                    if !order.iter().any(|f| f == t) {
+                        order.push(t.clone());
+                    }
+                }
+            }
+        }
+        // a file the app holds open without a tab for it is not dropped
+        for f in std::mem::take(&mut self.open_files) {
+            if !order.iter().any(|g| g == &f) {
+                order.push(f);
+            }
+        }
+        self.open_files = order;
+    }
+
     /// Copy the focused leaf's active tab into the global mirror field.
     fn sync_active_tab(&mut self) {
         self.active_tab = self
@@ -2040,6 +2163,7 @@ impl App {
                 loaded,
                 fold_cache,
                 diag_cache,
+                follow_cache,
                 ..
             } = self;
             for &(id, r) in &leaves {
@@ -2076,6 +2200,7 @@ impl App {
                     &mut goto_requests,
                     fold_cache,
                     diag_cache,
+                    follow_cache,
                 );
                 // click-to-focus, and keyboard focus follows the focused editor
                 if want_focus
@@ -2182,28 +2307,91 @@ impl App {
             self.status = "no definition found".into();
             return;
         };
-        // Open the target file in a pane (reuse an existing tab if open).
-        if !self.file_open_anywhere(&t.path) {
-            self.open_file_tab(&t.path);
+        self.reveal(ctx, &t.path, &t.def);
+    }
+
+    /// Show a declaration to the person: open the file that holds it if it is not on
+    /// screen, move the pane showing it to that file, put the caret on the name, and
+    /// say where the jump landed. Ctrl+Click in the editor, F12, and Ctrl+Click on a
+    /// circuit-board chip all end up here, so a jump behaves the same wherever it
+    /// started and the target file never needs to have been opened before.
+    fn reveal(&mut self, ctx: &Context, path: &str, def: &index::Def) {
+        if !self.file_open_anywhere(path) {
+            self.open_file_tab(path);
         }
-        // Focus the pane that shows the target and jump its editor caret there.
-        let pane = self
-            .root
-            .leaf_id_for_tab(&t.path)
-            .unwrap_or(self.active_pane);
+        let pane = self.root.leaf_id_for_tab(path).unwrap_or(self.active_pane);
         if let Some(leaf) = self.root.find_leaf_mut(pane) {
-            leaf.active_tab = Some(t.path.clone());
-            let (id, start, end) = (leaf.id, t.def.start, t.def.end);
-            editor::jump(ctx, &mut leaf.editor, &t.path, id, start, end);
+            leaf.active_tab = Some(path.to_string());
+            let id = leaf.id;
+            editor::jump(ctx, &mut leaf.editor, path, id, def.start, def.end);
         }
         self.active_pane = pane;
         self.status = format!(
             "→ {}:{} ({} {})",
-            short_name(&t.path),
-            t.def.line,
-            def_kind_word(t.def.kind),
-            t.def.name
+            short_name(path),
+            def.line,
+            def_kind_word(def.kind),
+            def.name
         );
+    }
+
+    /// The module chip a click on the canvas would act on: the deepest one under a
+    /// world point, ignoring generate-block outlines, which are not instances. The
+    /// double-click dive and the Ctrl+Click follow share this so the chip the board
+    /// underlines is the chip the board opens.
+    fn box_at(&self, wp: Pos2) -> Option<usize> {
+        let mut best: Option<(usize, usize)> = None; // (scope, depth)
+        for b in self.lay.boxes.iter().filter(|b| !b.is_gen) {
+            let r = Rect::from_min_max(
+                Pos2::new(b.rect[0], b.rect[1]),
+                Pos2::new(b.rect[2], b.rect[3]),
+            );
+            if r.contains(wp) && best.map(|(_, d)| b.depth > d).unwrap_or(true) {
+                best = Some((b.scope, b.depth));
+            }
+        }
+        best.map(|(s, _)| s)
+    }
+
+    /// Ctrl+Click on a circuit-board chip: go out to the source that declares the
+    /// module the chip instantiates — the other direction from a double-click, which
+    /// dives into the instance. The board knows a chip's module *type*, so this asks
+    /// the index by name rather than by a name written in a buffer. When nothing
+    /// declares that module the status bar says so instead of doing nothing: the
+    /// declaration may live in a file outside the project folder, never indexed.
+    fn follow_module(&mut self, ctx: &Context, sid: usize) {
+        let Some((_, t)) = self.board_follow.clone().filter(|(s, _)| *s == sid) else {
+            return;
+        };
+        // The board is not thrown away to show the code: a jump from a chip keeps the
+        // board on screen and opens the source beside it.
+        if self.center == Center::Board {
+            self.center = Center::Both;
+        }
+        self.reveal(ctx, &t.path, &t.def);
+    }
+
+    /// Say which chip under the pointer can be followed out to its source, and put
+    /// that answer where the drawing, the hover text and the click can all use it.
+    fn board_follow_at(&mut self, pp: Option<Pos2>) {
+        self.board_follow = None;
+        let Some(sid) = pp.map(|p| self.box_at(self.to_world(p))).flatten() else {
+            return;
+        };
+        let Some(sc) = self.sim.scopes.get(sid) else {
+            return;
+        };
+        if sc.is_gen || sid == self.sim.top {
+            return;
+        }
+        // The module type, not the instance name, is what a declaration is filed
+        // under; an instance of an unnamed (anonymous) module has nothing to follow.
+        if sc.module.is_empty() {
+            return;
+        }
+        if let Some(t) = self.index.find_module(&sc.module, None) {
+            self.board_follow = Some((sid, t));
+        }
     }
 
     /// Close a tab in the *given* pane only (VS Code: each group has its own
@@ -2266,10 +2454,17 @@ impl App {
             Some(l) => l.tabs.clone(),
             None => return,
         };
-        if let TabOp::CopyPath(p) = &op {
-            ctx.copy_text(p.clone());
-            self.status = "copied absolute path".into();
-            return;
+        match op {
+            TabOp::CopyPath(p) => {
+                ctx.copy_text(p.clone());
+                self.status = "copied absolute path".into();
+                return;
+            }
+            TabOp::MoveTab { from, path, to, at } => {
+                self.move_tab(from, &path, to, at);
+                return;
+            }
+            _ => {}
         }
         // Index of the tab the menu was opened on (menu is stale if it's gone).
         let anchor = match &op {
@@ -2488,6 +2683,7 @@ impl App {
     }
 
     fn save_file(&mut self, path: &str) {
+        self.hdl_index_at = 0.0;
         let Some(text) = self.src_cache.get(path) else {
             return;
         };
@@ -3424,7 +3620,64 @@ impl App {
         self.show_term = true;
     }
 
+    /// Keep the declaration index warm for the design's sources and the project's
+    /// own HDL files, so Ctrl+Click can follow a module whose file was never opened.
+    /// Nothing here re-reads the tree every frame: a file is read only when its mtime
+    /// or size changed since the last pass, and the walk itself skips build output,
+    /// dependencies and hidden folders (`files::hdls_under`), stopping at a cap so a
+    /// vendor checkout cannot stall the app.
+    fn index_project_files(&mut self) {
+        let mut paths: Vec<String> = Vec::new();
+        for f in &self.files {
+            if files::is_hdl(f) && !paths.iter().any(|q| q == f) {
+                paths.push(f.clone());
+            }
+        }
+        if let Some(root) = self.project_root.as_ref() {
+            for p in files::hdls_under(root, 400) {
+                if let Some(s) = p.to_str()
+                    && !paths.iter().any(|q| q == s)
+                {
+                    paths.push(s.to_string());
+                }
+            }
+        }
+        for p in paths {
+            let Ok(md) = std::fs::metadata(&p) else {
+                self.disk_indexed.remove(&p);
+                continue;
+            };
+            // a 1 MiB generated or vendored file is not what a person is trying to
+            // jump to, and reading hundreds of them is not free
+            if md.len() > 1 << 20 {
+                continue;
+            }
+            let mtime = md.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            if self.index.knows(&p) && self.disk_indexed.get(&p) == Some(&(mtime, md.len())) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            self.index.set(&p, &text, editor::lang_of(&p));
+            self.disk_indexed.insert(p.clone(), (mtime, md.len()));
+        }
+        // a file that has left the project (deleted, moved out of the folder) leaves
+        // the index with it, so a follow cannot offer a jump to a path that is gone
+        let dead: Vec<String> = self
+            .disk_indexed
+            .keys()
+            .filter(|p| !std::path::Path::new(p).exists())
+            .cloned()
+            .collect();
+        for p in dead {
+            self.index.remove(&p);
+            self.disk_indexed.remove(&p);
+        }
+    }
+
     fn set_root(&mut self, p: std::path::PathBuf) {
+        self.hdl_index_at = 0.0;
         let p = if p.as_os_str().is_empty() {
             std::path::PathBuf::from(".")
         } else {
@@ -3475,6 +3728,224 @@ impl App {
     }
 
     /// Folder new files are created in: the folder being browsed, else the project root.
+    /// The folder the Explorer tree is drawn from. Usually the project root —
+    /// but once the browse position steps *above* it, looking for a sibling
+    /// project or asking what this folder sits among, the tree follows, so "up
+    /// one level" is somewhere a person can stand rather than a wall.
+    fn explorer_root(&self) -> std::path::PathBuf {
+        let cur = std::path::PathBuf::from(&self.browser_path);
+        match self.project_root.as_ref() {
+            Some(r) if cur.is_dir() && r.starts_with(&cur) => cur,
+            Some(r) => r.clone(),
+            None => std::path::PathBuf::from("."),
+        }
+    }
+
+    /// Walk the Explorer's browse position up one folder. The folder being left
+    /// is left open in the tree, so the project stays visible on the way up and
+    /// the way back down is one click.
+    fn tree_up(&mut self) {
+        let root = match self.project_root.clone() {
+            Some(r) => r,
+            None => {
+                self.status = "open a folder first".into();
+                return;
+            }
+        };
+        let cur = std::path::PathBuf::from(&self.browser_path);
+        let cur = if cur.is_dir() { cur } else { root.clone() };
+        let Some(up) = cur.parent().map(|p| p.to_path_buf()) else {
+            self.status = format!("{} is the top of the tree", cur.display());
+            return;
+        };
+        self.expanded.insert(cur);
+        self.browser_path = up.to_string_lossy().to_string();
+        self.tree_sel = None;
+        self.status = if up == root {
+            format!("project folder: {}", short_name(&self.browser_path))
+        } else {
+            format!(
+                "browsing {}, above the project folder",
+                short_name(&self.browser_path)
+            )
+        };
+    }
+
+    /// Jump the browse position back to the project folder, from wherever in the
+    /// tree it had got to.
+    fn tree_to_project(&mut self) {
+        let Some(r) = self.project_root.clone() else {
+            self.status = "open a folder first".into();
+            return;
+        };
+        self.browser_path = r.to_string_lossy().to_string();
+        self.tree_sel = None;
+        self.status = format!("project folder: {}", short_name(&r.to_string_lossy()));
+    }
+
+    /// Put files or folders on the Explorer's clipboard, cut or copied.
+    fn set_clip(&mut self, paths: Vec<std::path::PathBuf>, cut: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        let what = if cut { "cut" } else { "copied" };
+        let named = if paths.len() == 1 {
+            short_name(&paths[0].to_string_lossy())
+        } else {
+            format!("{} items", paths.len())
+        };
+        self.file_clip = Some(files::Clip { paths, cut });
+        self.status = format!("{what} {named} — Ctrl+V pastes it where the tree is");
+    }
+
+    /// Paste what the Explorer is holding into `dest` (default: the folder the
+    /// tree is browsing). A move re-targets everything that remembers the old
+    /// path, which is the difference between moving a source file and moving a
+    /// source file *away from its open tab*.
+    fn paste_files(&mut self, dest: Option<std::path::PathBuf>) {
+        let Some(clip) = self.file_clip.clone() else {
+            self.status = "nothing to paste".into();
+            return;
+        };
+        let Some(dest) = dest.filter(|d| d.is_dir()).or_else(|| self.target_dir()) else {
+            self.status = "open a folder first".into();
+            return;
+        };
+        let rep = files::paste(&clip, &dest);
+        // Only a move has to rewrite the paths of everything that had the old
+        // name. A copy leaves the original exactly where it was, so re-targeting
+        // its tab to the copy would be exactly wrong: the buffer being edited,
+        // its dirty marker and its diff baseline belong to the original.
+        if clip.cut {
+            for (from, to) in &rep.done {
+                self.retarget(&from.to_string_lossy(), &to.to_string_lossy());
+            }
+        }
+        if clip.cut && !rep.done.is_empty() {
+            // a cut that landed is spent; one that did not is still in hand
+            self.file_clip = None;
+        }
+        let verb = if clip.cut { "moved" } else { "copied" };
+        let into = match &self.project_root {
+            Some(r) => short_path(&dest, r),
+            None => dest.display().to_string(),
+        };
+        let head = match rep.done.len() {
+            0 => "nothing pasted".to_string(),
+            1 => format!(
+                "{verb} {} into {}",
+                short_name(&rep.done[0].1.to_string_lossy()),
+                into
+            ),
+            n => format!("{verb} {} items into {}", n, into),
+        };
+        self.status = if rep.skipped.is_empty() {
+            head
+        } else {
+            format!("{head} — not applied: {}", rep.skipped.join("; "))
+        };
+    }
+
+    /// A file, or a folder with everything inside it, changed name on disk:
+    /// rewrite every path the app remembers. Tabs, dirty buffers, the editor's
+    /// text and undo state, the Explorer's expansion, and the design's own
+    /// source list all key off the path, so a rename that updates only the row
+    /// that was clicked leaves an open tab pointing at a file that is gone.
+    fn retarget(&mut self, old: &str, new: &str) {
+        if old == new {
+            return;
+        }
+        // per-file state the extension host keeps, then the app's own maps
+        let touched: Vec<String> = self
+            .open_files
+            .iter()
+            .filter(|p| files::moved_to(p, old, new).is_some())
+            .cloned()
+            .collect();
+        for from in touched {
+            if let Some(to) = files::moved_to(&from, old, new) {
+                self.ext.rename(&from, &to);
+            }
+        }
+        remap_map(&mut self.src_cache, old, new);
+        remap_map(&mut self.dirty_since, old, new);
+        remap_map(&mut self.gutter_cache, old, new);
+        remap_map(&mut self.git_baseline, old, new);
+        remap_map(&mut self.diag_cache, old, new);
+        remap_map(&mut self.fold_cache, old, new);
+        remap_set(&mut self.dirty, old, new);
+        if let Some(set) = self.confirm_close.as_mut() {
+            remap_set(set, old, new);
+        }
+        for list in [&mut self.open_files, &mut self.files] {
+            for f in list.iter_mut() {
+                if let Some(to) = files::moved_to(f, old, new) {
+                    *f = to;
+                }
+            }
+        }
+        // Tree expansion follows, or a moved folder comes back collapsed and the
+        // person has to open their way back into it.
+        let moved_dirs: Vec<std::path::PathBuf> = self
+            .expanded
+            .iter()
+            .filter_map(|d| {
+                files::moved_to(&d.to_string_lossy(), old, new).map(std::path::PathBuf::from)
+            })
+            .collect();
+        self.expanded
+            .retain(|d| files::moved_to(&d.to_string_lossy(), old, new).is_none());
+        self.expanded.extend(moved_dirs);
+        // Tabs in every pane, and whichever tab each pane had open.
+        fn go(p: &mut Pane, old: &str, new: &str) {
+            match p {
+                Pane::Leaf(l) => {
+                    for f in l.tabs.iter_mut() {
+                        if let Some(to) = files::moved_to(f, old, new) {
+                            *f = to;
+                        }
+                    }
+                    if let Some(a) = l.active_tab.clone()
+                        && let Some(to) = files::moved_to(&a, old, new)
+                    {
+                        l.active_tab = Some(to);
+                    }
+                }
+                Pane::Group(g) => {
+                    go(&mut g.first, old, new);
+                    go(&mut g.second, old, new);
+                }
+            }
+        }
+        go(&mut self.root, old, new);
+        // the single paths the app holds on to
+        if let Some(a) = self.active_tab.clone()
+            && let Some(to) = files::moved_to(&a, old, new)
+        {
+            self.active_tab = Some(to);
+        }
+        if let Some(t) = self.tree_sel.clone()
+            && let Some(to) = files::moved_to(&t.to_string_lossy(), old, new)
+        {
+            self.tree_sel = Some(std::path::PathBuf::from(to));
+        }
+        if let Some(d) = self.pending_delete.clone()
+            && let Some(to) = files::moved_to(&d.to_string_lossy(), old, new)
+        {
+            self.pending_delete = Some(std::path::PathBuf::from(to));
+        }
+        if let Some(to) = files::moved_to(&self.browser_path, old, new) {
+            self.browser_path = to;
+        }
+        if let Some(e) = self.entry.clone()
+            && let Entry::Rename(opath) = &e
+            && let Some(to) = files::moved_to(&opath.to_string_lossy(), old, new)
+        {
+            self.entry = Some(Entry::Rename(std::path::PathBuf::from(to)));
+        }
+        self.sync_active_tab();
+    }
+
     fn target_dir(&self) -> Option<std::path::PathBuf> {
         let cur = std::path::PathBuf::from(&self.browser_path);
         if cur.is_dir() {
@@ -3508,8 +3979,9 @@ impl App {
         // lives — a collapsed folder would otherwise swallow the prompt.
         if let Some(host) = self.entry_host() {
             let mut p: Option<&std::path::Path> = Some(&host);
+            let top = self.explorer_root();
             while let Some(d) = p {
-                if self.project_root.as_deref() == Some(d) {
+                if self.project_root.as_deref() == Some(d) || *d == top {
                     break;
                 }
                 self.expanded.insert(d.to_path_buf());
@@ -3585,43 +4057,7 @@ impl App {
                         self.status = format!("created folder {}", path.display());
                     }
                     Entry::Rename(old) => {
-                        let old_s = old.to_string_lossy().to_string();
-                        for f in self.open_files.iter_mut().filter(|f| **f == old_s) {
-                            *f = ps.clone();
-                        }
-                        if let Some(t) = self.src_cache.remove(&old_s) {
-                            self.src_cache.insert(ps.clone(), t);
-                        }
-                        if self.dirty.remove(&old_s) {
-                            self.dirty.insert(ps.clone());
-                            if let Some(t0) = self.dirty_since.remove(&old_s) {
-                                self.dirty_since.insert(ps.clone(), t0);
-                            }
-                        }
-                        if self.active_tab.as_deref() == Some(old_s.as_str()) {
-                            self.active_tab = Some(ps.clone());
-                        }
-                        // retitle the tab in every leaf that shows it
-                        fn retitle(p: &mut Pane, old: &str, new: &str) {
-                            match p {
-                                Pane::Leaf(l) => {
-                                    for f in l.tabs.iter_mut() {
-                                        if f == old {
-                                            *f = new.to_string();
-                                        }
-                                    }
-                                    if l.active_tab.as_deref() == Some(old) {
-                                        l.active_tab = Some(new.to_string());
-                                    }
-                                }
-                                Pane::Group(g) => {
-                                    retitle(&mut g.first, old, new);
-                                    retitle(&mut g.second, old, new);
-                                }
-                            }
-                        }
-                        retitle(&mut self.root, &old_s, &ps);
-                        self.ext.rename(&old_s, &ps);
+                        self.retarget(&old.to_string_lossy(), &ps);
                         self.status = format!("renamed to {}", path.display());
                     }
                 }
@@ -3672,6 +4108,42 @@ impl App {
                 }
                 ui.separator();
             }
+            if ui
+                .button("Cut")
+                .on_hover_text(
+                    "pick this up; Paste puts it somewhere else and it is gone from here",
+                )
+                .clicked()
+            {
+                self.set_clip(vec![path.to_path_buf()], true);
+                ui.close();
+            }
+            if ui
+                .button("Copy")
+                .on_hover_text("duplicate this; Paste puts another copy somewhere else")
+                .clicked()
+            {
+                self.set_clip(vec![path.to_path_buf()], false);
+                ui.close();
+            }
+            if path.is_dir()
+                && let Some(clip) = self.file_clip.clone()
+            {
+                let what = if clip.paths.len() == 1 {
+                    short_name(&clip.paths[0].to_string_lossy())
+                } else {
+                    format!("{} items", clip.paths.len())
+                };
+                if ui
+                    .button(format!("Paste Into ({what})"))
+                    .on_hover_text("a taken name becomes `name (2)` rather than overwriting")
+                    .clicked()
+                {
+                    self.paste_files(Some(path.to_path_buf()));
+                    ui.close();
+                }
+            }
+            ui.separator();
             if ui.button("Reveal in File Manager").clicked() {
                 if let Err(e) = reveal_in_file_manager(path) {
                     self.status = format!("cannot open file manager: {e}");
@@ -3881,18 +4353,74 @@ impl App {
         if let Some(root) = self.project_root.clone() {
             let cur = std::path::PathBuf::from(&self.browser_path);
             let cur = if cur.is_dir() { cur } else { root.clone() };
+            // The tree is drawn from here, not always from the project root: step
+            // above the project and the tree follows, which is what makes "up one
+            // level" a place to stand while looking for a sibling project or
+            // another folder this one sits among.
+            let tree_from = self.explorer_root();
+            let above = !cur.starts_with(&root);
             // path breadcrumb / up
             ui.horizontal(|ui| {
-                if cur.parent().is_some() && cur != root {
-                    if icon_button(ui, &th, Icon::Up, "Parent folder", 22.0, None).clicked() {
-                        let up = cur
-                            .parent()
-                            .map(|p| p.to_path_buf())
-                            .unwrap_or_else(|| root.clone());
-                        self.browser_path = up.to_string_lossy().to_string();
+                if cur.parent().is_some() {
+                    let tip = if above {
+                        "Go up one more level (Alt+Up)"
+                    } else {
+                        "Go up one level (Alt+Up): the tree follows above the project folder, so you can browse beside it — nothing about the project changes"
+                    };
+                    if icon_button(
+                        ui,
+                        &th,
+                        Icon::Up,
+                        tip,
+                        22.0,
+                        if above { Some(th.accent) } else { None },
+                    )
+                    .clicked()
+                    {
+                        self.tree_up();
                     }
                 }
-                ui.label(egui::RichText::new(short_path(&cur, &root)).small().weak());
+                let (label, tip) = if above {
+                    (
+                        cur.display().to_string(),
+                        format!(
+                            "above the project folder — the project is inside this folder, and everything still belongs to {}",
+                            short_name(&root.to_string_lossy())
+                        ),
+                    )
+                } else if cur == root {
+                    (
+                        root.display().to_string(),
+                        "the project folder".to_string(),
+                    )
+                } else {
+                    (
+                        short_path(&cur, &root),
+                        cur.display().to_string(),
+                    )
+                };
+                ui.label(egui::RichText::new(label).small().weak()).on_hover_text(tip);
+                if above
+                    && ui
+                        .small_button("Project")
+                        .on_hover_text(
+                            "Back down to the project folder, wherever the tree has got to",
+                        )
+                        .clicked()
+                {
+                    self.tree_to_project();
+                }
+                if above
+                    && ui
+                        .small_button("Open here")
+                        .on_hover_text(format!(
+                            "Make {} the project folder instead — browsing above the project changes nothing about it; this button does",
+                            cur.display()
+                        ))
+                        .clicked()
+                {
+                    self.set_root(cur.clone());
+                }
             });
             if let Some(p) = self.pending_delete.clone() {
                 ui.horizontal_wrapped(|ui| {
@@ -3968,7 +4496,7 @@ impl App {
                     .clicked()
                 {
                     let mut all = Vec::new();
-                    collect_dirs(&root, &mut all, 0);
+                    collect_dirs(&self.explorer_root(), &mut all, 0);
                     self.expanded.extend(all);
                 }
             });
@@ -3977,7 +4505,8 @@ impl App {
                 if let Some(t) = &self.active_tab {
                     let mut p = std::path::Path::new(t).parent();
                     while let Some(d) = p {
-                        if d == root || !d.starts_with(&root) {
+                        let top = self.explorer_root();
+                        if *d == top || !d.starts_with(&top) {
                             break;
                         }
                         self.expanded.insert(d.to_path_buf());
@@ -3986,8 +4515,33 @@ impl App {
                 }
                 self.revealed = self.active_tab.clone();
             }
+            // Ctrl+X / Ctrl+C / Ctrl+V belong to the Explorer row that is being
+            // held. The gate is that nothing else has the keyboard, because those
+            // same three keys are copy/paste in the editor and typing in a box —
+            // stealing them from an editor with the caret in it would be worse
+            // than a tree with no clipboard.
+            if self.tree_sel.is_some() && ctx.memory(|m| m.focused().is_none()) {
+                let (cut, copy, paste) = ctx.input_mut(|i| {
+                    (
+                        i.consume_key(egui::Modifiers::COMMAND, egui::Key::X),
+                        i.consume_key(egui::Modifiers::COMMAND, egui::Key::C),
+                        i.consume_key(egui::Modifiers::COMMAND, egui::Key::V),
+                    )
+                });
+                if cut || copy {
+                    if let Some(p) = self.tree_sel.clone() {
+                        self.set_clip(vec![p], cut);
+                    }
+                } else if paste {
+                    self.paste_files(None);
+                }
+            }
             let q = self.tree_filter.trim().to_lowercase();
-            let here = short_path(&cur, &root);
+            let here = if above {
+                cur.display().to_string()
+            } else {
+                short_path(&cur, &root)
+            };
             // Right-clicking empty space in the tree is where "make something
             // here" comes from. The blank rect is allocated inside the scroll
             // area *after* the rows, so it covers only the space left below
@@ -4003,7 +4557,7 @@ impl App {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let view = (view_w, ui.cursor().min.x);
-                    if !self.tree_dir(ui, &root, &q, 0, view) {
+                    if !self.tree_dir(ui, &tree_from, &q, 0, view) {
                         ui.label(egui::RichText::new("nothing to show").small().weak());
                     }
                     blank = Some(ui.interact(
@@ -4022,6 +4576,26 @@ impl App {
                     if ui.button("New Folder…").clicked() {
                         self.start_entry(Entry::NewFolder, "", Some(cur.clone()));
                         ui.close();
+                    }
+                    if let Some(clip) = self.file_clip.clone() {
+                        let what = if clip.paths.len() == 1 {
+                            short_name(&clip.paths[0].to_string_lossy())
+                        } else {
+                            format!("{} items", clip.paths.len())
+                        };
+                        let verb = if clip.cut { "Move" } else { "Copy" };
+                        if ui
+                            .button(format!("{verb} {what} here"))
+                            .on_hover_text(if clip.cut {
+                                "the original moves here; copies keep what they are named and step aside if the name is taken"
+                            } else {
+                                "duplicates stay; a taken name becomes `name (2)` rather than overwriting"
+                            })
+                            .clicked()
+                        {
+                            self.paste_files(Some(cur.clone()));
+                            ui.close();
+                        }
                     }
                     ui.separator();
                     if ui.button("Open Containing Folder").clicked() {
@@ -4104,12 +4678,14 @@ impl App {
                 }
                 shown = true;
                 let ic = if open { Icon::FolderOpen } else { Icon::Folder };
-                let sel = self.browser_path == path.to_string_lossy();
+                let sel = self.browser_path == path.to_string_lossy()
+                    || self.tree_sel.as_deref() == Some(path.as_path());
                 let r = list_row_scroll(ui, &th, ic, Some(th.warn), &name, fill, sel)
                     .on_hover_text(
-                        "click: expand/collapse · right-click: new file / rename / delete",
+                        "click: expand/collapse · right-click: new file / cut / copy / rename / delete",
                     );
                 if r.clicked() {
+                    self.tree_sel = Some(path.clone());
                     self.browser_path = path.to_string_lossy().to_string();
                     if hosting {
                         self.expanded.insert(path.clone());
@@ -4130,20 +4706,22 @@ impl App {
                     continue;
                 }
                 shown = true;
-                let selected = self.active_tab.as_deref() == Some(path.to_string_lossy().as_ref());
+                let selected = self.active_tab.as_deref() == Some(path.to_string_lossy().as_ref())
+                    || self.tree_sel.as_deref() == Some(path.as_path());
                 let (ic, icol) = self
                     .ext
                     .reg
                     .icon_for(&name)
                     .unwrap_or_else(|| file_icon(&name));
                 let r = list_row_scroll(ui, &th, ic, icol, &name, fill, selected)
-                    .on_hover_text("click: open in editor · double-click: load as design (.sv/.f) · right-click: rename/delete");
+                    .on_hover_text("click: open in editor · double-click: load as design (.sv/.f) · right-click: cut / copy / rename / delete");
                 let design = [".sv", ".v", ".vh", ".svh", ".f"]
                     .iter()
                     .any(|e| name.ends_with(e));
                 if r.double_clicked() && design {
                     self.open_design_path(&path);
                 } else if r.clicked() {
+                    self.tree_sel = Some(path.clone());
                     if let Some(p) = path.parent() {
                         self.browser_path = p.to_string_lossy().to_string();
                     }
@@ -4262,6 +4840,33 @@ fn save_refresh(
         })
         .count();
     if n > 0 { OnSave::Unsaved(n) } else { what }
+}
+
+/// Rewrite every key of a path-keyed cache that the move covers (`old` → `new`,
+/// including the whole subtree under it) in one pass. Each of these maps is
+/// something the app remembers *about a file* — its text, whether it is dirty,
+/// its git gutter, its diagnostics — and none of them survive a rename on their
+/// own: the buffer comes back from disk and the unsaved edits are gone.
+fn remap_map<V>(m: &mut std::collections::HashMap<String, V>, old: &str, new: &str) {
+    let hits: Vec<(String, String)> = m
+        .keys()
+        .filter_map(|k| files::moved_to(k, old, new).map(|to| (k.clone(), to)))
+        .collect();
+    for (from, to) in hits {
+        if let Some(v) = m.remove(&from) {
+            m.insert(to, v);
+        }
+    }
+}
+
+/// The same for a set of paths (`dirty`, the acknowledged close list).
+fn remap_set(m: &mut std::collections::HashSet<String>, old: &str, new: &str) {
+    let to: Vec<String> = m
+        .iter()
+        .filter_map(|k| files::moved_to(k, old, new))
+        .collect();
+    m.retain(|k| files::moved_to(k, old, new).is_none());
+    m.extend(to);
 }
 
 fn short_name(p: &str) -> String {
@@ -4485,7 +5090,25 @@ fn build_value_hints(
 
 /// A tab context-menu action, deferred to the end of the frame (like
 /// `to_close`) so it runs with full `App` access.
+/// What a dragged editor tab carries. egui's drag-and-drop payload has to be a
+/// typed `Any`, and a tab needs both halves: the file it stands for, and the
+/// pane it came out of, so a drop into a *different* pane can take it from there.
+#[derive(Clone, Debug, PartialEq)]
+struct TabDrag {
+    pane: u32,
+    path: String,
+}
+
 enum TabOp {
+    /// A tab was dropped at index `at` of pane `to`, having been picked up in
+    /// pane `from`. `at` counts the strip as it was painted, with the dragged tab
+    /// still in it — that is what the caret the person aimed at means.
+    MoveTab {
+        from: u32,
+        path: String,
+        to: u32,
+        at: usize,
+    },
     Close(String),
     CloseAll,
     CloseSaved,
@@ -4598,6 +5221,7 @@ fn draw_leaf(
     goto_requests: &mut Vec<(String, usize)>,
     fold_cache: &mut std::collections::HashMap<String, std::collections::BTreeSet<usize>>,
     diag_cache: &mut std::collections::HashMap<String, (u64, f64, Vec<diag::Diag>)>,
+    follow_cache: &mut std::collections::HashMap<String, (u64, u64, Vec<index::Follow>)>,
 ) -> bool {
     let mut focus = false;
     if !leaf.tabs.is_empty() {
@@ -4613,28 +5237,121 @@ fn draw_leaf(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let (lid, n) = (leaf.id, tabs.len());
+                            // Is a tab of this window being dragged? While one is,
+                            // the strip shows where it would land.
+                            let carrying =
+                                egui::DragAndDrop::has_payload_of_type::<TabDrag>(ui.ctx());
+                            let ppos =
+                                ui.ctx()
+                                    .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
+                            let mut caret = false;
                             for (i, f) in tabs.iter().enumerate() {
                                 let name = f.rsplit('/').next().unwrap_or(f).to_string();
                                 let active = leaf.active_tab.as_deref() == Some(f.as_str());
                                 let (ic, icol) =
                                     ext.reg.icon_for(f.as_str()).unwrap_or_else(|| file_icon(f));
-                                let (resp, close) = theme::tab(
-                                    ui,
-                                    th,
-                                    ic,
-                                    icol,
-                                    &name,
+                                let unsaved = dirty.contains(f.as_str());
+                                // A tab gets clicked, right-clicked, closed from its ✕ and
+                                // dragged — all over the same rectangle. So the rectangle is
+                                // allocated first with a sense for clicks *and* drags, and the
+                                // tab is painted into it. egui's own `dnd_drag_source` cannot
+                                // be used here: its response senses drags only, and because it
+                                // is made after the tab's own widgets it takes their clicks —
+                                // the right-click menu stopped opening and the ✕ stopped
+                                // answering. A child made afterwards (the ✕) keeps its clicks,
+                                // and egui tells a click from a drag by whether the pointer
+                                // moved before the release.
+                                let size = theme::tab_size(ui, &name);
+                                let (r, dnd) = ui.allocate_exact_size(size, Sense::click_and_drag());
+                                let face = theme::TabFace {
+                                    icon: ic,
+                                    icon_col: icol,
+                                    name: &name,
                                     active,
-                                    dirty.contains(f.as_str()),
-                                );
+                                    dirty: unsaved,
+                                };
+                                let close = theme::tab_at(ui, th, r, &dnd, &face);
+                                let dnd = dnd
+                                    .on_hover_cursor(egui::CursorIcon::Grab)
+                                    .on_hover_text(
+                                        "click: show this file · drag: reorder, or drop it in another split · right-click: close / copy path",
+                                    );
                                 if close {
                                     to_close.push((lid, f.clone()));
-                                } else if resp.clicked() {
+                                } else if dnd.clicked() {
                                     leaf.active_tab = Some(f.clone());
                                     focus = true;
                                 }
+                                // While a tab is in the air it is painted again under the
+                                // pointer: the strip shows the gap it will land in, and the
+                                // ghost shows what is being carried.
+                                if dnd.dragged() {
+                                    egui::DragAndDrop::set_payload(
+                                        ui.ctx(),
+                                        TabDrag {
+                                            pane: lid,
+                                            path: f.clone(),
+                                        },
+                                    );
+                                    if let Some(pp) = ppos {
+                                        let p = egui::Painter::new(
+                                            ui.ctx().clone(),
+                                            egui::LayerId::new(egui::Order::Tooltip, dnd.id),
+                                            ui.clip_rect(),
+                                        );
+                                        // the tab as it was, painted where the pointer is
+                                        let ghost = theme::TabFace {
+                                            icon: ic,
+                                            icon_col: icol,
+                                            name: &name,
+                                            active: true,
+                                            dirty: unsaved,
+                                        };
+                                        theme::paint_tab(
+                                            &p,
+                                            th,
+                                            Rect::from_center_size(pp, size),
+                                            &ghost,
+                                            false,
+                                            false,
+                                        );
+                                    }
+                                }
+                                // Which side of this tab a dragged tab would land on is
+                                // decided by the pointer, not by the tab: the caret has to be
+                                // where the release will put it.
+                                let over = carrying && dnd.contains_pointer();
+                                let before =
+                                    over && ppos.is_some_and(|pp| pp.x < dnd.rect.center().x);
+                                if over && !caret {
+                                    caret = true;
+                                    let x = if before {
+                                        dnd.rect.min.x
+                                    } else {
+                                        dnd.rect.max.x
+                                    };
+                                    ui.painter().rect_filled(
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(x - 1.5, dnd.rect.min.y + 4.0),
+                                            egui::pos2(x + 1.5, dnd.rect.max.y - 4.0),
+                                        ),
+                                        1.0,
+                                        th.accent,
+                                    );
+                                }
+                                if let Some(d) = dnd.dnd_release_payload::<TabDrag>() {
+                                    to_ops.push((
+                                        lid,
+                                        TabOp::MoveTab {
+                                            from: d.pane,
+                                            path: d.path.clone(),
+                                            to: lid,
+                                            at: if before { i } else { i + 1 },
+                                        },
+                                    ));
+                                }
                                 // VS Code-style tab context menu (deferred).
-                                resp.context_menu(|ui| {
+                                dnd.context_menu(|ui| {
                                     if ui.button("Close").clicked() {
                                         to_ops.push((lid, TabOp::Close(f.clone())));
                                         ui.close();
@@ -4662,6 +5379,35 @@ fn draw_leaf(
                                     }
                                 });
                             }
+                            // The rest of the row, past the last tab, is "put it
+                            // last" — otherwise a strip that is full of tabs has no
+                            // way to send one to the end.
+                            let tail = ui.interact(
+                                ui.available_rect_before_wrap(),
+                                egui::Id::new(("tab-tail", lid)),
+                                Sense::hover(),
+                            );
+                            if carrying && tail.contains_pointer() && !caret {
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(tail.rect.min.x + 1.0, tail.rect.min.y + 4.0),
+                                        egui::pos2(tail.rect.min.x + 4.0, tail.rect.max.y - 4.0),
+                                    ),
+                                    1.0,
+                                    th.accent,
+                                );
+                            }
+                            if let Some(d) = tail.dnd_release_payload::<TabDrag>() {
+                                to_ops.push((
+                                    lid,
+                                    TabOp::MoveTab {
+                                        from: d.pane,
+                                        path: d.path.clone(),
+                                        to: lid,
+                                        at: tabs.len(),
+                                    },
+                                ));
+                            }
                         });
                     });
                 let y = ui.cursor().min.y;
@@ -4675,6 +5421,9 @@ fn draw_leaf(
             });
         });
     }
+    // A pane with no tabs in it does not last: `root.prune()` removes an empty half
+    // of a split as soon as it is empty, which is also why a dragged tab is aimed at
+    // a *tab* in the other pane rather than at an empty pane's body.
     let Some(t) = leaf.active_tab.clone() else {
         ui.add_space(20.0);
         ui.vertical_centered(|ui| {
@@ -4746,6 +5495,23 @@ fn draw_leaf(
         .map(|(_, _, d)| d.clone())
         .unwrap_or_default();
 
+    // The underline for "Ctrl makes this name followable" is computed only while the
+    // key is actually held — nothing else asks for it — and cached against the buffer
+    // text and the index stamp, so holding the key down costs nothing per frame.
+    let follow: Vec<index::Follow> = if ctx.input(|i| i.modifiers.ctrl || i.modifiers.command) {
+        let stamp = index.generation();
+        match follow_cache.get(&t) {
+            Some((ch, g, list)) if *ch == h && *g == stamp => list.clone(),
+            _ => {
+                let list = index.followable(&t);
+                follow_cache.insert(t.clone(), (h, stamp, list.clone()));
+                list
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
     // Fold regions for this buffer and its per-path set of collapsed headers.
     let regions = fold::fold_regions(text, lang);
     let folded = fold_cache.entry(t.clone()).or_default();
@@ -4762,6 +5528,7 @@ fn draw_leaf(
         gptr,
         &hints,
         &diags,
+        &follow,
         &mut goto_off,
         &regions,
         folded,
@@ -6300,6 +7067,16 @@ impl eframe::App for App {
 
         // ---- autosave: focus / window / delay triggers ----
         let now = ctx.input(|i| i.time);
+
+        // ---- the declaration index behind follow-a-declaration (Ctrl+Click) ----
+        // The design's sources and the project's own HDL files stay indexed, so a
+        // module declared in a file that was never opened is still followable. Twice
+        // a second is plenty, and the pass is guarded by mtime/size, so it also picks
+        // up edits made in another editor without re-reading an unchanged tree.
+        if now - self.hdl_index_at > 2.0 {
+            self.hdl_index_at = now;
+            self.index_project_files();
+        }
 
         // ---- extension services (file watcher, …): poll once per frame ----
         {
@@ -8338,6 +9115,29 @@ impl eframe::App for App {
             self.focus_group(focus_group);
         }
 
+        // Explorer browsing by keyboard: Alt+Up one level (the tree follows, even
+        // above the project folder), Alt+Down back to the project folder. The
+        // editor owns these two keys when it has the keyboard — Alt+Up/Down is
+        // "move line" there — and its pass consumes them before this pump runs, so
+        // the gate is only for the case where nothing has focus at all.
+        let (tree_up, tree_home) =
+            if self.project_root.is_some() && ctx.memory(|m| m.focused().is_none()) {
+                ctx.input_mut(|i| {
+                    (
+                        i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp),
+                        i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown),
+                    )
+                })
+            } else {
+                (false, false)
+            };
+        if tree_up {
+            self.tree_up();
+        }
+        if tree_home {
+            self.tree_to_project();
+        }
+
         let (save, run, prefs) = ctx.input(|i| {
             (
                 i.modifiers.command && i.key_pressed(egui::Key::S),
@@ -9093,6 +9893,18 @@ impl App {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
+        // Which chip (if any) a Ctrl+Click can follow out to its module declaration.
+        // Decided here, once, before anything is drawn: the chip's underline, its
+        // hover text and the click all read this, so an underline is always a jump.
+        let pointer = resp.hover_pos().or_else(|| resp.interact_pointer_pos());
+        self.board_follow_at(pointer);
+        let follow_key = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        let click_chip = self.board_follow.as_ref().map(|(s, _)| *s);
+        let followed = follow_key && resp.clicked() && click_chip.is_some();
+        if let (true, Some(sid)) = (followed, click_chip) {
+            self.follow_module(ctx, sid);
+        }
+
         // A summary takes precedence over crossing board wires.
         let hovered_summary = if self.hover_port.is_none() {
             self.hover_gate.filter(|&(sid, ni)| {
@@ -9114,10 +9926,10 @@ impl App {
             }
         }
 
-        // click
+        // click — unless the Ctrl that came with it followed a chip instead
         if let Some(pp) = resp
             .interact_pointer_pos()
-            .filter(|_| hovered_summary.is_none())
+            .filter(|_| hovered_summary.is_none() && !followed)
         {
             let wp = self.to_world(pp);
             let hit = 9.0 / zoom;
@@ -9144,21 +9956,11 @@ impl App {
             }
         }
 
-        // double-click to dive into a chip
-        if resp.double_clicked() && hovered_summary.is_none() {
-            if let Some(pp) = resp.hover_pos().or_else(|| resp.interact_pointer_pos()) {
-                let wp = self.to_world(pp);
-                let mut best: Option<(usize, usize)> = None; // (scope, depth)
-                for b in self.lay.boxes.iter().filter(|b| !b.is_gen) {
-                    let r = Rect::from_min_max(
-                        Pos2::new(b.rect[0], b.rect[1]),
-                        Pos2::new(b.rect[2], b.rect[3]),
-                    );
-                    if r.contains(wp) && best.map(|(_, d)| b.depth > d).unwrap_or(true) {
-                        best = Some((b.scope, b.depth));
-                    }
-                }
-                if let Some((s, _)) = best {
+        // double-click to dive into a chip — but a chip being followed to its source
+        // (Ctrl held) is not also a chip to dive into
+        if resp.double_clicked() && hovered_summary.is_none() && !follow_key {
+            if let Some(wp) = pointer.map(|p| self.to_world(p)) {
+                if let Some(s) = self.box_at(wp) {
                     self.set_chain(s);
                     self.zoom_to(s);
                 }
@@ -9263,8 +10065,27 @@ impl App {
                         gal.rect.size(),
                     )
                     .expand2(Vec2::new(4.0, 1.0));
+                let (gw, gh) = (gal.rect.width(), gal.rect.height());
                 painter.rect_filled(tr, 3.0, th.pill);
                 painter.galley(tr.min + Vec2::new(4.0, 1.0), gal, th.box_label);
+                // The same thin accent rule the editor draws under a followable
+                // name, so "this jumps" means one thing across the whole app. Only
+                // while Ctrl is held, and only on the chip a click would act on.
+                if follow_key
+                    && self
+                        .board_follow
+                        .as_ref()
+                        .is_some_and(|(s, _)| *s == b.scope)
+                {
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            Pos2::new(tr.min.x + 4.0, tr.min.y + gh + 2.0),
+                            Pos2::new(tr.min.x + 4.0 + gw, tr.min.y + gh + 3.0),
+                        ),
+                        0.0,
+                        th.accent.gamma_multiply(0.72),
+                    );
+                }
             }
         }
 
@@ -9796,6 +10617,20 @@ impl App {
                         sc.children.len()
                     ),
                 ));
+            }
+            // The other way out of a chip: Ctrl+Click opens the source that declares
+            // the module it instantiates. Only said of the chip a click would act on,
+            // and only when a declaration was actually found.
+            if let Some((_, t)) = self.board_follow.as_ref().filter(|(s, _)| *s == sid) {
+                if let Some(last) = lines.last_mut() {
+                    last.1 = format!(
+                        "{} · Ctrl+Click: the module's own source, {}:{} (module {})",
+                        last.1,
+                        short_name(&t.path),
+                        t.def.line,
+                        t.def.name
+                    );
+                }
             }
         }
         if lines.is_empty() {
@@ -11984,6 +12819,1232 @@ mod gate_detail_tests {
             "the bench that was run is the one on screen"
         );
         a.stop_script();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The middle of the breadcrumb row, found by the start of the path it names:
+    /// a narrow panel wraps a long path into more than one drawn piece, so an
+    /// exact match is not reliable.
+    fn breadcrumb_start(p: &std::path::Path) -> String {
+        let s = p.display().to_string();
+        let cut = s.find('/').unwrap_or(0);
+        let cut = s[cut + 1..]
+            .find('/')
+            .map(|i| cut + 1 + i)
+            .unwrap_or(s.len());
+        s[..cut].to_string()
+    }
+
+    /// Press and release one key with modifiers, for the shortcuts that belong to
+    /// the tree rather than to a box holding the caret.
+    fn key_with(k: egui::Key, m: egui::Modifiers) -> Vec<egui::Event> {
+        let ev = |pressed: bool| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: m,
+        };
+        vec![ev(true), ev(false)]
+    }
+
+    /// Put a file in front of the app the way opening it would, with an unsaved
+    /// buffer, so a test can see whether a move on disk follows it.
+    fn hold_a_tab(app: &mut App, path: &str) {
+        app.open_files.push(path.to_string());
+        app.active_tab = Some(path.to_string());
+        let pane = app.root.id();
+        if let Some(l) = app.root.find_leaf_mut(pane) {
+            l.tabs.push(path.to_string());
+            l.active_tab = Some(path.to_string());
+        }
+        app.src_cache.insert(
+            path.to_string(),
+            "module dut; endmodule // edited\n".to_string(),
+        );
+        app.dirty.insert(path.to_string());
+        app.dirty_since.insert(path.to_string(), 0.0);
+    }
+
+    /// The up button is not decoration at the project root: the tree is drawn from
+    /// wherever the Explorer is standing, so one level up shows the folders this
+    /// project happens to sit among, without reopening anything.
+    #[test]
+    fn going_up_out_of_the_project_folder_takes_the_whole_tree_with_it() {
+        let dir = tree_project("uptree");
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(proj.join("rtl")).unwrap();
+        std::fs::write(proj.join("rtl/counter.sv"), "module counter; endmodule\n").unwrap();
+        std::fs::create_dir_all(dir.join("scratch")).unwrap();
+        std::fs::write(dir.join("notes.md"), "# notes\n").unwrap();
+
+        let mut a = App::blank();
+        a.set_root(proj.clone());
+        let mut ex = Explorer::new(&mut a);
+
+        let first = ex.run(vec![]);
+        let row = spot_starting(&first, &breadcrumb_start(&proj)).unwrap_or_else(|| {
+            panic!(
+                "the breadcrumb names the folder the tree is standing on; drawn: {:?}",
+                words(&first)
+            )
+        });
+        assert!(
+            !words(&first).iter().any(|w| w == "notes.md"),
+            "the project's own tree stops at the project: {:?}",
+            words(&first)
+        );
+
+        // the leftmost control of that row is the way up
+        ex.run(left_click(ex.leftmost_on(row.y)));
+        assert_eq!(
+            ex.app.browser_path.clone(),
+            dir.to_string_lossy().to_string(),
+            "up should land on the folder the project sits in"
+        );
+        assert_eq!(ex.app.explorer_root(), dir);
+        assert!(
+            ex.app.status.contains("above the project folder"),
+            "the status has to say the tree left the project: {}",
+            ex.app.status
+        );
+
+        let out = ex.run(vec![]);
+        for want in ["notes.md", "scratch", "proj"] {
+            assert!(
+                words(&out).iter().any(|w| w == want),
+                "{want} missing from the tree one level up: {:?}",
+                words(&out)
+            );
+        }
+        // the project folder is a folder of that tree now: its files are one click
+        // away, not gone
+        let proj_row = spot(&out, "proj").expect("the project folder as a row of its parent");
+        ex.run(left_click(proj_row));
+        let out = ex.run(vec![]);
+        assert!(
+            words(&out).iter().any(|w| w == "rtl"),
+            "the project's own folders should show once it is expanded: {:?}",
+            words(&out)
+        );
+
+        // Standing above the project, there is one way back down that a row cannot
+        // offer in a single click: a project whose folder has scrolled out of the
+        // tree, or is several levels below, is still one button away.
+        let at_proj = spot_starting(&ex.run(vec![]), &breadcrumb_start(&proj))
+            .expect("the breadcrumb, back at the project folder");
+        ex.run(left_click(ex.leftmost_on(at_proj.y)));
+        assert!(
+            !ex.app
+                .browser_path
+                .ends_with(&proj.to_string_lossy().to_string()),
+            "up again should leave the project folder: {}",
+            ex.app.browser_path
+        );
+        let menu = ex.run(vec![]);
+        let back = spot(&menu, "Project")
+            .unwrap_or_else(|| panic!("a way back to the project folder: {:?}", words(&menu)));
+        ex.run(left_click(back));
+        assert_eq!(ex.app.browser_path, proj.to_string_lossy().to_string());
+        assert!(
+            ex.app.status.contains("project folder"),
+            "{}",
+            ex.app.status
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Cutting in the Explorer is svboard's own clipboard, not the desktop's, and
+    /// the point of it is that everything that knew the old name follows the move.
+    #[test]
+    fn cutting_a_row_and_pasting_it_into_a_folder_takes_the_open_tab_with_it() {
+        let dir = tree_project("cut");
+        let rtl = dir.join("rtl");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&rtl).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let dut = rtl.join("dut.v");
+        std::fs::write(&dut, "module dut; endmodule\n").unwrap();
+        std::fs::write(dir.join("top.sv"), "module top; endmodule\n").unwrap();
+
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        a.expanded.insert(rtl.clone());
+        let duts = dut.to_string_lossy().to_string();
+        hold_a_tab(&mut a, &duts);
+        let mut ex = Explorer::new(&mut a);
+
+        let first = ex.run(vec![]);
+        let row = spot(&first, "dut.v").expect("the tree lists rtl/dut.v");
+        ex.run(right_click(row));
+        let txt = words(&ex.run(vec![]));
+        for want in ["Cut", "Copy"] {
+            assert!(
+                txt.iter().any(|s| s == want),
+                "{want} missing from a file row's menu: {txt:?}"
+            );
+        }
+        let menu = ex.run(vec![]);
+        let cut = spot(&menu, "Cut").expect("a file row offers Cut");
+        ex.run(left_click(cut));
+        assert!(
+            ex.app
+                .file_clip
+                .as_ref()
+                .is_some_and(|c| c.cut && c.paths == vec![dut.clone()]),
+            "Cut should hold this one file: {:?}",
+            ex.app.file_clip
+        );
+        assert!(
+            dut.exists(),
+            "Cut picks the file up, it does not delete it yet"
+        );
+
+        let folder = spot(&ex.run(vec![]), "out").expect("the tree lists the out folder");
+        ex.run(right_click(folder));
+        let txt = words(&ex.run(vec![]));
+        assert!(
+            txt.iter().any(|s| s == "Paste Into (dut.v)"),
+            "a folder with something held offers to take it: {txt:?}"
+        );
+        let menu = ex.run(vec![]);
+        let paste = spot(&menu, "Paste Into (dut.v)").expect("Paste Into in the folder menu");
+        ex.run(left_click(paste));
+
+        assert!(
+            !dut.exists(),
+            "a move leaves nothing behind at the old path"
+        );
+        assert!(
+            out.join("dut.v").exists(),
+            "and puts it where it was pasted"
+        );
+        assert!(
+            ex.app.file_clip.is_none(),
+            "a cut that landed is spent, so a second paste cannot duplicate it"
+        );
+        assert!(
+            ex.app.status.contains("moved dut.v into out"),
+            "{}",
+            ex.app.status
+        );
+
+        // the tab, its buffer, its dirty marker and its diff baseline all move
+        let moved = out.join("dut.v").to_string_lossy().to_string();
+        assert_eq!(ex.app.open_files.len(), 1);
+        assert_eq!(ex.app.open_files[0], moved, "the open tab follows the file");
+        assert_eq!(ex.app.active_tab.as_deref(), Some(moved.as_str()));
+        let pane = ex.app.root.id();
+        assert_eq!(
+            ex.app.root.find_leaf(pane).map(|l| l.tabs.clone()),
+            Some(vec![moved.clone()]),
+            "the pane's tab strip is rewritten too, not just the mirror field"
+        );
+        assert!(
+            ex.app.dirty.contains(&moved),
+            "an unsaved buffer stays unsaved"
+        );
+        assert_eq!(
+            ex.app.src_cache.get(&moved).map(|s| s.as_str()),
+            Some("module dut; endmodule // edited\n"),
+            "the text being edited is not lost by a move"
+        );
+        assert!(
+            !ex.app.dirty.contains(&duts) && !ex.app.src_cache.contains_key(&duts),
+            "nothing is left keyed to a path that no longer exists"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The other half of the clipboard: a copy leaves the original alone, and the
+    /// tab holding the original must keep holding it — re-targeting it to the copy
+    /// would move the unsaved buffer out from under the person editing it.
+    #[test]
+    fn copying_a_row_pastes_a_second_copy_and_its_tab_stays_with_the_original() {
+        let dir = tree_project("copyrow");
+        let rtl = dir.join("rtl");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&rtl).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let dut = rtl.join("dut.v");
+        std::fs::write(&dut, "module dut; endmodule\n").unwrap();
+
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        a.expanded.insert(rtl.clone());
+        let duts = dut.to_string_lossy().to_string();
+        hold_a_tab(&mut a, &duts);
+        let mut ex = Explorer::new(&mut a);
+
+        let row = spot(&ex.run(vec![]), "dut.v").expect("the tree lists rtl/dut.v");
+        ex.run(right_click(row));
+        let menu = ex.run(vec![]);
+        let copy = spot(&menu, "Copy").expect("a file row offers Copy");
+        ex.run(left_click(copy));
+        assert!(
+            ex.app.file_clip.as_ref().is_some_and(|c| !c.cut),
+            "Copy holds the same path without meaning to move it: {:?}",
+            ex.app.file_clip
+        );
+
+        let folder = spot(&ex.run(vec![]), "out").expect("the tree lists the out folder");
+        ex.run(right_click(folder));
+        let menu = ex.run(vec![]);
+        let paste = spot(&menu, "Paste Into (dut.v)").expect("Paste Into in the folder menu");
+        ex.run(left_click(paste));
+
+        assert!(dut.exists(), "a copy keeps the original where it is");
+        assert!(out.join("dut.v").exists(), "and writes another one");
+        assert!(
+            ex.app.file_clip.is_some(),
+            "a copy is not spent by pasting it — the same copy can go in twice"
+        );
+        assert!(
+            ex.app.status.contains("copied dut.v into out"),
+            "{}",
+            ex.app.status
+        );
+        assert_eq!(
+            ex.app.open_files,
+            vec![duts.clone()],
+            "the open tab stays with the original file"
+        );
+        assert_eq!(ex.app.active_tab.as_deref(), Some(duts.as_str()));
+        assert!(
+            ex.app.dirty.contains(&duts) && ex.app.src_cache.contains_key(&duts),
+            "the buffer of the original is untouched by pasting a copy of it"
+        );
+        assert!(
+            !ex.app
+                .src_cache
+                .contains_key(&out.join("dut.v").to_string_lossy().to_string()),
+            "the copy is a new file on disk, not a buffer the app was already holding"
+        );
+
+        // pasting the same copy again steps aside instead of overwriting
+        ex.app.paste_files(Some(out.clone()));
+        assert!(
+            out.join("dut (2).v").exists(),
+            "a second copy takes another name rather than replacing the first"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The same clipboard under the hand's other keys: Ctrl+X / Ctrl+C / Ctrl+V
+    /// belong to the Explorer while it is holding a row, and paste lands where the
+    /// Explorer is standing.
+    #[test]
+    fn ctrl_x_then_ctrl_v_in_the_tree_moves_the_row_being_held() {
+        let dir = tree_project("ctrlcut");
+        let rtl = dir.join("rtl");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&rtl).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let dut = rtl.join("dut.v");
+        std::fs::write(&dut, "module dut; endmodule\n").unwrap();
+        std::fs::write(dir.join("top.sv"), "module top; endmodule\n").unwrap();
+
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        a.expanded.insert(rtl.clone());
+        let mut ex = Explorer::new(&mut a);
+
+        // nothing is held yet, so the keys do nothing
+        ex.run(key_with(egui::Key::X, egui::Modifiers::COMMAND));
+        assert!(ex.app.file_clip.is_none(), "no row held, nothing picked up");
+
+        let row = spot(&ex.run(vec![]), "dut.v").expect("the tree lists rtl/dut.v");
+        ex.run(left_click(row));
+        assert_eq!(
+            ex.app.tree_sel.as_deref(),
+            Some(dut.as_path()),
+            "clicking a row is what holds it"
+        );
+        ex.run(key_with(egui::Key::X, egui::Modifiers::COMMAND));
+        assert!(
+            ex.app
+                .file_clip
+                .as_ref()
+                .is_some_and(|c| c.cut && c.paths == vec![dut.clone()]),
+            "Ctrl+X should pick up the held row: {:?}",
+            ex.app.file_clip
+        );
+        ex.run(key_with(egui::Key::C, egui::Modifiers::COMMAND));
+        assert!(
+            ex.app.file_clip.as_ref().is_some_and(|c| !c.cut),
+            "Ctrl+C should change the same row to a copy: {:?}",
+            ex.app.file_clip
+        );
+        ex.run(key_with(egui::Key::X, egui::Modifiers::COMMAND));
+
+        // paste goes where the Explorer is standing
+        ex.app.browser_path = out.to_string_lossy().to_string();
+        ex.run(key_with(egui::Key::V, egui::Modifiers::COMMAND));
+        assert!(!dut.exists(), "Ctrl+V moved it");
+        assert!(out.join("dut.v").exists(), "into the folder being browsed");
+        assert!(
+            ex.app.status.contains("moved dut.v into out"),
+            "{}",
+            ex.app.status
+        );
+
+        // and Ctrl+C then Ctrl+V leaves both
+        ex.app.tree_sel = Some(out.join("dut.v"));
+        ex.run(key_with(egui::Key::C, egui::Modifiers::COMMAND));
+        ex.run(key_with(egui::Key::V, egui::Modifiers::COMMAND));
+        assert!(out.join("dut.v").exists());
+        assert!(out.join("dut (2).v").exists(), "a copy duplicates instead");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A key held while an editor or a text box has the keyboard must not be stolen
+    /// by the tree, whose selection is only there because a row was clicked some
+    /// time ago.
+    #[test]
+    fn the_tree_lets_go_of_cut_copy_and_paste_when_something_else_is_typing() {
+        let dir = tree_project("ctrlgiveup");
+        std::fs::write(dir.join("dut.v"), "module dut; endmodule\n").unwrap();
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        let mut ex = Explorer::new(&mut a);
+        let row = spot(&ex.run(vec![]), "dut.v").expect("the tree lists dut.v");
+        ex.run(left_click(row));
+        assert!(ex.app.tree_sel.is_some());
+        ex.ctx
+            .memory_mut(|m| m.request_focus(egui::Id::unique("somewhere-else")));
+        ex.run(key_with(egui::Key::X, egui::Modifiers::COMMAND));
+        assert!(
+            ex.app.file_clip.is_none(),
+            "a caret elsewhere wins these keys from a tree row"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A tab dragged along the strip: the index it was dropped at counts the strip
+    /// as it was painted, with the dragged tab still in it. Taking the tab out
+    /// first shifts everything after it left, so a move that ignores that sends a
+    /// tab two places for a drag of one.
+    #[test]
+    fn a_tab_dragged_one_place_in_the_strip_lands_one_place_not_two() {
+        let mut a = App::blank();
+        let pane = a.root.id();
+        let set = |a: &mut App, tabs: &[&str]| {
+            let l = a.root.find_leaf_mut(pane).unwrap();
+            l.tabs = tabs.iter().map(|s| s.to_string()).collect();
+            l.active_tab = l.tabs.last().cloned();
+        };
+
+        set(&mut a, &["a.sv", "b.sv", "c.sv", "d.sv"]);
+        // `b.sv` dropped on the caret before `a.sv`
+        a.move_tab(pane, "b.sv", pane, 0);
+        let l = a.root.find_leaf(pane).unwrap();
+        assert_eq!(
+            l.tabs,
+            ["b.sv", "a.sv", "c.sv", "d.sv"],
+            "a tab dragged to the front goes to the front"
+        );
+
+        // `d.sv` dropped on the caret between `b.sv` and `c.sv`, which is index 2 of
+        // the strip as it was drawn with `d.sv` still at the end
+        set(&mut a, &["a.sv", "b.sv", "c.sv", "d.sv"]);
+        a.move_tab(pane, "d.sv", pane, 2);
+        let l = a.root.find_leaf(pane).unwrap();
+        assert_eq!(
+            l.tabs,
+            ["a.sv", "b.sv", "d.sv", "c.sv"],
+            "a tab dragged left lands on the caret, not one past it"
+        );
+
+        // the space past the last tab: dropping there means last
+        set(&mut a, &["a.sv", "b.sv"]);
+        a.move_tab(pane, "a.sv", pane, 2);
+        let l = a.root.find_leaf(pane).unwrap();
+        assert_eq!(l.tabs, ["b.sv", "a.sv"], "past the end means last");
+        assert_eq!(
+            l.active_tab.as_deref(),
+            Some("a.sv"),
+            "the tab that was dragged is the one being looked at"
+        );
+
+        // a drop of a tab that closed while it was in the air does nothing
+        set(&mut a, &["a.sv"]);
+        a.move_tab(pane, "gone.sv", pane, 0);
+        assert_eq!(a.root.find_leaf(pane).unwrap().tabs, ["a.sv"]);
+    }
+
+    /// Dragging a tab into the other half of a split is how a second group gets its
+    /// files: the pane being left loses that tab and shows its neighbour, and the
+    /// pane it was dropped into becomes the one being worked in.
+    #[test]
+    fn a_tab_dropped_into_another_pane_leaves_the_one_it_came_from() {
+        let mut a = App::blank();
+        a.split_active(SplitDir::Columns);
+        let mut ids = Vec::new();
+        a.root.leaf_ids(&mut ids);
+        assert_eq!(ids.len(), 2, "a split should give two panes");
+        let (src, dst) = (ids[0], ids[1]);
+        for (id, tabs) in [(src, vec!["a.sv", "b.sv", "c.sv"]), (dst, Vec::new())] {
+            let l = a.root.find_leaf_mut(id).unwrap();
+            l.tabs = tabs.iter().map(|s| s.to_string()).collect();
+            l.active_tab = l.tabs.first().cloned();
+        }
+
+        a.move_tab(src, "b.sv", dst, 0);
+        let l = a.root.find_leaf(src).unwrap();
+        assert_eq!(
+            l.tabs,
+            ["a.sv", "c.sv"],
+            "the pane left behind keeps the rest"
+        );
+        assert_eq!(
+            l.active_tab.as_deref(),
+            Some("a.sv"),
+            "the pane left behind shows a tab it still has, not the one carried off"
+        );
+        let r = a.root.find_leaf(dst).unwrap();
+        assert_eq!(r.tabs, ["b.sv"]);
+        assert_eq!(r.active_tab.as_deref(), Some("b.sv"));
+        assert_eq!(
+            a.active_pane, dst,
+            "the pane a tab was dropped into is the one being worked in"
+        );
+        assert_eq!(a.active_tab.as_deref(), Some("b.sv"));
+
+        // dragging the last of them out empties the pane, and an empty half of a
+        // split goes away the way an empty pane always does
+        a.move_tab(src, "a.sv", dst, 2);
+        a.move_tab(src, "c.sv", dst, 2);
+        let mut ids = Vec::new();
+        a.root.leaf_ids(&mut ids);
+        assert_eq!(
+            ids,
+            vec![dst],
+            "a pane emptied by drags does not stay as an empty half of a split"
+        );
+        assert_eq!(
+            a.active_pane, dst,
+            "and the focus cannot be left on a pane that is gone"
+        );
+        let r = a.root.find_leaf(dst).unwrap();
+        assert_eq!(r.tabs, ["b.sv", "a.sv", "c.sv"]);
+    }
+
+    /// The same move, done with a real pointer drag through the pane drawing code.
+    /// `move_tab` cannot check the payload plumbing, which tabs are drag sources,
+    /// or that a drop on the far half of a tab means "after it".
+    #[test]
+    fn dragging_a_tab_across_the_strip_reorders_what_the_strip_shows() {
+        let mut a = App::blank();
+        a.center = Center::Source;
+        let pane = a.root.id();
+        a.open_files = ["one.sv", "two.sv", "three.sv"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        {
+            let l = a.root.find_leaf_mut(pane).unwrap();
+            l.tabs = a.open_files.clone();
+            l.active_tab = Some("two.sv".into());
+        }
+        let ctx = Context::default();
+        let press = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let run = |a: &mut App, evs: Vec<egui::Event>| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 380.0))),
+                    events: evs,
+                    ..Default::default()
+                },
+                |ui| {
+                    a.render_panes(ui, &ctx);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        let first = run(&mut a, vec![]);
+        let two = spot(&first, "two.sv").expect("the strip shows a two.sv tab");
+        let three = spot(&first, "three.sv").expect("the strip shows a three.sv tab");
+        // press it, pull it far enough to start a drag, then let go past the middle
+        // of the tab to its right: that is "after three.sv"
+        run(
+            &mut a,
+            vec![egui::Event::PointerMoved(two), press(two, true)],
+        );
+        run(
+            &mut a,
+            vec![egui::Event::PointerMoved(two + Vec2::new(14.0, 0.0))],
+        );
+        run(
+            &mut a,
+            vec![egui::Event::PointerMoved(two + Vec2::new(30.0, 0.0))],
+        );
+        assert!(
+            egui::DragAndDrop::has_payload_of_type::<TabDrag>(&ctx),
+            "pulling a tab along the strip should have started a drag"
+        );
+        run(
+            &mut a,
+            vec![
+                egui::Event::PointerMoved(three + Vec2::new(24.0, 0.0)),
+                press(three + Vec2::new(24.0, 0.0), false),
+            ],
+        );
+        let l = a.root.find_leaf(pane).unwrap();
+        assert_eq!(
+            l.tabs,
+            ["one.sv", "three.sv", "two.sv"],
+            "the tab lands where it was dropped, one place right"
+        );
+    }
+
+    /// A tab that can be dragged has to keep answering a right-click. The drag
+    /// response covers the same area as the tab and takes the press, so the menu has
+    /// to hang off the response that owns the pointer — and the menu still has to act
+    /// on the tab it was opened for.
+    #[test]
+    fn right_clicking_a_draggable_tab_still_opens_its_menu() {
+        let mut a = App::blank();
+        a.center = Center::Source;
+        let pane = a.root.id();
+        a.open_files = ["one.sv", "two.sv"].iter().map(|s| s.to_string()).collect();
+        {
+            let l = a.root.find_leaf_mut(pane).unwrap();
+            l.tabs = a.open_files.clone();
+            l.active_tab = Some("two.sv".into());
+        }
+        let ctx = Context::default();
+        let run = |a: &mut App, evs: Vec<egui::Event>| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 380.0))),
+                    events: evs,
+                    ..Default::default()
+                },
+                |ui| {
+                    a.render_panes(ui, &ctx);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        let first = run(&mut a, vec![]);
+        let tab = spot(&first, "two.sv").expect("the strip shows a two.sv tab");
+        run(&mut a, right_click(tab));
+        let menu = run(&mut a, vec![]);
+        let words = words(&menu);
+        for want in ["Close", "Close Others", "Copy Path"] {
+            assert!(
+                words.iter().any(|s| s == want),
+                "{want} missing from the tab's right-click menu: {words:?}"
+            );
+        }
+        let item = spot(&menu, "Close").expect("Close in the tab menu");
+        run(&mut a, left_click(item));
+        assert_eq!(
+            a.root.find_leaf(pane).unwrap().tabs,
+            ["one.sv"],
+            "the menu closed the tab it was opened on"
+        );
+
+        // …and so does the ✕, which is a child of the draggable rectangle
+        let after = run(&mut a, vec![]);
+        let (_t, p, w, h) = spots(&after)
+            .into_iter()
+            .find(|(s, ..)| s == "one.sv")
+            .expect("one.sv is still in the strip");
+        // the tab's close button: 16 px in from the tab's right edge, which is
+        // 32 px past the end of its label
+        run(&mut a, left_click(Pos2::new(p.x + w + 16.0, p.y + h * 0.5)));
+        assert!(
+            a.open_files.is_empty(),
+            "the ✕ closed the tab it belongs to: {:?}",
+            a.open_files
+        );
+    }
+
+    /// Dragging a tab into the other pane, through real pointer events: the target is
+    /// a tab in that pane's strip, because a pane with no tabs in it does not survive
+    /// the split collapsing.
+    #[test]
+    fn dragging_a_tab_onto_a_tab_in_the_other_pane_moves_it_there() {
+        let mut a = App::blank();
+        a.center = Center::Source;
+        a.open_files = ["one.sv", "two.sv"].iter().map(|s| s.to_string()).collect();
+        {
+            let l = a.root.find_leaf_mut(a.root.id()).unwrap();
+            l.tabs = a.open_files.clone();
+            l.active_tab = Some("two.sv".into());
+        }
+        a.split_active(SplitDir::Columns);
+        let mut ids = Vec::new();
+        a.root.leaf_ids(&mut ids);
+        assert_eq!(ids.len(), 2, "a split gives two panes");
+        let (src, dst) = (ids[0], ids[1]);
+        // the new pane was seeded with the same tabs; leave it holding only `one.sv`
+        if let Some(l) = a.root.find_leaf_mut(dst) {
+            l.tabs = vec!["one.sv".to_string()];
+            l.active_tab = Some("one.sv".to_string());
+        }
+        if let Some(l) = a.root.find_leaf_mut(src) {
+            l.tabs = vec!["two.sv".to_string()];
+            l.active_tab = Some("two.sv".to_string());
+        }
+        let ctx = Context::default();
+        let press = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let run = |a: &mut App, evs: Vec<egui::Event>| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 380.0))),
+                    events: evs,
+                    ..Default::default()
+                },
+                |ui| {
+                    a.render_panes(ui, &ctx);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        let first = run(&mut a, vec![]);
+        let src_tab = spot(&first, "two.sv").expect("the left pane's strip shows two.sv");
+        // two draws of `one.sv` exist (left pane has none now, so this is the right
+        // pane's tab); take the one on the far side of the split
+        let dst_tab = spots(&first)
+            .into_iter()
+            .filter(|(t, p, ..)| t == "one.sv" && p.x > 450.0)
+            .map(|(_, p, w, h)| p + Vec2::new(w * 0.5, h * 0.5))
+            .next()
+            .unwrap_or_else(|| panic!("the right pane's tab: {:?}", spots(&first)));
+        run(
+            &mut a,
+            vec![egui::Event::PointerMoved(src_tab), press(src_tab, true)],
+        );
+        run(
+            &mut a,
+            vec![egui::Event::PointerMoved(src_tab + Vec2::new(16.0, 0.0))],
+        );
+        run(&mut a, vec![egui::Event::PointerMoved(dst_tab)]);
+        run(
+            &mut a,
+            vec![egui::Event::PointerMoved(dst_tab), press(dst_tab, false)],
+        );
+
+        let mut ids = Vec::new();
+        a.root.leaf_ids(&mut ids);
+        assert_eq!(
+            ids,
+            vec![dst],
+            "the half that lost its last tab closes, as it does when a tab is closed"
+        );
+        let r = a.root.find_leaf(dst).expect("the right pane");
+        assert_eq!(
+            r.tabs,
+            ["two.sv", "one.sv"],
+            "the right pane took it, in front of the tab it was dropped on"
+        );
+        assert_eq!(
+            a.active_pane, dst,
+            "and that pane is the one being worked in"
+        );
+    }
+
+    /// The pane tree is not saved; the flat list of open files is. A dragged tab has
+    /// to move through that list as well, or the order comes back wrong the next
+    /// time the folder is opened.
+    #[test]
+    fn the_saved_tab_order_follows_the_order_the_strips_show() {
+        let mut a = App::blank();
+        let pane = a.root.id();
+        a.open_files = ["a.sv", "b.sv", "c.sv"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let l = a.root.find_leaf_mut(pane).unwrap();
+        l.tabs = a.open_files.clone();
+        l.active_tab = Some("c.sv".into());
+        a.move_tab(pane, "c.sv", pane, 0);
+        assert_eq!(
+            a.open_files,
+            ["c.sv", "a.sv", "b.sv"],
+            "the list the session writes is the order the tabs are in"
+        );
+    }
+
+    /// Dropping a tab on a pane that already shows it focuses that pane rather than
+    /// listing the same file twice in it.
+    #[test]
+    fn a_tab_dropped_where_it_is_already_shown_is_focused_not_duplicated() {
+        let mut a = App::blank();
+        a.split_active(SplitDir::Columns);
+        let mut ids = Vec::new();
+        a.root.leaf_ids(&mut ids);
+        let (src, dst) = (ids[0], ids[1]);
+        for (id, tabs) in [(src, vec!["a.sv", "b.sv"]), (dst, vec!["a.sv", "z.sv"])] {
+            let l = a.root.find_leaf_mut(id).unwrap();
+            l.tabs = tabs.iter().map(|s| s.to_string()).collect();
+            l.active_tab = l.tabs.last().cloned();
+        }
+        a.move_tab(src, "a.sv", dst, 1);
+        let l = a.root.find_leaf(src).unwrap();
+        assert_eq!(l.tabs, ["b.sv"], "the pane it came from loses it");
+        let r = a.root.find_leaf(dst).unwrap();
+        assert_eq!(
+            r.tabs,
+            ["a.sv", "z.sv"],
+            "the pane that already had it does not get a second copy of the tab"
+        );
+        assert_eq!(r.active_tab.as_deref(), Some("a.sv"));
+    }
+
+    /// The scenario the underline promises: a module instantiated in the file being
+    /// edited, declared in a file that has never been opened. Following it opens that
+    /// file and puts the caret on the declaration, not on a guess.
+    #[test]
+    fn following_a_module_name_opens_the_file_that_declares_it_and_lands_on_the_line() {
+        let dir = tree_project("follow");
+        std::fs::write(
+            dir.join("top.sv"),
+            "module top;\n  counter u0 (.clk(clk));\n  wire clk;\nendmodule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("counter.sv"),
+            "// the counter\nmodule counter;\nendmodule\n",
+        )
+        .unwrap();
+        let top = dir.join("top.sv");
+        let tops = top.to_string_lossy().to_string();
+        let counter = dir.join("counter.sv");
+        let cs = counter.to_string_lossy().to_string();
+
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        a.open_file_tab(&tops);
+        assert!(
+            !a.index.knows(&cs),
+            "counter.sv starts out unknown: it is not open"
+        );
+        // the same pass the frame runs every couple of seconds
+        a.index_project_files();
+        assert!(
+            a.index.knows(&cs),
+            "counter.sv was never opened, and is indexed anyway"
+        );
+        let text = std::fs::read_to_string(&top).unwrap();
+        let under = a.index.followable(&tops);
+        assert!(
+            under
+                .iter()
+                .any(|f| f.name == "counter" && f.path == cs && f.line == 2),
+            "the underline for `counter` points at the other file: {under:?}"
+        );
+
+        let off = text.find("counter").unwrap() + 2;
+        let ctx = Context::default();
+        a.goto_definition(&ctx, &tops, off);
+
+        let want = std::fs::read_to_string(&counter).unwrap();
+        // the word `counter` also appears in a comment at the top of that file: the
+        // jump goes to the declaration, not to the first mention of the name
+        let at = want.find("module counter").unwrap() + "module ".len();
+        assert_eq!(
+            a.active_tab.as_deref(),
+            Some(cs.as_str()),
+            "the declaring file is the one being looked at now"
+        );
+        assert!(
+            a.open_files.iter().any(|f| f == &cs),
+            "and it is open in a tab: {:?}",
+            a.open_files
+        );
+        let pane = a.root.leaf_id_for_tab(&cs).expect("a pane shows it");
+        assert_eq!(
+            a.root.find_leaf(pane).unwrap().active_tab.as_deref(),
+            Some(cs.as_str())
+        );
+        assert_eq!(
+            a.active_pane, pane,
+            "the pane showing it is the focused one"
+        );
+        assert_eq!(
+            a.root.find_leaf(pane).unwrap().editor.pending_scroll(),
+            Some(at),
+            "its editor is scrolled to the declaration, not the top of the file"
+        );
+        assert!(
+            a.status.contains("counter.sv:2"),
+            "the status says where it landed: {}",
+            a.status
+        );
+        assert!(
+            a.status.contains("module counter"),
+            "and what was found: {}",
+            a.status
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The affordance chain, drawn: holding Ctrl puts a rule under the names this
+    /// file can follow, and letting go takes them away again.
+    #[test]
+    fn holding_ctrl_underlines_the_names_the_file_can_follow() {
+        let dir = tree_project("underlines");
+        std::fs::write(
+            dir.join("top.sv"),
+            "module top;\n  counter u0 (.clk(clk));\n  wire clk;\nendmodule\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("counter.sv"), "module counter;\nendmodule\n").unwrap();
+        let tops = dir.join("top.sv").to_string_lossy().to_string();
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        a.open_file_tab(&tops);
+        a.center = Center::Source;
+        a.index_project_files();
+        let col = a.th.accent.gamma_multiply(0.72);
+        let ctx = Context::default();
+        let run = |a: &mut App, ctrl: bool| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 380.0))),
+                    events: vec![egui::Event::ModifiersChanged(if ctrl {
+                        // a held key is an edge, not a per-frame echo: egui keeps the
+                        // modifier set from the last `ModifiersChanged`
+                        egui::Modifiers::CTRL
+                    } else {
+                        egui::Modifiers::default()
+                    })],
+                    ..Default::default()
+                },
+                |ui| {
+                    a.render_panes(ui, &ctx);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        fn count(shapes: &[egui::Shape], col: egui::Color32) -> usize {
+            shapes
+                .iter()
+                .map(|s| match s {
+                    egui::Shape::Vec(v) => count(v, col),
+                    egui::Shape::Rect(r) if r.fill == col => 1,
+                    _ => 0,
+                })
+                .sum()
+        }
+        let rules = |out: &egui::FullOutput| {
+            out.shapes
+                .iter()
+                .map(|cs| count(std::slice::from_ref(&cs.shape), col))
+                .sum::<usize>()
+        };
+        let held = rules(&run(&mut a, true));
+        assert!(
+            held >= 3,
+            "the three followable names of top.sv get a rule while Ctrl is held, got {held}"
+        );
+        assert_eq!(
+            rules(&run(&mut a, false)),
+            0,
+            "no underline while nothing is held: a name that cannot be followed is a name that is plain"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The same affordance one level up: a chip on the circuit board knows the module
+    /// it instantiates, so Ctrl+Click on the chip goes out to that module's source —
+    /// the opposite direction from a double-click, which dives into the instance.
+    #[test]
+    fn ctrl_clicking_a_board_chip_opens_the_source_that_declares_its_module() {
+        let dir = tree_project("boardfollow");
+        std::fs::write(
+            dir.join("top.sv"),
+            "module top(input clk, output [3:0] q);\n  counter u0 (.clk(clk), .q(q));\nendmodule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("counter.sv"),
+            "// the counter\nmodule counter(input clk, output [3:0] q);\n  reg [3:0] q;\nendmodule\n",
+        )
+        .unwrap();
+        let tops = dir.join("top.sv").to_string_lossy().to_string();
+        let cs = dir.join("counter.sv").to_string_lossy().to_string();
+
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        a.center = Center::Board;
+        // the design the board would be showing: top.sv and the module it instantiates
+        assert!(
+            a.load_files(&[tops.clone(), cs.clone()], &tops),
+            "the design elaborates: {}",
+            a.status
+        );
+        a.index_project_files();
+
+        // the chip for the instance, aimed at the middle of its box
+        let chip = a
+            .lay
+            .boxes
+            .iter()
+            .find(|b| !b.is_gen && b.module == "counter")
+            .expect("the board shows the counter instance");
+        let chip_scope = chip.scope;
+        let world = Pos2::new(
+            (chip.rect[0] + chip.rect[2]) / 2.0,
+            (chip.rect[1] + chip.rect[3]) / 2.0,
+        );
+        a.zoom = 1.0;
+        a.origin = Vec2::ZERO;
+        a.cam = Pos2::new(300.0, 250.0).to_vec2() - world.to_vec2();
+        let screen = a.to_screen(world);
+
+        let ctx = Context::default();
+        let paint = |a: &mut App, events: Vec<egui::Event>| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let (resp, painter) =
+                        ui.allocate_painter(Vec2::new(800.0, 600.0), Sense::click_and_drag());
+                    a.origin = resp.rect.min.to_vec2();
+                    a.paint_board(&resp, &painter, resp.rect, &ctx);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let press = |pressed: bool| egui::Event::PointerButton {
+            pos: screen,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        fn count(shapes: &[egui::Shape], col: egui::Color32) -> usize {
+            shapes
+                .iter()
+                .map(|s| match s {
+                    egui::Shape::Vec(v) => count(v, col),
+                    egui::Shape::Rect(r) if r.fill == col => 1,
+                    _ => 0,
+                })
+                .sum()
+        }
+        let rules = |out: &egui::FullOutput, col: egui::Color32| {
+            out.shapes
+                .iter()
+                .map(|cs| count(std::slice::from_ref(&cs.shape), col))
+                .sum::<usize>()
+        };
+
+        // hovering the chip finds the declaration, with nothing held: that is what
+        // makes the hover text and, a keystroke later, the underline honest
+        // egui matches a pointer against the widgets of the *previous* frame, so the
+        // first paint only establishes the canvas; the chip is known after the second
+        let moved = egui::Event::PointerMoved(screen);
+        paint(&mut a, vec![moved.clone()]);
+        paint(&mut a, vec![moved]);
+        let found = a.board_follow.clone().expect("the chip can be followed");
+        assert_eq!(found.1.path, cs, "and it points at the other file");
+        assert_eq!(found.1.def.name, "counter");
+        assert_eq!(found.1.def.line, 2, "past the comment on the line above");
+
+        let col = a.th.accent.gamma_multiply(0.72);
+        assert_eq!(
+            rules(
+                &paint(
+                    &mut a,
+                    vec![egui::Event::ModifiersChanged(egui::Modifiers::default())]
+                ),
+                col
+            ),
+            0,
+            "plain until Ctrl is held"
+        );
+        let held = paint(
+            &mut a,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::CTRL),
+                egui::Event::PointerMoved(screen),
+            ],
+        );
+        assert_eq!(
+            rules(&held, col),
+            1,
+            "Ctrl puts one rule under the chip a click would act on"
+        );
+
+        let mv = || egui::Event::PointerMoved(screen);
+        paint(&mut a, vec![mv(), press(true)]);
+        paint(&mut a, vec![mv(), press(false)]);
+
+        assert!(
+            a.open_files.iter().any(|f| f == &cs),
+            "the click opened the declaring file: {:?}",
+            a.open_files
+        );
+        assert_eq!(
+            a.active_tab.as_deref(),
+            Some(cs.as_str()),
+            "and looked at it"
+        );
+        let pane = a.root.leaf_id_for_tab(&cs).expect("a pane shows it");
+        let want = std::fs::read_to_string(&cs).unwrap();
+        // the name appears in a comment first; the jump lands on the declaration
+        let at = want.find("module counter").unwrap() + "module ".len();
+        assert_eq!(
+            a.root.find_leaf(pane).unwrap().editor.pending_scroll(),
+            Some(at),
+            "its editor is scrolled to the declaration"
+        );
+        assert!(
+            a.status.contains("counter.sv:2") && a.status.contains("module counter"),
+            "the status says where it landed: {}",
+            a.status
+        );
+        assert_eq!(
+            a.center,
+            Center::Both,
+            "the board is not thrown away to show the code — the code opens beside it"
+        );
+
+        // the same two clicks without Ctrl dive into the instance instead, which is
+        // what they always did: Ctrl is what turns a click into a jump to the source
+        a.center = Center::Board;
+        let click = |pressed: bool| egui::Event::PointerButton {
+            pos: screen,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let moved = || egui::Event::PointerMoved(screen);
+        for evs in [
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::default()),
+                moved(),
+            ],
+            vec![moved(), click(true)],
+            vec![moved(), click(false)],
+            vec![moved(), click(true)],
+            vec![moved(), click(false)],
+        ] {
+            paint(&mut a, evs);
+        }
+        assert_eq!(
+            a.focus, chip_scope,
+            "a plain double-click is still a dive into the instance"
+        );
+        assert_eq!(
+            a.center,
+            Center::Board,
+            "and it stayed on the board: without Ctrl nothing jumped to the source"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A chip whose module nobody has declared in an indexed file is not offered for
+    /// following, and Ctrl+Click on it does nothing to the tabs.
+    #[test]
+    fn a_chip_whose_module_is_not_in_the_index_is_not_offered_for_following() {
+        let dir = tree_project("boardunknown");
+        std::fs::write(
+            dir.join("top.sv"),
+            "module top(input clk, output [3:0] q);\n  counter u0 (.clk(clk), .q(q));\nendmodule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("counter.sv"),
+            "module counter(input clk, output [3:0] q);\n  reg [3:0] q;\nendmodule\n",
+        )
+        .unwrap();
+        let tops = dir.join("top.sv").to_string_lossy().to_string();
+        let cs = dir.join("counter.sv").to_string_lossy().to_string();
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        a.center = Center::Board;
+        assert!(
+            a.load_files(&[tops.clone(), cs.clone()], &tops),
+            "the design elaborates: {}",
+            a.status
+        );
+        // the module is in the design, but nothing has been indexed, so there is no
+        // declaration the app could name: no jump is promised
+        assert!(
+            !a.index.knows(&cs),
+            "counter.sv is not in the index to begin with"
+        );
+        let chip = a
+            .lay
+            .boxes
+            .iter()
+            .find(|b| !b.is_gen && b.module == "counter")
+            .expect("the board still draws the instance");
+        let world = Pos2::new(
+            (chip.rect[0] + chip.rect[2]) / 2.0,
+            (chip.rect[1] + chip.rect[3]) / 2.0,
+        );
+        a.zoom = 1.0;
+        a.origin = Vec2::ZERO;
+        a.cam = Pos2::new(300.0, 250.0).to_vec2() - world.to_vec2();
+        let screen = a.to_screen(world);
+        let ctx = Context::default();
+        let paint = |a: &mut App, events: Vec<egui::Event>| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let (resp, painter) =
+                        ui.allocate_painter(Vec2::new(800.0, 600.0), Sense::click_and_drag());
+                    a.origin = resp.rect.min.to_vec2();
+                    a.paint_board(&resp, &painter, resp.rect, &ctx);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let mv = || egui::Event::PointerMoved(screen);
+        paint(&mut a, vec![mv()]);
+        paint(
+            &mut a,
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::CTRL), mv()],
+        );
+        assert!(
+            a.board_follow.is_none(),
+            "there is no declaration to promise a jump to"
+        );
+        let press = |pressed: bool| egui::Event::PointerButton {
+            pos: screen,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        paint(&mut a, vec![press(true)]);
+        paint(&mut a, vec![press(false)]);
+        assert!(
+            a.open_files.is_empty(),
+            "and the click did not invent a file to open: {:?}",
+            a.open_files
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

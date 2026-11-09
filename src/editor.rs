@@ -1109,6 +1109,16 @@ fn set_selection(ctx: &egui::Context, id: egui::Id, sel: (usize, usize)) {
     egui::TextEdit::store_state(ctx, id, st);
 }
 
+impl EditorState {
+    /// The char offset a `jump` asked this editor to reveal, until the draw pass has
+    /// consumed it. The drawing code reads the field directly; only the tests read it
+    /// through here, which is why it is test-only.
+    #[cfg(test)]
+    pub fn pending_scroll(&self) -> Option<usize> {
+        self.scroll_to
+    }
+}
+
 /// Move the caret to a char range in `path`'s editor and scroll it into view
 /// (used by go-to-definition). Selects the target so it is highlighted.
 pub fn jump(
@@ -1125,6 +1135,85 @@ pub fn jump(
     ctx.memory_mut(|m| m.request_focus(id));
 }
 
+/// The thin rects to underline the shown char range `a..b` — one per visual row the
+/// name spans. Word wrap can break a long line in the middle of a name, and one
+/// rect across that break would underline half the editor.
+/// Colours shared by the drawing code and its tests: the pair of boxes drawn around
+/// a bracket/block keyword and its partner, and the pill that names what a collapsed
+/// fold is hiding.
+pub(crate) fn pair_hl() -> Color32 {
+    Color32::from_rgba_unmultiplied(0x5b, 0xa9, 0xff, 40)
+}
+pub(crate) fn pair_edge() -> Color32 {
+    Color32::from_rgba_unmultiplied(0x5b, 0xa9, 0xff, 150)
+}
+pub(crate) fn fold_mark_bg() -> Color32 {
+    Color32::from_rgba_unmultiplied(0x6b, 0x7a, 0x99, 46)
+}
+pub(crate) fn fold_mark_fg() -> Color32 {
+    Color32::from_rgba_unmultiplied(0x8a, 0x93, 0xa8, 235)
+}
+
+/// Rects covering the shown characters `a..b` of the galley: one per visual row the
+/// range spans, because word wrap can cut a name — or half of a matched pair — in two.
+/// `thin` picks a rule at the baseline (the follow underline) or a box over the whole
+/// row height (a matched pair).
+fn text_runs(
+    galley: &egui::Galley,
+    origin: Pos2,
+    a: usize,
+    b: usize,
+    clip: Rect,
+    thin: Option<f32>,
+) -> Vec<Rect> {
+    if b <= a {
+        return Vec::new();
+    }
+    let row_rect = |p: Rect, x0: f32, x1: f32| -> Rect {
+        match thin {
+            Some(t) => Rect::from_min_max(
+                origin + Pos2::new(x0, p.max.y - t * 2.2).to_vec2(),
+                origin + Pos2::new(x1, p.max.y - t).to_vec2(),
+            ),
+            None => Rect::from_min_max(
+                origin + Pos2::new(x0, p.min.y - 1.5).to_vec2(),
+                origin + Pos2::new(x1, p.max.y + 1.5).to_vec2(),
+            ),
+        }
+    };
+    let pa = galley.pos_from_cursor(CCursor::new(a));
+    let pb = galley.pos_from_cursor(CCursor::new(b));
+    let mut out: Vec<Rect> = Vec::new();
+    if (pa.min.y - pb.min.y).abs() < 1.0 {
+        let r = row_rect(pa, pa.min.x.min(pb.min.x), pa.min.x.max(pb.min.x));
+        if r.intersects(clip) {
+            out.push(r);
+        }
+        return out;
+    }
+    // the range is split by a wrap: one run per row, ending where the row ends
+    let mut start = a;
+    while start < b {
+        let p = galley.pos_from_cursor(CCursor::new(start));
+        let mut end = start + 1;
+        let mut x1 = galley.pos_from_cursor(CCursor::new(end)).min.x;
+        while end < b {
+            let q = galley.pos_from_cursor(CCursor::new(end));
+            if (q.min.y - p.min.y).abs() >= 1.0 {
+                break;
+            }
+            x1 = q.min.x;
+            end += 1;
+        }
+        let r = row_rect(p, p.min.x.min(x1), p.min.x.max(x1));
+        if r.intersects(clip) {
+            out.push(r);
+        }
+        start = end.max(start + 1);
+    }
+    out
+}
+
 /// Draw the editor for `text` inside pane `pane`. `active` marks the focused
 /// pane (only it consumes the global find/replace/zoom shortcuts). Returns
 /// `true` when the text was modified.
@@ -1133,8 +1222,12 @@ pub fn jump(
 /// at the end of that line (used for simulation value hints). `diags` are the
 /// syntax diagnostics of this very buffer: the line is squiggled, the gutter gets
 /// a red dot, the overview rail a red tick, and hovering names the problem.
-/// `goto_req` is set to the char offset under a Ctrl+Click so the caller can
-/// resolve go-to-definition (the `TextEdit` has already moved the caret there).
+/// `follow` are the names of this buffer that a Ctrl+Click would land on a
+/// declaration for (`index::ProjectIndex::followable`): while Ctrl is held they are
+/// underlined, and the pointer turns into a hand over them. `goto_req` is set to the
+/// char offset under a Ctrl+Click — or under F12, which follows the name the caret
+/// is in — so the caller can resolve go-to-definition (the `TextEdit` has already
+/// moved the caret there).
 pub fn show(
     ui: &mut egui::Ui,
     th: &Theme,
@@ -1146,6 +1239,7 @@ pub fn show(
     gutter: Option<&crate::git::Gutter>,
     hints: &[(usize, String)],
     diags: &[crate::diag::Diag],
+    follow: &[crate::index::Follow],
     goto_req: &mut Option<usize>,
     regions: &[crate::index::Region],
     folded: &mut std::collections::BTreeSet<usize>,
@@ -1157,12 +1251,15 @@ pub fn show(
 
     // ---- global editor shortcuts (only the active pane reacts)
     let (mut want_find, mut want_replace, mut want_goto, mut zoom) = (false, false, false, 0i32);
+    let mut want_def = false;
     let mut fold_toggle: Option<usize> = None; // real header line to fold/unfold
     if active {
         ctx.input_mut(|i| {
             want_find = i.consume_key(Modifiers::COMMAND, Key::F);
             want_replace = i.consume_key(Modifiers::COMMAND, Key::H);
             want_goto = i.consume_key(Modifiers::COMMAND, Key::G);
+            // F12 follows the name the caret is in, like Ctrl+Click does.
+            want_def = i.consume_key(Modifiers::NONE, Key::F12);
             // Alt+Z toggles word wrap (VS Code's default binding). On Linux/X11
             // Alt+letter ALSO emits a Text event, which the focused TextEdit
             // would otherwise insert as "z" — so strip that text event here.
@@ -1350,6 +1447,10 @@ pub fn show(
     let ppos = ui.input(|i| i.pointer.hover_pos());
     let pclicked = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
     let mut fold_click: Option<usize> = None;
+    // boxes of the matched pair (edges are drawn above the glyphs) and the marks
+    // naming what each collapsed fold hides: `(rect, label, real header line)`
+    let mut pair_boxes: Vec<Rect> = Vec::new();
+    let mut fold_marks: Vec<(Rect, String, usize)> = Vec::new();
     // Syntax diagnostics: hit rects for the hover tooltip (collected while the
     // rows are painted, shown after the scroll area so it floats above it) and
     // the shown lines that need a mark on the overview rail.
@@ -1398,13 +1499,15 @@ pub fn show(
                 // Ctrl+Click on the text area → request go-to-definition for the
                 // identifier the caret landed on. The caret offset is in shown
                 // coordinates; translate it to real coordinates before handing off.
-                if out.response.clicked() {
-                    let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-                    if ctrl {
-                        if let Some(r) = out.cursor_range {
-                            *goto_req = Some(fold::caret_to_real(&proj, r.primary.index.0));
-                        }
-                    }
+                if out.response.clicked()
+                    && ui.input(|i| i.modifiers.ctrl || i.modifiers.command)
+                    && let Some(r) = out.cursor_range
+                {
+                    *goto_req = Some(fold::caret_to_real(&proj, r.primary.index.0));
+                }
+                // F12: the same jump, from wherever the caret already is.
+                if want_def && let Some(r) = out.cursor_range {
+                    *goto_req = Some(fold::caret_to_real(&proj, r.primary.index.0));
                 }
                 // current line highlight and find matches go behind the glyphs
                 if out.response.has_focus() || ctx.memory(|m| m.has_focus(id)) {
@@ -1443,7 +1546,146 @@ pub fn show(
                         scroll_target = Some(r);
                     }
                 }
+                // Ctrl held: a subtle underline says "this name can be followed",
+                // and the pointer becomes a hand over it. The list is produced by the
+                // same resolution a Ctrl+Click uses (`index::followable`), so an
+                // underlined name really jumps and a name the index has never seen
+                // stays plain. Underlines are cheap enough to draw only while the key
+                // is down — the caller passes an empty list otherwise.
+                if !follow.is_empty() {
+                    let col = th.accent.gamma_multiply(0.72);
+                    let hp = ui.input(|i| i.pointer.hover_pos());
+                    let mut hand = false;
+                    for f in follow.iter().take(4000) {
+                        // real offsets -> shown offsets: a name inside a folded region
+                        // has no shown offsets, so nothing to underline
+                        let (Some(a), Some(b)) = (
+                            fold::caret_real_to_shown(&proj, f.start),
+                            fold::caret_real_to_shown(&proj, f.end),
+                        ) else {
+                            continue;
+                        };
+                        for r in text_runs(galley, origin, a, b, clip, Some(1.4)) {
+                            if hp.is_some_and(|pp| r.expand(2.0).contains(pp)) {
+                                hand = true;
+                            }
+                            shapes.push(Shape::rect_filled(r, 0.0, col));
+                        }
+                    }
+                    if hand {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                }
+
+                // Matching pairs: the bracket or block keyword the caret sits on, and
+                // the one it belongs to, both boxed — `(` with `)`, `[` with `]`, `{`
+                // with `}`, and in HDL `begin` with `end`, `case` with `endcase`,
+                // `module` with `endmodule`. It answers "which block am I in, and where
+                // does it stop" without scrolling for the other half. Only for a caret
+                // that is a point (a selection means something else is being worked on),
+                // and only the halves on screen: a partner inside a collapsed body stays
+                // hidden with it rather than floating out.
+                if let Some(r) = out.cursor_range
+                    && r.primary.index.0 == r.secondary.index.0
+                    && let Some(pair) =
+                        fold::match_pair(text, lang, fold::caret_to_real(&proj, r.primary.index.0))
+                {
+                    for (s, e) in [pair.open, pair.close] {
+                        let (Some(a), Some(b)) = (
+                            fold::caret_real_to_shown(&proj, s),
+                            fold::caret_real_to_shown(&proj, e),
+                        ) else {
+                            continue;
+                        };
+                        for rr in text_runs(galley, origin, a, b, clip, None) {
+                            shapes.push(Shape::rect_filled(rr, 1.5, pair_hl()));
+                            pair_boxes.push(rr);
+                        }
+                    }
+                }
+
+                // A collapsed body leaves its header line looking like every other
+                // line, so the hidden part is named where it used to start: `...` plus
+                // how many lines are out of sight. Clicking the mark opens it again.
+                if !proj.fold_markers.is_empty() {
+                    let shown_chars: Vec<char> = proj.shown.chars().collect();
+                    let starts = fold::char_starts(&proj.shown);
+                    for &(sl, hdr, hidden) in &proj.fold_markers {
+                        if sl == 0 || sl > starts.len() {
+                            continue;
+                        }
+                        let ls = starts[sl - 1];
+                        let le = if sl < starts.len() {
+                            starts[sl] - 1
+                        } else {
+                            shown_chars.len()
+                        };
+                        // the mark belongs at the end of the text, not past a run of
+                        // trailing blanks
+                        let mut e = le.min(shown_chars.len());
+                        while e > ls && matches!(shown_chars[e - 1], ' ' | '\t') {
+                            e -= 1;
+                        }
+                        let p = galley.pos_from_cursor(CCursor::new(e));
+                        let label = if hidden == 1 {
+                            " ... 1 line hidden".to_string()
+                        } else {
+                            format!(" ... {hidden} lines hidden")
+                        };
+                        let g = ui.painter().layout_no_wrap(
+                            label.clone(),
+                            FontId::monospace((size * 0.92).max(8.0)),
+                            fold_mark_fg(),
+                        );
+                        let w = g.size().x;
+                        let mut x = origin.x + p.max.x + 2.0;
+                        if x + w > clip.right() {
+                            // a long line leaves no room at the end of it: keep the
+                            // mark on screen by pinning it to the right edge
+                            x = (clip.right() - w - 4.0).max(clip.left() + 4.0);
+                        }
+                        let r = Rect::from_min_max(
+                            Pos2::new(x, origin.y + p.min.y - 1.0),
+                            Pos2::new(x + w, origin.y + p.max.y + 1.0),
+                        );
+                        shapes.push(Shape::rect_filled(r, 2.0, fold_mark_bg()));
+                        fold_marks.push((r, label, hdr));
+                    }
+                }
+
                 ui.painter().set(under, Shape::Vec(shapes));
+
+                // the pair edges go on top of the glyphs, so the box is visible over
+                // the character it is drawn around
+                for rr in &pair_boxes {
+                    ui.painter().rect_stroke(
+                        *rr,
+                        1.5,
+                        Stroke::new(1.0, pair_edge()),
+                        egui::StrokeKind::Middle,
+                    );
+                }
+                for (r, label, hdr) in &fold_marks {
+                    ui.painter().text(
+                        Pos2::new(r.min.x + 2.0, r.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        label,
+                        FontId::monospace((size * 0.92).max(8.0)),
+                        fold_mark_fg(),
+                    );
+                    if ppos.is_some_and(|pp| r.contains(pp)) {
+                        ui.painter().rect_stroke(
+                            *r,
+                            2.0,
+                            Stroke::new(1.0, th.accent),
+                            egui::StrokeKind::Middle,
+                        );
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        if pclicked {
+                            fold_click = Some(*hdr);
+                        }
+                    }
+                }
 
                 // line numbers (real) + fold chevrons + inline value hints
                 // A chevron marks EVERY foldable header line (not just collapsed
@@ -2151,6 +2393,525 @@ mod tests {
         }
     }
 
+    // --- follow-a-declaration underlines ---------------------------------
+
+    /// The contract on either side of the underline: the caller decides *when* the
+    /// follow list is passed (it passes one only while Ctrl is held), and the editor
+    /// draws one thin rule per name, nothing else.
+    #[test]
+    fn a_follow_list_draws_one_rule_per_name_and_an_empty_one_draws_nothing() {
+        let th = Theme::dark();
+        let ctx = egui::Context::default();
+        let text = "module top;\n  counter u0 (.clk(clk));\n  wire clk;\nendmodule\n";
+        let mut ix = crate::index::ProjectIndex::default();
+        ix.set("top.sv", text, crate::editor::Lang::Verilog);
+        ix.set(
+            "counter.sv",
+            "module counter;\nendmodule\n",
+            crate::editor::Lang::Verilog,
+        );
+        let follow = ix.followable("top.sv");
+        assert!(
+            follow
+                .iter()
+                .any(|f| f.name == "counter" && f.path == "counter.sv"),
+            "the module name is followable across files: {follow:?}"
+        );
+
+        let underlines = |follow: &[crate::index::Follow]| -> usize {
+            let col = th.accent.gamma_multiply(0.72);
+            let mut st = EditorState::default();
+            let mut text = text.to_string();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(520.0, 320.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut goto = None;
+                    let mut folded = std::collections::BTreeSet::new();
+                    show(
+                        ui,
+                        &th,
+                        &mut st,
+                        "top.sv",
+                        &mut text,
+                        0,
+                        true,
+                        None,
+                        &[],
+                        &[],
+                        follow,
+                        &mut goto,
+                        &[],
+                        &mut folded,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            // the underline goes onto the layer *behind* the glyphs, which is set as
+            // one `Shape::Vec`, so counting means walking into it
+            fn count(shapes: &[egui::Shape], col: egui::Color32) -> usize {
+                shapes
+                    .iter()
+                    .map(|s| match s {
+                        egui::Shape::Vec(v) => count(v, col),
+                        egui::Shape::Rect(r) if r.fill == col => 1,
+                        _ => 0,
+                    })
+                    .sum()
+            }
+            out.shapes
+                .iter()
+                .map(|cs| count(std::slice::from_ref(&cs.shape), col))
+                .sum()
+        };
+        let with = underlines(&follow);
+        assert!(
+            with >= follow.len(),
+            "one rule per followable name ({} names), got {with}",
+            follow.len()
+        );
+        assert_eq!(
+            underlines(&[]),
+            0,
+            "no follow list, no underlines: the key is not held"
+        );
+    }
+
+    /// F12 follows the name the caret is in, for hands that stay on the keyboard.
+    #[test]
+    fn f12_asks_for_the_definition_at_the_caret() {
+        let th = Theme::dark();
+        let ctx = egui::Context::default();
+        let text = "module top;\n  counter u0 ();\nendmodule\n";
+        let mut st = EditorState::default();
+        // put the caret inside the word `counter` first, the way a click would
+        let off = text.find("counter").unwrap() + 3;
+        jump(&ctx, &mut st, "top.sv", 0, off, off);
+        let mut text = text.to_string();
+        let mut got = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(520.0, 320.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::F12,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::default(),
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let mut folded = std::collections::BTreeSet::new();
+                show(
+                    ui,
+                    &th,
+                    &mut st,
+                    "top.sv",
+                    &mut text,
+                    0,
+                    true,
+                    None,
+                    &[],
+                    &[],
+                    &[],
+                    &mut got,
+                    &[],
+                    &mut folded,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(
+            got,
+            Some(off),
+            "F12 hands over the offset of the name under the caret"
+        );
+    }
+
+    // --- folded code, and the matching pairs the caret is on --------------
+
+    fn count(shapes: &[egui::Shape], col: egui::Color32) -> usize {
+        shapes
+            .iter()
+            .map(|s| match s {
+                egui::Shape::Vec(v) => count(v, col),
+                egui::Shape::Rect(r) if r.fill == col => 1,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    fn marks(out: &egui::FullOutput, col: egui::Color32) -> Vec<Rect> {
+        fn walk(shapes: &[egui::Shape], col: egui::Color32, out: &mut Vec<Rect>) {
+            for sh in shapes {
+                match sh {
+                    egui::Shape::Vec(v) => walk(v, col, out),
+                    egui::Shape::Rect(r) if r.fill == col => out.push(r.rect),
+                    _ => {}
+                }
+            }
+        }
+        let mut v = Vec::new();
+        for cs in &out.shapes {
+            walk(std::slice::from_ref(&cs.shape), col, &mut v);
+        }
+        v
+    }
+
+    /// A collapsed body looks like an ordinary line, which is how people end up
+    /// believing text vanished. The mark names what is out of sight at the point it
+    /// was hidden, and clicking the mark is a way back that does not require finding
+    /// the chevron in the gutter.
+    #[test]
+    fn a_folded_body_says_what_it_hides_and_its_mark_opens_it_again() {
+        let th = Theme::dark();
+        let ctx = egui::Context::default();
+        let src = "module m;\n  begin\n    a;\n    b;\n  end\nendmodule\n";
+        let regions = crate::index::fold_regions(src, Lang::Verilog);
+        let run =
+            |folded: &mut std::collections::BTreeSet<usize>, pointer: Option<Pos2>, click: bool| {
+                let mut st = EditorState::default();
+                let mut text = src.to_string();
+                let mut events = Vec::new();
+                if let Some(p) = pointer {
+                    events.push(egui::Event::PointerMoved(p));
+                    if click {
+                        events.push(egui::Event::PointerButton {
+                            pos: p,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::default(),
+                        });
+                    }
+                }
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::Vec2::new(520.0, 320.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let mut goto = None;
+                        show(
+                            ui,
+                            &th,
+                            &mut st,
+                            "m.sv",
+                            &mut text,
+                            0,
+                            true,
+                            None,
+                            &[],
+                            &[],
+                            &[],
+                            &mut goto,
+                            &regions,
+                            folded,
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+                out
+            };
+
+        // nothing collapsed: no mark anywhere
+        let mut open = std::collections::BTreeSet::new();
+        let out = run(&mut open, None, false);
+        assert_eq!(
+            count(
+                &out.shapes
+                    .iter()
+                    .map(|cs| cs.shape.clone())
+                    .collect::<Vec<_>>(),
+                fold_mark_bg()
+            ),
+            0,
+            "an open file has nothing hidden to name"
+        );
+
+        let mut folded = std::collections::BTreeSet::from([2usize]); // the `begin` line
+        let out = run(&mut folded, None, false);
+        let mark = marks(&out, fold_mark_bg());
+        assert_eq!(mark.len(), 1, "one mark for the one collapsed body");
+        let said = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .any(|t| t.contains("...") && t.contains("3 lines hidden"));
+        assert!(
+            said,
+            "and it says how much is out of sight, in words, next to the dots"
+        );
+
+        // clicking the mark opens the fold again
+        let mid = mark[0].center();
+        run(&mut folded, Some(mid), true);
+        assert!(
+            folded.is_empty(),
+            "the click toggled the fold back open: {folded:?}"
+        );
+        // …and the mark is gone with it
+        assert_eq!(
+            marks(&run(&mut folded, None, false), fold_mark_bg()).len(),
+            0,
+            "nothing hidden, nothing marked"
+        );
+    }
+
+    /// The caret's bracket, and the one it belongs to, are boxed together — the same
+    /// for `begin`/`end` and `case`/`endcase`.
+    #[test]
+    fn a_matched_pair_is_marked_at_both_ends() {
+        let th = Theme::dark();
+        let ctx = egui::Context::default();
+        let boxes = |src: &str, caret: usize| -> usize {
+            let mut st = EditorState::default();
+            jump(&ctx, &mut st, "m.sv", 0, caret, caret);
+            let mut text = src.to_string();
+            let regions = crate::index::fold_regions(src, Lang::Verilog);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(520.0, 320.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut goto = None;
+                    let mut folded = std::collections::BTreeSet::new();
+                    show(
+                        ui,
+                        &th,
+                        &mut st,
+                        "m.sv",
+                        &mut text,
+                        0,
+                        true,
+                        None,
+                        &[],
+                        &[],
+                        &[],
+                        &mut goto,
+                        &regions,
+                        &mut folded,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            count(
+                &out.shapes
+                    .iter()
+                    .map(|cs| cs.shape.clone())
+                    .collect::<Vec<_>>(),
+                pair_hl(),
+            )
+        };
+
+        let boxes_at = |src: &str, caret: usize| -> Vec<Rect> {
+            let mut st = EditorState::default();
+            jump(&ctx, &mut st, "m.sv", 0, caret, caret);
+            let mut text = src.to_string();
+            let regions = crate::index::fold_regions(src, Lang::Verilog);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(520.0, 320.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut goto = None;
+                    let mut folded = std::collections::BTreeSet::new();
+                    show(
+                        ui,
+                        &th,
+                        &mut st,
+                        "m.sv",
+                        &mut text,
+                        0,
+                        true,
+                        None,
+                        &[],
+                        &[],
+                        &[],
+                        &mut goto,
+                        &regions,
+                        &mut folded,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            let mut v = marks(&out, pair_hl());
+            v.sort_by(|a, b| a.min.x.partial_cmp(&b.min.x).unwrap());
+            v
+        };
+
+        let src = "module m;\n  assign y = (a & b);\nendmodule\n";
+        // the caret drawn just inside the `(`, i.e. between it and `a`
+        let inside = src.find("(a").unwrap() + 1;
+        assert_eq!(
+            boxes(src, inside),
+            2,
+            "both parens of the pair the caret is in"
+        );
+        let mod_at = src.find("module m").unwrap() + 3;
+        assert_eq!(
+            boxes(src, mod_at),
+            2,
+            "module and endmodule are a pair the caret can sit on"
+        );
+        assert_eq!(
+            boxes(src, src.find("assign").unwrap() + 2),
+            0,
+            "an ordinary name has no partner to mark"
+        );
+
+        // and the two boxes are the two characters, not one band across the line
+        let inside = src.find("(a").unwrap() + 1;
+        let pair = boxes_at(src, inside);
+        assert_eq!(pair.len(), 2);
+        assert!(
+            pair[0].max.x < pair[1].min.x,
+            "the opening box is left of the closing one: {pair:?}"
+        );
+        assert!(
+            (pair[0].max.x - pair[1].max.x).abs() > 8.0,
+            "they are one character each, not one rectangle over the whole expression"
+        );
+    }
+
+    /// When one half of a pair is inside a collapsed body, only the half that is on
+    /// screen gets a box: the mark follows what the person can actually see.
+    #[test]
+    fn a_pair_half_hidden_by_a_fold_marks_only_the_half_that_shows() {
+        let th = Theme::dark();
+        let ctx = egui::Context::default();
+        let src = "module m;\n  begin\n    a;\n  end\nendmodule\n";
+        let regions = crate::index::fold_regions(src, Lang::Verilog);
+        let boxes = |folded: &mut std::collections::BTreeSet<usize>, caret: usize| -> usize {
+            let mut st = EditorState::default();
+            jump(&ctx, &mut st, "m.sv", 0, caret, caret);
+            let mut text = src.to_string();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(520.0, 320.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut goto = None;
+                    show(
+                        ui,
+                        &th,
+                        &mut st,
+                        "m.sv",
+                        &mut text,
+                        0,
+                        true,
+                        None,
+                        &[],
+                        &[],
+                        &[],
+                        &mut goto,
+                        &regions,
+                        folded,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            count(
+                &out.shapes
+                    .iter()
+                    .map(|cs| cs.shape.clone())
+                    .collect::<Vec<_>>(),
+                pair_hl(),
+            )
+        };
+        let begin = src.find("begin").unwrap() + 2;
+        assert_eq!(boxes(&mut std::collections::BTreeSet::new(), begin), 2);
+        let mut folded = std::collections::BTreeSet::from([2usize]);
+        // the run that paints both the box and the mark, so their geometry can be
+        // compared rather than just counted
+        let st_box = {
+            let mut st = EditorState::default();
+            jump(&ctx, &mut st, "m.sv", 0, begin, begin);
+            let mut text = src.to_string();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(520.0, 320.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut goto = None;
+                    show(
+                        ui,
+                        &th,
+                        &mut st,
+                        "m.sv",
+                        &mut text,
+                        0,
+                        true,
+                        None,
+                        &[],
+                        &[],
+                        &[],
+                        &mut goto,
+                        &regions,
+                        &mut folded,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let pair = marks(&st_box, pair_hl());
+        assert_eq!(pair.len(), 1, "only `begin` is on screen to box");
+        let mark = marks(&st_box, fold_mark_bg());
+        assert_eq!(mark.len(), 1, "and the hidden body is named once");
+        assert_eq!(
+            boxes(&mut folded, begin),
+            1,
+            "its `end` is hidden inside the fold, so only `begin` is boxed"
+        );
+        // placement: the mark belongs to the line that hides a body — on that line,
+        // after its text, and inside the pane
+        let (b, m) = (pair[0], mark[0]);
+        assert!(
+            m.center().y > b.min.y - 4.0 && m.center().y < b.max.y + 4.0,
+            "the mark sits on the folding line, not on its neighbour: box {b:?} mark {m:?}"
+        );
+        assert!(
+            m.min.x > b.max.x,
+            "and past the end of that line's text: box {b:?} mark {m:?}"
+        );
+        assert!(
+            m.max.x <= 520.0 && m.min.y >= 0.0,
+            "still inside the pane: {m:?}"
+        );
+    }
+
     // --- syntax diagnostics in the editor ---------------------------------
     //
     // A squiggle nobody can see is a bug nobody can find, so the marks the
@@ -2192,6 +2953,7 @@ mod tests {
                     None,
                     &[],
                     diags,
+                    &[],
                     &mut goto,
                     &[],
                     &mut folded,
@@ -2226,9 +2988,19 @@ mod tests {
         let out = run(None, &diags);
         let (squiggles, dots, ticks) = marks(&out);
         assert_eq!(squiggles, 1, "one wavy underline under the bad line");
-        assert_eq!(dots, 1, "a dot in the gutter, so the mark survives long files");
-        assert_eq!(ticks, 1, "a tick on the overview rail, so it is findable off-screen");
-        assert_eq!(marks(&run(None, &[])), (0, 0, 0), "a clean buffer shows no marks");
+        assert_eq!(
+            dots, 1,
+            "a dot in the gutter, so the mark survives long files"
+        );
+        assert_eq!(
+            ticks, 1,
+            "a tick on the overview rail, so it is findable off-screen"
+        );
+        assert_eq!(
+            marks(&run(None, &[])),
+            (0, 0, 0),
+            "a clean buffer shows no marks"
+        );
 
         // hovering the squiggled line names the problem: the reason, not a guess
         let mid = out
