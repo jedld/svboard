@@ -1002,21 +1002,16 @@ impl App {
                 }
             }
         }
-        if a.files.is_empty() {
-            for c in [
-                "examples/python/counter.sv",
-                "svboard/examples/python/counter.sv",
-            ] {
-                if std::path::Path::new(c).exists() {
-                    a.load_file(c);
-                    break;
-                }
-            }
-        } else {
-            for f in a.files.clone() {
-                a.load_file(&f);
-            }
+        for f in a.files.clone() {
+            a.load_file(&f);
         }
+        // Nothing opened leaves the window empty on purpose, and the middle then
+        // shows the welcome card (`welcome_card`). It used to reach for
+        // `examples/python/counter.sv` when the working directory happened to be the
+        // source tree, so a fresh window came up explaining some `counter8` nobody
+        // asked for — and an installed binary, which has no such folder, came up
+        // blank anyway. The same example is one button away on the card, found
+        // wherever it actually lives (`bundled_example`).
         // board support: (re)scan definitions for the opened project
         a.board_reg = board::Registry::load(a.project_root.as_deref());
         a.resync_board();
@@ -2589,7 +2584,49 @@ impl App {
     /// The middle of the window: the editors, the circuit board, or the two of
     /// them sharing the space. Split out of `ui` because a headless test can
     /// check that a split really gives the board a half instead of the whole.
+    /// The card an empty window shows instead of a blank canvas. It answers the
+    /// three questions a first run asks — what do I open, where is everything, how do
+    /// I make it move — and then gets out of the way: as soon as a design or a file is
+    /// on screen, `welcome_wanted` is false and the card is gone.
+    fn welcome(&mut self, ui: &mut egui::Ui) {
+        let th = self.th;
+        let busy = self.dlg.pending();
+        let recents = std::mem::take(&mut self.recents);
+        let example = bundled_example();
+        let chose = welcome_card(
+            ui,
+            &th,
+            &about::BUILD.version_line(),
+            &recents,
+            example.as_deref(),
+            busy,
+        );
+        self.recents = recents;
+        match chose {
+            Welcome::Nothing => {}
+            Welcome::OpenFolder => self.open_folder_dialog(),
+            Welcome::OpenDesign => self.open_design_dialog(),
+            Welcome::NewDesign => self.new_design_dialog(),
+            Welcome::Recent(p) => self.open_folder(p),
+            Welcome::Demo(f) => {
+                self.load_file(&f);
+                if let Some(dir) = std::path::Path::new(&f).parent() {
+                    self.set_root(dir.to_path_buf());
+                }
+                self.center_on_board();
+                self.status = format!("loaded {f} — press Space to run, → to step");
+            }
+        }
+    }
+
     fn center_view(&mut self, ui: &mut egui::Ui, ctx: &Context) {
+        if welcome_wanted(
+            !self.loaded && self.lay.boxes.is_empty(),
+            self.open_files.len(),
+        ) {
+            self.welcome(ui);
+            return;
+        }
         match self.center {
             Center::Source => self.render_panes(ui, ctx),
             Center::Board => self.board_area(ui, ctx),
@@ -3361,6 +3398,7 @@ impl App {
         self.status = match kind {
             dialogs::Kind::Design => "waiting for design file…",
             dialogs::Kind::Folder => "waiting for project folder…",
+            dialogs::Kind::NewDesign => "waiting for a place to write the new design…",
             dialogs::Kind::Export => "waiting for export target…",
             dialogs::Kind::Wave => "waiting for waveform file…",
             dialogs::Kind::SaveState => "waiting for a place to write the state…",
@@ -3397,6 +3435,7 @@ impl App {
                     Err(e) => format!("export failed: {e}"),
                 };
             }
+            (dialogs::Kind::NewDesign, Some(p)) => self.new_design_at(&p),
             (dialogs::Kind::Wave, Some(p)) => self.load_waves_vcd(&p),
             (dialogs::Kind::SaveState, Some(p)) => self.save_state_to(&p),
             (dialogs::Kind::OpenState, Some(p)) => self.load_state_path(&p),
@@ -3443,6 +3482,68 @@ impl App {
             session::push_recent(&r, &self.files.clone());
             self.refresh_recents();
         }
+    }
+
+    /// Ask where to write a brand-new design. Offered by the File menu and by the
+    /// card a fresh window shows, so "start a project" is one click from an empty
+    /// window rather than something the person has to infer.
+    fn new_design_dialog(&mut self) {
+        self.start_dialog(dialogs::Kind::NewDesign, move || {
+            dialogs::picked(
+                rfd::FileDialog::new()
+                    .set_title("New design")
+                    .set_file_name("top.sv")
+                    .add_filter("SystemVerilog", &["sv", "v"])
+                    .save_file(),
+            )
+        });
+    }
+
+    /// Write the starter module the chosen name implies, then make its folder the
+    /// project and show it: a new design arrives as a project, because that is how
+    /// everything else in svboard (Explorer, sessions, board definitions, builds)
+    /// is reached.
+    fn new_design_at(&mut self, p: &std::path::Path) {
+        let name = match self.write_new_design(p) {
+            Ok(name) => name,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        if let Some(dir) = p.parent() {
+            self.set_root(dir.to_path_buf());
+        }
+        self.open_file_tab(&name);
+        self.load_file(&name);
+        self.center_on_board();
+        if let Some(r) = self.project_root.clone() {
+            session::push_recent(&r, &self.files.clone());
+            self.refresh_recents();
+        }
+        self.status = format!(
+            "created {} — a module with clk, rst and a counter: press Space to run it",
+            short_name(&name)
+        );
+    }
+
+    /// Write the starter module itself. Split from the opening so the question
+    /// "does this refuse to overwrite what is already there?" is answerable in a test
+    /// without dragging a project root, a tab and the recent-folders file along with
+    /// it — a test writing that file would edit the developer's own list.
+    fn write_new_design(&mut self, p: &std::path::Path) -> Result<String, String> {
+        if p.exists() {
+            return Err(format!(
+                "not written, something is already there: {}",
+                p.display()
+            ));
+        }
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let text = files::template_for(&p.to_string_lossy(), "");
+        std::fs::write(p, text).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+        Ok(p.to_string_lossy().to_string())
     }
 
     fn open_folder_dialog(&mut self) {
@@ -5033,6 +5134,260 @@ fn count_items(items: &[ast::GenItem]) -> usize {
 }
 
 /// Human word for a definition kind, for the goto status line.
+/// Should the middle of the window be the welcome card? Not simply "no design": a
+/// person may have text open in a tab with nothing elaborated, and then the code is
+/// what they are looking at, not a help screen. `nothing_shown` folds "nothing
+/// elaborated" and "nothing drawn on the board" together, so a design that failed to
+/// parse still gets a board (with its squiggles) rather than the card.
+fn welcome_wanted(nothing_shown: bool, tabs: usize) -> bool {
+    nothing_shown && tabs == 0
+}
+
+/// Where the fresh-window card asks to go next; the caller does the work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Welcome {
+    Nothing,
+    OpenFolder,
+    OpenDesign,
+    NewDesign,
+    /// the bundled counter example, at this path
+    Demo(String),
+    Recent(PathBuf),
+}
+
+/// Where the bundled counter example lives, if this run can see one: a source
+/// checkout, the folder above it, or the data directory `make install` fills. A binary
+/// installed without those sources simply loses that one button.
+fn bundled_example() -> Option<String> {
+    let mut tries: Vec<PathBuf> = vec![
+        "examples/python/counter.sv".into(),
+        "svboard/examples/python/counter.sv".into(),
+        "../examples/python/counter.sv".into(),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            tries.push(dir.join("../share/svboard/examples/python/counter.sv"));
+            tries.push(dir.join("../examples/python/counter.sv"));
+            tries.push(dir.join("examples/python/counter.sv"));
+        }
+    }
+    tries
+        .into_iter()
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+/// Draw the welcome card and report what was chosen. Split out from `App::welcome` so
+/// a headless test can click it, and so its buttons *are* the File menu's actions
+/// rather than a parallel copy of that logic.
+///
+/// The actions column and the "where is everything" column go side by side in a wide
+/// middle of the window and stack in a narrow one. Stacking them always made the card
+/// taller than a short window — with a couple of recent projects in it, the last lines
+/// fell behind a scrollbar nobody was told about.
+fn welcome_card(
+    ui: &mut egui::Ui,
+    th: &Theme,
+    version: &str,
+    recents: &[session::Recent],
+    example: Option<&str>,
+    busy: bool,
+) -> Welcome {
+    let mut chose = Welcome::Nothing;
+    let avail = ui.available_size();
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .max_width(avail.x)
+        .show(ui, |ui| {
+            ui.push_id("welcome-card", |ui| {
+                ui.set_max_width(avail.x.min(1_040.0));
+                let width = ui.available_width();
+                ui.add_space((avail.y * 0.04).clamp(6.0, 28.0));
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                    theme::paint_icon(ui.painter(), r, theme::Icon::Chip, th.accent, th.board);
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("svboard").size(24.0).color(th.text));
+                        ui.label(egui::RichText::new(version).size(12.0).color(th.dim));
+                    });
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "an interactive circuit board: open a folder, read the design, drive it",
+                        )
+                        .color(th.text),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(14.0);
+                let (two_columns, row_w) = welcome_layout(width);
+                if two_columns {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(row_w);
+                            chose = welcome_actions(ui, th, row_w, recents, example, busy);
+                        });
+                        ui.add_space(28.0);
+                        ui.vertical(|ui| {
+                            welcome_areas(ui, th, ui.available_width());
+                        });
+                    });
+                } else {
+                    // The column is centred by indenting it inside a horizontal row —
+                    // `vertical_centered_justified` is deliberately not used anywhere in
+                    // this card: its justify flag stretches whatever it is given to the
+                    // full width, so a row that asked for 460 px got the whole panel.
+                    let pad = ((width - row_w) * 0.5).max(0.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad);
+                        ui.vertical(|ui| {
+                            ui.set_width(row_w);
+                            chose = welcome_actions(ui, th, row_w, recents, example, busy);
+                        });
+                    });
+                    ui.add_space(10.0);
+                    welcome_areas(ui, th, width);
+                }
+            });
+        });
+    chose
+}
+
+/// How the card arranges itself in the space it was given: two columns once the middle
+/// of the window is wide enough for the actions and the "where is everything" text to
+/// sit side by side, one column below that. In both cases the action rows have a
+/// bounded width — a button 900 px wide is not friendlier than one 460 px wide.
+fn welcome_layout(width: f32) -> (bool, f32) {
+    if width >= 700.0 {
+        (true, (width * 0.5).clamp(320.0, 470.0))
+    } else {
+        (false, (width - 24.0).clamp(240.0, 460.0))
+    }
+}
+
+/// The four ways in, and the recent projects. Each row says what it is *for*, because
+/// this is the screen where the vocabulary has not been learned yet.
+fn welcome_actions(
+    ui: &mut egui::Ui,
+    th: &Theme,
+    w: f32,
+    recents: &[session::Recent],
+    example: Option<&str>,
+    busy: bool,
+) -> Welcome {
+    let mut chose = Welcome::Nothing;
+    ui.push_id("welcome-actions", |ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.set_width(w);
+        let pick = |ui: &mut egui::Ui, icon: theme::Icon, label: &str, note: &str| -> bool {
+            theme::action_row(ui, th, icon, label, note, w, busy).clicked()
+        };
+        if pick(
+            ui,
+            theme::Icon::FolderOpen,
+            "Open project folder…",
+            "a folder is a project: Explorer, tabs, sessions, board definitions",
+        ) {
+            chose = Welcome::OpenFolder;
+        }
+        if pick(
+            ui,
+            theme::Icon::FileOpen,
+            "Open design file…",
+            "one .sv / .v source, or a .f filelist",
+        ) {
+            chose = Welcome::OpenDesign;
+        }
+        if pick(
+            ui,
+            theme::Icon::NewFile,
+            "New design…",
+            "a starter module in a folder you choose",
+        ) {
+            chose = Welcome::NewDesign;
+        }
+        if let Some(f) = example {
+            let name = Path::new(f)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| f.to_string());
+            if pick(
+                ui,
+                theme::Icon::Chip,
+                &format!("Load the bundled counter ({name})"),
+                "an 8-bit counter to look at straight away",
+            ) {
+                chose = Welcome::Demo(f.to_string());
+            }
+        }
+        if !recents.is_empty() {
+            ui.add_space(12.0);
+            ui.label(egui::RichText::new("recent projects").color(th.dim));
+            // three, not the whole list: the rest are in File → Open Recent, and the
+            // card has to stay short enough to read without discovering the scrollbar
+            for r in recents.iter().take(3) {
+                let name = Path::new(&r.root)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| r.root.clone());
+                if pick(ui, theme::Icon::Folder, &name, &r.root) {
+                    chose = Welcome::Recent(PathBuf::from(&r.root));
+                }
+            }
+        }
+    });
+    chose
+}
+
+/// Where the three areas of the window are, in short lines, and a couple of keys.
+/// Every line is wrapped on purpose: an earlier version let one run past the panel and
+/// lose a word mid-sentence, which is the wrong first impression of a help screen.
+fn welcome_areas(ui: &mut egui::Ui, th: &Theme, w: f32) {
+    ui.push_id("welcome-hints", |ui| {
+        ui.set_max_width(w.max(220.0));
+        ui.spacing_mut().item_spacing.y = 5.0;
+        let lines = [
+            (
+                "left",
+                "the Explorer — right-click a folder to add files and folders",
+            ),
+            (
+                "middle",
+                "the board — drag to pan, scroll to zoom, double-click a chip to dive in",
+            ),
+            (
+                "right",
+                "the Inspector — click any port or net to read it and drive it",
+            ),
+        ];
+        for (where_, what) in lines {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(where_).color(th.accent).strong());
+                ui.add(egui::Label::new(egui::RichText::new(what).color(th.dim)).wrap());
+            });
+        }
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new("Space runs the clock · → steps one cycle").color(th.dim),
+            )
+            .wrap(),
+        );
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(
+                    "Ctrl+Click a name to follow it · the Help menu lists every key",
+                )
+                .color(th.dim),
+            )
+            .wrap(),
+        );
+    });
+}
+
 /// What the Open Recent submenu decided, if anything. Returned rather than acted on
 /// so the caller stays in charge of the app state (and so the widget can be tested
 /// without a whole application).
@@ -7244,6 +7599,17 @@ impl eframe::App for App {
                             .clicked()
                         {
                             self.open_folder_dialog();
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled_ui(!dlg_busy, |ui| ui.button("New design…"))
+                            .inner
+                            .on_hover_text(
+                                "write a starter module where you choose, and open its folder as the project",
+                            )
+                            .clicked()
+                        {
+                            self.new_design_dialog();
                             ui.close();
                         }
                         // A **submenu**, so the list exists before the pointer reaches
@@ -14113,6 +14479,236 @@ mod gate_detail_tests {
     /// A panel menu entry marks what is on screen and flips what is clicked.
     /// The key is empty here on purpose: a real key would write the developer's
     /// settings file from a test.
+    /// A first window has to say what to do next. It used to load the bundled
+    /// counter when the working directory happened to be the source tree, so the
+    /// window opened showing a `counter8` nobody had asked for and no way to find out
+    /// what to do with it — and an installed binary opened blank instead.
+    #[test]
+    fn an_empty_window_asks_what_to_open_instead_of_showing_a_mystery_design() {
+        let a = App::blank();
+        assert!(!a.loaded, "a blank app has no design on screen");
+        assert!(a.open_files.is_empty(), "and no tabs");
+        assert!(
+            welcome_wanted(!a.loaded && a.lay.boxes.is_empty(), a.open_files.len()),
+            "so the middle of the window is the card, not a board"
+        );
+        // a design that failed to parse still gets its board: the squiggles and the
+        // status line are how that is fixed, and a help card would hide them
+        assert!(
+            !welcome_wanted(false, 0),
+            "once something is drawn, the card is gone"
+        );
+        // text open without a design is the same story: the code is what they are looking at
+        assert!(!welcome_wanted(true, 2), "and never over an open editor");
+    }
+
+    /// How much room the card takes is a decision, not an accident: a button stretched
+    /// across a 1 200 px middle is no easier to press than one 470 px wide, and a window
+    /// too narrow for two columns still has to get usable rows.
+    #[test]
+    fn the_card_bounds_its_own_buttons_whatever_the_window_does() {
+        let (two, rows) = welcome_layout(1_200.0);
+        assert!(two, "a wide middle puts the notes beside the buttons");
+        assert!(
+            (320.0..=470.0).contains(&rows),
+            "and keeps a row a buttonable width: {rows}"
+        );
+        let (two, rows) = welcome_layout(650.0);
+        assert!(!two, "a middle the width of a panel stacks them");
+        assert!((240.0..=460.0).contains(&rows), "at {rows} px");
+        let (two, rows) = welcome_layout(200.0);
+        assert!(!two);
+        assert!(
+            (240.0..=460.0).contains(&rows),
+            "even a window that small gets usable rows: {rows}"
+        );
+    }
+
+    /// The card's buttons are the File menu's actions, so clicking one has to be the
+    /// same decision the menu makes — the card returns an intent rather than opening
+    /// a native dialog itself.
+    #[test]
+    fn the_welcome_card_offers_the_two_ways_in_and_reports_which_one_was_taken() {
+        let ctx = Context::default();
+        let th = Theme::dark();
+        let recents = vec![session::Recent {
+            root: "/home/dev/work/blinkies".into(),
+            design: vec!["main.v".into()],
+        }];
+        let mut chose: Option<Welcome> = None;
+        let draw = |ctx: &Context,
+                    chose: &mut Option<Welcome>,
+                    recents: &[session::Recent],
+                    events: Vec<egui::Event>|
+         -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    *chose = Some(welcome_card(
+                        ui,
+                        &th,
+                        "0.2.0 \u{b7} release \u{b7} 0f1e2d3",
+                        recents,
+                        Some("examples/python/counter.sv"),
+                        false,
+                    ));
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let first = draw(&ctx, &mut chose, &recents, vec![]);
+        let said = words(&first);
+        for want in [
+            "svboard",
+            "Open project folder\u{2026}",
+            "Open design file\u{2026}",
+            "New design\u{2026}",
+            "Load the bundled counter (counter.sv)",
+            "recent projects",
+            "blinkies",
+        ] {
+            assert!(
+                said.iter().any(|w| w == want),
+                "{want} should be on the card: {said:?}"
+            );
+        }
+        assert_eq!(
+            chose.take(),
+            Some(Welcome::Nothing),
+            "painting chooses nothing"
+        );
+
+        for (label, want) in [
+            ("Open project folder\u{2026}", Welcome::OpenFolder),
+            ("Open design file\u{2026}", Welcome::OpenDesign),
+            ("New design\u{2026}", Welcome::NewDesign),
+            (
+                "Load the bundled counter (counter.sv)",
+                Welcome::Demo("examples/python/counter.sv".into()),
+            ),
+            (
+                "blinkies",
+                Welcome::Recent("/home/dev/work/blinkies".into()),
+            ),
+        ] {
+            let at = spot(&first, label).unwrap_or_else(|| panic!("{label} is not on the card"));
+            let frame = draw(&ctx, &mut chose, &recents, left_click(at));
+            assert_eq!(
+                chose.take(),
+                Some(want.clone()),
+                "clicking {label} asks for {want:?}: {:?}",
+                words(&frame)
+            );
+        }
+
+        // and nothing it says may run off the edge: a help screen that loses a word
+        // mid-sentence in a narrow window is worse than no help screen
+        let (w, h) = (460.0, 520.0);
+        let narrow = {
+            // its own Context: centred layout is measured against the frame it was
+            // painted in, and this context spent the previous frames at 900 px wide
+            let nctx = Context::default();
+            let mut out = nctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                    events: vec![],
+                    ..Default::default()
+                },
+                |ui| {
+                    welcome_card(
+                        ui,
+                        &th,
+                        "0.2.0 \u{b7} release \u{b7} 0f1e2d3",
+                        &recents,
+                        None,
+                        false,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        // and in a wide middle the notes belong beside the buttons, not under them:
+        // stacking them is what made the card taller than the window
+        let wide_ctx = Context::default();
+        let wide_out = {
+            let mut out = wide_ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1_100.0, 700.0))),
+                    events: vec![],
+                    ..Default::default()
+                },
+                |ui| {
+                    welcome_card(ui, &th, "0.2.0", &recents, None, false);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let row1 = spot(&wide_out, "Open project folder\u{2026}").expect("the first row");
+        let note = spots(&wide_out)
+            .into_iter()
+            .find(|(t, ..)| t == "left")
+            .map(|(_, at, _, _)| at)
+            .expect("the notes are drawn beside the buttons");
+        assert!(
+            note.x > row1.x && (note.y - row1.y).abs() < 160.0,
+            "the notes sit to the right of the buttons at {},{} rather than under them at {},{}",
+            row1.x,
+            row1.y,
+            note.x,
+            note.y
+        );
+
+        // A galley wider than the middle of the window cannot be centred into it, and
+        // the tail of the sentence falls off the edge — which is the bug this caught in
+        // a live window: one hint line was 1 000 px in a 1 020 px panel and lost the
+        // word "declaration".
+        let too_wide: Vec<(String, f32)> = spots(&narrow)
+            .into_iter()
+            .filter(|(_, _, gw, _)| *gw > w + 1.0)
+            .map(|(t, _, gw, _)| (t, gw))
+            .collect();
+        assert!(
+            too_wide.is_empty(),
+            "no line wants more than {w} px: {too_wide:?}"
+        );
+    }
+
+    /// "New design\u{2026}" must never step on an existing file: the picker lets a
+    /// person type a name that is already there.
+    #[test]
+    fn a_new_design_is_written_from_the_template_and_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("svnew_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = App::blank();
+        let target = dir.join("deep/nested/counter.sv");
+        let written = a
+            .write_new_design(&target)
+            .expect("the missing folders are made and the starter written");
+        assert_eq!(written, target.to_string_lossy());
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(
+            text.contains("module counter ("),
+            "the module is named for the file: {text}"
+        );
+        assert!(a.status.is_empty(), "the helper itself says nothing yet");
+        // and the same name again is refused, with the file left exactly as it was
+        let said = a.write_new_design(&target).err().unwrap_or_default();
+        assert!(
+            said.contains("already there"),
+            "refusing to overwrite, and saying so: {said}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Open Recent has to be a **submenu**: the list must exist before the pointer
     /// reaches it, so hovering opens it and each remembered folder is a button that can
     /// actually be clicked. It used to be a plain button that built its list inside the

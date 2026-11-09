@@ -28,6 +28,10 @@ pub enum Kind {
     Design,
     /// Pick a project folder.
     Folder,
+    /// Choose where a brand-new design file should be written (the fresh-window
+    /// "New design…" action). A save picker, not an open picker: the file does not
+    /// exist yet.
+    NewDesign,
     /// Choose where to write the exported SVG / PNG.
     Export,
     /// Pick a waveform file to read (`.vcd`): a dump this program wrote, or one
@@ -103,9 +107,7 @@ impl Runner {
             None => return None,
             Some(Ok(out)) => out,
             Some(Err(TryRecvError::Empty)) => return None,
-            Some(Err(TryRecvError::Disconnected)) => {
-                Outcome::Failed("the file dialog died".into())
-            }
+            Some(Err(TryRecvError::Disconnected)) => Outcome::Failed("the file dialog died".into()),
         };
         let (kind, _) = self.job.take()?;
         Some((kind, out))
@@ -135,7 +137,10 @@ mod tests {
             if let Some(res) = r.pump() {
                 return res;
             }
-            assert!(t0.elapsed() < Duration::from_secs(5), "dialog never answered");
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "dialog never answered"
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -171,10 +176,7 @@ mod tests {
         drop(tx); // dialog "died"
         assert_eq!(
             r.pump(),
-            Some((
-                Kind::Folder,
-                Outcome::Failed("the file dialog died".into())
-            ))
+            Some((Kind::Folder, Outcome::Failed("the file dialog died".into())))
         );
         // slot is free again
         assert!(r.start(Kind::Export, || picked(Some("/y".into()))));

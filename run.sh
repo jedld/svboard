@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # svboard launcher — build (if needed) and run, forwarding any arguments.
 #
-#   ./run.sh                       # open default design (counter sample)
+#   ./run.sh                       # fresh window: the welcome card, nothing preloaded
 #   ./run.sh examples/examples.f   # open a filelist
-#   ./run.sh examples/16by1_hier.v # open one source
+#   ./run.sh examples/upstream/16by1_hier.v # open one source
 #   ./run.sh --check examples/examples.f # headless elaboration self-test
 #
 # Build mode: RELEASE=1 (default) or DEBUG=1 for a debug build.

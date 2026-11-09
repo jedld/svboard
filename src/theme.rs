@@ -715,6 +715,77 @@ pub fn icon_button(
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// A wide two-line button: the action on the top line, why anyone would take it on
+/// the line below. The fresh-window card uses it, where the person has not yet
+/// learned what a "filelist" or a "project folder" is in this program.
+pub fn action_row(
+    ui: &mut Ui,
+    th: &Theme,
+    icon: Icon,
+    label: &str,
+    note: &str,
+    width: f32,
+    busy: bool,
+) -> Response {
+    let big = FontId::proportional(14.0);
+    let small = FontId::proportional(11.5);
+    let fg = if busy {
+        th.text.gamma_multiply(0.55)
+    } else {
+        th.text
+    };
+    let dg = if busy {
+        th.dim.gamma_multiply(0.6)
+    } else {
+        th.dim
+    };
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), big.clone(), fg);
+    let n = ui
+        .painter()
+        .layout_no_wrap(note.to_string(), small.clone(), dg);
+    let h = (g.size().y + n.size().y + 10.0).max(38.0);
+    let (r, resp) = ui.allocate_exact_size(
+        Vec2::new(width, h),
+        if busy { Sense::hover() } else { Sense::click() },
+    );
+    let hot = resp.hovered() && !busy;
+    ui.painter()
+        .rect_filled(r, 4.0, if hot { th.hover } else { th.input });
+    ui.painter().rect_stroke(
+        r,
+        4.0,
+        Stroke::new(1.0, if hot { th.accent } else { th.border }),
+        egui::StrokeKind::Inside,
+    );
+    let ir = Rect::from_center_size(Pos2::new(r.min.x + 20.0, r.center().y), Vec2::splat(19.0));
+    paint_icon(
+        ui.painter(),
+        ir,
+        icon,
+        if hot { th.accent } else { th.dim },
+        th.input,
+    );
+    let tx = r.min.x + 36.0;
+    let top = r.center().y - (g.size().y + n.size().y + 4.0) * 0.5;
+    ui.painter().galley(
+        Pos2::new(tx, top),
+        ui.painter().layout_no_wrap(label.to_string(), big, fg),
+        Color32::PLACEHOLDER,
+    );
+    ui.painter().galley(
+        Pos2::new(tx, top + g.size().y + 4.0),
+        ui.painter().layout_no_wrap(note.to_string(), small, dg),
+        Color32::PLACEHOLDER,
+    );
+    if hot {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
 /// Icon + label button (flat, with a hover background).
 pub fn icon_label(ui: &mut Ui, th: &Theme, icon: Icon, label: &str, on: bool) -> Response {
     let font = FontId::proportional(13.0);
@@ -879,13 +950,8 @@ pub fn paint_tab(
     hovered: bool,
     close_hovered: bool,
 ) {
-    let (icon, icon_col, name, active, dirty) = (
-        face.icon,
-        face.icon_col,
-        face.name,
-        face.active,
-        face.dirty,
-    );
+    let (icon, icon_col, name, active, dirty) =
+        (face.icon, face.icon_col, face.name, face.active, face.dirty);
     let font = FontId::proportional(13.0);
     let col = if active { th.text } else { th.dim };
     p.rect_filled(r, 0.0, if active { th.editor } else { th.tab_inactive });
@@ -929,14 +995,7 @@ pub fn paint_tab(
 pub fn tab_at(ui: &mut Ui, th: &Theme, r: Rect, resp: &Response, face: &TabFace) -> bool {
     let cr = tab_close_rect(r);
     let cresp = ui.interact(cr, ui.id().with(("tabx", face.name)), Sense::click());
-    paint_tab(
-        ui.painter(),
-        th,
-        r,
-        face,
-        resp.hovered(),
-        cresp.hovered(),
-    );
+    paint_tab(ui.painter(), th, r, face, resp.hovered(), cresp.hovered());
     cresp.clicked()
 }
 
@@ -951,7 +1010,13 @@ pub fn tab(
 ) -> (Response, bool) {
     let size = tab_size(ui, name);
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
-    let face = TabFace { icon, icon_col, name, active, dirty };
+    let face = TabFace {
+        icon,
+        icon_col,
+        name,
+        active,
+        dirty,
+    };
     let close = tab_at(ui, th, r, &resp, &face);
     (resp, close)
 }
