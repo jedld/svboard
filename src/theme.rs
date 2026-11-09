@@ -843,21 +843,51 @@ pub fn list_row_scroll(
 }
 
 /// Editor tab. Returns (tab response, close clicked).
-pub fn tab(
-    ui: &mut Ui,
+/// How wide a tab labelled `name` is: the icon, the label, and the close button.
+pub fn tab_size(ui: &Ui, name: &str) -> Vec2 {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(name.to_string(), FontId::proportional(13.0), Color32::WHITE);
+    Vec2::new(galley.size().x + 62.0, 32.0)
+}
+
+/// The close button: an 18 px square at the right end of the tab.
+fn tab_close_rect(r: Rect) -> Rect {
+    Rect::from_center_size(Pos2::new(r.max.x - 16.0, r.center().y), Vec2::splat(18.0))
+}
+
+/// How a tab looks: the file's icon, its label, whether it is the tab being looked
+/// at, and whether it has unsaved changes. The last two decide the accent line and
+/// whether the close glyph replaces the unsaved dot.
+pub struct TabFace<'a> {
+    pub icon: Icon,
+    pub icon_col: Option<Color32>,
+    pub name: &'a str,
+    pub active: bool,
+    pub dirty: bool,
+}
+
+/// Draw a tab inside `r`, with no interaction of its own: the frame, the accent
+/// line for the active one, the file icon, the label, and the unsaved dot or the
+/// close glyph. Painted separately from the interaction so a dragged tab can be
+/// painted a second time, under the pointer, on another layer.
+pub fn paint_tab(
+    p: &egui::Painter,
     th: &Theme,
-    icon: Icon,
-    icon_col: Option<Color32>,
-    name: &str,
-    active: bool,
-    dirty: bool,
-) -> (Response, bool) {
+    r: Rect,
+    face: &TabFace,
+    hovered: bool,
+    close_hovered: bool,
+) {
+    let (icon, icon_col, name, active, dirty) = (
+        face.icon,
+        face.icon_col,
+        face.name,
+        face.active,
+        face.dirty,
+    );
     let font = FontId::proportional(13.0);
     let col = if active { th.text } else { th.dim };
-    let galley = ui.painter().layout_no_wrap(name.to_string(), font, col);
-    let size = Vec2::new(galley.size().x + 62.0, 32.0);
-    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
-    let p = ui.painter();
     p.rect_filled(r, 0.0, if active { th.editor } else { th.tab_inactive });
     p.line_segment(
         [r.right_top(), r.right_bottom()],
@@ -865,7 +895,7 @@ pub fn tab(
     );
     if active {
         p.line_segment([r.left_top(), r.right_top()], Stroke::new(2.0, th.accent));
-    } else if resp.hovered() {
+    } else if hovered {
         p.rect_filled(r, 0.0, th.hover);
     }
     paint_icon(
@@ -875,27 +905,53 @@ pub fn tab(
         icon_col.unwrap_or(th.dim),
         th.editor,
     );
+    let galley = p.layout_no_wrap(name.to_string(), font, col);
     p.galley(
         Pos2::new(r.min.x + 30.0, r.center().y - galley.size().y / 2.0),
         galley,
         col,
     );
-    let cr = Rect::from_center_size(Pos2::new(r.max.x - 16.0, r.center().y), Vec2::splat(18.0));
-    let cresp = ui.interact(cr, ui.id().with(("tabx", name)), Sense::click());
-    let show_x = active || resp.hovered() || cresp.hovered();
-    if cresp.hovered() {
-        ui.painter().rect_filled(cr, 3.0, th.hover);
+    let cr = tab_close_rect(r);
+    if close_hovered {
+        p.rect_filled(cr, 3.0, th.hover);
     }
-    if dirty && !cresp.hovered() {
-        ui.painter().circle_filled(cr.center(), 4.0, th.text);
-    } else if show_x {
-        paint_icon(
-            ui.painter(),
-            cr.shrink(2.0),
-            Icon::Close,
-            th.text,
-            th.editor,
-        );
+    if dirty && !close_hovered {
+        p.circle_filled(cr.center(), 4.0, th.text);
+    } else if active || hovered || close_hovered {
+        paint_icon(p, cr.shrink(2.0), Icon::Close, th.text, th.editor);
     }
-    (resp, cresp.clicked())
+}
+
+/// Draw a tab into a rect the caller allocated, and sense its close button. `resp`
+/// is the tab's own response and the caller decides what it senses: a plain tab
+/// senses clicks, a draggable one senses clicks *and* drags. Returns true when the
+/// close button was clicked.
+pub fn tab_at(ui: &mut Ui, th: &Theme, r: Rect, resp: &Response, face: &TabFace) -> bool {
+    let cr = tab_close_rect(r);
+    let cresp = ui.interact(cr, ui.id().with(("tabx", face.name)), Sense::click());
+    paint_tab(
+        ui.painter(),
+        th,
+        r,
+        face,
+        resp.hovered(),
+        cresp.hovered(),
+    );
+    cresp.clicked()
+}
+
+pub fn tab(
+    ui: &mut Ui,
+    th: &Theme,
+    icon: Icon,
+    icon_col: Option<Color32>,
+    name: &str,
+    active: bool,
+    dirty: bool,
+) -> (Response, bool) {
+    let size = tab_size(ui, name);
+    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+    let face = TabFace { icon, icon_col, name, active, dirty };
+    let close = tab_at(ui, th, r, &resp, &face);
+    (resp, close)
 }
