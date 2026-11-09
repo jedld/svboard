@@ -273,6 +273,10 @@ Icarus's dump of the same design, and the reader is tested on a file Icarus wrot
   bottom when the window is tall rather than wide. The ⌗ button closes the split
   and goes back to whichever single view was up before; opening a file never
   closes it.
+- **Ctrl+Shift+F** = search the project, the folder the Explorer is looking at, the
+  design's sources or the open tabs — with the editor's selection used as the query. The
+  same query marks up the circuit board; see *Searching — the project, a folder, and the
+  board*.
 - Over the waveform panel: **wheel** = scroll time, **Ctrl+wheel** = zoom about the
   cursor, **drag** = pan time, **vertical drag** = scroll rows, **right-click** = drop
   a marker on the nearest transition, **,** / **.** = previous / next change of any
@@ -704,6 +708,48 @@ the bottom). A chip whose module has no declaration in the index stays plain, be
 that goes nowhere is worse than no underline, and the status bar says so rather than
 inventing a file.
 
+### Searching — the project, a folder, and the board
+
+**Ctrl+Shift+F** opens it. The left dock is one panel with two views, the way an
+editor's side bar is shared: the **Explorer** and **Search**, switched by the two icons
+in its header, and the ✕ gives the dock back to the tree. Text selected in the editor
+when the shortcut is pressed goes into the box as the query — the difference between
+searching and retyping.
+
+The box takes a plain word or, with `.*` on, a regular expression. Three other switches
+sit beside it: `Aa` match case, `ab|` whole word, and `board` for whether the circuit
+board is searched along with the files. **in project** picks where to look — the whole
+project, the folder the Explorer is looking at, the sources of the design on screen, or
+the tabs that are open — and **files ▸** opens two glob boxes, an include and an exclude
+(`*.sv rtl/`, `target/ *.vcd`); a pattern that fails to compile is reported in the panel
+rather than quietly dropped.
+
+Unsaved buffers are searched, so a file that has never been written is still found.
+The cost is capped — 3 000 files, 1 MiB each, 2 000 matches, 200 per file, with binary,
+oversized and non-UTF-8 files skipped and counted — typing is debounced by 0.12 s, and
+the walk runs on a worker that is dropped the moment the query changes: a walk of a
+thousand files per keystroke is not what typing a word means.
+
+Results are grouped by file: a header with the number of matches (click it to collapse
+that file) and one row per match with `line:col` and a window of the line with the match
+highlighted. Click a row and the file opens with the caret on the match and the match
+selected; **Enter** steps forward through every match — files and board parts alike —
+**Shift+Enter** back, and the counter says which one you are on.
+
+**The same query marks up the board.** With `board` on, the chips, pins, nets and logic
+blocks whose names match are ringed where they are drawn, and each gets a floating
+callout box — the name, and what kind of thing it is — with a right-angled leader line
+back to it. The boxes are laid out in columns on whichever side of the canvas has more
+room: they stay inside the picture, never overlap each other, never sit on the part they
+name, and keep clear of the minimap. A box is a **button**: clicking it selects the part
+it names (a chip is entered, a pin goes to the Inspector, a net is followed) and centers
+the board on it, and it does not click the wire drawn underneath. What does not fit is
+left off the board and stays in the list; the board says how many more there are, and the
+chip in the corner (`6 on the board ✕`) takes the marks — and the search — off.
+
+The Explorer reaches the same search from its menus: **Find in Folder…** on a row and
+**Find in This Folder…** on empty space, and either one searches the folder you clicked.
+
 ### Opening PDFs (and other file types) — the extension framework
 Some files aren't text and need a dedicated viewer. **PDFs open rendered inside an
 editor tab** (page navigation, zoom / fit-width, reload) — the same machinery a
@@ -1029,6 +1075,8 @@ src/
   files.rs   Explorer file operations (new/rename/delete, cut/copy/paste) and file templates
   index.rs   declaration index over the sources: definitions, references, fold regions,
              follow-a-declaration (Ctrl+Click) across files
+  search.rs  the search engine: query → matcher, glob include/exclude, bounded file walk,
+             hits with previews, the names on a circuit board, and where callouts go
   config.rs  VS Code-style JSON settings (user + workspace scopes, merge,
              autosave modes, grouped settings UI widgets)
   gates.rs   gate-level schematic: expression → gates, layout, symbol drawing

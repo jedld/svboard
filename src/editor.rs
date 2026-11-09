@@ -1094,6 +1094,13 @@ fn editor_id(path: &str, pane: u32) -> egui::Id {
     egui::Id::new(("svboard-editor", path, pane))
 }
 
+/// The id of the text widget showing `path` in `pane`, for code outside this module
+/// that needs the widget's own state — the search box asks it what is selected so a
+/// search can start from the word under the cursor.
+pub fn widget_id(path: &str, pane: u32) -> egui::Id {
+    editor_id(path, pane)
+}
+
 /// True when the text editor for `path` in pane `pane` currently has keyboard
 /// focus (used to make the focused pane follow editor clicks).
 pub fn has_focus(ctx: &egui::Context, path: &str, pane: u32) -> bool {

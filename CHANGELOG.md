@@ -11,6 +11,26 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ## [Unreleased]
 
+### Added
+
+- **Search — files, folders and the board at once.** **Ctrl+Shift+F** opens a search dock
+  in the left panel, which is now one panel with two views (Explorer and Search) the way an
+  editor's side bar is shared. Whatever is selected in the editor goes into the box as the
+  query. A query is a word or a regex, with match case, whole word and a `board` switch;
+  the scope is the project, the folder the Explorer is looking at, the sources of the design
+  on screen, or the open tabs, and include/exclude globs (`*.sv rtl/`, `target/ *.vcd`) narrow
+  it further. Unsaved buffers are searched, so a file that has never been written is still
+  found. Results group by file with `line:col` and a preview of the line with the match
+  marked; click one and the caret lands on the match, **Enter** and **Shift+Enter** step
+  through everything found, board parts included. The same query marks up the circuit board:
+  chips, pins, nets and logic blocks are ringed where they are drawn and each gets a callout
+  box with a leader line back to it, laid out so the boxes stay inside the picture, off the
+  part they name and off the minimap — and clicking a box selects the part it names instead of
+  whatever is drawn under it. The Explorer's menus offer **Find in Folder…** for the folder you
+  clicked. Costs are capped (3 000 files, 1 MiB each, 2 000 matches, 200 per file), typing is
+  debounced, and the walk runs on a worker that is dropped the moment the query changes.
+  `regex` 1.13 joins the dependencies for this; `THIRD_PARTY_NOTICES.md` was regenerated.
+
 ## [0.2.0] - 2026-11-09
 
 Seven days of work after the first release, most of it spent on the parts that were

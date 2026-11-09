@@ -68,6 +68,7 @@ preproc.rs → lexer.rs → parser.rs → ast.rs → sim.rs → layout.rs → pa
 | `theme.rs`   | Dark+/Light+ `Theme`, vector `Icon`s, tabs/rows/activity buttons |
 | `files.rs`   | Explorer file ops (new/rename/delete, cut/copy/paste) + starter templates, `is_hdl`, `hdls_under` (the project's own sources) |
 | `index.rs`   | per-file declaration index: definitions, identifier occurrences, fold regions, cross-file `goto`, the `followable` underline list, and `find_module` (a board chip's module type by name) |
+| `search.rs`  | the search engine, egui-free: `Query`→`Matcher` (plain text or regex, case, whole word), `Globs` include/exclude, the bounded file walk and its caps, hits with previews and byte ranges, `Report::merge`/`order`, `board_hits` (the names a circuit board draws), and `place_callouts`/`leader` (where the boxes go) |
 | `fold.rs`    | code folding: `project`/`write_back` (the shown-buffer projection that keeps hidden bodies verbatim), `toggle`, and `match_pair` (the bracket/block-keyword pair the caret is on) |
 | `config.rs`  | VS Code-style JSON settings (see below) |
 | `dialogs.rs` | native file/folder dialogs queued off the UI thread (`dialogs::Runner`; `App::start_dialog` / `App::apply_dialog`) |
@@ -538,6 +539,56 @@ different file between runs).
   board rather than replacing the view the click came from.
 - egui decides hover against the **previous** frame's widgets, so a headless board test must
   paint twice before the canvas (or a chip) is known to be under the pointer.
+
+## Searching the project, a folder, and the board
+
+`search.rs` is the whole engine and it knows nothing about egui: a `Query` (text, `Mode::Plain`
+or `Mode::Regex`, case, whole word, include/exclude globs) compiles once into a `Matcher`, the
+matcher runs over `Source`s (a path plus its text — so an unsaved buffer is just another source),
+and a `Report` comes back with per-file hits carrying `line`, `col` (1-based, columns counted in
+characters not bytes), a bounded preview window and the byte range `editor::jump` selects. Plain
+mode escapes regex metacharacters; whole-word mode adds word boundaries only where the query has
+word characters, so a symbolic query like `+` still compiles. Globs take `*`, `?`, `**`, `{a,b}`, a
+trailing `/` for folders, and a bare pattern (`*.sv`) matches a file name at any depth.
+`Report::merge` exists so a worker's chunks add up; `Report::order` is the flat order Enter walks.
+
+The board side is `board_hits(layout, &matcher, MAX_BOARD_HITS)`: chips (instance name **and**
+module type), ports, net labels and gate nodes, each carrying its world rect and the anchor the
+leader line aims at. Nets deduplicate by `(net_sig, label)` — a net routed in three segments is
+one result whose `world` list is all three. `callout_capacity`, `place_callouts` and `leader` are
+pure placement: at most two columns on the side with more room, boxes inside the view, never on a
+part they name, never on each other, never on what `avoid` says (the minimap); what does not fit is
+dropped and counted rather than stacked over the picture.
+
+In `main.rs` the state is `search_query`, `search_scope`, `search_report`, `search_board`,
+`search_board_on`, `search_job`, `search_gen`, `search_at`, `search_due`; the dock is the one
+`Panel::left("proj")`, showing `file_browser` or `search_panel` depending on `side_view`. Rules:
+
+- **Nothing is searched while painting.** `run_search()` compiles the matcher on the UI thread
+  (so a bad pattern is reported immediately) and computes the board hits there, because the layout
+  is already in memory; the files go to a worker that sends cumulative `Report`s in chunks. Each
+  job carries a generation (`SearchJob::wanted`) and `poll_search()` drops answers from an older
+  one, so a cancelled walk cannot land its results on top of a newer query. `search_due` debounces
+  typing by 0.12 s.
+- **`search_marks(rect)` runs before the board takes any click.** The callout boxes and the
+  dismiss chip are hit-tested first, and when one was clicked `search_spoke` suppresses the port,
+  wire, gate and double-click paths — which is what stops a click on a box from also selecting the
+  wire drawn under it. The marks are recomputed (not cached) for the camera as it stands, and the
+  click handling and the drawing read the same `SearchMarks`.
+- **Rows in the panel collect an action and the app applies it after the list has been drawn** —
+  the list is built out of the state the action would change.
+- **Enter keeps the box.** Opening a match moves focus to the editor, so the panel re-requests
+  focus (`search_box_id()`) and Enter can be pressed again; Enter steps through files and board
+  parts in one sequence (`search_at` past `search_report.total` means a board hit).
+- **Folder scope follows where the Explorer is looking**, not just the project root, and
+  `Globs::dropped` feeds the panel's "N file pattern ignored" line — filters that fail to compile
+  are reported, not ignored.
+
+Tests: `cargo test search` covers the engine (matching, globs, caps and skips, previews, board
+hits, placement). The panel is driven headless by the `SearchPanel` harness in `gate_detail_tests`;
+because the file walk is threaded those tests call `drain_search(&mut app)` to wait for the worker.
+The board-mark tests call `App::search_marks` and assert geometry — inside the canvas, off the part
+named, off the minimap, leader line connected — rather than pixels.
 
 ## Releases / packaging bits
 

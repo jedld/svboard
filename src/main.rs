@@ -24,6 +24,7 @@ mod parity_harness;
 mod parser;
 mod preproc;
 mod pytb;
+mod search;
 mod session;
 mod sim;
 mod source_resolve;
@@ -670,6 +671,37 @@ struct App {
     /// clipboard rather than the system's (see `files::Clip`).
     file_clip: Option<files::Clip>,
     tree_filter: String,
+    /// Which view the left dock is showing: the tree, or the search panel.
+    side_view: SideView,
+    search_query: search::Query,
+    search_scope: SearchScope,
+    /// The results of the newest finished (or partial) pass. Empty while nothing has
+    /// been asked for.
+    search_report: search::Report,
+    /// What the board matched, in the order its callout boxes are drawn.
+    search_board: Vec<search::BoardHit>,
+    /// Board matches the list cap left off, so the board can say "and 118 more".
+    search_board_more: bool,
+    /// The board is searched with the same query as the files — one box, two answers.
+    search_board_on: bool,
+    search_job: Option<SearchJob>,
+    search_gen: u64,
+    /// How many files the current pass was asked to read, for the "searching…" line.
+    search_files: usize,
+    /// When a search was asked for but not started yet: typing a query should not kick
+    /// off a filesystem walk per keystroke.
+    search_due: f64,
+    search_filters_open: bool,
+    /// Ask for keyboard focus in the query field next frame.
+    search_focus: bool,
+    /// Which file groups the result list has folded up.
+    search_collapsed: std::collections::HashSet<String>,
+    /// The current match as a flat index over file hits then board hits — what Enter
+    /// steps through, what the board counter shows, and what the board highlights.
+    search_at: usize,
+    /// File-name patterns that were typed but could not be understood, counted so the
+    /// panel can say the search covers less than it looks like it does.
+    search_ignored: usize,
     /// The Explorer's filter box is hidden until the search button asks for it.
     tree_filter_open: bool,
     filter_focus: bool,
@@ -858,6 +890,22 @@ impl App {
             tree_sel: None,
             file_clip: None,
             tree_filter: String::new(),
+            side_view: SideView::Files,
+            search_query: search::Query::default(),
+            search_scope: SearchScope::Project,
+            search_report: search::Report::default(),
+            search_board: Vec::new(),
+            search_board_more: false,
+            search_board_on: true,
+            search_job: None,
+            search_gen: 0,
+            search_files: 0,
+            search_due: 0.0,
+            search_filters_open: false,
+            search_focus: false,
+            search_collapsed: Default::default(),
+            search_at: 0,
+            search_ignored: 0,
             tree_filter_open: false,
             filter_focus: false,
             revealed: None,
@@ -1948,9 +1996,741 @@ impl App {
         })
     }
 
+    // ---- search ----
+
+    /// Where a search looks, and what the panel should call that place.
+    fn search_place(&self) -> (Option<std::path::PathBuf>, Vec<String>, String) {
+        match self.search_scope {
+            SearchScope::Project => (
+                self.project_root.clone(),
+                Vec::new(),
+                "the project".to_string(),
+            ),
+            SearchScope::Folder => {
+                // the folder the Explorer is looking at, which may be deeper than the
+                // project or above it — either way, that folder is what was asked for
+                let cur = std::path::PathBuf::from(&self.browser_path);
+                let r = if cur.is_dir() {
+                    cur
+                } else {
+                    self.explorer_root()
+                };
+                (Some(r.clone()), Vec::new(), r.to_string_lossy().to_string())
+            }
+            SearchScope::Design => (
+                self.project_root.clone(),
+                self.files.clone(),
+                "the design's own sources".to_string(),
+            ),
+            SearchScope::Open => (
+                self.project_root.clone(),
+                self.open_files.clone(),
+                "the open tabs".to_string(),
+            ),
+        }
+    }
+
+    /// The unsaved text, keyed the way the editor keys it. A search that ignored it
+    /// would hide the one thing the person is most likely looking at.
+    fn dirty_text(&self) -> std::collections::BTreeMap<String, String> {
+        self.dirty
+            .iter()
+            .filter_map(|p| self.src_cache.get(p).map(|t| (p.clone(), t.clone())))
+            .collect()
+    }
+
+    fn search_sources(&self) -> (Vec<search::Source>, bool, String) {
+        let lim = search::Limits::default();
+        let (root, explicit, label) = self.search_place();
+        let dirty = self.dirty_text();
+        if !explicit.is_empty() {
+            let inc =
+                search::Globs::parse(&self.search_query.include, self.search_query.case_sensitive);
+            let exc =
+                search::Globs::parse(&self.search_query.exclude, self.search_query.case_sensitive);
+            let mut srcs = search::sources_for(root.as_deref(), &explicit, &dirty);
+            srcs.retain(|s| (inc.empty() || inc.matches(&s.rel)) && !exc.matches(&s.rel));
+            return (srcs, false, label);
+        }
+        match root {
+            Some(r) => {
+                let (srcs, more) = search::sources_in(&r, &self.search_query, &lim, &dirty);
+                (srcs, more, label)
+            }
+            None => (Vec::new(), false, label),
+        }
+    }
+
+    /// Ask for a search: the pattern is compiled here, on the UI thread, because a bad
+    /// regex is the one failure that has to show up in the same frame it was typed.
+    /// The board answer is computed here too — it is in memory already. The file walk is
+    /// what goes to a worker.
+    fn run_search(&mut self) {
+        self.search_due = 0.0;
+        self.search_gen += 1;
+        let want_gen = self.search_gen;
+        if let Some(job) = self.search_job.take() {
+            job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.search_report = search::Report::default();
+        self.search_board.clear();
+        self.search_board_more = false;
+        self.search_at = 0;
+        self.search_files = 0;
+        if self.search_query.blank() {
+            return;
+        }
+        let m = match search::Matcher::build(&self.search_query) {
+            Ok(m) => m,
+            Err(e) => {
+                self.search_report = search::Report {
+                    error: Some(e),
+                    ..search::Report::default()
+                };
+                return;
+            }
+        };
+        // What the box actually turned into, and how many of the file patterns were
+        // thrown away: searching more, or less, than was asked for has to be sayable.
+        self.search_ignored =
+            search::Globs::parse(&self.search_query.include, self.search_query.case_sensitive)
+                .dropped(&self.search_query.include)
+                + search::Globs::parse(
+                    &self.search_query.exclude,
+                    self.search_query.case_sensitive,
+                )
+                .dropped(&self.search_query.exclude);
+        if self.search_board_on && !self.lay.boxes.is_empty() {
+            let all = search::board_hits(&self.lay, &m, search::MAX_BOARD_HITS);
+            self.search_board_more = all.len() >= search::MAX_BOARD_HITS;
+            self.search_board = all;
+        }
+        let (srcs, more, label) = self.search_sources();
+        self.search_files = srcs.len();
+        // what the box turned into, so a whole-word or regex query can be checked
+        // against what is on screen rather than deduced from the result count
+        self.status = format!("searching {label} for {}", m.source());
+        if srcs.is_empty() {
+            self.search_report = search::Report {
+                more_files: more,
+                ..search::Report::default()
+            };
+            self.status = format!("nothing to search in {label}");
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        std::thread::spawn(move || {
+            let mut acc = search::Report {
+                more_files: more,
+                ..search::Report::default()
+            };
+            // chunks, so a walk through thousands of files can be abandoned between
+            // them; each chunk's cumulative report is sent, so results arrive as they
+            // are found instead of all at the end
+            for chunk in srcs.chunks(32) {
+                acc.merge(search::search(&m, chunk, &search::Limits::default()));
+                if stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                if tx.send(acc.clone()).is_err() {
+                    return;
+                }
+            }
+        });
+        self.search_job = Some(SearchJob {
+            wanted: want_gen,
+            rx,
+            stop,
+        });
+    }
+
+    /// Take whatever the worker has produced. Results that belong to an older query are
+    /// dropped: the box on screen is the one that was asked for.
+    fn poll_search(&mut self) -> bool {
+        let Some(job) = self.search_job.take() else {
+            return false;
+        };
+        let mut latest: Option<search::Report> = None;
+        let mut done = false;
+        loop {
+            match job.rx.try_recv() {
+                Ok(rep) => latest = Some(rep),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if job.wanted == self.search_gen {
+            if let Some(rep) = latest.clone() {
+                self.search_report = rep;
+            }
+        }
+        if done {
+            if job.wanted == self.search_gen {
+                let n = self.search_report.total;
+                self.status = if n == 0 {
+                    format!("search: {}", self.search_report.summary())
+                } else {
+                    self.search_report.summary()
+                };
+            }
+            self.search_job = None;
+            return true;
+        }
+        self.search_job = Some(job);
+        latest.is_some()
+    }
+
+    /// The search box is dismissed, so everything it was showing goes away with it:
+    /// the file list, the board's callout boxes, and the highlight on the parts.
+    fn clear_search(&mut self) {
+        if let Some(job) = self.search_job.take() {
+            job.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.search_query.text.clear();
+        self.search_report = search::Report::default();
+        self.search_board.clear();
+        self.search_board_more = false;
+        self.search_at = 0;
+        self.search_due = 0.0;
+    }
+
+    /// The total number of steps Enter can take: the file matches and the board ones.
+    fn search_steps(&self) -> usize {
+        self.search_report.total + self.search_board.len()
+    }
+
+    /// Open a result: the file goes into a tab, the caret and selection land on the
+    /// match, and the editor scrolls to it. An unsaved file's row is opened the same
+    /// way — its text is already in the buffer, and the offsets are the buffer's.
+    fn open_search_hit(&mut self, ctx: &Context, file: usize, hit: usize) {
+        // copied out first: the rest of this reaches into `self` while the report is
+        // still being read, and egui's panes need `&mut self` to move a tab
+        let (path, h, in_this_file) = match (
+            self.search_report.files.get(file),
+            self.search_report
+                .files
+                .get(file)
+                .and_then(|f| f.hits.get(hit)),
+        ) {
+            (Some(f), Some(h)) => (f.path.clone(), h.clone(), f.hits.len()),
+            _ => return,
+        };
+        if !self.file_open_anywhere(&path) {
+            self.open_file_tab(&path);
+        }
+        let pane = self.root.leaf_id_for_tab(&path).unwrap_or(self.active_pane);
+        let Some(leaf) = self.root.find_leaf_mut(pane) else {
+            return;
+        };
+        leaf.active_tab = Some(path.clone());
+        let id = leaf.id;
+        let text = self.src_cache.get(&path).cloned().unwrap_or_default();
+        let (a, b) = search::hit_range(&text, &h);
+        editor::jump(ctx, &mut leaf.editor, &path, id, a, b);
+        // In plain mode the query is literal, so the editor can mark every other
+        // occurrence too. In regex mode it cannot — its find box treats the text as
+        // text, and marking what the pattern did not match would be a lie.
+        if self.search_query.mode == search::Mode::Plain && !self.search_query.blank() {
+            leaf.editor.query = self.search_query.text.clone();
+            leaf.editor.case_sensitive = self.search_query.case_sensitive;
+        }
+        self.active_pane = pane;
+        self.status = format!(
+            "{}:{}:{} — {} {} in this file",
+            short_name(&path),
+            h.line,
+            h.col,
+            in_this_file,
+            if in_this_file == 1 {
+                "match"
+            } else {
+                "matches"
+            }
+        );
+    }
+
+    /// Bring a world-space box to the middle of the board, and make sure it is big
+    /// enough to see what it is: a pin four levels down at 8% zoom is a dot.
+    fn center_world(&mut self, rect: [f32; 4]) {
+        self.need_fit = false;
+        let w = (rect[2] - rect[0]).max(1.0);
+        let hgt = (rect[3] - rect[1]).max(1.0);
+        // the chip the part lives in should read at a legible size, if it has one
+        let frame = self
+            .lay
+            .boxes
+            .iter()
+            .filter(|b| {
+                b.rect[0] <= (rect[0] + rect[2]) * 0.5
+                    && (rect[0] + rect[2]) * 0.5 <= b.rect[2]
+                    && b.rect[1] <= (rect[1] + rect[3]) * 0.5
+                    && (rect[1] + rect[3]) * 0.5 <= b.rect[3]
+            })
+            .map(|b| ((b.rect[2] - b.rect[0]).max(b.rect[3] - b.rect[1]), b.depth))
+            .max_by_key(|(_, d)| *d)
+            .map(|(bw, _)| bw)
+            .unwrap_or(w.max(hgt));
+        let want = (self.avail.x.min(self.avail.y) * 0.55 / frame.max(24.0)).clamp(0.2, 2.2);
+        if self.zoom < want {
+            self.zoom = want;
+        }
+        let cx = (rect[0] + rect[2]) * 0.5;
+        let cy = (rect[1] + rect[3]) * 0.5;
+        self.cam = Vec2::new(
+            self.avail.x * 0.5 - cx * self.zoom,
+            self.avail.y * 0.5 - cy * self.zoom,
+        );
+    }
+
+    /// The board's own way of selecting what a result names: a chip is entered, a pin
+    /// or a net is selected for the Inspector, and a block of logic is opened or its
+    /// signal is put in the Inspector. It is the same thing a click on the board would
+    /// have done — a search result should not be a second, weaker kind of handle.
+    fn select_board_hit(&mut self, h: &search::BoardHit) {
+        match h.kind {
+            search::BoardKind::Chip => {
+                self.set_chain(h.scope);
+                self.zoom_to(h.scope);
+            }
+            search::BoardKind::Port => {
+                if let Some(p) = h.index.and_then(|i| self.lay.ports.get(i)) {
+                    let p = p.clone();
+                    self.selected = Some(p.loc.clone());
+                    self.sel_name = format!("{}.{}", self.sim.scopes[p.scope].path, p.name);
+                    self.edit_buf.clear();
+                }
+            }
+            search::BoardKind::Net => {
+                if let Some(w) = h.index.and_then(|i| self.lay.wires.get(i)) {
+                    let w = w.clone();
+                    self.selected = Some(w.loc.clone());
+                    self.sel_name = w.label.clone();
+                    self.edit_buf.clear();
+                }
+            }
+            search::BoardKind::Gate => {
+                let which = match h.index {
+                    Some(i) => i,
+                    None => return,
+                };
+                let node = self
+                    .lay
+                    .gates
+                    .get(&h.scope)
+                    .and_then(|net| net.nodes.get(which))
+                    .cloned();
+                let Some(node) = node else { return };
+                if node.summary_target.is_some() {
+                    self.open_gate_detail(h.scope, which);
+                    return;
+                }
+                // the block itself has no address; the signal it drives does
+                if let Some(name) = node.sig.as_deref() {
+                    if let Some(sig) = self.sim.scopes[h.scope].signals.get(name).copied() {
+                        let w = self.sim.sigs[sig].w;
+                        self.selected = Some(Loc {
+                            sig,
+                            path: Vec::new(),
+                            lo: 0,
+                            w,
+                        });
+                        self.sel_name = format!("{}.{}", self.sim.scopes[h.scope].path, name);
+                        self.edit_buf.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Jump to board result `i`: the camera goes to it, and it is selected the way a
+    /// click would have selected it.
+    fn goto_board_hit(&mut self, i: usize) {
+        let Some(h) = self.search_board.get(i).cloned() else {
+            return;
+        };
+        self.select_board_hit(&h);
+        if h.kind != search::BoardKind::Chip {
+            self.center_world(h.rect);
+        }
+        self.status = format!("{} — {}", h.name, h.detail);
+    }
+
+    /// The search view of the left dock: the box, what it means, what it covers, then
+    /// the answers — the files, and the parts of the circuit board the same words
+    /// named. The board's results are drawn on the board as well (see
+    /// `paint_search_callouts`); this list is the part that does not fit there, and the
+    /// way to a match that is off screen.
+    fn search_panel(&mut self, ui: &mut egui::Ui, ctx: &Context) {
+        let th = self.th;
+        let mut changed = false;
+        // The rows only record what was picked; opening a tab or moving the camera
+        // happens once the list has finished drawing, so nothing in the app is mutated
+        // while its own results are on screen mid-list.
+        let mut open: Option<(usize, usize)> = None;
+        let mut fold: Option<String> = None;
+        let mut board_pick: Option<usize> = None;
+        let mut step: Option<bool> = None;
+
+        ui.push_id("search-panel", |ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            // ---- the box ----
+            let clear_it = !self.search_query.text.is_empty();
+            ui.horizontal(|ui| {
+                let want = (ui.available_width() - if clear_it { 24.0 } else { 0.0 }).max(60.0);
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.search_query.text)
+                        .hint_text("find in files")
+                        .desired_width(want)
+                        .id(search_box_id()),
+                );
+                if self.search_focus {
+                    r.request_focus();
+                    self.search_focus = false;
+                }
+                changed |= r.changed();
+                if clear_it
+                    && icon_button(
+                        ui,
+                        &th,
+                        Icon::Close,
+                        "dismiss the search: the list and the boxes on the board go away",
+                        20.0,
+                        None,
+                    )
+                    .clicked()
+                {
+                    self.clear_search();
+                }
+                // Enter steps through the matches (Shift+Enter backwards) and keeps the
+                // focus, so typing again narrows instead of reaching for the mouse.
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if enter {
+                    step = Some(ui.input(|i| i.modifiers.shift));
+                    r.request_focus();
+                }
+                if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.clear_search();
+                }
+            });
+            // ---- what the box means ----
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(self.search_query.case_sensitive, "Aa")
+                    .on_hover_text(search_toggle_hint('A'))
+                    .clicked()
+                {
+                    self.search_query.case_sensitive = !self.search_query.case_sensitive;
+                    changed = true;
+                }
+                if ui
+                    .selectable_label(self.search_query.whole_word, "ab|")
+                    .on_hover_text(search_toggle_hint('W'))
+                    .clicked()
+                {
+                    self.search_query.whole_word = !self.search_query.whole_word;
+                    changed = true;
+                }
+                let regex_now = self.search_query.mode == search::Mode::Regex;
+                if ui
+                    .selectable_label(regex_now, ".*")
+                    .on_hover_text(search_toggle_hint('R'))
+                    .clicked()
+                {
+                    self.search_query.mode = if regex_now {
+                        search::Mode::Plain
+                    } else {
+                        search::Mode::Regex
+                    };
+                    changed = true;
+                }
+                if ui
+                    .selectable_label(self.search_board_on, "board")
+                    .on_hover_text(
+                        "search the circuit board view too: chips, pins, nets, and the logic blocks",
+                    )
+                    .clicked()
+                {
+                    self.search_board_on = !self.search_board_on;
+                    changed = true;
+                }
+            });
+            // ---- what it covers ----
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("search-scope")
+                    .selected_text(format!("in {}", self.search_scope.name()))
+                    .show_ui(ui, |ui| {
+                        for sc in [
+                            SearchScope::Project,
+                            SearchScope::Folder,
+                            SearchScope::Design,
+                            SearchScope::Open,
+                        ] {
+                            if ui
+                                .selectable_value(&mut self.search_scope, sc, sc.name())
+                                .on_hover_text(sc.hint())
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+                if ui
+                    .small_button(if self.search_filters_open {
+                        "files ▾"
+                    } else {
+                        "files ▸"
+                    })
+                    .on_hover_text("limit the search by name: `*.sv`, `rtl/`, or `target/` to leave out")
+                    .clicked()
+                {
+                    self.search_filters_open = !self.search_filters_open;
+                }
+            });
+            if self.search_filters_open {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("include").color(th.dim).size(11.0));
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.search_query.include)
+                                .hint_text("*.sv, rtl/")
+                                .desired_width(ui.available_width() - 4.0),
+                        )
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("exclude").color(th.dim).size(11.0));
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.search_query.exclude)
+                                .hint_text("target/, *.vcd")
+                                .desired_width(ui.available_width() - 4.0),
+                        )
+                        .changed();
+                });
+            }
+            // ---- the answer ----
+            let running = self.search_job.is_some();
+            ui.add_space(3.0);
+            if let Some(e) = &self.search_report.error {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("bad pattern: {e}"))
+                            .color(th.bad)
+                            .size(11.5),
+                    );
+                    if self.search_query.mode == search::Mode::Regex
+                        && ui
+                            .small_button("as text")
+                            .on_hover_text("stop reading the box as a pattern")
+                            .clicked()
+                    {
+                        self.search_query.mode = search::Mode::Plain;
+                        changed = true;
+                    }
+                });
+            } else if running {
+                ui.label(
+                    egui::RichText::new(format!("searching {} files…", self.search_files))
+                        .color(th.dim)
+                        .size(11.5),
+                );
+            } else if self.search_query.blank() {
+                let mut hint = "type to search".to_string();
+                if let Some(root) = self.project_root.as_ref() {
+                    hint = format!(
+                        "type to search — {}",
+                        root.file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| root.to_string_lossy().to_string())
+                    );
+                }
+                ui.label(egui::RichText::new(hint).color(th.dim).size(11.5));
+            } else {
+                ui.label(
+                    egui::RichText::new(self.search_report.summary())
+                        .color(th.text)
+                        .size(11.5),
+                );
+            }
+            if self.search_ignored > 0 {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} file pattern{} ignored — they did not compile",
+                        self.search_ignored,
+                        if self.search_ignored == 1 { "" } else { "s" }
+                    ))
+                    .color(th.warn)
+                    .size(11.0),
+                );
+            }
+            let steps = self.search_steps();
+            if steps > 0 {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} on the board · {}/{} · Enter steps, Shift+Enter goes back",
+                        self.search_board.len(),
+                        self.search_at.min(steps),
+                        steps
+                    ))
+                    .color(th.dim)
+                    .size(10.5),
+                );
+            }
+            // ---- the file results ----
+            let rows = search_rows(&self.search_report, &self.search_collapsed);
+            egui::ScrollArea::vertical()
+                .id_salt("search-results")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let order = self.search_report.order();
+                    for row in &rows {
+                        match row {
+                            SearchRow::File {
+                                file,
+                                hits,
+                                unsaved,
+                                collapsed,
+                            } => {
+                                let f = &self.search_report.files[*file];
+                                let name = Path::new(&f.path)
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| f.rel.clone());
+                                let dir = f.rel.rsplit_once('/').map(|(d, _)| d.to_string());
+                                if search_file_row(ui, &th, &name, dir.as_deref(), *hits, *collapsed, *unsaved)
+                                    .clicked()
+                                {
+                                    fold = Some(f.rel.clone());
+                                }
+                            }
+                            SearchRow::Hit { file, hit } => {
+                                let h = &self.search_report.files[*file].hits[*hit];
+                                let flat = order.iter().position(|(f, i)| f == file && i == hit);
+                                let here = flat.is_some_and(|p| p == self.search_at);
+                                if search_hit_row(ui, &th, h, here).clicked() {
+                                    if let Some(p) = flat {
+                                        self.search_at = p;
+                                    }
+                                    open = Some((*file, *hit));
+                                }
+                            }
+                        }
+                    }
+                    // ---- the board's results ----
+                    if self.search_board_on && !self.search_board.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "on the board — {}{}",
+                                self.search_board.len(),
+                                if self.search_board_more { " (more)" } else { "" }
+                            ))
+                            .color(th.dim)
+                            .size(11.0),
+                        );
+                        for (i, h) in self.search_board.iter().enumerate() {
+                            let off = self.search_report.total;
+                            let here = off + i == self.search_at;
+                            if search_board_row(ui, &th, h, here).clicked() {
+                                self.search_at = off + i;
+                                board_pick = Some(i);
+                            }
+                        }
+                    }
+                });
+        });
+
+        if changed {
+            // Debounced: a walk of a thousand files per keystroke is not what typing a
+            // word means. The pause is short enough that it reads as instant.
+            let now = ctx.input(|i| i.time);
+            self.search_due = now + 0.12;
+        }
+        if let Some(rel) = fold {
+            if !self.search_collapsed.remove(&rel) {
+                self.search_collapsed.insert(rel);
+            }
+        }
+        if let Some(back) = step {
+            let n = self.search_steps();
+            self.search_at = cycle(self.search_at, n, back);
+            self.walk_current(ctx);
+            // Opening the match gave the caret to the editor. The box asks for it back,
+            // so Enter can be held down to walk the list instead of losing the second
+            // press to the editor's own keys.
+            ctx.memory_mut(|m| m.request_focus(search_box_id()));
+        }
+        if let Some((f, h)) = open {
+            self.open_search_hit(ctx, f, h);
+        }
+        if let Some(i) = board_pick {
+            self.goto_board_hit(i);
+        }
+    }
+
+    /// Move to the match `search_at` is pointing at, opening the file or taking the
+    /// camera to the board part as appropriate.
+    fn walk_current(&mut self, ctx: &Context) {
+        let files = self.search_report.total;
+        if self.search_at < files {
+            if let Some((f, h)) = self.search_report.order().get(self.search_at).copied() {
+                self.open_search_hit(ctx, f, h);
+            }
+        } else {
+            self.goto_board_hit(self.search_at - files);
+        }
+    }
+
+    /// Point the search at one folder and show the search view: what the Explorer's
+    /// "Find in Folder…" asks for. Browsing the tree to a folder and searching it are
+    /// the same gesture, so they should end in the same place.
+    fn search_folder(&mut self, dir: Option<std::path::PathBuf>) {
+        self.search_scope = SearchScope::Folder;
+        if let Some(d) = dir {
+            self.browser_path = d.to_string_lossy().to_string();
+        }
+        self.show_browser = true;
+        self.side_view = SideView::Search;
+        self.search_focus = true;
+        // search_due < 0 means "run it as soon as this frame is done"
+        self.search_due = -1.0;
+        self.run_search();
+    }
+
+    /// Ctrl+Shift+F: open the search view, with the word under the caret already in the
+    /// box if something is selected in the editor. Starting a search by typing the whole
+    /// word again is the friction that makes people not search.
+    fn open_search_from_selection(&mut self, ctx: &Context) {
+        self.show_browser = true;
+        self.side_view = SideView::Search;
+        self.search_focus = true;
+        let Some(path) = self.active_tab.clone() else {
+            return;
+        };
+        let pane = self.root.leaf_id_for_tab(&path).unwrap_or(self.active_pane);
+        let id = editor::widget_id(&path, pane);
+        let Some(text) = self.src_cache.get(&path).cloned() else {
+            return;
+        };
+        let range = ctx_selection(ctx, id);
+        let Some((a, b)) = range else { return };
+        if b <= a || b - a > 120 {
+            return;
+        }
+        let sel: String = text.chars().skip(a).take(b - a).collect();
+        if sel.chars().any(|c| c == '\n' || c == '\t') {
+            return;
+        }
+        self.search_query.text = sel;
+        self.search_due = -1.0;
+    }
     // ---- project / tabs ----
     fn open_file_tab(&mut self, path: &str) {
-        // Files owned by a custom-editor extension (e.g. PDF) are not read as text.
         if !self.dirty.contains(path) && !self.ext.handles(path) {
             if let Ok(t) = std::fs::read_to_string(path) {
                 self.src_cache.insert(path.to_string(), t);
@@ -4260,6 +5040,18 @@ impl App {
                 }
             }
             ui.separator();
+            // searching the folder a person is already looking at, without typing its name
+            if ui.button("Find in Folder…").clicked() {
+                let dir = if path.is_dir() {
+                    path.to_path_buf()
+                } else {
+                    path.parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| path.to_path_buf())
+                };
+                self.search_folder(Some(dir));
+                ui.close();
+            }
             if ui.button("Reveal in File Manager").clicked() {
                 if let Err(e) = reveal_in_file_manager(path) {
                     self.status = format!("cannot open file manager: {e}");
@@ -4685,6 +5477,10 @@ impl App {
             if let Some(blank) = blank {
                 blank.context_menu(|ui| {
                     ui.label(egui::RichText::new(format!("in {here}")).small().weak());
+                    if ui.button("Find in This Folder…").clicked() {
+                        self.search_folder(Some(cur.clone()));
+                        ui.close();
+                    }
                     if ui.button("New File…").clicked() {
                         self.start_entry(Entry::NewFile, "", Some(cur.clone()));
                         ui.close();
@@ -5386,6 +6182,297 @@ fn welcome_areas(ui: &mut egui::Ui, th: &Theme, w: f32) {
             .wrap(),
         );
     });
+}
+
+/// Which of the sidebar's two views is up. Explorer and Search share one dock because
+/// they are questions about the same files, and a second sidebar would leave a strip of
+/// window for the board itself to shrink into.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SideView {
+    Files,
+    Search,
+}
+
+/// What a search covers. The place is a button rather than a glob, because "search the
+/// folder I am looking at" is the question that comes up while browsing; the globs stay
+/// as a filter on top of it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SearchScope {
+    /// Everything under the project folder.
+    Project,
+    /// The folder the Explorer is currently looking at — which may be above the project
+    /// folder, which is exactly when "what else is in here" matters.
+    Folder,
+    /// The files the loaded design was elaborated from.
+    Design,
+    /// The open tabs, unsaved text included.
+    Open,
+}
+
+impl SearchScope {
+    fn name(&self) -> &'static str {
+        match self {
+            SearchScope::Project => "project",
+            SearchScope::Folder => "this folder",
+            SearchScope::Design => "design sources",
+            SearchScope::Open => "open tabs",
+        }
+    }
+
+    fn hint(&self) -> &'static str {
+        match self {
+            SearchScope::Project => "every text file under the project folder",
+            SearchScope::Folder => "the folder the Explorer is on, whatever it is",
+            SearchScope::Design => "only the files this board was built from",
+            SearchScope::Open => "only what is open in the tabs, unsaved text included",
+        }
+    }
+}
+
+/// A file search running on a worker thread.
+///
+/// A walk over a big project is the one part of typing in a search box that can take
+/// long enough to feel like a freeze, so it happens off the UI thread in chunks the
+/// worker is asked to abandon. `gen` says which request the answer belongs to: the
+/// person keeps typing, and an answer that arrives late for an older query must be
+/// thrown away rather than replacing the one on screen.
+struct SearchJob {
+    /// Which query this job was started for; a late answer for an older one is dropped.
+    wanted: u64,
+    rx: std::sync::mpsc::Receiver<search::Report>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Where a search's marks go on the circuit board for the camera as it stands now.
+/// Worked out before the board handles its clicks — a click on a callout box must not
+/// also be a click on the wire the box happens to float over — and drawn after the board
+/// itself, so the boxes sit on top.
+#[derive(Clone, Default)]
+struct SearchMarks {
+    /// Callout box, and which board result it names.
+    callouts: Vec<(Rect, usize)>,
+    /// Every match's own box on screen, in result order.
+    targets: Vec<(Rect, usize)>,
+    /// Results the picture had no room for; they stay in the panel's list.
+    more: usize,
+    /// The “N on the board ✕” chip that dismisses the marks.
+    dismiss: Option<Rect>,
+}
+
+/// One row of the result list, decided apart from the widget that draws it so the
+/// list's structure — folded files, the flat order Enter walks — is testable.
+#[derive(Clone, Debug, PartialEq)]
+enum SearchRow {
+    File {
+        file: usize,
+        hits: usize,
+        unsaved: bool,
+        collapsed: bool,
+    },
+    Hit {
+        file: usize,
+        hit: usize,
+    },
+}
+
+/// The rows the panel would show, in order, given which files are folded up.
+fn search_rows(
+    report: &search::Report,
+    collapsed: &std::collections::HashSet<String>,
+) -> Vec<SearchRow> {
+    let mut out = Vec::new();
+    for (fi, f) in report.files.iter().enumerate() {
+        out.push(SearchRow::File {
+            file: fi,
+            hits: f.hits.len(),
+            unsaved: f.unsaved,
+            collapsed: collapsed.contains(&f.rel),
+        });
+        if !collapsed.contains(&f.rel) {
+            for hi in 0..f.hits.len() {
+                out.push(SearchRow::Hit { file: fi, hit: hi });
+            }
+        }
+    }
+    out
+}
+
+/// Stepping through matches with Enter: wraps at either end, and says nothing has
+/// changed when there is nothing to step through.
+fn cycle(cur: usize, n: usize, back: bool) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    if back {
+        if cur == 0 { n - 1 } else { cur - 1 }
+    } else {
+        (cur + 1) % n
+    }
+}
+
+/// The search box's id, fixed rather than per-frame: the box wants the caret back after
+/// opening a match steals it, which is what makes Enter walk the list.
+fn search_box_id() -> egui::Id {
+    #[allow(deprecated)]
+    egui::Id::new("svb-search-box")
+}
+
+/// The selection in the text widget `id`, as character indices — what Ctrl+Shift+F
+/// reads so a search can start from the word a person has already highlighted.
+fn ctx_selection(ctx: &Context, id: egui::Id) -> Option<(usize, usize)> {
+    let st = egui::text_edit::TextEditState::load(ctx, id)?;
+    let r = st.cursor.char_range()?;
+    let a: usize = r.primary.index.into();
+    let b: usize = r.secondary.index.into();
+    if a == b {
+        None
+    } else {
+        Some((a.min(b), a.max(b)))
+    }
+}
+
+/// A file header in the result list: the name, the folder it is in, how many matches,
+/// and whether it is folded. Clicking it folds or unfolds that file.
+fn search_file_row(
+    ui: &mut egui::Ui,
+    th: &Theme,
+    name: &str,
+    dir: Option<&str>,
+    hits: usize,
+    collapsed: bool,
+    unsaved: bool,
+) -> egui::Response {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        if collapsed { "▸ " } else { "▾ " },
+        0.0,
+        egui::TextFormat::simple(egui::FontId::proportional(11.5), th.dim),
+    );
+    job.append(
+        name,
+        0.0,
+        egui::TextFormat::simple(egui::FontId::proportional(12.0), th.text),
+    );
+    if let Some(d) = dir {
+        job.append(
+            &format!("  {d}"),
+            0.0,
+            egui::TextFormat::simple(egui::FontId::proportional(10.5), th.dim),
+        );
+    }
+    if unsaved {
+        job.append(
+            " ●",
+            0.0,
+            egui::TextFormat::simple(egui::FontId::proportional(10.0), th.warn),
+        );
+    }
+    job.append(
+        &format!("  {hits}"),
+        0.0,
+        egui::TextFormat::simple(egui::FontId::proportional(10.5), th.accent),
+    );
+    let gal = ui.painter().layout_job(job);
+    let (r, resp) = ui.allocate_exact_size(
+        egui::Vec2::new(ui.available_width().max(gal.rect.width() + 8.0), 19.0),
+        egui::Sense::click(),
+    );
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 2.0, th.hover);
+    }
+    ui.painter()
+        .galley(r.min + egui::Vec2::new(4.0, 1.0), gal, th.text);
+    resp
+}
+
+/// One match: its line and column, then the line of text with the matched part marked.
+/// Allocated rather than built from labels, because the row is one string with one part
+/// coloured and it has to be one thing to click.
+fn search_hit_row(ui: &mut egui::Ui, th: &Theme, h: &search::Hit, current: bool) -> egui::Response {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &format!("{:>4}:{:<2}  ", h.line, h.col),
+        0.0,
+        egui::TextFormat::simple(egui::FontId::monospace(11.0), th.dim),
+    );
+    let chars: Vec<char> = h.preview.chars().collect();
+    let (a, b) = (h.hl.0.min(chars.len()), h.hl.1.min(chars.len()));
+    let plain = egui::TextFormat::simple(egui::FontId::monospace(11.5), th.text);
+    let mut marked = plain.clone();
+    marked.color = th.text;
+    marked.background = if current { th.accent } else { th.select };
+    job.append(&chars[..a].iter().collect::<String>(), 0.0, plain.clone());
+    job.append(&chars[a..b].iter().collect::<String>(), 0.0, marked);
+    job.append(&chars[b..].iter().collect::<String>(), 0.0, plain);
+    let gal = ui.painter().layout_job(job);
+    let (r, resp) = ui.allocate_exact_size(
+        egui::Vec2::new(ui.available_width().max(gal.rect.width() + 8.0), 18.0),
+        egui::Sense::click(),
+    );
+    if current {
+        ui.painter()
+            .rect_filled(r, 2.0, th.select.gamma_multiply(0.6));
+    } else if resp.hovered() {
+        ui.painter().rect_filled(r, 2.0, th.hover);
+    }
+    ui.painter()
+        .galley(r.min + egui::Vec2::new(2.0, 1.0), gal, th.text);
+    resp.on_hover_text(format!("line {} — click to open it here", h.line))
+}
+
+/// One board match: what kind of thing it is, its name, and where it lives. Clicking
+/// the row does what clicking the part on the board would have done.
+fn search_board_row(
+    ui: &mut egui::Ui,
+    th: &Theme,
+    h: &search::BoardHit,
+    current: bool,
+) -> egui::Response {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        h.kind.name(),
+        0.0,
+        egui::TextFormat::simple(egui::FontId::proportional(10.0), th.dim),
+    );
+    job.append(
+        "  ",
+        0.0,
+        egui::TextFormat::simple(egui::FontId::proportional(11.5), th.text),
+    );
+    job.append(
+        &h.name,
+        0.0,
+        egui::TextFormat::simple(egui::FontId::monospace(11.5), th.text),
+    );
+    job.append(
+        &format!("  {}", h.detail),
+        0.0,
+        egui::TextFormat::simple(egui::FontId::proportional(10.5), th.dim),
+    );
+    let gal = ui.painter().layout_job(job);
+    let (r, resp) = ui.allocate_exact_size(
+        egui::Vec2::new(ui.available_width().max(gal.rect.width() + 8.0), 18.0),
+        egui::Sense::click(),
+    );
+    if current {
+        ui.painter()
+            .rect_filled(r, 2.0, th.select.gamma_multiply(0.6));
+    } else if resp.hovered() {
+        ui.painter().rect_filled(r, 2.0, th.hover);
+    }
+    ui.painter()
+        .galley(r.min + egui::Vec2::new(2.0, 1.0), gal, th.text);
+    resp
+}
+
+/// The search box has three toggles; a button with a two-character label needs to say
+/// what it does or nobody presses it.
+fn search_toggle_hint(which: char) -> &'static str {
+    match which {
+        'A' => "match case: Aa means `Cnt` and `cnt` are different names",
+        'W' => "whole word: `cnt` no longer matches inside `acntp`",
+        _ => r"regular expression: `(a|b)`, `\w+_r`, `[3:0]` — the pattern language of grep",
+    }
 }
 
 /// What the Open Recent submenu decided, if anything. Returned rather than acted on
@@ -7499,6 +8586,16 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
 
+        // ---- search: the walk answers on its thread, and a due keystroke starts one ----
+        if self.poll_search() {
+            ctx.request_repaint();
+        }
+        let search_now = ctx.input(|i| i.time);
+        if self.search_due > 0.0 && search_now >= self.search_due {
+            self.search_due = 0.0;
+            self.run_search();
+        }
+
         // ---- autosave: focus / window / delay triggers ----
         let now = ctx.input(|i| i.time);
 
@@ -7794,6 +8891,16 @@ impl eframe::App for App {
                     // where a panel has a setting, both write that setting.
                     ui.menu_button("Panels", |ui| {
                         let mut close = false;
+                        if ui
+                            .button("Search in files")
+                            .on_hover_text(
+                                "Ctrl+Shift+F · the whole project, or one folder, or the open tabs — with regex, case, whole word, and the circuit board",
+                            )
+                            .clicked()
+                        {
+                            self.open_search_from_selection(&ctx);
+                            close = true;
+                        }
                         if self.panel_toggle(
                             ui,
                             "Explorer",
@@ -8345,9 +9452,30 @@ impl eframe::App for App {
             .show_inside(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 ui.add_space(4.0);
-                if activity_button(ui, &th, Icon::Files, "Explorer", self.show_browser, 0).clicked()
+                let files_on = self.show_browser && self.side_view == SideView::Files;
+                if activity_button(ui, &th, Icon::Files, "Explorer", files_on, 0).clicked() {
+                    self.show_browser = !files_on;
+                    self.side_view = SideView::Files;
+                    self.cfg.set(
+                        true,
+                        "window.showExplorer",
+                        Some(serde_json::json!(self.show_browser)),
+                    );
+                }
+                let search_on = self.show_browser && self.side_view == SideView::Search;
+                if activity_button(
+                    ui,
+                    &th,
+                    Icon::Search,
+                    "Search in files  (Ctrl+Shift+F)",
+                    search_on,
+                    self.search_report.total,
+                )
+                .clicked()
                 {
-                    self.show_browser = !self.show_browser;
+                    self.show_browser = !search_on;
+                    self.side_view = SideView::Search;
+                    self.search_focus = !search_on;
                     self.cfg.set(
                         true,
                         "window.showExplorer",
@@ -8477,12 +9605,11 @@ impl eframe::App for App {
                 .show_inside(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new("EXPLORER")
-                                .size(11.0)
-                                .strong()
-                                .color(th.dim),
-                        );
+                        let title = match self.side_view {
+                            SideView::Files => "EXPLORER",
+                            SideView::Search => "SEARCH",
+                        };
+                        ui.label(egui::RichText::new(title).size(11.0).strong().color(th.dim));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if icon_button(ui, &th, Icon::Close, "Hide Explorer", 20.0, None)
                                 .clicked()
@@ -8494,10 +9621,45 @@ impl eframe::App for App {
                                     Some(serde_json::json!(false)),
                                 );
                             }
+                            // one dock, two views of it — the tree and the search, the way
+                            // VS Code shares its side bar between them
+                            let search_on = self.side_view == SideView::Search;
+                            if icon_button(
+                                ui,
+                                &th,
+                                Icon::Search,
+                                "Search in files  (Ctrl+Shift+F)",
+                                20.0,
+                                Some(if search_on { th.accent } else { th.dim }),
+                            )
+                            .clicked()
+                            {
+                                self.side_view = if search_on {
+                                    SideView::Files
+                                } else {
+                                    SideView::Search
+                                };
+                                self.search_focus = !search_on;
+                            }
+                            if icon_button(
+                                ui,
+                                &th,
+                                Icon::Files,
+                                "Explorer — the project's files",
+                                20.0,
+                                Some(if search_on { th.dim } else { th.accent }),
+                            )
+                            .clicked()
+                            {
+                                self.side_view = SideView::Files;
+                            }
                         });
                     });
                     ui.add_space(2.0);
-                    self.file_browser(ui, &ctx);
+                    match self.side_view {
+                        SideView::Files => self.file_browser(ui, &ctx),
+                        SideView::Search => self.search_panel(ui, &ctx),
+                    }
                 });
         }
 
@@ -9501,6 +10663,17 @@ impl eframe::App for App {
             }
         }
 
+        // Search: VS Code's Ctrl+Shift+F. A selection in the editor goes into the box,
+        // so a word already highlighted is a search rather than a retyping job.
+        if ctx.input_mut(|i| {
+            i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::F,
+            )
+        }) {
+            self.open_search_from_selection(&ctx);
+        }
+
         // Pane splitting / group focus: VS Code Ctrl+\ and Ctrl+1/2/3.
         let (split_cols, split_rows, flip_board, split_board, focus_group) = ctx.input_mut(|i| {
             let cols = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Backslash);
@@ -10177,6 +11350,254 @@ impl App {
         self.status = format!("\u{2192} {}:{} (syntax)", short_name(path), line);
     }
 
+    /// Where the board's search marks go for the camera as it stands now: the parts that
+    /// matched, and the callout boxes with their leader lines. Computed before the
+    /// board's click handling so that clicking a box is not also a click on whatever the
+    /// box happens to be floating over.
+    fn search_marks(&self, rect: Rect) -> SearchMarks {
+        let mut m = SearchMarks::default();
+        if !self.search_board_on || self.search_board.is_empty() || rect.width() < 40.0 {
+            return m;
+        }
+        // world box -> screen box
+        let mut targets: Vec<(Rect, usize)> = Vec::new();
+        for (i, h) in self.search_board.iter().enumerate() {
+            let a = self.to_screen(Pos2::new(h.rect[0], h.rect[1]));
+            let b = self.to_screen(Pos2::new(h.rect[2], h.rect[3]));
+            targets.push((Rect::from_min_max(a, b), i));
+        }
+        // The box has to carry a name and what kind of thing it is, so its width comes
+        // from the longest name on show — capped, because a 40-character net label
+        // belongs in the panel, not across the picture.
+        let mut widest = 0.0f32;
+        for h in &self.search_board {
+            let w = (h.name.chars().count() + h.kind.name().chars().count() + 6) as f32 * 6.6;
+            widest = widest.max(w);
+        }
+        let want = [widest.clamp(110.0, 230.0), 21.0];
+        let view = [rect.min.x, rect.min.y, rect.max.x, rect.max.y];
+        let only: Vec<[f32; 4]> = targets
+            .iter()
+            .map(|(r, _)| [r.min.x, r.min.y, r.max.x, r.max.y])
+            .collect();
+        // The minimap is a picture of the whole design, and a box laid over it hides the
+        // one thing on the canvas that says where you are. So it counts as something a
+        // callout must not sit on, exactly like a matched part.
+        let mut clear = Vec::new();
+        if let Some(mm) = self.minimap_rect(rect) {
+            clear.push([mm.min.x, mm.min.y, mm.max.x, mm.max.y]);
+        }
+        // Two caps, and the smaller of them wins: `callout_capacity` is what the picture
+        // has room for at this zoom and window size, `MAX_BOARD_CALLOUTS` is what a
+        // picture should carry at all — a wall of boxes stops being a picture of results.
+        let cap = search::callout_capacity(view, want, 6.0).min(search::MAX_BOARD_CALLOUTS);
+        let only = &only[..only.len().min(cap.max(1))];
+        let spots = search::place_callouts(view, only, &clear, want, 6.0);
+        m.callouts = spots
+            .iter()
+            .zip(targets.iter())
+            .map(|(p, (_, i))| {
+                (
+                    Rect::from_min_max(
+                        Pos2::new(p[0], p[1]),
+                        Pos2::new(p[0] + want[0], p[1] + want[1]),
+                    ),
+                    *i,
+                )
+            })
+            .collect();
+        m.targets = targets;
+        if self.search_board.len() > m.callouts.len() {
+            m.more = self.search_board.len() - m.callouts.len();
+        }
+        // The chip that says what is on the board and gets rid of it again, pinned to the
+        // bottom left — the one corner of the canvas the minimap does not take.
+        if !m.callouts.is_empty() {
+            let label = format!("{} on the board   ✕", self.search_board.len());
+            let w = 16.0 + label.chars().count() as f32 * 6.4;
+            let y = rect.max.y - 10.0 - 20.0;
+            m.dismiss = Some(Rect::from_min_size(
+                Pos2::new(rect.min.x + 10.0, y),
+                Vec2::new(w, 20.0),
+            ));
+        }
+        m
+    }
+
+    /// The chip naming how many marks are on the board, and the ✕ that dismisses them.
+    fn paint_search_dismiss(&self, painter: &egui::Painter, r: Rect) {
+        let th = self.th;
+        let label = format!("{} on the board   ✕", self.search_board.len());
+        painter.rect_filled(r, 4.0, th.pill.gamma_multiply(0.92));
+        painter.rect_stroke(
+            r,
+            4.0,
+            Stroke::new(1.0, th.accent.gamma_multiply(0.6)),
+            egui::StrokeKind::Middle,
+        );
+        let gal = painter.layout_no_wrap(label, egui::FontId::proportional(10.5), th.text);
+        painter.galley(
+            r.min + Vec2::new(6.0, (r.height() - gal.rect.height()) * 0.5),
+            gal,
+            th.text,
+        );
+    }
+
+    /// Draw the marks: the matched parts ringed, a leader line from each box to the part
+    /// it names, and the box itself with the name and what kind of thing it is. A box is
+    /// kept off the component it points at, which is why the lines exist.
+    fn paint_search_marks(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        marks: &SearchMarks,
+        hover: Option<usize>,
+    ) {
+        let th = self.th;
+        let zoom = self.zoom;
+        // 1. the parts themselves
+        for (r, i) in &marks.targets {
+            let h = &self.search_board[*i];
+            let now = self.search_at == self.search_report.total + *i;
+            let col = if now {
+                th.accent
+            } else if hover == Some(*i) {
+                th.accent.gamma_multiply(0.85)
+            } else {
+                th.accent.gamma_multiply(0.5)
+            };
+            match h.kind {
+                search::BoardKind::Port => {
+                    let a = self.to_screen(Pos2::new(h.anchor[0], h.anchor[1]));
+                    painter.circle_stroke(a, if now { 9.0 } else { 7.5 }, Stroke::new(2.0, col));
+                }
+                search::BoardKind::Net => {
+                    // stroke the routing, not just the label's box: a net is the wire
+                    if let Some(first) = h.index.and_then(|i| self.lay.wires.get(i)) {
+                        let sig = first.net_sig;
+                        for w in &self.lay.wires {
+                            if w.net_sig != sig || w.label != h.name {
+                                continue;
+                            }
+                            let pts: Vec<Pos2> = w
+                                .pts
+                                .iter()
+                                .map(|q| self.to_screen(Pos2::new(q.x, q.y)))
+                                .collect();
+                            painter.add(egui::Shape::line(
+                                pts,
+                                Stroke::new(if now { 3.0 } else { 2.2 }, col),
+                            ));
+                        }
+                    }
+                }
+                search::BoardKind::Gate => {
+                    let pad = 3.0 / zoom.max(0.05);
+                    let a = self.to_screen(Pos2::new(h.rect[0] - pad, h.rect[1] - pad));
+                    let b = self.to_screen(Pos2::new(h.rect[2] + pad, h.rect[3] + pad));
+                    painter.rect_stroke(
+                        Rect::from_min_max(a, b),
+                        3.0,
+                        Stroke::new(if now { 2.2 } else { 1.6 }, col),
+                        egui::StrokeKind::Middle,
+                    );
+                }
+                search::BoardKind::Chip => {
+                    painter.rect_stroke(
+                        *r,
+                        6.0,
+                        Stroke::new(if now { 2.4 } else { 1.6 }, col),
+                        egui::StrokeKind::Middle,
+                    );
+                }
+            }
+        }
+        // 2. the boxes, and the lines back to what they name
+        for (cr, i) in &marks.callouts {
+            let h = &self.search_board[*i];
+            let tr = marks
+                .targets
+                .iter()
+                .find(|(_, j)| j == i)
+                .map(|(r, _)| *r)
+                .unwrap_or(*cr);
+            // aim at the middle of the part, pulled inside the canvas so the line does
+            // not run off the picture when the part has been scrolled out of view
+            let aim = Pos2::new(
+                tr.center().x.clamp(rect.min.x + 2.0, rect.max.x - 2.0),
+                tr.center().y.clamp(rect.min.y + 2.0, rect.max.y - 2.0),
+            );
+            let on = hover == Some(*i) || self.search_at == self.search_report.total + *i;
+            let line = search::leader([cr.min.x, cr.min.y, cr.max.x, cr.max.y], [aim.x, aim.y]);
+            for pair in line.windows(2) {
+                painter.line_segment(
+                    [
+                        Pos2::new(pair[0][0], pair[0][1]),
+                        Pos2::new(pair[1][0], pair[1][1]),
+                    ],
+                    Stroke::new(
+                        if on { 1.6 } else { 1.0 },
+                        th.accent.gamma_multiply(if on { 1.0 } else { 0.65 }),
+                    ),
+                );
+            }
+            painter.circle_filled(aim, if on { 3.4 } else { 2.6 }, th.accent);
+            let fill = if on {
+                th.accent.gamma_multiply(0.28)
+            } else {
+                th.pill.gamma_multiply(0.92)
+            };
+            painter.rect_filled(*cr, 4.0, fill);
+            painter.rect_stroke(
+                *cr,
+                4.0,
+                Stroke::new(1.0, th.accent.gamma_multiply(if on { 1.0 } else { 0.6 })),
+                egui::StrokeKind::Middle,
+            );
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                &h.name,
+                0.0,
+                egui::TextFormat::simple(egui::FontId::monospace(11.0), th.text),
+            );
+            job.append(
+                &format!("  {}", h.kind.name()),
+                0.0,
+                egui::TextFormat::simple(egui::FontId::proportional(9.5), th.dim),
+            );
+            let gal = painter.layout_job(job);
+            let box_r = Rect::from_min_size(
+                cr.min + Vec2::new(5.0, (cr.height() - gal.rect.height()) * 0.5),
+                gal.rect.size(),
+            );
+            painter.galley(box_r.min, gal, th.text);
+        }
+        // 3. what is not on the picture, said plainly
+        if marks.more > 0 {
+            if let Some((cr, _)) = marks.callouts.last() {
+                let txt = format!("{} more in the search panel", marks.more);
+                let gal = painter.layout_no_wrap(txt, egui::FontId::proportional(10.5), th.dim);
+                painter.galley(cr.min + Vec2::new(2.0, cr.height() + 4.0), gal, th.dim);
+            }
+        }
+        // 4. what the box under the pointer actually is: the box itself only has room for
+        // the name, so the rest of the sentence goes underneath it
+        if let Some(i) = hover {
+            if let Some((cr, _)) = marks.callouts.iter().find(|(_, j)| *j == i) {
+                let h = &self.search_board[i];
+                let gal = painter.layout_no_wrap(
+                    format!("{} · click to go there", h.detail),
+                    egui::FontId::proportional(10.5),
+                    th.text,
+                );
+                let r = Rect::from_min_size(cr.min + Vec2::new(0.0, cr.height() + 3.0), gal.size())
+                    .expand(3.0);
+                painter.rect_filled(r, 3.0, th.pill.gamma_multiply(0.95));
+                painter.galley(r.min + Vec2::new(3.0, 3.0), gal, th.text);
+            }
+        }
+    }
+
     fn paint_board(
         &mut self,
         resp: &egui::Response,
@@ -10333,6 +11754,33 @@ impl App {
             self.follow_module(ctx, sid);
         }
 
+        // The search's marks on the schematic, worked out before anything is clicked:
+        // a callout box is a button floating over the design, so clicking one goes to the
+        // part it names and does not poke the wire underneath it.
+        let mut marks = self.search_marks(rect);
+        let over_mark = pointer.and_then(|p| {
+            marks
+                .callouts
+                .iter()
+                .find(|(r, _)| r.contains(p))
+                .map(|(_, i)| *i)
+                .or_else(|| marks.dismiss.filter(|r| r.contains(p)).map(|_| usize::MAX))
+        });
+        let mut search_spoke = false;
+        if resp.clicked() {
+            if let Some(which) = over_mark {
+                search_spoke = true;
+                if which == usize::MAX {
+                    self.clear_search();
+                    // the marks were placed for results that no longer exist: drawing
+                    // them over the board would name parts nothing asked for
+                    marks = SearchMarks::default();
+                } else {
+                    self.goto_board_hit(which);
+                }
+            }
+        }
+
         // A summary takes precedence over crossing board wires.
         let hovered_summary = if self.hover_port.is_none() {
             self.hover_gate.filter(|&(sid, ni)| {
@@ -10348,16 +11796,17 @@ impl App {
         if hovered_summary.is_some() {
             self.hover_net = None;
         }
-        if resp.clicked() {
+        if resp.clicked() && !search_spoke {
             if let Some((sid, ni)) = hovered_summary {
                 self.open_gate_detail(sid, ni);
             }
         }
 
-        // click — unless the Ctrl that came with it followed a chip instead
+        // click — unless the Ctrl that came with it followed a chip instead, or a search
+        // callout took the click
         if let Some(pp) = resp
             .interact_pointer_pos()
-            .filter(|_| hovered_summary.is_none() && !followed)
+            .filter(|_| hovered_summary.is_none() && !followed && !search_spoke)
         {
             let wp = self.to_world(pp);
             let hit = 9.0 / zoom;
@@ -10386,7 +11835,7 @@ impl App {
 
         // double-click to dive into a chip — but a chip being followed to its source
         // (Ctrl held) is not also a chip to dive into
-        if resp.double_clicked() && hovered_summary.is_none() && !follow_key {
+        if resp.double_clicked() && hovered_summary.is_none() && !follow_key && !search_spoke {
             if let Some(wp) = pointer.map(|p| self.to_world(p)) {
                 if let Some(s) = self.box_at(wp) {
                     self.set_chain(s);
@@ -10767,8 +12216,24 @@ impl App {
                 );
             }
         }
+        // The search's answer on the picture: what it named, and the boxes that say so.
+        if !marks.targets.is_empty() {
+            self.paint_search_marks(
+                painter,
+                rect,
+                &marks,
+                over_mark.filter(|m| *m != usize::MAX),
+            );
+            if let Some(d) = marks.dismiss {
+                self.paint_search_dismiss(painter, d);
+            }
+        }
         if let Some(hp) = resp.hover_pos() {
-            self.canvas_tooltip(ctx, hp);
+            if over_mark.is_some() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            } else {
+                self.canvas_tooltip(ctx, hp);
+            }
         }
     }
 
@@ -12862,6 +14327,708 @@ mod gate_detail_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+    /// A search walks the project on a thread, so a test that wants the answers has to
+    /// pump them back the way the frame loop does.
+    fn drain_search(app: &mut App) {
+        for _ in 0..600 {
+            app.poll_search();
+            if app.search_job.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("the search never finished");
+    }
+
+    /// The search view of the left dock, driven headlessly the way the Explorer harness
+    /// drives the tree.
+    struct SearchPanel<'a> {
+        app: &'a mut App,
+        ctx: Context,
+    }
+
+    impl SearchPanel<'_> {
+        fn new(app: &mut App) -> SearchPanel<'_> {
+            SearchPanel {
+                app,
+                ctx: Context::default(),
+            }
+        }
+
+        fn run(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(380.0, 620.0))),
+                events,
+                ..Default::default()
+            };
+            let Self { app, ctx } = self;
+            let mut out = ctx.run_ui(input, |ui| {
+                app.search_panel(ui, ctx);
+            });
+            out.textures_delta.clear();
+            out
+        }
+
+        /// The text box at the top of the panel. A TextEdit draws no label of its own to
+        /// spot, so this takes the topmost wide clickable widget.
+        fn box_spot(&self) -> Pos2 {
+            let mut best: Option<(f32, Pos2)> = None;
+            self.ctx.viewport(|vp| {
+                for w in vp
+                    .prev_pass
+                    .widgets
+                    .layers()
+                    .flat_map(|(_, list)| list.iter())
+                {
+                    if !w.sense.senses_click() || w.rect.width() < 60.0 {
+                        continue;
+                    }
+                    let c = w.rect.center();
+                    if best.is_none_or(|(y, _)| c.y < y) {
+                        best = Some((c.y, c));
+                    }
+                }
+            });
+            best.expect("the search panel has a text box at its top").1
+        }
+    }
+
+    #[test]
+    fn the_search_panel_lists_every_hit_and_a_click_lands_on_the_line() {
+        let dir = tree_project("panel");
+        let rtl = dir.join("rtl");
+        std::fs::create_dir_all(&rtl).unwrap();
+        std::fs::write(
+            rtl.join("dut.v"),
+            "module dut;\n  reg [3:0] counter;\n  wire counter_done;\nendmodule\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("notes.md"), "the counter lives in rtl\n").unwrap();
+        let mut app = App::blank();
+        app.set_root(dir.clone());
+        app.search_query.text = "counter".into();
+        app.run_search();
+        drain_search(&mut app);
+        assert_eq!(
+            app.search_report.total,
+            3,
+            "two in the verilog, one in the notes: {}",
+            app.search_report.summary()
+        );
+
+        let mut sp = SearchPanel::new(&mut app);
+        let out = sp.run(vec![]);
+        let txt = words(&out);
+        for want in ["▾ dut.v", "▾ notes.md"] {
+            assert!(
+                txt.iter().any(|s| s.starts_with(want)),
+                "the file heads its own rows: {txt:?}"
+            );
+        }
+        assert!(
+            txt.iter().any(|s| s.starts_with("3 matches in 2 files")),
+            "the header says what was found: {txt:?}"
+        );
+        assert!(
+            txt.iter()
+                .any(|s| s.contains("reg [3:0] counter") && s.contains("2:")),
+            "a row shows the line with the match in it: {txt:?}"
+        );
+
+        // clicking a row opens the file and puts the caret on the match itself
+        let row = spot_starting(&out, "   2:").expect("the row for line 2 shows its number");
+        sp.run(left_click(row));
+        sp.run(vec![]);
+        let want = rtl.join("dut.v").to_string_lossy().to_string();
+        assert_eq!(
+            app.active_tab.as_deref(),
+            Some(want.as_str()),
+            "the hit opens in a tab"
+        );
+        let leaf = app
+            .root
+            .find_leaf_mut(app.active_pane)
+            .expect("a pane shows it");
+        let at = leaf
+            .editor
+            .pending_scroll()
+            .expect("the editor is asked to scroll to the match");
+        let text = std::fs::read_to_string(&want).unwrap();
+        assert_eq!(
+            at,
+            text.match_indices("counter").next().unwrap().0,
+            "the caret goes to the match, not to the top of the file"
+        );
+        assert!(
+            app.status.contains("dut.v:2"),
+            "the status names the line: {}",
+            app.status
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_search_finds_what_is_typed_but_not_saved_yet_and_leaves_out_what_is_only_on_disk() {
+        let dir = tree_project("unsaved");
+        let p = dir.join("dut.v");
+        std::fs::write(&p, "module dut;\n  wire saved_word;\nendmodule\n").unwrap();
+        let mut app = App::blank();
+        app.set_root(dir.clone());
+        let ps = p.to_string_lossy().to_string();
+        app.open_file_tab(&ps);
+        app.src_cache.insert(
+            ps.clone(),
+            "module dut;\n  wire typed_word;\nendmodule\n".into(),
+        );
+        app.dirty.insert(ps.clone());
+
+        app.search_query.text = "typed_word".into();
+        app.run_search();
+        drain_search(&mut app);
+        assert_eq!(
+            app.search_report.total,
+            1,
+            "the buffer on screen is searched, not the older file: {}",
+            app.search_report.summary()
+        );
+        assert!(
+            app.search_report.files[0].unsaved,
+            "the row knows it came from an unsaved buffer"
+        );
+
+        app.search_query.text = "saved_word".into();
+        app.run_search();
+        drain_search(&mut app);
+        assert_eq!(
+            app.search_report.total, 0,
+            "the word that exists only on disk is not in the buffer being edited"
+        );
+
+        let out = SearchPanel::new(&mut app).run(vec![]);
+        let txt = words(&out);
+        assert!(
+            txt.iter().any(|s| s.starts_with("no matches in 1 file")),
+            "the panel counted the buffer as one file, and found nothing in it: {txt:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn typing_in_the_box_does_not_walk_the_project_on_every_keystroke() {
+        let dir = tree_project("debounce");
+        for i in 0..40 {
+            std::fs::write(
+                dir.join(format!("f{i}.v")),
+                format!("module f{i};\n  wire counter_out;\nendmodule\n"),
+            )
+            .unwrap();
+        }
+        let mut app = App::blank();
+        app.set_root(dir.clone());
+        let mut sp = SearchPanel::new(&mut app);
+        sp.run(vec![]);
+        let b = sp.box_spot();
+        sp.run(left_click(b));
+        sp.run(vec![]);
+        for ch in ["c", "o", "u"] {
+            sp.run(vec![egui::Event::Text(ch.into())]);
+        }
+        assert_eq!(app.search_query.text, "cou", "the box holds what was typed");
+        assert!(
+            app.search_job.is_none(),
+            "a half-typed word must not start a walk of the tree"
+        );
+        assert!(
+            app.search_due > 0.0,
+            "the walk is scheduled rather than started: {}",
+            app.search_due
+        );
+        // and when it is due, one walk covers the whole word that was typed
+        app.run_search();
+        drain_search(&mut app);
+        assert!(
+            app.search_files >= 40,
+            "the whole project is in scope: {}",
+            app.status
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn enter_steps_to_the_next_match_and_keeps_the_box() {
+        let dir = tree_project("enter");
+        std::fs::write(dir.join("a.v"), "module a;\n  wire counter;\nendmodule\n").unwrap();
+        std::fs::write(dir.join("b.v"), "module b;\n  wire counter;\nendmodule\n").unwrap();
+        let mut app = App::blank();
+        app.set_root(dir.clone());
+        app.search_query.text = "counter".into();
+        app.run_search();
+        drain_search(&mut app);
+        assert_eq!(app.search_report.total, 2);
+        let mut sp = SearchPanel::new(&mut app);
+        sp.run(vec![]);
+        let b = sp.box_spot();
+        sp.run(left_click(b));
+        sp.run(vec![]);
+        sp.run(key(egui::Key::Enter));
+        sp.run(vec![]);
+        assert_eq!(sp.app.search_at, 1, "Enter moved to the second match");
+        assert_eq!(
+            sp.app.open_files.len(),
+            1,
+            "the first match was opened along the way"
+        );
+        sp.run(key(egui::Key::Enter));
+        sp.run(vec![]);
+        assert_eq!(
+            sp.app.search_at, 0,
+            "the list wraps rather than running off the end"
+        );
+        assert_eq!(sp.app.open_files.len(), 2, "both files are open now");
+        assert!(
+            sp.app
+                .active_tab
+                .as_deref()
+                .is_some_and(|t| t.ends_with("a.v")),
+            "and the caret is back on the first one: {:?}",
+            sp.app.active_tab
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_explorer_sends_the_folder_it_is_looking_at_straight_to_the_search() {
+        let dir = tree_project("fromtree");
+        let rtl = dir.join("rtl");
+        std::fs::create_dir_all(&rtl).unwrap();
+        std::fs::write(
+            rtl.join("dut.v"),
+            "module dut;\n  wire needle;\nendmodule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("top.v"),
+            "module top;\n  wire nowhere;\nendmodule\n",
+        )
+        .unwrap();
+        let mut app = App::blank();
+        app.set_root(dir.clone());
+        // open the rtl folder, then ask the tree to search it
+        app.expanded.insert(rtl.clone());
+        let mut ex = Explorer::new(&mut app);
+        let first = ex.run(vec![]);
+        let row = spot(&first, "rtl").expect("the tree lists the rtl folder");
+        ex.run(left_click(row));
+        ex.run(right_click(row));
+        let menu = ex.run(vec![]);
+        let item = spot(&menu, "Find in Folder…").expect("a folder's menu offers the search");
+        ex.run(left_click(item));
+        ex.run(vec![]);
+        assert_eq!(
+            app.search_scope,
+            SearchScope::Folder,
+            "the folder is the scope"
+        );
+        assert_eq!(
+            app.side_view,
+            SideView::Search,
+            "the dock switched to search"
+        );
+        assert!(
+            app.search_focus,
+            "and the box has the caret, ready for a word"
+        );
+        assert!(
+            app.browser_path.ends_with("rtl"),
+            "the clicked folder is what the search covers: {}",
+            app.browser_path
+        );
+        app.search_query.text = "needle".into();
+        app.run_search();
+        drain_search(&mut app);
+        assert_eq!(
+            app.search_report.total,
+            1,
+            "the folder's own file matched, the project's other file did not: {}",
+            app.search_report.summary()
+        );
+        assert!(
+            app.search_report.files[0].path.ends_with("dut.v"),
+            "the hit is inside the folder that was asked for"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Ctrl+Shift+F starts from the word a person has already highlighted, which is the
+    /// difference between searching and retyping.
+    #[test]
+    fn a_search_starts_from_the_word_the_editor_is_holding_down() {
+        let dir = tree_project("prefill");
+        let p = dir.join("dut.v");
+        std::fs::write(&p, "module dut;\n  wire counter_out;\nendmodule\n").unwrap();
+        let mut app = App::blank();
+        app.set_root(dir.clone());
+        let ps = p.to_string_lossy().to_string();
+        app.open_file_tab(&ps);
+        let pane = app.root.leaf_id_for_tab(&ps).expect("a tab holds it");
+        let ctx = Context::default();
+        // the editor's own selection state: `counter_out`, nothing else
+        let text = std::fs::read_to_string(&p).unwrap();
+        let at = text.find("counter_out").unwrap();
+        let a = text[..at].chars().count();
+        let b = a + "counter_out".chars().count();
+        let mut st = egui::text_edit::TextEditState::default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(a),
+            egui::text::CCursor::new(b),
+        )));
+        st.store(&ctx, editor::widget_id(&ps, pane));
+
+        app.open_search_from_selection(&ctx);
+        assert_eq!(
+            app.search_query.text, "counter_out",
+            "the word is in the box"
+        );
+        assert!(app.search_focus, "and the box takes the caret");
+        assert!(app.show_browser, "the dock is open");
+        assert_eq!(app.side_view, SideView::Search, "on the search view");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A two-file design whose board has something for a search to name.
+    fn marks_project(tag: &str) -> std::path::PathBuf {
+        let dir = tree_project(tag);
+        std::fs::write(
+            dir.join("top.sv"),
+            "module top(input clk, output [3:0] q);\n  counter u_ctr (.clk(clk), .q(q));\nendmodule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("counter.sv"),
+            "module counter(input clk, output [3:0] q);\n  reg [3:0] q;\nendmodule\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    /// The same app, with the board's worth of results already in hand.
+    fn marks_loaded(tag: &str) -> App {
+        let dir = marks_project(tag);
+        let tops = dir.join("top.sv").to_string_lossy().to_string();
+        let cs = dir.join("counter.sv").to_string_lossy().to_string();
+        let top_path = tops.clone();
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        assert!(a.load_files(&[tops, cs], &top_path), "{}", a.status);
+        a.search_board_on = true;
+        a.run_search();
+        drain_search(&mut a);
+        a
+    }
+
+    #[test]
+    fn a_box_never_parks_itself_on_the_overview() {
+        // the minimap says where on the design you are. a column of result boxes
+        // parked on top of it would hide the map of the very results it lists.
+        // a letter, not a whole name: one query should mark several parts, which is
+        // what makes a column long enough to reach the corner the overview occupies
+        let mut a = marks_loaded("boardmap");
+        a.search_query.text = "c".into();
+        a.run_search();
+        drain_search(&mut a);
+        assert!(
+            a.search_board.len() >= 4,
+            "one letter should mark several parts: {:?}",
+            a.search_board
+                .iter()
+                .map(|h| h.name.clone())
+                .collect::<Vec<_>>()
+        );
+        // small enough that the overview takes a proper bite out of the canvas
+        let view = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(560.0, 380.0));
+        let mm = a
+            .minimap_rect(view)
+            .expect("a canvas this size gets an overview");
+        let marks = a.search_marks(view);
+        assert!(!marks.callouts.is_empty(), "the board should be marked up");
+        for (cr, _) in &marks.callouts {
+            assert!(
+                !cr.intersects(mm),
+                "a box sits on the overview: box {cr:?}, overview {mm:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_board_search_marks_the_part_it_named_with_a_box_that_points_at_it() {
+        let dir = tree_project("boardmarks");
+        std::fs::write(
+            dir.join("top.sv"),
+            "module top(input clk, output [3:0] q);\n  counter u_ctr (.clk(clk), .q(q));\nendmodule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("counter.sv"),
+            "module counter(input clk, output [3:0] q);\n  reg [3:0] q;\nendmodule\n",
+        )
+        .unwrap();
+        let tops = dir.join("top.sv").to_string_lossy().to_string();
+        let cs = dir.join("counter.sv").to_string_lossy().to_string();
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        let top_path = dir.join("top.sv").to_string_lossy().to_string();
+        assert!(
+            a.load_files(&[tops, cs], &top_path),
+            "the design elaborates: {}",
+            a.status
+        );
+        a.search_board_on = true;
+        a.search_query.text = "u_ctr".into();
+        a.run_search();
+        drain_search(&mut a);
+        assert!(
+            !a.search_board.is_empty(),
+            "the board knows the instance it draws"
+        );
+        let chip_scope = a.search_board[0].scope;
+
+        let view = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(800.0, 600.0));
+        let marks = a.search_marks(view);
+        assert!(
+            !marks.callouts.is_empty(),
+            "a result on the board gets a box on the board"
+        );
+        for (cr, _) in &marks.callouts {
+            assert!(
+                view.contains(cr.min) && view.contains(cr.max),
+                "the box stays on the canvas: {cr:?} in {view:?}"
+            );
+        }
+        for (cr, i) in &marks.callouts {
+            let tr = marks.targets.iter().find(|(_, j)| j == i).unwrap().0;
+            assert!(
+                !cr.expand(-2.0).intersects(tr),
+                "the box is not sitting on the part it names: box {cr:?}, part {tr:?}"
+            );
+            // the leader line goes from the box to the part, so the two are connected
+            let line = search::leader(
+                [cr.min.x, cr.min.y, cr.max.x, cr.max.y],
+                [tr.center().x, tr.center().y],
+            );
+            assert_eq!(
+                line.len(),
+                4,
+                "the leader is a right-angled path to the part"
+            );
+        }
+
+        let ctx = Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(view),
+                ..Default::default()
+            },
+            |ui| {
+                let (resp, painter) = ui.allocate_painter(view.size(), Sense::click_and_drag());
+                a.origin = resp.rect.min.to_vec2();
+                a.paint_board(&resp, &painter, resp.rect, &ctx);
+            },
+        );
+        out.textures_delta.clear();
+        let txt = words(&out);
+        assert!(
+            txt.iter().any(|s| s == "u_ctr  chip"),
+            "the box names the part and what it is: {txt:?}"
+        );
+        let _ = chip_scope;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn clicking_a_board_box_selects_the_part_it_names_and_not_the_wire_under_it() {
+        let dir = tree_project("boardclick");
+        // A top module with enough pins, on both edges, that they run the height of the
+        // canvas: that is what puts a pin under a callout box rather than beside one.
+        std::fs::write(
+            dir.join("top.sv"),
+            "module top(\n  input clk, input rst,\n  input [3:0] d0, d1, d2, d3, d4, d5,\n  output [3:0] q0, q1, q2, q3, q4, q5\n);\n  counter u_ctr0 (.clk(clk), .d(d0), .q(q0));\n  counter u_ctr1 (.clk(clk), .d(d1), .q(q1));\n  counter u_ctr2 (.clk(clk), .d(d2), .q(q2));\nendmodule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("counter.sv"),
+            "module counter(input clk, input [3:0] d, output [3:0] q);\n  reg [3:0] q;\nendmodule\n",
+        )
+        .unwrap();
+        let tops = dir.join("top.sv").to_string_lossy().to_string();
+        let cs = dir.join("counter.sv").to_string_lossy().to_string();
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        assert!(
+            a.load_files(&[tops.clone(), cs], &tops),
+            "the design elaborates: {}",
+            a.status
+        );
+        a.search_board_on = true;
+        a.search_query.text = "u_ctr1".into();
+        a.origin = Vec2::ZERO;
+        a.run_search();
+        drain_search(&mut a);
+        assert!(
+            a.search_board
+                .iter()
+                .all(|h| h.kind != search::BoardKind::Port),
+            "the query names a chip, not a pin: {:?}",
+            a.search_board
+                .iter()
+                .map(|h| (&h.name, h.kind.name()))
+                .collect::<Vec<_>>()
+        );
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        // Then: pan the design until one of its pins sits under a callout box. That
+        // overlap is the case the guard is about — the box is a button, and whatever it
+        // happens to float over is not asked.
+        a.zoom = 1.0;
+        let ys: Vec<f32> = a.lay.ports.iter().map(|q| q.pos.y).collect();
+        let y0 = ys.iter().cloned().fold(f32::INFINITY, f32::min);
+        let y1 = ys.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        a.cam = Pos2::new(400.0, 300.0).to_vec2() - Vec2::new(0.0, (y0 + y1) * 0.5);
+        let mut found: Option<(Rect, usize, crate::layout::PortNode)> = None;
+        'pins: for port in a.lay.ports.clone() {
+            for _ in 0..8 {
+                let marks = a.search_marks(view);
+                let Some((cr, which)) = marks.callouts.first().copied() else {
+                    continue 'pins;
+                };
+                let pin = a.to_screen(Pos2::new(port.pos.x, port.pos.y));
+                if cr.contains(pin) {
+                    found = Some((cr, which, port.clone()));
+                    break 'pins;
+                }
+                // pull the design toward the box until the pin is under it
+                a.cam += cr.center() - pin;
+            }
+        }
+        let (cr, which, under) =
+            found.expect("a pin ends up under a callout box, which is what this checks");
+        let pin = a.to_screen(Pos2::new(under.pos.x, under.pos.y));
+        assert!(
+            cr.contains(pin),
+            "the pin is under the box, which is the whole point"
+        );
+        let before = a.sim.read(&under.loc).as_u64();
+
+        let ctx = Context::default();
+        let paint = |a: &mut App, events: Vec<egui::Event>| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(view),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let (resp, painter) = ui.allocate_painter(view.size(), Sense::click_and_drag());
+                    a.origin = resp.rect.min.to_vec2();
+                    a.paint_board(&resp, &painter, resp.rect, &ctx);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        paint(&mut a, vec![egui::Event::PointerMoved(pin)]);
+        paint(&mut a, left_click(pin));
+        assert_eq!(
+            a.focus, a.search_board[which].scope,
+            "the box's own part is what got entered"
+        );
+        assert!(
+            a.selected.is_none(),
+            "the pin the box was covering was not selected"
+        );
+        assert_eq!(
+            a.sim.read(&under.loc).as_u64(),
+            before,
+            "and it was not poked either"
+        );
+        assert!(
+            app_status_names(&a.status, &a.search_board[which].name),
+            "the status says what was picked: {}",
+            a.status
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn app_status_names(status: &str, name: &str) -> bool {
+        status.contains(name)
+    }
+
+    #[test]
+    fn the_board_chip_taking_the_marks_off_also_ends_the_search() {
+        let dir = tree_project("boardclear");
+        std::fs::write(
+            dir.join("top.sv"),
+            "module top(input clk);\n  counter u_ctr (.clk(clk));\nendmodule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("counter.sv"),
+            "module counter(input clk);\nendmodule\n",
+        )
+        .unwrap();
+        let tops = dir.join("top.sv").to_string_lossy().to_string();
+        let cs = dir.join("counter.sv").to_string_lossy().to_string();
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        assert!(
+            a.load_files(&[tops.clone(), cs], &tops),
+            "the design elaborates: {}",
+            a.status
+        );
+        a.search_board_on = true;
+        a.search_query.text = "u_ctr".into();
+        a.zoom = 1.0;
+        a.origin = Vec2::ZERO;
+        a.cam = Pos2::new(400.0, 300.0).to_vec2() - {
+            let b = &a.lay.boxes[0];
+            Vec2::new((b.rect[0] + b.rect[2]) * 0.5, (b.rect[1] + b.rect[3]) * 0.5)
+        };
+        a.run_search();
+        drain_search(&mut a);
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        assert!(!a.search_marks(view).callouts.is_empty());
+        let ctx = Context::default();
+        let paint = |a: &mut App, events: Vec<egui::Event>| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(view),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let (resp, painter) = ui.allocate_painter(view.size(), Sense::click_and_drag());
+                    a.origin = resp.rect.min.to_vec2();
+                    a.paint_board(&resp, &painter, resp.rect, &ctx);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let first = paint(&mut a, vec![]);
+        let chip = spot_starting(&first, " on the board")
+            .or_else(|| draws(&first, "1 on the board   ✕").first().copied());
+        let dismiss =
+            chip.expect("the canvas says how many marks it carries and offers to clear them");
+        paint(&mut a, vec![egui::Event::PointerMoved(dismiss)]);
+        paint(&mut a, left_click(dismiss));
+        assert!(
+            a.search_query.text.is_empty() && a.search_board.is_empty(),
+            "dismissing on the board ends the search, not just the picture"
+        );
+        assert!(
+            a.search_marks(view).callouts.is_empty(),
+            "and the boxes go with it"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
