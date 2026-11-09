@@ -12165,6 +12165,52 @@ impl App {
                 draw_gate_wire_highlight(&canvas, net, src, th.board, th.accent);
             }
         }
+        // Bus widths, in the notation digital diagrams actually use: a tick across the
+        // trace and the bit count. A bus drawn as one plain line claims a single signal;
+        // a bus drawn as eight claims eight. One tick per net says it once.
+        if zoom > 0.35 {
+            for w in self.lay.wires.iter().filter(|w| w.bus_mark && w.width >= 2) {
+                if !polyline_visible(&w.pts, world_vis) {
+                    continue;
+                }
+                let col = th.wire(pal_rgb(w.color));
+                if let Some((a, b)) = longest_trace(&w.pts) {
+                    let (sa, sb) = (
+                        self.to_screen(Pos2::new(a.x, a.y)),
+                        self.to_screen(Pos2::new(b.x, b.y)),
+                    );
+                    let span = sb - sa;
+                    if span.length() < 26.0 {
+                        continue;
+                    }
+                    let dir = span / span.length().max(1e-3);
+                    let mid = Pos2::new((sa.x + sb.x) * 0.5, (sa.y + sb.y) * 0.5);
+                    let nrm = egui::vec2(-dir.y, dir.x);
+                    painter.line_segment(
+                        [mid + nrm * 5.5 - dir * 2.5, mid - nrm * 5.5 + dir * 2.5],
+                        Stroke::new(1.3, col),
+                    );
+                    let n = w.width.to_string();
+                    if nrm.y < 0.0 {
+                        painter.text(
+                            mid + nrm * 7.5,
+                            egui::Align2::CENTER_BOTTOM,
+                            &n,
+                            egui::FontId::monospace(11.0),
+                            col,
+                        );
+                    } else {
+                        painter.text(
+                            mid + nrm * 7.5,
+                            egui::Align2::CENTER_TOP,
+                            &n,
+                            egui::FontId::monospace(11.0),
+                            col,
+                        );
+                    }
+                }
+            }
+        }
         for (i, d) in self.lay.dots.iter().enumerate() {
             if !world_vis.contains(Pos2::new(d.pos.x, d.pos.y)) {
                 continue;
@@ -12450,7 +12496,20 @@ impl App {
                     self.sim.read(&p.loc).fmt_compact()
                 )
             } else {
-                format!("net — {}", self.lay.wires[self.hover_net.unwrap()].label)
+                {
+                    let w = &self.lay.wires[self.hover_net.unwrap()];
+                    let hi = w.loc.lo + w.loc.w.saturating_sub(1);
+                    match w.width {
+                        0 | 1 => format!("net — {}", w.label),
+                        n => format!(
+                            "net — {} [{}:{}] · {} bits",
+                            w.label,
+                            hi,
+                            w.loc.lo,
+                            n.to_string()
+                        ),
+                    }
+                }
             };
             lines.push((
                 title,
@@ -13499,6 +13558,18 @@ fn draw_gate_wire_highlight(
     }
 }
 
+/// The longest straight run of a trace, which is where a bus mark belongs.
+fn longest_trace(pts: &[layout::Pos]) -> Option<(layout::Pos, layout::Pos)> {
+    let mut best: Option<(f32, layout::Pos, layout::Pos)> = None;
+    for w in pts.windows(2) {
+        let len = (w[1].x - w[0].x).abs() + (w[1].y - w[0].y).abs();
+        if best.is_none_or(|(bl, _, _)| len > bl) {
+            best = Some((len, w[0], w[1]));
+        }
+    }
+    best.map(|(_, a, b)| (a, b))
+}
+
 fn polyline_visible(pts: &[layout::Pos], vis: Rect) -> bool {
     let mut lo = Pos2::new(f32::MAX, f32::MAX);
     let mut hi = Pos2::new(f32::MIN, f32::MIN);
@@ -14051,6 +14122,8 @@ mod gate_detail_tests {
             label: String::new(),
             net_sig: 0,
             bold: false,
+            width: 1,
+            bus_mark: false,
         };
         assert_eq!(
             nearest_wire(&[wire(0.0), wire(5.0)], Pos2::new(15.0, 4.0), 9.0),
@@ -14762,6 +14835,52 @@ mod gate_detail_tests {
         a.run_search();
         drain_search(&mut a);
         a
+    }
+
+    /// A bus on the board has to say how wide it is. The notation digital diagrams
+    /// actually use is a tick across the trace with the bit count: one line labelled "4"
+    /// is four signals carried together, which is not the same claim as one line, and
+    /// not the same claim as four lines.
+    #[test]
+    fn the_board_marks_a_bus_with_its_width() {
+        let dir = marks_project("buswidth");
+        let tops = dir.join("top.sv").to_string_lossy().to_string();
+        let cs = dir.join("counter.sv").to_string_lossy().to_string();
+        let top_path = tops.clone();
+        let mut a = App::blank();
+        a.set_root(dir);
+        assert!(a.load_files(&[tops, cs], &top_path), "{}", a.status);
+        a.center = Center::Board;
+        let marked: Vec<_> = a
+            .lay
+            .wires
+            .iter()
+            .filter(|w| w.bus_mark)
+            .map(|w| (w.label.clone(), w.width))
+            .collect();
+        assert!(
+            marked.iter().any(|(_, wd)| *wd == 4),
+            "the [3:0] bus is not known to be four bits: {marked:?}"
+        );
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 620.0));
+        let ctx = Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(view),
+                ..Default::default()
+            },
+            |ui| {
+                let (resp, painter) = ui.allocate_painter(view.size(), Sense::click_and_drag());
+                a.origin = resp.rect.min.to_vec2();
+                a.paint_board(&resp, &painter, resp.rect, &ctx);
+            },
+        );
+        out.textures_delta.clear();
+        let ws = words(&out);
+        assert!(
+            ws.iter().any(|w| w == "4"),
+            "the board does not say how wide the bus is: {ws:?}"
+        );
     }
 
     #[test]
@@ -16726,6 +16845,48 @@ mod gate_detail_tests {
             (240.0..=460.0).contains(&rows),
             "even a window that small gets usable rows: {rows}"
         );
+    }
+
+    /// The card is set back from the edges of the middle. A button whose edge is the
+    /// panel's edge does not read as a button, and in a wide window the card stays a
+    /// card rather than becoming a banner across the whole thing.
+    #[test]
+    fn the_welcome_card_keeps_its_rows_off_the_edge_of_the_middle() {
+        let th = Theme::dark();
+        let recents: Vec<session::Recent> = vec![];
+        for width in [460.0f32, 900.0, 1_600.0] {
+            let ctx = Context::default();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 620.0))),
+                    events: vec![],
+                    ..Default::default()
+                },
+                |ui| {
+                    welcome_card(ui, &th, "0.2.0", &recents, None, false);
+                },
+            );
+            out.textures_delta.clear();
+            let got = spots(&out);
+            assert!(
+                got.iter().any(|(t, ..)| t == "Open project folder\u{2026}"),
+                "the card still offers its ways in at {width} px wide: {:?}",
+                words(&out)
+            );
+            let left = got.iter().map(|(_, p, _, _)| p.x).fold(f32::MAX, f32::min);
+            let right = got.iter().map(|(_, p, w, _)| p.x + w).fold(0.0, f32::max);
+            let (content, pad) = welcome_block(width);
+            assert!(
+                left >= pad - 0.5,
+                "only {left:.0} px of air on the left at a {width:.0} px middle, \
+                 where the card asked for {pad:.0}"
+            );
+            assert!(
+                right <= width - pad + 0.5,
+                "the card runs out to {right:.0} px in a {width:.0} px middle \
+                 (pad {pad:.0}, content {content:.0})"
+            );
+        }
     }
 
     /// The card's buttons are the File menu's actions, so clicking one has to be the

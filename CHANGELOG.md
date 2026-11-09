@@ -31,6 +31,23 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   debounced, and the walk runs on a worker that is dropped the moment the query changes.
   `regex` 1.13 joins the dependencies for this; `THIRD_PARTY_NOTICES.md` was regenerated.
 
+### Added
+
+- **The circuit board routes wires the way a reader follows them.** A trace no longer
+  cuts across the modules it is passing. Every candidate route is scored — crossing a
+  module costs most, riding a module's border next, lying on top of another net's trace
+  after that, then length and bends — so what gets drawn normally runs around the outside
+  in the channels between chips. A `sel` feeding a mux on the far side arrives along the
+  top of the board instead of through two modules that have nothing to do with it. Two
+  nets are also never drawn on one line, between chips and inside a leaf chip alike,
+  where the port stubs used to re-use the same column.
+- **A bus says how wide it is,** in the notation digital diagrams use: a tick across the
+  trace and the bit count, once per net rather than once per branch. Hovering a trace
+  names the range as well as the net — `net — dout [7:0] · 8 bits`.
+- **Connections are marked, crossings are not.** Where one net's own traces join, a dot
+  says *connected*; where two nets merely cross, nothing is drawn, which by the same
+  convention says they are not connected.
+
 ### Fixed
 
 - **The welcome card keeps its margins.** An empty window's "Open folder…", "New design…"

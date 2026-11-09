@@ -301,6 +301,24 @@ Icarus's dump of the same design, and the reader is tested on a file Icarus wrot
   by other ports) is drawn as a routed, color-coded wire; nets with no driver
   in view get a junction dot.
 
+### How wires are routed
+- A trace never cuts across a module it is only passing. Every candidate route is
+  scored: crossing a module costs the most, riding along a module's border next, lying
+  on top of another net's trace after that, and length and bends settle what is left.
+  The winner normally runs around the outside of everything, in the channels between
+  chips, which is how a board is followed by eye: a `sel` feeding a mux on the far side
+  arrives along the top of the board instead of through two modules that have nothing
+  to do with it.
+- Two nets do not share a run. Each net is scored against the traces already laid down
+  in its scope, and inside a leaf chip the port stubs are steered off each other the
+  same way — a shared run reads as one wire, and following it ends at the wrong pin.
+- **A dot means connected.** Where one net's own traces join — a fan-out, a tap onto a
+  trunk — a dot is drawn. Where two nets merely cross, nothing is drawn, which by the
+  same convention says they are not connected.
+- **A bus says how wide it is.** Multi-bit traces get the standard notation: a tick
+  across the trace with the bit count, once per net, on its longest run. Hovering a
+  trace gives the range too — `net — dout [7:0] · 8 bits`.
+
 ### Waveform inspector
 
 Signals reach the panel from the inspector (**+ Add to waveforms**, or

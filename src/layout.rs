@@ -46,6 +46,13 @@ pub struct WireNode {
     pub label: String,
     pub net_sig: usize,
     pub bold: bool,
+    /// How many bits the trace carries. A bus drawn like a single wire is a lie, and a
+    /// bus drawn as a dozen wires without saying so is worse: the reader counts signals
+    /// that are not there.
+    pub width: u32,
+    /// Set on the one trace of a net that carries the width mark, so an eight bit net
+    /// says "8" once on the board instead of once per branch.
+    pub bus_mark: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -298,6 +305,9 @@ pub fn build_layout(sim: &Sim, p: &Params) -> Layout {
     ports(sim, &mut lay, p);
     wires(sim, &mut lay, p);
     port_stubs(sim, &mut lay);
+    // Every trace is down, so the joins can be marked and each bus given the one trace
+    // that will carry its width.
+    post_routes(&mut lay);
     lay.index_connections();
     // bounds
     let (w, h) = lay.size[&sim.top];
@@ -663,6 +673,44 @@ fn ports(sim: &Sim, lay: &mut Layout, p: &Params) {
 
 /// Wire a module's own edge ports, and its children's ports, to the terminal
 /// flags of its logic schematic so every signal is connected end to end.
+/// Two axis-aligned segments lying on the same line, overlapping by more than a couple of
+/// pixels. Crossing at a point is not this: that is normal, and no dot means no
+/// connection.
+fn shares_run(a: &[Pos], b: &[Pos]) -> bool {
+    let horiz = |p: &[Pos]| (p[0].y - p[1].y).abs() < 0.5;
+    if horiz(a) && horiz(b) && (a[0].y - b[0].y).abs() <= 1.25 {
+        let (a0, a1) = (a[0].x.min(a[1].x), a[0].x.max(a[1].x));
+        let (b0, b1) = (b[0].x.min(b[1].x), b[0].x.max(b[1].x));
+        a0 < b1 - 2.0 && a1 > b0 + 2.0
+    } else if !horiz(a) && !horiz(b) && (a[0].x - b[0].x).abs() <= 1.25 {
+        let (a0, a1) = (a[0].y.min(a[1].y), a[0].y.max(a[1].y));
+        let (b0, b1) = (b[0].y.min(b[1].y), b[0].y.max(b[1].y));
+        a0 < b1 - 2.0 && a1 > b0 + 2.0
+    } else {
+        false
+    }
+}
+
+/// How many times a stub would lie on top of another net's stub already drawn in here.
+/// Inside a chip the same rule applies as between chips: two nets sharing a run read as
+/// one wire, and the reader who follows it ends up at the wrong pin.
+fn overlaps_stubs(used: &[(Vec<Pos>, usize)], pts: &[Pos], sig: usize) -> usize {
+    let mut n = 0;
+    for (up, us) in used {
+        if *us == sig {
+            continue;
+        }
+        for a in pts.windows(2) {
+            for b in up.windows(2) {
+                if shares_run(a, b) {
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
 fn port_stubs(sim: &Sim, lay: &mut Layout) {
     let mut new = Vec::new();
     let mut sids: Vec<usize> = lay.gates.keys().copied().collect();
@@ -677,6 +725,9 @@ fn port_stubs(sim: &Sim, lay: &mut Layout) {
         };
         let has_kids = !sim.scopes[sid].children.is_empty();
         let strip_top = rect[3] - strip_h(net);
+        // The stubs drawn inside this scope so far, with the signal each one carries: the
+        // next one is steered off them.
+        let mut used: Vec<(Vec<Pos>, usize)> = Vec::new();
         let mut lane = 0usize;
         for n in net.nodes.iter().filter(|n| is_flag(n.kind)) {
             let Some(name) = n.sig.as_deref() else {
@@ -691,17 +742,34 @@ fn port_stubs(sim: &Sim, lay: &mut Layout) {
             if let Some(&pi) = lay.port_idx.get(&(sid, name.to_string())) {
                 let port = &lay.ports[pi];
                 if (port.dir == "output") == is_out {
-                    let mx = port.pos.x - port.side as f32 * (10.0 + (lane % 4) as f32 * 4.0);
-                    let pts = vec![
-                        port.pos,
-                        Pos {
-                            x: mx,
-                            y: port.pos.y,
-                        },
-                        Pos { x: mx, y: cy },
-                        Pos { x: outer_x, y: cy },
-                    ];
-                    new.push(stub_wire(sim, port.loc.clone(), port.sig, pts));
+                    // The column this stub turns in is chosen so it does not sit on
+                    // another net's stub: the tidy version cycled through four columns and
+                    // re-used them, which put two nets on one line inside the chip.
+                    let mut pick: Option<(usize, Vec<Pos>)> = None;
+                    for k in 0..12usize {
+                        let mx = port.pos.x - port.side as f32 * (10.0 + k as f32 * 4.0);
+                        let pts = vec![
+                            port.pos,
+                            Pos {
+                                x: mx,
+                                y: port.pos.y,
+                            },
+                            Pos { x: mx, y: cy },
+                            Pos { x: outer_x, y: cy },
+                        ];
+                        let over = overlaps_stubs(&used, &pts, port.sig);
+                        if over == 0 {
+                            pick = Some((0, pts));
+                            break;
+                        }
+                        if pick.as_ref().is_none_or(|(o, _)| over < *o) {
+                            pick = Some((over, pts));
+                        }
+                    }
+                    if let Some((_, pts)) = pick {
+                        used.push((pts.clone(), port.sig));
+                        new.push(stub_wire(sim, port.loc.clone(), port.sig, pts));
+                    }
                 }
             }
 
@@ -728,21 +796,37 @@ fn port_stubs(sim: &Sim, lay: &mut Layout) {
                     let port = &lay.ports[pi];
                     let ymid = strip_top + 4.0 + lane as f32 * 3.0;
                     let out_dir = if is_out { 1.0 } else { -1.0 };
-                    let (fx, px) = (
-                        outer_x + out_dir * 10.0,
-                        port.pos.x + port.side as f32 * 8.0,
-                    );
-                    let pts = vec![
-                        Pos { x: outer_x, y: cy },
-                        Pos { x: fx, y: cy },
-                        Pos { x: fx, y: ymid },
-                        Pos { x: px, y: ymid },
-                        Pos {
-                            x: px,
-                            y: port.pos.y,
-                        },
-                        port.pos,
-                    ];
+                    let mut pick: Option<(usize, Vec<Pos>)> = None;
+                    for k in 0..12usize {
+                        let (fx, px) = (
+                            outer_x + out_dir * (10.0 + k as f32 * 4.0),
+                            port.pos.x + port.side as f32 * (8.0 + k as f32 * 4.0),
+                        );
+                        let pts = vec![
+                            Pos { x: outer_x, y: cy },
+                            Pos { x: fx, y: cy },
+                            Pos { x: fx, y: ymid },
+                            Pos { x: px, y: ymid },
+                            Pos {
+                                x: px,
+                                y: port.pos.y,
+                            },
+                            port.pos,
+                        ];
+                        let over = overlaps_stubs(&used, &pts, port.sig);
+                        if over == 0 {
+                            pick = Some((0, pts));
+                            break;
+                        }
+                        if pick.as_ref().is_none_or(|(o, _)| over < *o) {
+                            pick = Some((over, pts));
+                        }
+                    }
+                    let pts = match pick {
+                        Some((_, p)) => p,
+                        None => continue,
+                    };
+                    used.push((pts.clone(), port.sig));
                     new.push(stub_wire(sim, c.loc.clone(), c.loc.sig, pts));
                 }
             }
@@ -753,6 +837,7 @@ fn port_stubs(sim: &Sim, lay: &mut Layout) {
 }
 
 fn stub_wire(sim: &Sim, loc: Loc, sig: usize, pts: Vec<Pos>) -> WireNode {
+    let width = loc.w as u32;
     WireNode {
         color: hash_color(&loc_key(&loc)),
         label: pname_net(sim, &loc),
@@ -760,6 +845,8 @@ fn stub_wire(sim: &Sim, loc: Loc, sig: usize, pts: Vec<Pos>) -> WireNode {
         bold: false,
         pts,
         loc,
+        width,
+        bus_mark: false,
     }
 }
 
@@ -818,7 +905,13 @@ fn cross_nets(sim: &Sim, lay: &Layout) -> HashMap<String, (Loc, Vec<usize>, Vec<
     m
 }
 
-fn cross_wires(sim: &Sim, lay: &mut Layout, nets: &HashMap<String, (Loc, Vec<usize>, Vec<usize>)>) {
+fn cross_wires(
+    sim: &Sim,
+    lay: &mut Layout,
+    nets: &HashMap<String, (Loc, Vec<usize>, Vec<usize>)>,
+    blocks: &HashMap<usize, Vec<[f32; 4]>>,
+    occ: &mut HashMap<usize, Occ>,
+) {
     let mut keys: Vec<&String> = nets.keys().collect();
     keys.sort();
     for (n, k) in keys.into_iter().enumerate() {
@@ -828,6 +921,7 @@ fn cross_wires(sim: &Sim, lay: &mut Layout, nets: &HashMap<String, (Loc, Vec<usi
         let sscope = lay.ports[d[0]].scope;
         let srect = lay.rect[&sscope];
         let lane = 6.0 + (n % 5) as f32 * 3.0;
+        let mut obs: Vec<[f32; 4]> = Vec::new();
         lay.dots.push(Dot {
             pos: src,
             loc: l.clone(),
@@ -840,24 +934,51 @@ fn cross_wires(sim: &Sim, lay: &mut Layout, nets: &HashMap<String, (Loc, Vec<usi
             }
             let trect = lay.rect[&tp.scope];
             let tgt = tp.pos;
-            let pts = if trect[0] > srect[2] {
+            let (mut pts, want) = if trect[0] > srect[2] {
                 let mx = ((srect[2] + trect[0]) / 2.0).max(srect[2] + 2.0) + lane - 6.0;
-                vec![src, Pos { x: mx, y: src.y }, Pos { x: mx, y: tgt.y }, tgt]
+                (
+                    vec![src, Pos { x: mx, y: src.y }, Pos { x: mx, y: tgt.y }, tgt],
+                    mx,
+                )
             } else if trect[1] >= srect[3] {
                 let rx = srect[2] + lane;
                 let lx = trect[0] - lane;
                 let gy = (srect[3] + trect[1]) / 2.0 + lane - 6.0;
-                vec![
-                    src,
-                    Pos { x: rx, y: src.y },
-                    Pos { x: rx, y: gy },
-                    Pos { x: lx, y: gy },
-                    Pos { x: lx, y: tgt.y },
-                    tgt,
-                ]
+                (
+                    vec![
+                        src,
+                        Pos { x: rx, y: src.y },
+                        Pos { x: rx, y: gy },
+                        Pos { x: lx, y: gy },
+                        Pos { x: lx, y: tgt.y },
+                        tgt,
+                    ],
+                    (rx + lx) / 2.0,
+                )
             } else {
-                vec![src, tgt]
+                (
+                    vec![src, tgt],
+                    (src.x + tgt.x) / 2.0 + lane - 6.0,
+                )
             };
+            // A net that crosses scopes is drawn in the channels of the scope its target
+            // sits in — and the mid-channel route above runs straight along them, which
+            // is how an internal bus ends up cut through every module between its driver
+            // and its pin. Where that happens, route it the way the rest are routed: in
+            // the clear channels of that scope, past the modules it is only passing.
+            let scope = sim.scopes[tp.scope].parent;
+            if let Some(fr) = lay.rect.get(&scope).copied() {
+                blockers_for(blocks, scope, src, tgt, &mut obs);
+                if !obs.is_empty() {
+                    let empty = Occ::default();
+                    let sc = occ.get(&scope).unwrap_or(&empty);
+                    let best = wire_path(src, tgt, want, &obs, &fr, sc, l.sig, 1.0, lane);
+                    if score(&best, &obs, sc, l.sig) < score(&pts, &obs, sc, l.sig) {
+                        pts = best;
+                    }
+                }
+            }
+            occ.entry(scope).or_default().add(&pts, l.sig);
             lay.wires.push(WireNode {
                 pts,
                 loc: l.clone(),
@@ -865,14 +986,21 @@ fn cross_wires(sim: &Sim, lay: &mut Layout, nets: &HashMap<String, (Loc, Vec<usi
                 label: pname_net(sim, l),
                 net_sig: l.sig,
                 bold: true,
+                width: l.w as u32,
+                bus_mark: false,
             });
         }
     }
 }
 
 fn wires(sim: &Sim, lay: &mut Layout, p: &Params) {
+    let blocks = scope_blockers(sim, lay);
+    // The traces laid down in each scope's channels, kept as they are drawn: every later
+    // net is scored against them, so two nets do not end up sharing a run and reading as
+    // one wire.
+    let mut occ: HashMap<usize, Occ> = HashMap::new();
     let nets = cross_nets(sim, lay);
-    cross_wires(sim, lay, &nets);
+    cross_wires(sim, lay, &nets, &blocks, &mut occ);
     for sid in 0..sim.scopes.len() {
         if sid == sim.top {
             continue;
@@ -952,6 +1080,8 @@ fn wires(sim: &Sim, lay: &mut Layout, p: &Params) {
             let color = hash_color(&k);
             let mut t_sorted = t.clone();
             t_sorted.sort_by_key(|&ti| lay.ports[ti].pos.y as i64);
+            let frame = lay.rect.get(&parent).copied().unwrap_or(child_rect);
+            let mut obs: Vec<[f32; 4]> = Vec::new();
             for (li, &ti) in t_sorted.iter().enumerate() {
                 let tp = &lay.ports[ti];
                 let src = if !d.is_empty() {
@@ -960,7 +1090,21 @@ fn wires(sim: &Sim, lay: &mut Layout, p: &Params) {
                     // net driven by assign / internal: draw from dot at targets centroid
                     continue;
                 };
-                let pts = route(src, tp.pos, child_rect, gi as f32, pitch, tp.side);
+                blockers_for(&blocks, parent, src, tp.pos, &mut obs);
+                let empty = Occ::default();
+                let pts = route(
+                    src,
+                    tp.pos,
+                    child_rect,
+                    gi as f32,
+                    pitch,
+                    tp.side,
+                    &obs,
+                    &frame,
+                    occ.get(&parent).unwrap_or(&empty),
+                    l.sig,
+                );
+                occ.entry(parent).or_default().add(&pts, l.sig);
                 lay.wires.push(WireNode {
                     pts,
                     loc: l.clone(),
@@ -968,6 +1112,8 @@ fn wires(sim: &Sim, lay: &mut Layout, p: &Params) {
                     label: pname_net(sim, &l),
                     net_sig: l.sig,
                     bold: false,
+                    width: l.w as u32,
+                    bus_mark: false,
                 });
             }
             if d.is_empty() && !t.is_empty() && !nets.contains_key(&k) {
@@ -986,7 +1132,21 @@ fn wires(sim: &Sim, lay: &mut Layout, p: &Params) {
                 });
                 for (li, &ti) in t.iter().enumerate() {
                     let tp2 = &lay.ports[ti];
-                    let pts = route(dot, tp2.pos, child_rect, gi as f32, pitch, tp2.side);
+                    blockers_for(&blocks, parent, dot, tp2.pos, &mut obs);
+                    let empty = Occ::default();
+                    let pts = route(
+                        dot,
+                        tp2.pos,
+                        child_rect,
+                        gi as f32,
+                        pitch,
+                        tp2.side,
+                        &obs,
+                        &frame,
+                        occ.get(&parent).unwrap_or(&empty),
+                        l.sig,
+                    );
+                    occ.entry(parent).or_default().add(&pts, l.sig);
                     lay.wires.push(WireNode {
                         pts,
                         loc: l.clone(),
@@ -994,6 +1154,8 @@ fn wires(sim: &Sim, lay: &mut Layout, p: &Params) {
                         label: pname_net(sim, &l),
                         net_sig: l.sig,
                         bold: false,
+                        width: l.w as u32,
+                        bus_mark: false,
                     });
                 }
             }
@@ -1020,13 +1182,550 @@ fn lane_x(crect: [f32; 4], lane: f32, pitch: f32, side: i8) -> f32 {
     }
 }
 
-fn route(src: Pos, tgt: Pos, crect: [f32; 4], lane: f32, pitch: f32, side: i8) -> Vec<Pos> {
-    let [x0, _y0, x1, _y1] = crect;
-    if (src.y - tgt.y).abs() < 1.5 && ((side == -1 && src.x < x0) || (side == 1 && src.x > x1)) {
-        return vec![src, tgt];
+/// How far a trace keeps off a module border it is only passing.
+const CLEAR: f32 = 9.0;
+
+/// A trace already drawn for one net, kept so the next net can be routed around it
+/// instead of on top of it. Axis-aligned, so a horizontal trace is found by the row it
+/// lies on and a vertical by its column.
+#[derive(Clone, Copy)]
+struct Seg {
+    a: Pos,
+    b: Pos,
+    net: usize,
+}
+
+#[derive(Default)]
+struct Occ {
+    hor: HashMap<i32, Vec<Seg>>,
+    ver: HashMap<i32, Vec<Seg>>,
+}
+
+impl Occ {
+    fn add(&mut self, pts: &[Pos], net: usize) {
+        for w in pts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if (a.y - b.y).abs() < 0.5 {
+                self.hor
+                    .entry(a.y.round() as i32)
+                    .or_default()
+                    .push(Seg { a, b, net });
+            } else {
+                self.ver
+                    .entry(a.x.round() as i32)
+                    .or_default()
+                    .push(Seg { a, b, net });
+            }
+        }
     }
-    let lx = lane_x(crect, lane, pitch, side);
-    vec![src, Pos { x: lx, y: src.y }, Pos { x: lx, y: tgt.y }, tgt]
+
+    /// How far this polyline lies on top of some *other* net's trace. Two nets sharing a
+    /// run read as one wire, which is worse than a long detour: on a board a shared run
+    /// is a short, and a crossing that is not a connection has to look like a crossing.
+    fn shares(&self, pts: &[Pos], net: usize) -> usize {
+        let mut n = 0;
+        for w in pts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if (a.y - b.y).abs() < 0.5 {
+                let (lo, hi) = (a.x.min(b.x), a.x.max(b.x));
+                for k in (a.y.round() as i32 - 1)..=(a.y.round() as i32 + 1) {
+                    for g in self.hor.get(&k).into_iter().flatten() {
+                        if g.net == net || (g.a.y - a.y).abs() > 1.25 {
+                            continue;
+                        }
+                        let (gl, gh) = (g.a.x.min(g.b.x), g.a.x.max(g.b.x));
+                        if lo < gh - 2.0 && hi > gl + 2.0 {
+                            n += 1;
+                        }
+                    }
+                }
+            } else {
+                let (lo, hi) = (a.y.min(b.y), a.y.max(b.y));
+                for k in (a.x.round() as i32 - 1)..=(a.x.round() as i32 + 1) {
+                    for g in self.ver.get(&k).into_iter().flatten() {
+                        if g.net == net || (g.a.x - a.x).abs() > 1.25 {
+                            continue;
+                        }
+                        let (gl, gh) = (g.a.y.min(g.b.y), g.a.y.max(g.b.y));
+                        if lo < gh - 2.0 && hi > gl + 2.0 {
+                            n += 1;
+                        }
+                    }
+                }
+            }
+        }
+        n
+    }
+}
+
+/// The module boxes drawn inside one scope, keyed by the scope whose channels they sit
+/// in — the things a wire in that scope would be cutting through.
+///
+/// A generate block is left out: the dashed frame is where its modules live, not
+/// something standing between two pins, and its children *are* in the way. So a chip
+/// inside a generate block is filed under the scope that owns the wiring instead.
+fn scope_blockers(sim: &Sim, lay: &Layout) -> HashMap<usize, Vec<[f32; 4]>> {
+    let gens: std::collections::HashSet<usize> =
+        lay.boxes.iter().filter(|b| b.is_gen).map(|b| b.scope).collect();
+    let mut out: HashMap<usize, Vec<[f32; 4]>> = HashMap::new();
+    for b in &lay.boxes {
+        if b.is_gen {
+            continue;
+        }
+        let mut p = sim.scopes[b.scope].parent;
+        while p != usize::MAX && gens.contains(&p) {
+            p = sim.scopes[p].parent;
+        }
+        if p != usize::MAX {
+            out.entry(p).or_default().push(b.rect);
+        }
+    }
+    for v in out.values_mut() {
+        v.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    }
+    out
+}
+
+/// True when `p` is on or inside the box: a pin that sits there means the wire belongs
+/// to that module, so the module is a destination and not an obstacle.
+fn on_box(r: [f32; 4], p: Pos) -> bool {
+    p.x >= r[0] - 1.5 && p.x <= r[2] + 1.5 && p.y >= r[1] - 1.5 && p.y <= r[3] + 1.5
+}
+
+/// Does the run from `a` to `b` pass through the inside of `r`? Running along its edge
+/// is not passing through — pins are on the edge, and a lane beside a chip is how a
+/// board is normally wired.
+fn through(r: [f32; 4], a: Pos, b: Pos) -> bool {
+    let (x0, y0, x1, y1) = (r[0] + 0.5, r[1] + 0.5, r[2] - 0.5, r[3] - 0.5);
+    if a.x == b.x {
+        a.x > x0 && a.x < x1 && a.y.min(b.y) < y1 && a.y.max(b.y) > y0
+    } else if a.y == b.y {
+        a.y > y0 && a.y < y1 && a.x.min(b.x) < x1 && a.x.max(b.x) > x0
+    } else {
+        // not a shape this router produces; read a diagonal as crossing the box
+        a.x.min(b.x) < x1 && a.x.max(b.x) > x0 && a.y.min(b.y) < y1 && a.y.max(b.y) > y0
+    }
+}
+
+/// How many modules a polyline cuts through. Zero means the wire only ever ran in the
+/// channels between chips, which is what makes a route followable by eye.
+fn cuts(pts: &[Pos], obs: &[[f32; 4]]) -> usize {
+    let mut n = 0;
+    for w in pts.windows(2) {
+        for r in obs {
+            if through(*r, w[0], w[1]) {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// How many module borders the polyline runs *along*. A trace glued to the side of a
+/// chip looks like it belongs to that chip, and the pin it is really heading for hides
+/// under it; a trace meant to pass a module keeps its distance and stays legible.
+fn grazes(pts: &[Pos], obs: &[[f32; 4]]) -> usize {
+    let mut n = 0;
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        for r in obs {
+            if (a.y - b.y).abs() < 0.5 {
+                for edge in [r[1], r[3]] {
+                    if (a.y - edge).abs() <= 1.5
+                        && a.x.min(b.x) < r[2] - 2.0
+                        && a.x.max(b.x) > r[0] + 2.0
+                    {
+                        n += 1;
+                        break;
+                    }
+                }
+            } else {
+                for edge in [r[0], r[2]] {
+                    if (a.x - edge).abs() <= 1.5
+                        && a.y.min(b.y) < r[3] - 2.0
+                        && a.y.max(b.y) > r[1] + 2.0
+                    {
+                        n += 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    n
+}
+
+/// How much a route is worth: crossing modules dominates everything, then riding
+/// borders, then lying on top of another net; length and bends only break ties.
+fn score(pts: &[Pos], obs: &[[f32; 4]], occ: &Occ, net: usize) -> f32 {
+    cuts(pts, obs) as f32 * 1_000.0
+        + grazes(pts, obs) as f32 * 60.0
+        + occ.shares(pts, net) as f32 * 40.0
+        + (pts.len() - 1) as f32 * 3.0
+        + length(pts) * 0.02
+}
+
+/// The length of a polyline: the tie-break between two routes that cost the same.
+fn length(pts: &[Pos]) -> f32 {
+    pts.windows(2)
+        .map(|w| (w[1].x - w[0].x).abs() + (w[1].y - w[0].y).abs())
+        .sum()
+}
+
+/// The vertical channels a wire may run in, nearest to the one it asked for first: the
+/// lane beside its own module, the gaps beside and between the modules it has to get
+/// past, the gutters between neighbours, and the rails along the scope's own edges.
+/// Lanes are staggered by the same pitch the tidy routing uses, so two nets sharing a
+/// channel still draw as separate wires.
+fn channels_x(obs: &[[f32; 4]], frame: &[f32; 4], want: f32, pitch: f32, lane: f32) -> Vec<f32> {
+    let mut cand = vec![want, want - lane * pitch, want + lane * pitch];
+    for r in obs {
+        cand.push(r[0] - CLEAR - lane * pitch);
+        cand.push(r[2] + CLEAR + lane * pitch);
+    }
+    let mut spans: Vec<[f32; 2]> = obs.iter().map(|r| [r[0], r[2]]).collect();
+    spans.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    for w in spans.windows(2) {
+        if w[1][0] > w[0][1] + 2.0 * CLEAR {
+            cand.push((w[0][1] + w[1][0]) * 0.5);
+        }
+    }
+    cand.push(frame[0] + CLEAR);
+    cand.push(frame[2] - CLEAR);
+    let mut out: Vec<f32> = Vec::new();
+    for x in cand {
+        if x <= frame[0] + 1.0 || x >= frame[2] - 1.0 {
+            continue;
+        }
+        if !out.iter().any(|o: &f32| (o - x).abs() < 1.0) {
+            out.push(x);
+        }
+    }
+    out.sort_by(|a, b| {
+        (a - want).abs().total_cmp(&(b - want).abs()).then(a.total_cmp(b))
+    });
+    out.truncate(14);
+    out
+}
+
+/// The horizontal rails a wire may use to get past a row of modules, nearest the middle
+/// of its run first.
+fn rails_y(obs: &[[f32; 4]], frame: &[f32; 4], mid: f32, pitch: f32, lane: f32) -> Vec<f32> {
+    let mut cand = Vec::new();
+    for r in obs {
+        cand.push(r[1] - CLEAR - lane * pitch);
+        cand.push(r[3] + CLEAR + lane * pitch);
+    }
+    let mut spans: Vec<[f32; 2]> = obs.iter().map(|r| [r[1], r[3]]).collect();
+    spans.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    for w in spans.windows(2) {
+        if w[1][0] > w[0][1] + 2.0 * CLEAR {
+            cand.push((w[0][1] + w[1][0]) * 0.5);
+        }
+    }
+    cand.push(frame[1] + CLEAR);
+    cand.push(frame[3] - CLEAR);
+    let mut out: Vec<f32> = Vec::new();
+    for y in cand {
+        if y <= frame[1] + 1.0 || y >= frame[3] - 1.0 {
+            continue;
+        }
+        if !out.iter().any(|o: &f32| (o - y).abs() < 1.0) {
+            out.push(y);
+        }
+    }
+    out.sort_by(|a, b| {
+        (a - mid).abs().total_cmp(&(b - mid).abs()).then(a.total_cmp(b))
+    });
+    out.truncate(8);
+    out
+}
+
+/// The same polyline with the pointless points taken out: a repeated corner, or the
+/// middle of three points that run straight on. Fewer bends is the same wire, and it is
+/// what makes a board read as routes rather than as a pile of segments.
+fn tidy(mut pts: Vec<Pos>) -> Vec<Pos> {
+    let mut out: Vec<Pos> = Vec::new();
+    for p in pts {
+        if out
+            .last()
+            .is_some_and(|q: &Pos| (q.x - p.x).abs() < 0.01 && (q.y - p.y).abs() < 0.01)
+        {
+            continue;
+        }
+        out.push(p);
+    }
+    let mut i = 0;
+    while i + 2 < out.len() {
+        let (a, b, c) = (out[i], out[i + 1], out[i + 2]);
+        if (a.x == b.x && b.x == c.x) || (a.y == b.y && b.y == c.y) {
+            out.remove(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The route for a net between two pins, given the channel the tidy lane routing would
+/// have used (`want`), the modules it must not run through, the scope it is drawn in and
+/// the traces already laid down in that scope.
+///
+/// The old routing drew one vertical lane beside the module being wired and ran straight
+/// at it from the other pin, which is exactly the shape that cuts a wire through every
+/// module in between — a `sel` feeding a mux on the far side reads as if it belongs to
+/// the two modules it passes through. So every candidate is scored: crossing a module is
+/// nearly free-looking but costs the most, riding a module's border costs the next most,
+/// lying on another net's trace costs a lot, and length and bends settle what is left.
+/// The winner is normally a route that goes around the outside of everything, which is
+/// how a board is read by eye.
+fn wire_path(
+    src: Pos,
+    tgt: Pos,
+    want: f32,
+    obs: &[[f32; 4]],
+    frame: &[f32; 4],
+    occ: &Occ,
+    net: usize,
+    pitch: f32,
+    lane: f32,
+) -> Vec<Pos> {
+    let mut best: Option<(f32, Vec<Pos>)> = None;
+    let mut offer = |pts: Vec<Pos>, best: &mut Option<(f32, Vec<Pos>)>| {
+        let pts = tidy(pts);
+        if pts.len() < 2 {
+            return;
+        }
+        let sc = score(&pts, obs, occ, net);
+        if best.as_ref().is_none_or(|(bs, _)| sc < *bs - 0.01) {
+            *best = Some((sc, pts));
+        }
+    };
+    if (src.y - tgt.y).abs() < 1.5 || (src.x - tgt.x).abs() < 1.5 {
+        offer(vec![src, tgt], &mut best);
+    }
+    if obs.is_empty() {
+        return best.map(|(_, p)| p).unwrap_or_else(|| {
+            tidy(vec![
+                src,
+                Pos { x: want, y: src.y },
+                Pos { x: want, y: tgt.y },
+                tgt,
+            ])
+        });
+    }
+    // Two channel lists: a trace leaves home through the channel nearest its own pin and
+    // arrives through the lane it was assigned, so the two ends of a route are chosen
+    // against different neighbours.
+    let out = channels_x(obs, frame, src.x, pitch, lane);
+    let xs = channels_x(obs, frame, want, pitch, lane);
+    for x in xs.iter().take(12) {
+        offer(
+            vec![
+                src,
+                Pos { x: *x, y: src.y },
+                Pos { x: *x, y: tgt.y },
+                tgt,
+            ],
+            &mut best,
+        );
+    }
+    // No one channel does the whole job: carry the wire along a band that gets past the
+    // modules, leaving through the channel nearest its start and coming back on its lane.
+    let mid = (src.y + tgt.y) * 0.5;
+    for y in rails_y(obs, frame, mid, pitch, lane).iter().take(6) {
+        for x1 in out.iter().take(6) {
+            for x2 in xs.iter().take(6) {
+                offer(
+                    vec![
+                        src,
+                        Pos { x: *x1, y: src.y },
+                        Pos { x: *x1, y: *y },
+                        Pos { x: *x2, y: *y },
+                        Pos { x: *x2, y: tgt.y },
+                        tgt,
+                    ],
+                    &mut best,
+                );
+            }
+        }
+    }
+    best.map(|(_, p)| p).unwrap_or_else(|| {
+        tidy(vec![
+            src,
+            Pos { x: want, y: src.y },
+            Pos { x: want, y: tgt.y },
+            tgt,
+        ])
+    })
+}
+
+/// The modules a wire between two pins has to get around: everything in its scope other
+/// than the ones the pins themselves sit on.
+fn blockers_for(
+    blocks: &HashMap<usize, Vec<[f32; 4]>>,
+    scope: usize,
+    a: Pos,
+    b: Pos,
+    out: &mut Vec<[f32; 4]>,
+) {
+    out.clear();
+    if let Some(v) = blocks.get(&scope) {
+        for r in v {
+            if !on_box(*r, a) && !on_box(*r, b) {
+                out.push(*r);
+            }
+        }
+    }
+}
+
+/// The connection dots. On a schematic a dot means "connected", so a dot goes where one
+/// net's own traces join — a fan-out, a tap onto a trunk — and nowhere else. Two nets
+/// crossing without a dot says, by the same convention, that they are not connected:
+/// which is why the traces are also routed so that they cross rather than overlap.
+/// Once every trace is down: mark the joins, and choose the one trace of each bus that
+/// will carry its width.
+fn post_routes(lay: &mut Layout) {
+    junction_dots(lay);
+    mark_buses(lay);
+}
+
+fn junction_dots(lay: &mut Layout) {
+    // segments per net, and the existing dots so a branch already marked is not marked
+    // twice a pixel apart
+    let mut segs: HashMap<usize, Vec<(Pos, Pos)>> = HashMap::new();
+    let mut verts: Vec<(Pos, usize, usize)> = Vec::new(); // point, net, wire index
+    for (wi, w) in lay.wires.iter().enumerate() {
+        for p in &w.pts {
+            verts.push((*p, w.net_sig, wi));
+        }
+        for win in w.pts.windows(2) {
+            segs.entry(w.net_sig).or_default().push((win[0], win[1]));
+        }
+    }
+    // Which points are the ends of a trace: a trace ending here, rather than turning
+    // through here, means something joins.
+    let mut ends: HashMap<usize, Vec<Pos>> = HashMap::new();
+    for w in &lay.wires {
+        if let (Some(f), Some(l)) = (w.pts.first(), w.pts.last()) {
+            ends.entry(w.net_sig).or_default().push(*f);
+            ends.entry(w.net_sig).or_default().push(*l);
+        }
+    }
+    let mut out: Vec<Dot> = Vec::new();
+    let mut seen: Vec<Pos> = lay.dots.iter().map(|d| d.pos).collect();
+    let mut tried: Vec<Pos> = Vec::new();
+    for (p, net, wi) in verts {
+        if tried.iter().any(|q| (q.x - p.x).abs() < 0.5 && (q.y - p.y).abs() < 0.5) {
+            continue;
+        }
+        tried.push(p);
+        if seen.iter().any(|q| (q.x - p.x).abs() < 2.0 && (q.y - p.y).abs() < 2.0) {
+            continue;
+        }
+        // How many directions this net leaves the point in, and how many of its traces
+        // stop here. A bend is two directions and no trace end; a wire passing through is
+        // two directions in one line; a fan-out, a tap onto a trunk, or two traces meeting
+        // end to end is three directions, or two with something stopping at the point.
+        let mut dirs: Vec<(i32, i32)> = Vec::new();
+        for (a, b) in segs.get(&net).into_iter().flatten() {
+            if near(*a, p) {
+                push_dir(&mut dirs, *a, *b);
+            } else if near(*b, p) {
+                push_dir(&mut dirs, *b, *a);
+            } else if on_seg(*a, *b, p) {
+                // the net's trace runs through this point: it arrives and leaves again
+                push_dir(&mut dirs, *a, *b);
+                push_dir(&mut dirs, *b, *a);
+            }
+        }
+        let stopping = ends
+            .get(&net)
+            .map(|e| e.iter().filter(|q| near(**q, p)).count())
+            .unwrap_or(0);
+        if dirs.len() >= 3 || (stopping >= 2 && !dirs.is_empty()) {
+            let w = &lay.wires[wi];
+            out.push(Dot {
+                pos: p,
+                loc: w.loc.clone(),
+                color: w.color,
+            });
+            seen.push(p);
+        }
+    }
+    lay.dots.extend(out);
+}
+
+fn near(a: Pos, b: Pos) -> bool {
+    (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() < 0.5
+}
+
+/// The direction a segment leaves `p` in, from its far end: left, right, up or down.
+fn push_dir(dirs: &mut Vec<(i32, i32)>, from: Pos, to: Pos) {
+    let d = (
+        (to.x - from.x).signum() as i32,
+        (to.y - from.y).signum() as i32,
+    );
+    if d != (0, 0) && !dirs.contains(&d) {
+        dirs.push(d);
+    }
+}
+
+/// Is `p` strictly inside the run from `a` to `b`?
+fn on_seg(a: Pos, b: Pos, p: Pos) -> bool {
+    if (a.y - b.y).abs() < 0.5 && (a.y - p.y).abs() < 0.5 {
+        p.x > a.x.min(b.x) + 0.5 && p.x < a.x.max(b.x) - 0.5
+    } else if (a.x - b.x).abs() < 0.5 && (a.x - p.x).abs() < 0.5 {
+        p.y > a.y.min(b.y) + 0.5 && p.y < a.y.max(b.y) - 0.5
+    } else {
+        false
+    }
+}
+
+/// One trace per net carries the width mark: the one with the longest straight run, which
+/// is normally the trunk of the bus. Marking every branch of an eight bit net would put
+/// eight eights on the board to say one thing.
+fn mark_buses(lay: &mut Layout) {
+    let mut best: HashMap<usize, (f32, usize)> = HashMap::new();
+    for (i, w) in lay.wires.iter().enumerate() {
+        if w.width < 2 {
+            continue;
+        }
+        let run = longest(&w.pts);
+        let e = best.entry(w.net_sig).or_insert((0.0, usize::MAX));
+        if run > e.0 + 0.5 {
+            *e = (run, i);
+        }
+    }
+    for (_, wi) in best.values() {
+        if *wi != usize::MAX {
+            lay.wires[*wi].bus_mark = true;
+        }
+    }
+}
+
+fn longest(pts: &[Pos]) -> f32 {
+    pts.windows(2)
+        .map(|w| (w[1].x - w[0].x).abs() + (w[1].y - w[0].y).abs())
+        .fold(0.0f32, |a, b| if b > a { b } else { a })
+}
+
+/// The route to a child's pin from the driver of its net: the lane beside the child is
+/// the one asked for, and the child's siblings are what must not be cut through.
+fn route(
+    src: Pos,
+    tgt: Pos,
+    crect: [f32; 4],
+    lane: f32,
+    pitch: f32,
+    side: i8,
+    obs: &[[f32; 4]],
+    frame: &[f32; 4],
+    occ: &Occ,
+    net: usize,
+) -> Vec<Pos> {
+    let want = lane_x(crect, lane, pitch, side);
+    wire_path(src, tgt, want, obs, frame, occ, net, pitch, lane)
 }
 
 fn hash_color(k: &str) -> usize {
@@ -1090,6 +1789,201 @@ endmodule
     /// hovering one names the other. Labelling the parent's output port as a
     /// *driver* of that net (rather than its load) left the pair with two sources
     /// and no target, so no wire was ever drawn.
+    /// Two nets must not lie on top of one another. A shared run reads as one wire, and
+    /// a reader who follows it ends up at the wrong pin — so every net is scored against
+    /// the traces already laid down, and the ones that would overlap are routed
+    /// somewhere else.
+    #[test]
+    fn two_nets_never_lie_on_top_of_each_other() {
+        let design = Parser::new(lexer::tokenize(CHAIN), "simple_logic_unit.sv").parse_design();
+        let mut sim = Sim::new(design);
+        sim.build("simple_logic_unit");
+        let lay = build_layout(&sim, &Params::default());
+        let mut bad: Vec<(String, String)> = Vec::new();
+        for (i, a) in lay.wires.iter().enumerate() {
+            for (j, b) in lay.wires.iter().enumerate().skip(i + 1) {
+                if a.net_sig == b.net_sig {
+                    continue;
+                }
+                for sa in a.pts.windows(2) {
+                    for sb in b.pts.windows(2) {
+                        if shares_run(sa, sb) {
+                            bad.push((a.label.clone(), b.label.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "two nets share a run: {bad:?}");
+    }
+
+    /// A trace that is only passing a module keeps off its border. Glued to the side of a
+    /// chip, it reads as belonging to that chip, and the pin it is really heading for
+    /// hides under it.
+    #[test]
+    fn a_trace_keeps_off_the_borders_of_the_modules_it_passes() {
+        let design = Parser::new(lexer::tokenize(CHAIN), "simple_logic_unit.sv").parse_design();
+        let mut sim = Sim::new(design);
+        sim.build("simple_logic_unit");
+        let lay = build_layout(&sim, &Params::default());
+        let mut bad: Vec<(String, String)> = Vec::new();
+        for w in &lay.wires {
+            for seg in w.pts.windows(2) {
+                for b in lay.boxes.iter().filter(|b| !b.is_gen) {
+                    if on_box(b.rect, seg[0]) || on_box(b.rect, seg[1]) {
+                        continue;
+                    }
+                    if rides_edge(b.rect, seg[0], seg[1]) {
+                        bad.push((w.label.clone(), b.label.clone()));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "a trace rides a module border: {bad:?}");
+    }
+
+    /// Does the run from `a` to `b` lie along an edge of `r`, within a pixel and a half,
+    /// overlapping it by more than a couple of pixels?
+    fn rides_edge(r: [f32; 4], a: Pos, b: Pos) -> bool {
+        if (a.y - b.y).abs() < 0.5 {
+            (a.y - r[1]).abs() <= 1.5 && a.x.min(b.x) < r[2] - 2.0 && a.x.max(b.x) > r[0] + 2.0
+        } else if (a.x - b.x).abs() < 0.5 {
+            (a.x - r[0]).abs() <= 1.5 && a.y.min(b.y) < r[3] - 2.0 && a.y.max(b.y) > r[1] + 2.0
+        } else {
+            false
+        }
+    }
+
+    /// A bus has to say how wide it is, or the drawing lies in both directions: one line
+    /// claims one signal where there are eight, and eight lines claim eight signals where
+    /// there is one bus. Every trace knows its own bit count, and exactly one trace per
+    /// net carries the mark.
+    #[test]
+    fn a_bus_knows_its_width_and_marks_it_once() {
+        let design = Parser::new(lexer::tokenize(CHAIN), "simple_logic_unit.sv").parse_design();
+        let mut sim = Sim::new(design);
+        sim.build("simple_logic_unit");
+        let lay = build_layout(&sim, &Params::default());
+        assert!(
+            lay.wires.iter().any(|w| w.width == 8 && w.label == "input1"),
+            "the 8-bit input is drawn as if it were one wire: {:?}",
+            lay.wires
+                .iter()
+                .map(|w| (w.label.clone(), w.width))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            lay.wires.iter().all(|w| w.width == 1 || w.width == 8),
+            "a bus width came out wrong: {:?}",
+            lay.wires
+                .iter()
+                .map(|w| (w.label.clone(), w.width))
+                .collect::<Vec<_>>()
+        );
+        let marked = lay.wires.iter().filter(|w| w.bus_mark).count();
+        let wide = {
+            let mut nets: std::collections::HashSet<usize> = std::collections::HashSet::new();
+            for w in lay.wires.iter().filter(|w| w.width >= 2) {
+                nets.insert(w.net_sig);
+            }
+            nets.len()
+        };
+        assert_eq!(
+            marked, wide,
+            "every bus gets exactly one width mark, not one per branch"
+        );
+        assert!(
+            lay.wires.iter().all(|w| !w.bus_mark || w.width >= 2),
+            "a single bit wire does not need a bus mark"
+        );
+    }
+
+    /// A junction dot means "connected", so it belongs where one net's own traces join —
+    /// a fan-out, a tap onto a trunk — and must not appear where two nets merely cross,
+    /// which by the same convention means they are not connected.
+    #[test]
+    fn a_join_gets_a_dot_and_a_crossing_does_not() {
+        const FAN: &str = r"
+module cell(input logic a, output logic y);
+  assign y = a;
+endmodule
+module fan(input logic clk, output logic p, output logic q, output logic r);
+  wire n;
+  cell src(.a(clk), .y(n));
+  cell u1(.a(n), .y(p));
+  cell u2(.a(n), .y(q));
+  cell u3(.a(n), .y(r));
+endmodule
+";
+        let design = Parser::new(lexer::tokenize(FAN), "fan.sv").parse_design();
+        let mut sim = Sim::new(design);
+        sim.build("fan");
+        let lay = build_layout(&sim, &Params::default());
+        let n = lay
+            .wires
+            .iter()
+            .find(|w| w.label == "n")
+            .expect("n is wired up")
+            .net_sig;
+        let traces: Vec<&WireNode> = lay.wires.iter().filter(|w| w.net_sig == n).collect();
+        assert_eq!(traces.len(), 3, "n feeds three cells, so three traces are drawn");
+        // All three leave the same pin: that point is where one net branches into three,
+        // so it is a connection and carries a dot.
+        let src = traces[0].pts[0];
+        assert!(
+            traces.iter().all(|w| near(w.pts[0], src)),
+            "all three traces of one net start at its driver"
+        );
+        assert!(
+            lay.dots.iter().any(|d| near(d.pos, src)),
+            "the fan-out is not marked as a connection"
+        );
+        // And where two different nets cross, nothing is connected, so nothing is marked.
+        let mut crossings = 0;
+        for (i, a) in lay.wires.iter().enumerate() {
+            for b in lay.wires.iter().skip(i + 1) {
+                if a.net_sig == b.net_sig {
+                    continue;
+                }
+                for sa in a.pts.windows(2) {
+                    for sb in b.pts.windows(2) {
+                        if let Some(p) = cross_point(sa, sb) {
+                            crossings += 1;
+                            assert!(
+                                !lay.dots.iter().any(|d| near(d.pos, p)),
+                                "a dot sits on the crossing of {}, which is not a connection",
+                                a.label
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Where a horizontal and a vertical segment meet at a point: a crossing, which with
+    /// no dot means no connection.
+    fn cross_point(a: &[Pos], b: &[Pos]) -> Option<Pos> {
+        let (h, v) = if (a[0].y - a[1].y).abs() < 0.5 {
+            (a, b)
+        } else if (b[0].y - b[1].y).abs() < 0.5 {
+            (b, a)
+        } else {
+            return None;
+        };
+        if (v[0].x - v[1].x).abs() > 0.5 {
+            return None;
+        }
+        let (x, y) = (v[0].x, h[0].y);
+        let in_h = x > h[0].x.min(h[1].x) + 0.5 && x < h[0].x.max(h[1].x) - 0.5;
+        let in_v = y > v[0].y.min(v[1].y) + 0.5 && y < v[0].y.max(v[1].y) - 0.5;
+        if in_h && in_v {
+            Some(Pos { x, y })
+        } else {
+            None
+        }
+    }
+
     #[test]
     fn a_parent_output_port_wired_to_a_child_output_port_is_connected() {
         let design = Parser::new(lexer::tokenize(CHAIN), "simple_logic_unit.sv").parse_design();
@@ -1159,6 +2053,8 @@ endmodule
             label: String::new(),
             net_sig: sig,
             bold: false,
+            width: 1,
+            bus_mark: false,
         };
         let port = |sig, x, y| PortNode {
             scope: sig,
@@ -1213,6 +2109,8 @@ endmodule
                 label: String::new(),
                 net_sig: 2,
                 bold: false,
+                width: 4,
+                bus_mark: false,
             });
         }
         lay.index_connections();
@@ -1482,4 +2380,8 @@ endmodule
             left - inp.pos.x
         );
     }
+
+
+
+
 }
