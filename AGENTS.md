@@ -275,6 +275,41 @@ automatically.
   drawn and the pin looks disconnected. A parent **input** port is a source for the
   child pins it feeds. `a_parent_output_port_wired_to_a_child_output_port_is_connected`
   is the regression test.
+- Routing there is **scored, not first-fit**. `wire_path` enumerates candidate Manhattan
+  routes (direct, one channel, channel + rail + channel) built by `channels_x` / `rails_y`
+  — the lane the tidy routing asked for, the gaps beside and between the modules being
+  passed, the gutters between neighbours and the rails along the scope edge, each
+  staggered by the lane pitch — and `score` picks the cheapest: `cuts` (through a module
+  interior) ×1000, `grazes` (riding a module border) ×60, `Occ::shares` (lying on another
+  net's trace) ×40, then bends and length. Obstacles come from `scope_blockers` (a scope's
+  children, reaching through generate frames) minus the boxes the two pins sit on
+  (`blockers_for`); every drawn trace is recorded per scope in an `Occ` bucketed by row and
+  column so later nets are steered off it. Inside a leaf chip `port_stubs` does the same
+  with `overlaps_stubs` — it used to cycle through four turn columns and re-use them, which
+  put two nets on one line inside a chip. `tidy` drops the corners that do nothing. Do not
+  simplify this back to one lane beside the target: that is the shape that cut a `sel`
+  feeding a far mux through two modules that had nothing to do with it.
+- Board notation: `junction_dots` marks a join of **one net's own** traces (≥3 directions,
+  or ≥2 with a trace ending there) and marks nothing where two nets merely cross — dot
+  means connected, no dot means not, which is only an honest convention once the router
+  refuses to overlap traces. `WireNode::width` carries the bit count and `mark_buses` gives
+  the mark to the one trace per net with the longest run; `paint_board` draws the tick
+  across that run with the count, and hover gives `[msb:lsb] · N bits`. Both passes run
+  from `post_routes`, **after** `port_stubs`, or the marks miss the stubs entirely.
+- The editor draws the invisible part of a line from the **galley the `TextEdit` just laid
+  out** (`out.galley`, `out.galley_pos`), never from an assumed cell size: rows are
+  `PlacedRow`s whose `row.glyphs` are one per character, so a dot per space and a dash per
+  tab land on the right pixel even when word wrap has cut the line. Char indices (needed by
+  `renderWhitespace: "selection"`) are tracked across rows as `row.glyphs.len() +
+  ends_with_newline` — epaint leaves the newline out of the glyphs, but the character still
+  exists. Column width comes from the laid-out glyphs (`monospace_advance`), because guides
+  and rulers are measured in columns. `ws_marks` (which characters are marked per mode) and
+  `indent_cols` (columns of leading whitespace, tabs advancing to stops) are pure and
+  tested; painting is `paint_whitespace` / `paint_indent_guides` / `paint_rulers`.
+  `editor::Opts` (`tabSize`, `insertSpaces`, `renderWhitespace`, `rulers`) is threaded from
+  `Settings` through `App::editor_opts` into `show`, and `indent` / `outdent` / `newline`
+  take it: the `INDENT` constant must not come back into those paths, because a tab stop
+  that is not the configured one is how an aligned port list drifts.
 - The Explorer tree has the same ordering rule going the other way: the
   right-click-on-empty-space menu (`New File…` / `New Folder…` / `Open
   Containing Folder`) is a `ui.interact` of `available_rect_before_wrap()` done

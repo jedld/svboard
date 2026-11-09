@@ -725,6 +725,10 @@ struct App {
     show_status: bool,
     /// What base the Inspector shows and types values in (`inspector.numberBase`).
     insp_fmt: waves::Fmt,
+    /// How the text editor indents and what it draws to make column alignment visible
+    /// (`editor.tabSize`, `editor.insertSpaces`, `editor.renderWhitespace`,
+    /// `editor.rulers`).
+    editor_opts: editor::Opts,
     need_fit: bool,
     params: Params,
     origin: Vec2,
@@ -921,6 +925,7 @@ impl App {
             show_browser: true,
             show_status: true,
             insp_fmt: waves::Fmt::Auto,
+            editor_opts: editor::Opts::default(),
             need_fit: true,
             params: Params::default(),
             origin: Vec2::ZERO,
@@ -2983,6 +2988,7 @@ impl App {
                     fold_cache,
                     diag_cache,
                     follow_cache,
+                    &self.editor_opts,
                 );
                 // click-to-focus, and keyboard focus follows the focused editor
                 if want_focus
@@ -6780,6 +6786,7 @@ fn draw_leaf(
     fold_cache: &mut std::collections::HashMap<String, std::collections::BTreeSet<usize>>,
     diag_cache: &mut std::collections::HashMap<String, (u64, f64, Vec<diag::Diag>)>,
     follow_cache: &mut std::collections::HashMap<String, (u64, u64, Vec<index::Follow>)>,
+    editor_opts: &editor::Opts,
 ) -> bool {
     let mut focus = false;
     if !leaf.tabs.is_empty() {
@@ -7090,6 +7097,7 @@ fn draw_leaf(
         &mut goto_off,
         &regions,
         folded,
+        &editor_opts,
     );
     if let Some(off) = goto_off {
         goto_requests.push((t.clone(), off));
@@ -7317,6 +7325,12 @@ impl App {
         self.show_waves = s.show_waves;
         self.show_status = s.show_status;
         self.insp_fmt = waves::Fmt::from_label(&s.inspector_base);
+        self.editor_opts = editor::Opts {
+            tab_size: s.tab_size,
+            insert_spaces: s.insert_spaces,
+            whitespace: editor::Whitespace::parse(&s.render_whitespace),
+            rulers: s.rulers.clone(),
+        };
         if has("editor.fontSize") {
             let fs = s.font_size as f32;
             self.root

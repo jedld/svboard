@@ -15,6 +15,76 @@ use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
 /// Width of one indentation level, in spaces.
 pub const INDENT: usize = 4;
 
+/// Where whitespace is drawn as a faint mark. Spaces are dots and tabs are dashes, both
+/// at the height of a lower case letter — the mark has to read as "the gap here", not as
+/// punctuation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Whitespace {
+    None,
+    /// Only the whitespace with ink on one side: the gap that moves a column without
+    /// being obvious.
+    Boundary,
+    /// Every space and tab.
+    #[default]
+    All,
+    /// Only inside the selection.
+    Selection,
+}
+
+impl Whitespace {
+    pub fn parse(s: &str) -> Whitespace {
+        match s {
+            "none" => Whitespace::None,
+            "boundary" => Whitespace::Boundary,
+            "selection" => Whitespace::Selection,
+            _ => Whitespace::All,
+        }
+    }
+}
+
+/// How the editor indents, and what it draws so that column alignment is visible
+/// instead of inferred. A Verilog port list, a pin map and a register table are all
+/// aligned by column, so the invisible part of a line is part of the reading.
+#[derive(Clone, Debug)]
+pub struct Opts {
+    /// Columns a tab is worth, and how deep one level of indentation is.
+    pub tab_size: usize,
+    /// Whether Tab types spaces or a tab character. Spaces keep the alignment for
+    /// everyone; a tab aligns only where its stop happens to be set.
+    pub insert_spaces: bool,
+    pub whitespace: Whitespace,
+    /// Columns to draw a faint rule at: the margin a line should not cross.
+    pub rulers: Vec<usize>,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Opts {
+            tab_size: INDENT,
+            insert_spaces: true,
+            whitespace: Whitespace::All,
+            rulers: vec![80],
+        }
+    }
+}
+
+impl Opts {
+    /// Spaces needed to reach the next tab stop from `col`.
+    pub fn spaces_to_stop(&self, col: usize) -> usize {
+        let t = self.tab_size.max(1);
+        t - col % t
+    }
+
+    /// What the Tab key types.
+    pub fn typed(&self) -> String {
+        if self.insert_spaces {
+            " ".repeat(self.tab_size.max(1))
+        } else {
+            "\t".to_string()
+        }
+    }
+}
+
 /// Language of an edited file, chosen from its extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
@@ -638,7 +708,7 @@ fn closes_block(line: &str, lang: Lang) -> bool {
 }
 
 /// Insert a newline at the selection, keeping (and adjusting) the indentation.
-pub fn newline(text: &str, sel: (usize, usize), lang: Lang) -> Edit {
+pub fn newline(text: &str, sel: (usize, usize), lang: Lang, o: &Opts) -> Edit {
     let mut b: Vec<char> = text.chars().collect();
     let (lo, hi) = (sel.0.min(sel.1).min(b.len()), sel.0.max(sel.1).min(b.len()));
     let ls = line_start(&b, lo);
@@ -651,11 +721,17 @@ pub fn newline(text: &str, sel: (usize, usize), lang: Lang) -> Edit {
 
     // dedent a closing line (`end`, `}`) when Enter is pressed at its end
     let full_line: String = b[ls..lo].iter().collect();
-    if after.trim().is_empty() && closes_block(&full_line, lang) && indent.len() >= INDENT {
-        b.drain(ls..ls + INDENT);
-        indent.truncate(indent.len() - INDENT);
-        lo -= INDENT;
-        hi -= INDENT;
+    let unit = if o.insert_spaces {
+        " ".repeat(o.tab_size.max(1))
+    } else {
+        "\t".to_string()
+    };
+    let uw = unit.chars().count();
+    if after.trim().is_empty() && closes_block(&full_line, lang) && indent.len() >= uw {
+        b.drain(ls..ls + uw);
+        indent.truncate(indent.len() - uw);
+        lo -= uw;
+        hi -= uw;
     }
     // Python: the line after return/pass/break/... returns to the outer level
     let before_now: String = b[line_start(&b, lo)..lo].iter().collect();
@@ -664,13 +740,13 @@ pub fn newline(text: &str, sel: (usize, usize), lang: Lang) -> Edit {
         if w.first()
             .is_some_and(|f| ["return", "pass", "break", "continue", "raise"].contains(&f.as_str()))
             && !before_now.trim_end().ends_with(':')
-            && indent.len() >= INDENT
+            && indent.len() >= uw
         {
-            indent.truncate(indent.len() - INDENT);
+            indent.truncate(indent.len() - uw);
         }
     }
     let extra = if opens_block(&before_now, lang) {
-        " ".repeat(INDENT)
+        unit.clone()
     } else {
         String::new()
     };
@@ -765,36 +841,44 @@ fn transform_lines(
 }
 
 /// Tab key: indent the selected lines, or insert spaces up to the next tab stop.
-pub fn indent(text: &str, sel: (usize, usize)) -> Edit {
+pub fn indent(text: &str, sel: (usize, usize), o: &Opts) -> Edit {
     let b: Vec<char> = text.chars().collect();
     let (lo, hi) = (sel.0.min(sel.1).min(b.len()), sel.0.max(sel.1).min(b.len()));
     let multi = b[lo..hi].contains(&'\n');
     if !multi {
         let col = lo - line_start(&b, lo);
-        let n = INDENT - col % INDENT;
+        let ins = if o.insert_spaces {
+            " ".repeat(o.spaces_to_stop(col))
+        } else {
+            "\t".to_string()
+        };
+        let n = ins.chars().count();
         let mut nb = b.clone();
-        nb.splice(lo..hi, std::iter::repeat_n(' ', n));
+        nb.splice(lo..hi, ins.chars());
         return Edit {
             text: nb.into_iter().collect(),
             sel: (lo + n, lo + n),
         };
     }
+    let unit = o.typed();
+    let width = if o.insert_spaces { o.tab_size.max(1) } else { 1 };
     transform_lines(text, sel, |l| {
         if l.trim().is_empty() {
             (l.to_string(), 0, 0)
         } else {
-            (format!("{}{l}", " ".repeat(INDENT)), 0, INDENT as isize)
+            (format!("{unit}{l}"), 0, width as isize)
         }
     })
 }
 
 /// Shift+Tab: remove one indentation level from the selected lines.
-pub fn outdent(text: &str, sel: (usize, usize)) -> Edit {
+pub fn outdent(text: &str, sel: (usize, usize), o: &Opts) -> Edit {
+    let t = o.tab_size.max(1);
     transform_lines(text, sel, |l| {
         let n = if l.starts_with('\t') {
             1
         } else {
-            l.chars().take(INDENT).take_while(|c| *c == ' ').count()
+            l.chars().take(t).take_while(|c| *c == ' ').count()
         };
         (l.chars().skip(n).collect(), 0, -(n as isize))
     })
@@ -1157,6 +1241,186 @@ pub(crate) fn pair_edge() -> Color32 {
 pub(crate) fn fold_mark_bg() -> Color32 {
     Color32::from_rgba_unmultiplied(0x6b, 0x7a, 0x99, 46)
 }
+/// Which of a row's characters deserve a whitespace mark. `All` is every space and tab;
+/// `Boundary` is only the whitespace with ink on one side — the gap that shifts a column
+/// without being obvious, while the middle of a long run of padding stays quiet.
+/// `None` and `Selection` mark nothing here: the selection filter needs the caret range,
+/// which only the caller has.
+pub fn ws_marks(chars: &[char], mode: Whitespace) -> Vec<usize> {
+    let mut out = Vec::new();
+    if mode == Whitespace::None {
+        return out;
+    }
+    let last_ink = chars.iter().rposition(|c| !c.is_whitespace() && *c != '\n');
+    for (i, c) in chars.iter().enumerate() {
+        if *c != ' ' && *c != '\t' {
+            continue;
+        }
+        if mode == Whitespace::Boundary {
+            let ink_left = i
+                .checked_sub(1)
+                .is_some_and(|j| !chars[j].is_whitespace());
+            let ink_right = chars
+                .get(i + 1)
+                .is_some_and(|n| !n.is_whitespace() && *n != '\n');
+            // trailing whitespace is the invisible bug worth marking, so a gap with
+            // nothing but whitespace to its right counts as ending at ink (the line end)
+            let at_end = last_ink.is_none_or(|li| i > li);
+            if !ink_left && !ink_right && !at_end {
+                continue;
+            }
+        }
+        out.push(i);
+    }
+    out
+}
+
+/// How many columns the leading whitespace of a row spans: a space is one column, a tab
+/// advances to the next stop.
+pub fn indent_cols(chars: &[char], tab: usize) -> usize {
+    let t = tab.max(1);
+    let mut c = 0usize;
+    for ch in chars {
+        match ch {
+            ' ' => c += 1,
+            '\t' => c += t - c % t,
+            _ => break,
+        }
+    }
+    c
+}
+
+/// The width of one column of the monospace text as it is actually laid out, which is
+/// what indentation guides and margin rules are measured in.
+fn monospace_advance(galley: &egui::Galley) -> f32 {
+    for pr in &galley.rows {
+        for g in &pr.row.glyphs {
+            if g.chr != '\t' {
+                return g.advance_width;
+            }
+        }
+    }
+    galley.rows.first().map_or(7.0, |pr| pr.row.size.y * 0.6)
+}
+
+/// Dots for spaces, dashes for tabs. The mark sits at the height of a lower case letter,
+/// which is where it reads as the gap between two words rather than as a piece of
+/// punctuation: column alignment — a port list, a pin map, a register table — is
+/// otherwise invisible, and an off-by-one space is a bug you can only see.
+fn paint_whitespace(
+    painter: &egui::Painter,
+    galley: &egui::Galley,
+    origin: Pos2,
+    clip: Rect,
+    mode: Whitespace,
+    sel: Option<(usize, usize)>,
+    col: Color32,
+) {
+    let mut base = 0usize;
+    for pr in &galley.rows {
+        let y0 = origin.y + pr.pos.y;
+        let row_chars: Vec<char> = pr.row.glyphs.iter().map(|g| g.chr).collect();
+        if y0 + pr.row.size.y >= clip.top() && y0 <= clip.bottom() {
+            for i in ws_marks(&row_chars, mode) {
+                let g = &pr.row.glyphs[i];
+                if mode == Whitespace::Selection
+                    && !sel.is_some_and(|(a, b)| (base + i) >= a && (base + i) < b)
+                {
+                    continue;
+                }
+                let x = origin.x + pr.pos.x + g.pos.x;
+                let y = y0 + g.pos.y - 0.26 * g.line_height;
+                if g.chr == '\t' {
+                    let x1 = x + g.advance_width;
+                    painter.add(Shape::dashed_line(
+                        &[Pos2::new(x, y), Pos2::new(x1, y)],
+                        Stroke::new(1.0, col),
+                        2.0,
+                        2.0,
+                    ));
+                    painter.line_segment(
+                        [Pos2::new(x1 - 3.0, y - 2.5), Pos2::new(x1, y)],
+                        Stroke::new(1.0, col),
+                    );
+                    painter.line_segment(
+                        [Pos2::new(x1 - 3.0, y + 2.5), Pos2::new(x1, y)],
+                        Stroke::new(1.0, col),
+                    );
+                } else {
+                    painter.circle_filled(
+                        Pos2::new(x + g.advance_width * 0.5, y),
+                        (g.advance_width * 0.13).clamp(0.7, 1.5),
+                        col,
+                    );
+                }
+            }
+        }
+        // a row stands for its glyphs plus the newline that ended the paragraph, which
+        // epaint leaves out of the glyph list but which still occupies a character
+        base += pr.row.glyphs.len() + pr.ends_with_newline as usize;
+    }
+}
+
+/// A faint rule at every level of indentation, drawn for the rows that are indented that
+/// deep. It answers the question an indented block poses — which lines belong to this
+/// `begin`, and is this line inside it? — without counting spaces, and it stays out of
+/// the way at this alpha.
+fn paint_indent_guides(
+    painter: &egui::Painter,
+    galley: &egui::Galley,
+    origin: Pos2,
+    clip: Rect,
+    o: &Opts,
+    adv: f32,
+    col: Color32,
+) {
+    let stroke = Stroke::new(1.0, col);
+    let t = o.tab_size.max(1);
+    for pr in &galley.rows {
+        let y0 = origin.y + pr.pos.y;
+        if y0 + pr.row.size.y < clip.top() || y0 > clip.bottom() {
+            continue;
+        }
+        let chars: Vec<char> = pr.row.glyphs.iter().map(|g| g.chr).collect();
+        let levels = indent_cols(&chars, t) / t;
+        for k in 1..=levels {
+            let x = (origin.x + pr.pos.x + k as f32 * t as f32 * adv).round();
+            if x < clip.left() || x > clip.right() {
+                continue;
+            }
+            painter.line_segment(
+                [
+                    Pos2::new(x, y0),
+                    Pos2::new(x, (y0 + pr.row.size.y).min(clip.bottom())),
+                ],
+                stroke,
+            );
+        }
+    }
+}
+
+/// The margin rules: a faint vertical line at each column a line is not meant to cross,
+/// running the height of the view so it reads as a margin and not as part of the text.
+fn paint_rulers(
+    painter: &egui::Painter,
+    origin: Pos2,
+    clip: Rect,
+    o: &Opts,
+    adv: f32,
+    col: Color32,
+) {
+    for c in &o.rulers {
+        let x = (origin.x + *c as f32 * adv).round();
+        if x < clip.left() - 1.0 || x > clip.right() + 1.0 {
+            continue;
+        }
+        painter.line_segment(
+            [Pos2::new(x, clip.top()), Pos2::new(x, clip.bottom())],
+            Stroke::new(1.0, col),
+        );
+    }
+}
+
 pub(crate) fn fold_mark_fg() -> Color32 {
     Color32::from_rgba_unmultiplied(0x8a, 0x93, 0xa8, 235)
 }
@@ -1250,6 +1514,7 @@ pub fn show(
     goto_req: &mut Option<usize>,
     regions: &[crate::index::Region],
     folded: &mut std::collections::BTreeSet<usize>,
+    opts: &Opts,
 ) -> bool {
     let ctx = ui.ctx().clone();
     let lang = lang_of(path);
@@ -1354,13 +1619,13 @@ pub fn show(
                     }
                 }
                 if edit.is_none() && i.consume_key(Modifiers::SHIFT, Key::Tab) {
-                    edit = Some(outdent(&buf, sel));
+                    edit = Some(outdent(&buf, sel, opts));
                 }
                 if edit.is_none() && i.consume_key(Modifiers::NONE, Key::Tab) {
-                    edit = Some(indent(&buf, sel));
+                    edit = Some(indent(&buf, sel, opts));
                 }
                 if edit.is_none() && i.consume_key(Modifiers::NONE, Key::Enter) {
-                    edit = Some(newline(&buf, sel, lang));
+                    edit = Some(newline(&buf, sel, lang, opts));
                 }
                 if edit.is_none() && i.consume_key(Modifiers::COMMAND, Key::D) {
                     edit = Some(duplicate_lines(&buf, sel));
@@ -1495,6 +1760,35 @@ pub fn show(
                 let origin = out.galley_pos;
                 let clip = ui.clip_rect();
                 let mut shapes: Vec<Shape> = Vec::new();
+
+                // The invisible part of a line: spaces and tabs marked, indentation
+                // ruled at every level, and the column a line should not cross.
+                let adv = monospace_advance(galley);
+                let sel_shown = out.cursor_range.map(|r| {
+                    let (a, b) = (r.primary.index.0, r.secondary.index.0);
+                    (a.min(b), a.max(b))
+                });
+                if opts.whitespace != Whitespace::None {
+                    paint_whitespace(
+                        ui.painter(),
+                        galley,
+                        origin,
+                        clip,
+                        opts.whitespace,
+                        sel_shown,
+                        th.dim.gamma_multiply(0.55),
+                    );
+                }
+                paint_indent_guides(
+                    ui.painter(),
+                    galley,
+                    origin,
+                    clip,
+                    opts,
+                    adv,
+                    th.dim.gamma_multiply(0.22),
+                );
+                paint_rulers(ui.painter(), origin, clip, opts, adv, th.dim.gamma_multiply(0.38));
 
                 if let Some(r) = out.cursor_range {
                     // translate shown caret offset → real caret line/col
@@ -2244,53 +2538,53 @@ mod tests {
 
     #[test]
     fn newline_keeps_indent_and_opens_blocks() {
-        let e = newline("    foo();", (10, 10), Lang::Verilog);
+        let e = newline("    foo();", (10, 10), Lang::Verilog, &Opts::default());
         assert_eq!(e.text, "    foo();\n    ");
         assert_eq!(e.sel, (15, 15));
-        let e = newline("always_ff @(posedge clk) begin", (30, 30), Lang::Verilog);
+        let e = newline("always_ff @(posedge clk) begin", (30, 30), Lang::Verilog, &Opts::default());
         assert_eq!(e.text, "always_ff @(posedge clk) begin\n    ");
-        let e = newline("def f():", (8, 8), Lang::Python);
+        let e = newline("def f():", (8, 8), Lang::Python, &Opts::default());
         assert_eq!(e.text, "def f():\n    ");
-        let e = newline("module m;", (9, 9), Lang::Verilog);
+        let e = newline("module m;", (9, 9), Lang::Verilog, &Opts::default());
         assert!(e.text.ends_with("\n    "));
     }
 
     #[test]
     fn newline_splits_begin_end_and_dedents() {
-        let e = newline("begin end", (5, 5), Lang::Verilog);
+        let e = newline("begin end", (5, 5), Lang::Verilog, &Opts::default());
         assert_eq!(e.text, "begin\n    \nend");
         assert_eq!(e.sel, (5 + 1 + 4, 5 + 1 + 4));
         // closing keyword at end of line dedents itself
-        let e = newline("    x;\n    end", (14, 14), Lang::Verilog);
+        let e = newline("    x;\n    end", (14, 14), Lang::Verilog, &Opts::default());
         assert_eq!(e.text, "    x;\nend\n");
         // python: return leaves the block
-        let e = newline("    return 1", (12, 12), Lang::Python);
+        let e = newline("    return 1", (12, 12), Lang::Python, &Opts::default());
         assert_eq!(e.text, "    return 1\n");
     }
 
     #[test]
     fn newline_replaces_selection() {
-        let e = newline("ab cd", (2, 3), Lang::Plain);
+        let e = newline("ab cd", (2, 3), Lang::Plain, &Opts::default());
         assert_eq!(e.text, "ab\ncd");
         assert_eq!(e.sel, (3, 3));
     }
 
     #[test]
     fn indent_and_outdent() {
-        let e = indent("ab", (1, 1));
+        let e = indent("ab", (1, 1), &Opts::default());
         assert_eq!(e.text, "a   b");
-        let e = indent("a\nb\nc", (0, 3));
+        let e = indent("a\nb\nc", (0, 3), &Opts::default());
         assert_eq!(e.text, "    a\n    b\nc");
-        let e = outdent("    a\n  b\nc", (0, 11));
+        let e = outdent("    a\n  b\nc", (0, 11), &Opts::default());
         assert_eq!(e.text, "a\nb\nc");
-        let e = outdent("\tx", (1, 1));
+        let e = outdent("\tx", (1, 1), &Opts::default());
         assert_eq!(e.text, "x");
         assert_eq!(e.sel, (0, 0));
     }
 
     #[test]
     fn indent_selection_excludes_line_after_trailing_newline() {
-        let e = indent("a\nb\n", (0, 4));
+        let e = indent("a\nb\n", (0, 4), &Opts::default());
         assert_eq!(e.text, "    a\n    b\n");
     }
 
@@ -2380,7 +2674,7 @@ mod tests {
 
     #[test]
     fn unicode_text_is_handled_by_char_index() {
-        let e = indent("é", (1, 1));
+        let e = indent("é", (1, 1), &Opts::default());
         assert_eq!(e.text, "é   ");
         assert_eq!(find_all("éé", "é", true), vec![(0, 1), (1, 2)]);
     }
@@ -2398,6 +2692,189 @@ mod tests {
             assert_eq!(job.text, "module m; endmodule");
             assert!(job.sections.len() >= 3);
         }
+    }
+
+    // --- whitespace, indentation and margins -----------------------------
+
+    /// Spaces are drawn as dots, but only as many as the mode asks for: `all` marks every
+    /// gap, `boundary` only the ones next to ink (a run of padding in the middle of a
+    /// column stays quiet), `none` marks nothing.
+    #[test]
+    fn whitespace_marks_follow_the_mode() {
+        let line = "    assign y   = a;  ";
+        let chars: Vec<char> = line.chars().collect();
+        let all = ws_marks(&chars, Whitespace::All);
+        let boundary = ws_marks(&chars, Whitespace::Boundary);
+        assert_eq!(all.len(), line.chars().filter(|c| *c == ' ').count());
+        assert_eq!(ws_marks(&chars, Whitespace::None).len(), 0);
+        // the first and last indentation space are next to ink (the line start counts as
+        // nothing on the left, so only the one before `assign`); the two in the middle are
+        // not; the three before `=` are only the one after `y`; the trailing two are the
+        // one after the `;`.
+        assert_eq!(
+            boundary,
+            vec![3, 10, 12, 14, 16, 19, 20],
+            "boundary marks the gaps next to ink and the padding at the line end, but not
+             the quiet middle of a run"
+        );
+        assert!(boundary.len() < all.len(), "boundary is the quieter view");
+    }
+
+    /// A tab and four spaces are the same four columns of indentation, and a half tab
+    /// still counts as one stop.
+    #[test]
+    fn indentation_is_measured_in_tab_stops() {
+        let sp: Vec<char> = "      x".chars().collect();
+        assert_eq!(indent_cols(&sp, 4), 6);
+        assert_eq!(indent_cols(&sp, 8), 6);
+        let tb: Vec<char> = "\t\tx".chars().collect();
+        assert_eq!(indent_cols(&tb, 4), 8);
+        assert_eq!(indent_cols(&sp, 4) / 4, 1, "six spaces is one full level deep");
+    }
+
+    /// Tab indents to the next stop of the configured width, and types spaces or a tab
+    /// character as configured. Shift+Tab takes one level off, which is one tab where the
+    /// file uses tabs and up to a stop's worth of spaces where it uses spaces.
+    #[test]
+    fn the_tab_key_follows_tab_size_and_insert_spaces() {
+        let o4 = Opts::default();
+        let o2 = Opts {
+            tab_size: 2,
+            ..Opts::default()
+        };
+        let tabs = Opts {
+            insert_spaces: false,
+            ..Opts::default()
+        };
+        // a partial stop: from column 2 with width 4, two spaces reach the next one
+        assert_eq!(indent("  ab", (2, 2), &o4).text, "    ab");
+        assert_eq!(indent("  ab", (2, 2), &o2).text, "    ab");
+        // a tab character goes to the same place without pretending to know the width
+        assert_eq!(indent("ab", (0, 0), &tabs).text, "\tab");
+        // a block: every line gets one level, at the configured width
+        assert_eq!(
+            indent("a\nb\n", (0, 4), &o2).text,
+            "  a\n  b\n",
+            "two columns deep, because that is the tab size"
+        );
+        assert_eq!(
+            indent("a\nb\n", (0, 4), &tabs).text,
+            "\ta\n\tb\n",
+            "and a tab per line when the file is tab-indented"
+        );
+        // Shift+Tab
+        assert_eq!(outdent("    a\n  b", (0, 7), &o4).text, "a\nb");
+        assert_eq!(outdent("\ta", (0, 2), &o4).text, "a");
+        assert_eq!(outdent("  a", (0, 3), &o2).text, "a");
+        // Enter inside a block indents by the configured level, not by a constant
+        let e = newline("begin", (5, 5), Lang::Verilog, &o2);
+        assert_eq!(e.text, "begin\n  ");
+        let e = newline("begin", (5, 5), Lang::Verilog, &tabs);
+        assert_eq!(e.text, "begin\n\t");
+    }
+
+    /// The setting strings an editor uses, read the way a person types them.
+    #[test]
+    fn whitespace_modes_are_read_from_settings() {
+        assert_eq!(Whitespace::parse("none"), Whitespace::None);
+        assert_eq!(Whitespace::parse("boundary"), Whitespace::Boundary);
+        assert_eq!(Whitespace::parse("selection"), Whitespace::Selection);
+        assert_eq!(Whitespace::parse("all"), Whitespace::All);
+        assert_eq!(Whitespace::parse(""), Whitespace::All, "unknown means visible");
+    }
+
+    /// The marks that make column alignment visible are drawn: a dot per space, and a
+    /// faint rule at each margin column. With the settings off, neither is drawn.
+    #[test]
+    fn spaces_are_drawn_as_dots_and_margins_as_rules() {
+        let th = Theme::dark();
+        let text = "module top;\n    wire clk;\n        assign y = a & b;\nendmodule\n".to_string();
+        let paint = |o: &Opts| -> egui::FullOutput {
+            let ctx = egui::Context::default();
+            let mut st = EditorState::default();
+            let mut text = text.clone();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    // wide enough that column 80 — the default margin — is on screen
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(900.0, 320.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut goto = None;
+                    let mut folded = std::collections::BTreeSet::new();
+                    show(
+                        ui,
+                        &th,
+                        &mut st,
+                        "top.sv",
+                        &mut text,
+                        0,
+                        true,
+                        None,
+                        &[],
+                        &[],
+                        &[],
+                        &mut goto,
+                        &[],
+                        &mut folded,
+                        o,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let dots = |out: &egui::FullOutput| -> usize {
+            out.shapes
+                .iter()
+                .filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.fill.a() > 0 && c.radius < 3.0))
+                .count()
+        };
+        let rules = |out: &egui::FullOutput| -> usize {
+            out.shapes
+                .iter()
+                .filter(|s| {
+                    matches!(&s.shape, egui::Shape::LineSegment { points, .. }
+                        if (points[0].x - points[1].x).abs() < 0.5)
+                })
+                .count()
+        };
+        let on = paint(&Opts::default());
+        let off = paint(&Opts {
+            whitespace: Whitespace::None,
+            rulers: Vec::new(),
+            ..Opts::default()
+        });
+        let visible_spaces = text
+            .chars()
+            .filter(|c| *c == ' ')
+            .count()
+            .saturating_sub(1);
+        assert!(
+            dots(&on) >= visible_spaces,
+            "every space in the line should be marked: {} dots for {} spaces",
+            dots(&on),
+            visible_spaces
+        );
+        assert_eq!(dots(&off), 0, "renderWhitespace none draws no dots");
+        assert!(
+            rules(&on) > rules(&off),
+            "the margin rule is not drawn"
+        );
+        // guides at every level of indentation, at least one per indented line
+        let guides = paint(&Opts {
+            whitespace: Whitespace::None,
+            rulers: Vec::new(),
+            ..Opts::default()
+        });
+        assert!(
+            rules(&guides) >= 3,
+            "the indented lines should each carry a guide: {}",
+            rules(&guides)
+        );
     }
 
     // --- follow-a-declaration underlines ---------------------------------
@@ -2455,6 +2932,7 @@ mod tests {
                         &mut goto,
                         &[],
                         &mut folded,
+                        &Opts::default(),
                     );
                 },
             );
@@ -2533,6 +3011,7 @@ mod tests {
                     &mut got,
                     &[],
                     &mut folded,
+                    &Opts::default(),
                 );
             },
         );
@@ -2626,6 +3105,7 @@ mod tests {
                             &mut goto,
                             &regions,
                             folded,
+                            &Opts::default(),
                         );
                     },
                 );
@@ -2717,6 +3197,7 @@ mod tests {
                         &mut goto,
                         &regions,
                         &mut folded,
+                        &Opts::default(),
                     );
                 },
             );
@@ -2761,6 +3242,7 @@ mod tests {
                         &mut goto,
                         &regions,
                         &mut folded,
+                        &Opts::default(),
                     );
                 },
             );
@@ -2841,6 +3323,7 @@ mod tests {
                         &mut goto,
                         &regions,
                         folded,
+                        &Opts::default(),
                     );
                 },
             );
@@ -2887,6 +3370,7 @@ mod tests {
                         &mut goto,
                         &regions,
                         &mut folded,
+                        &Opts::default(),
                     );
                 },
             );
@@ -2964,6 +3448,7 @@ mod tests {
                     &mut goto,
                     &[],
                     &mut folded,
+                    &Opts::default(),
                 );
             });
             out.textures_delta.clear();

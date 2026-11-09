@@ -688,6 +688,25 @@ A pair with one half inside a collapsed body marks only the half that is on scre
 with no `end` marks nothing rather than something wrong, which is the honest answer to
 unbalanced code.
 
+### Whitespace, indentation and margins
+A Verilog port list, a pin map and a register table are all aligned by column, so the
+invisible part of a line is part of the reading. The editor therefore draws it:
+
+- **Spaces are faint dots, tabs are dashes with an arrow**, at the height of a lower case
+  letter — where a mark reads as *the gap here* rather than as punctuation.
+  `editor.renderWhitespace` chooses how much: `all` marks every gap, `boundary` only the
+  ones with ink on one side (plus trailing whitespace, the invisible bug), `selection`
+  only what is selected, `none` nothing.
+- **A faint rule stands at every level of indentation**, so which lines belong to a
+  `begin` — and whether this line is inside it — is answered without counting spaces.
+- **`editor.rulers` draws the margin**: a faint vertical line at each column a line is
+  not meant to cross (`40, 80` or a JSON array).
+- **Tab honours the settings**: `editor.tabSize` (default 4) is the width of a stop and of
+  one indent level, and `editor.insertSpaces` (default true) decides whether Tab types
+  spaces or a tab character. Spaces keep a port list aligned for everyone; a tab aligns
+  only where its stop happens to be set. Shift+Tab takes one level off, and **Enter**
+  opens a block at the configured width.
+
 ### Pane splitting
 The source editor can be split into multiple panes, like VS Code editor groups.
 **Ctrl+\** splits the focused pane side-by-side; **Ctrl+Alt+\** splits it stacked; the
@@ -864,6 +883,10 @@ Example `settings.json`:
   "window.showWaveforms": true,
   "window.showConsole": false,
   "editor.fontSize": 14,
+  "editor.tabSize": 4,
+  "editor.insertSpaces": true,
+  "editor.renderWhitespace": "all",
+  "editor.rulers": "40, 80",
   "inspector.numberBase": "hex",
   "files.autoSave": "afterDelay",
   "files.autoSaveDelay": 1000,
@@ -883,6 +906,10 @@ Example `settings.json`:
 | `window.showStatusBar` | bool | the bar along the bottom (also the **Panels** menu) |
 | `inspector.numberBase` | `auto` \| `bin` \| `oct` \| `dec` \| `signed` \| `hex` \| `ascii` | base the Inspector shows and types values in (its base buttons also convert what is in the edit box) |
 | `editor.fontSize` | 8–32 | editor font size |
+| `editor.tabSize` | 1–16 | columns a tab is worth, and how deep one indent level is |
+| `editor.insertSpaces` | bool | Tab types spaces rather than a tab character |
+| `editor.renderWhitespace` | `none` \| `boundary` \| `all` \| `selection` | how whitespace is drawn: dots for spaces, dashes for tabs |
+| `editor.rulers` | `80, 120` | columns to draw a faint margin rule at |
 | `files.autoSave` | `off` \| `afterDelay` \| `onFocusChange` \| `onWindowChange` | autosave mode |
 | `files.autoSaveDelay` | ms | delay for `afterDelay` |
 | `simulation.clockRateMHz` | 0.001–500 | starting clock rate |

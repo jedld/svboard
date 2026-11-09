@@ -65,6 +65,15 @@ pub struct Settings {
     pub inspector_base: String,
     pub show_board: bool,
     pub font_size: f64,
+    /// How many columns a tab is worth, and how deep one level of indentation is.
+    pub tab_size: usize,
+    /// What Tab types: spaces (the default, because a Verilog port list and a pin map
+    /// are aligned by column, and a tab aligns only on the machine that set the stop).
+    pub insert_spaces: bool,
+    /// Where whitespace is drawn as faint marks: `none`, `boundary`, `all`, `selection`.
+    pub render_whitespace: String,
+    /// Columns to draw a faint vertical rule at — the margin a line should not cross.
+    pub rulers: Vec<usize>,
     pub auto_save: AutoSave,
     pub auto_save_delay_ms: f64,
     pub clock_mhz: f64,
@@ -91,6 +100,10 @@ impl Default for Settings {
             inspector_base: "auto".into(),
             show_board: false,
             font_size: 13.0,
+            tab_size: 4,
+            insert_spaces: true,
+            render_whitespace: "all".into(),
+            rulers: vec![80],
             auto_save: AutoSave::Off,
             auto_save_delay_ms: 1000.0,
             clock_mhz: 1.0,
@@ -121,6 +134,15 @@ impl Settings {
                 .unwrap_or(d.inspector_base),
             show_board: get_bool(v, "window.showBoard").unwrap_or(d.show_board),
             font_size: get_num(v, "editor.fontSize").unwrap_or(d.font_size),
+            tab_size: get_num(v, "editor.tabSize")
+                .unwrap_or(d.tab_size as f64)
+                .round()
+                .clamp(1.0, 16.0) as usize,
+            insert_spaces: get_bool(v, "editor.insertSpaces").unwrap_or(d.insert_spaces),
+            render_whitespace: get_str(v, "editor.renderWhitespace")
+                .map(|s| s.to_owned())
+                .unwrap_or(d.render_whitespace),
+            rulers: rulers_of(v, &d.rulers),
             auto_save: AutoSave::parse(get_str(v, "files.autoSave").unwrap_or("off")),
             auto_save_delay_ms: get_num(v, "files.autoSaveDelay").unwrap_or(d.auto_save_delay_ms),
             clock_mhz: get_num(v, "simulation.clockRateMHz").unwrap_or(d.clock_mhz),
@@ -376,6 +398,27 @@ pub fn get_flat<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
+/// `editor.rulers` is a list of columns. VS Code writes it as a JSON array; someone
+/// typing it into the settings table types `80, 120`, so both are read.
+fn rulers_of(v: &Value, dflt: &[usize]) -> Vec<usize> {
+    let raw = match get_flat(v, "editor.rulers") {
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|x| x.as_f64().map(|n| n as usize))
+            .collect(),
+        Some(Value::Number(n)) => vec![n.as_f64().unwrap_or(0.0) as usize],
+        Some(Value::String(s)) => s
+            .split([',', ' '])
+            .filter_map(|t| t.trim().parse::<usize>().ok())
+            .collect(),
+        _ => return dflt.to_vec(),
+    };
+    let mut out: Vec<usize> = raw.into_iter().filter(|c| *c > 0 && *c <= 400).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 fn get_bool(v: &Value, key: &str) -> Option<bool> {
     get_flat(v, key).and_then(|x| x.as_bool())
 }
@@ -512,6 +555,46 @@ pub const DEFS: &[Def] = &[
             max: 32.0,
         },
         default_json: "13.0",
+    },
+    Def {
+        key: "editor.tabSize",
+        category: "Text Editor",
+        label: "Tab Size",
+        desc: "How many columns a tab is worth, and how deep one level of indentation is. Tab stops, indentation guides and the indent keys all follow it.",
+        kind: Kind::Num {
+            min: 1.0,
+            max: 16.0,
+        },
+        default_json: "4",
+    },
+    Def {
+        key: "editor.insertSpaces",
+        category: "Text Editor",
+        label: "Insert Spaces",
+        desc: "Tab types spaces rather than a tab character. Spaces keep a port list or a pin map aligned for everyone; a tab aligns only where its stop was set.",
+        kind: Kind::Bool,
+        default_json: "true",
+    },
+    Def {
+        key: "editor.renderWhitespace",
+        category: "Text Editor",
+        label: "Render Whitespace",
+        desc: "Draw whitespace as faint marks — a dot per space, a dash for a tab — so column alignment is visible. Every space, only the ones touching a word, only inside the selection, or not at all.",
+        kind: Kind::Enum(&[
+            ("none", "Nothing"),
+            ("boundary", "Around words"),
+            ("all", "Every space"),
+            ("selection", "In the selection"),
+        ]),
+        default_json: "\"all\"",
+    },
+    Def {
+        key: "editor.rulers",
+        category: "Text Editor",
+        label: "Rulers",
+        desc: "Columns to draw a faint vertical rule at — the margin a line should not cross. Written as `80, 120`.",
+        kind: Kind::Str,
+        default_json: "[80]",
     },
     Def {
         key: "files.autoSave",

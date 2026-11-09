@@ -1082,7 +1082,7 @@ fn wires(sim: &Sim, lay: &mut Layout, p: &Params) {
             t_sorted.sort_by_key(|&ti| lay.ports[ti].pos.y as i64);
             let frame = lay.rect.get(&parent).copied().unwrap_or(child_rect);
             let mut obs: Vec<[f32; 4]> = Vec::new();
-            for (li, &ti) in t_sorted.iter().enumerate() {
+            for &ti in t_sorted.iter() {
                 let tp = &lay.ports[ti];
                 let src = if !d.is_empty() {
                     lay.ports[d[0]].pos
@@ -1130,7 +1130,7 @@ fn wires(sim: &Sim, lay: &mut Layout, p: &Params) {
                     loc: l.clone(),
                     color,
                 });
-                for (li, &ti) in t.iter().enumerate() {
+                for &ti in t.iter() {
                     let tp2 = &lay.ports[ti];
                     blockers_for(&blocks, parent, dot, tp2.pos, &mut obs);
                     let empty = Occ::default();
@@ -1444,7 +1444,7 @@ fn rails_y(obs: &[[f32; 4]], frame: &[f32; 4], mid: f32, pitch: f32, lane: f32) 
 /// The same polyline with the pointless points taken out: a repeated corner, or the
 /// middle of three points that run straight on. Fewer bends is the same wire, and it is
 /// what makes a board read as routes rather than as a pile of segments.
-fn tidy(mut pts: Vec<Pos>) -> Vec<Pos> {
+fn tidy(pts: Vec<Pos>) -> Vec<Pos> {
     let mut out: Vec<Pos> = Vec::new();
     for p in pts {
         if out
@@ -1491,7 +1491,7 @@ fn wire_path(
     lane: f32,
 ) -> Vec<Pos> {
     let mut best: Option<(f32, Vec<Pos>)> = None;
-    let mut offer = |pts: Vec<Pos>, best: &mut Option<(f32, Vec<Pos>)>| {
+    let offer = |pts: Vec<Pos>, best: &mut Option<(f32, Vec<Pos>)>| {
         let pts = tidy(pts);
         if pts.len() < 2 {
             return;
@@ -1801,7 +1801,7 @@ endmodule
         let lay = build_layout(&sim, &Params::default());
         let mut bad: Vec<(String, String)> = Vec::new();
         for (i, a) in lay.wires.iter().enumerate() {
-            for (j, b) in lay.wires.iter().enumerate().skip(i + 1) {
+            for b in lay.wires.iter().skip(i + 1) {
                 if a.net_sig == b.net_sig {
                     continue;
                 }
@@ -1939,7 +1939,6 @@ endmodule
             "the fan-out is not marked as a connection"
         );
         // And where two different nets cross, nothing is connected, so nothing is marked.
-        let mut crossings = 0;
         for (i, a) in lay.wires.iter().enumerate() {
             for b in lay.wires.iter().skip(i + 1) {
                 if a.net_sig == b.net_sig {
@@ -1948,7 +1947,6 @@ endmodule
                 for sa in a.pts.windows(2) {
                     for sb in b.pts.windows(2) {
                         if let Some(p) = cross_point(sa, sb) {
-                            crossings += 1;
                             assert!(
                                 !lay.dots.iter().any(|d| near(d.pos, p)),
                                 "a dot sits on the crossing of {}, which is not a connection",

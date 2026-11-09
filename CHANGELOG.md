@@ -33,6 +33,13 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **The editor shows the invisible part of a line,** which is what a port list, a pin map
+  and a register table are aligned by: spaces as faint dots, tabs as dashes with an arrow,
+  a faint rule at every level of indentation, and a margin rule at each column of
+  `editor.rulers`. `editor.renderWhitespace` chooses how much is drawn (`none`,
+  `boundary`, `all`, `selection`), `editor.tabSize` sets the width of a stop and of one
+  indent level, and `editor.insertSpaces` decides whether Tab types spaces or a tab
+  character — Enter opens a block at the same width and Shift+Tab takes one level off.
 - **The circuit board routes wires the way a reader follows them.** A trace no longer
   cuts across the modules it is passing. Every candidate route is scored — crossing a
   module costs most, riding a module's border next, lying on top of another net's trace
