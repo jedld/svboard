@@ -2322,7 +2322,7 @@ endmodule
 
     /// A scope's port pills are painted *inside* its own border, so its child
     /// grid has to be held back far enough to leave them a clear lip. With only
-    /// the old 16 px lip, the top-level `outBus` pill of examples/upstream/RippleUp.v
+    /// the old 16 px lip, the top-level `outBus` pill of examples/verilog/RippleUp.v
     /// landed on F4's q/qBar pills.
     #[test]
     fn parent_keeps_a_clear_lip_for_its_own_port_pills() {

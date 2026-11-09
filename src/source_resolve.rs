@@ -328,8 +328,8 @@ mod tests {
     }
 
     /// A sibling that merely `` `include ``s a definition does not *declare* it,
-    /// so it is not a rival source for it. examples/upstream/RippleUp.v used to fail
-    /// outright because examples/upstream/Johnson.v also contains DFlipFlop — pulled in
+    /// so it is not a rival source for it. examples/verilog/RippleUp.v used to fail
+    /// outright because examples/verilog/Johnson.v also contains DFlipFlop — pulled in
     /// by an include of the very file that declares it.
     #[test]
     fn an_including_sibling_does_not_make_a_dependency_ambiguous() {
@@ -344,8 +344,8 @@ mod tests {
 
     /// The board of an opened file is the module that file declares. An
     /// `` `include ``d helper is a dependency, even one with more internal
-    /// wiring than the module being looked at (examples/upstream/Johnson.v, whose board
-    /// used to be drawn from examples/upstream/DFlipFlop.v instead, without outBus).
+    /// wiring than the module being looked at (examples/verilog/Johnson.v, whose board
+    /// used to be drawn from examples/verilog/DFlipFlop.v instead, without outBus).
     #[test]
     fn opened_file_keeps_its_own_top_over_an_included_helper() {
         let f = Fixture::new();
@@ -358,7 +358,7 @@ mod tests {
 
     #[test]
     fn bundled_single_file_examples_board_their_own_module() {
-        for (file, top, kids) in [("examples/upstream/Johnson.v", "Johnson", 0), ("examples/upstream/RippleUp.v", "RippleUp", 4)] {
+        for (file, top, kids) in [("examples/verilog/Johnson.v", "Johnson", 0), ("examples/verilog/RippleUp.v", "RippleUp", 4)] {
             let (sim, chosen) = App::build_design(&[file.to_string()], file).unwrap();
             assert_eq!(chosen, top, "{file}");
             assert_eq!(sim.scopes[sim.top].module, top, "{file}");

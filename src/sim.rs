@@ -3915,7 +3915,7 @@ mod tests {
 
     #[test]
     fn full_adder_primitives_render_and_simulate() {
-        let src = include_str!("../examples/upstream/full_adder.v");
+        let src = include_str!("../examples/verilog/full_adder.v");
         let mut parser = parser::Parser::new(lexer::tokenize(src), "full_adder.v");
         let mut sim = Sim::new(parser.parse_design());
         sim.build("full_adder");

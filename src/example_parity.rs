@@ -750,15 +750,15 @@ fn four_state_primitives_match_icarus() {
 #[ignore = "requires Icarus and vvp; run explicitly with cargo test example_parity -- --ignored"]
 fn bundled_combinational_examples() {
     let pairs = (0..4).map(|v| vec![v & 1, (v >> 1) & 1]).collect::<Vec<_>>();
-    combinational("half_adder", "examples/upstream/half_adder.v", &[("a",1),("b",1)], &[("s",1),("cout",1)], pairs);
+    combinational("half_adder", "examples/verilog/half_adder.v", &[("a",1),("b",1)], &[("s",1),("cout",1)], pairs);
     let triples = (0..8).map(|v| vec![v & 1, (v >> 1) & 1, (v >> 2) & 1]).collect();
-    combinational("full_adder", "examples/upstream/full_adder.v", &[("a",1),("b",1),("c_in",1)], &[("sum",1),("c_out",1)], triples);
+    combinational("full_adder", "examples/verilog/full_adder.v", &[("a",1),("b",1),("c_in",1)], &[("sum",1),("c_out",1)], triples);
     let decoder = (0..8).map(|v| vec![v & 3, v >> 2]).collect();
-    combinational("decoder2by4", "examples/upstream/2by4.v", &[("in",2),("en",1)], &[("y",4)], decoder);
+    combinational("decoder2by4", "examples/verilog/2by4.v", &[("in",2),("en",1)], &[("y",4)], decoder);
     let mux = (0..64).map(|v| vec![v & 15, v >> 4]).collect();
-    combinational("mux4", "examples/upstream/4by1.v", &[("in",4),("sel",2)], &[("y",1)], mux);
+    combinational("mux4", "examples/verilog/4by1.v", &[("in",4),("sel",2)], &[("y",1)], mux);
     let mux_t = (0..64).map(|v| vec![v&1,(v>>1)&1,(v>>2)&1,(v>>3)&1,v>>4]).collect();
-    combinational("mux4_t", "examples/upstream/4by1.v", &[("a",1),("b",1),("c",1),("d",1),("sel",2)], &[("y",1)], mux_t);
+    combinational("mux4_t", "examples/verilog/4by1.v", &[("a",1),("b",1),("c",1),("d",1),("sel",2)], &[("y",1)], mux_t);
     let names = &[("a",1),("b",1),("c",1),("d",1),("e",1),("f",1),("g",1),("h",1),("i",1),("j",1),("k",1),("l",1),("m",1),("n",1),("o",1),("p",1),("sel",4)];
     let mut mux16 = Vec::new();
     for sel in 0..16 {
@@ -768,7 +768,7 @@ fn bundled_combinational_examples() {
             mux16.push(values);
         }
     }
-    combinational("mux16", "examples/upstream/16by1_hier.v", names, &[("y",1)], mux16);
+    combinational("mux16", "examples/verilog/16by1_hier.v", names, &[("y",1)], mux16);
 }
 
 #[test]
@@ -780,7 +780,7 @@ fn bundled_counter_and_johnson_match_reference() {
         outputs:&[("q",8),("wrap",1)], clocked:true, vectors });
     let mut vectors = vec![(vec![0], vec![true])];
     vectors.extend((0..24).map(|_| (vec![1], vec![true])));
-    compare(Case { top:"Johnson", files:vec!["examples/upstream/Johnson.v"], inputs:&[("rst",1)], outputs:&[("outBus",4)], clocked:true, vectors });
+    compare(Case { top:"Johnson", files:vec!["examples/verilog/Johnson.v"], inputs:&[("rst",1)], outputs:&[("outBus",4)], clocked:true, vectors });
 }
 
 #[test]
@@ -833,7 +833,7 @@ fn bundled_fifo_matches_reference() {
 fn bundled_flip_flop_matches_reference() {
     let mut vectors = vec![(vec![0,0], vec![true,true])];
     vectors.extend((0..32).map(|i| (vec![1, (i ^ (i >> 1)) & 1], vec![true,true])));
-    compare(Case { top:"DFlipFlop", files:vec!["examples/upstream/DFlipFlop.v"],
+    compare(Case { top:"DFlipFlop", files:vec!["examples/verilog/DFlipFlop.v"],
         inputs:&[("rst",1),("D",1)], outputs:&[("q",1),("qBar",1)], clocked:true, vectors });
 }
 
@@ -842,7 +842,7 @@ fn bundled_flip_flop_matches_reference() {
 fn bundled_ripple_matches_reference() {
     let mut vectors = vec![(vec![0], vec![true])];
     vectors.extend((0..24).map(|_| (vec![1], vec![true])));
-    compare(Case { top:"RippleUp", files:vec!["examples/upstream/DFlipFlop.v", "examples/upstream/RippleUp.v"],
+    compare(Case { top:"RippleUp", files:vec!["examples/verilog/DFlipFlop.v", "examples/verilog/RippleUp.v"],
         inputs:&[("rst",1)], outputs:&[("outBus",4)], clocked:true, vectors });
 }
 
@@ -859,7 +859,7 @@ fn bundled_board_blink_matches_reference() {
 fn bundled_programmable_counter_matches_reference() {
     let mut vectors = vec![(vec![0,0,0], vec![true,true])];
     vectors.extend((0..8).map(|i| (vec![1,u64::from(i == 4),0], vec![true,true])));
-    compare(Case { top:"counter", files:vec!["examples/upstream/counter.v"],
+    compare(Case { top:"counter", files:vec!["examples/verilog/counter.v"],
         inputs:&[("i_rst_n",1),("i_restart",1),("i_setup",2)],
         outputs:&[("io_value",16),("o_match",1)], clocked:true, vectors });
 }
@@ -870,7 +870,7 @@ fn bundled_clock_divider_matches_reference() {
     let mut vectors = vec![(vec![0], vec![true])];
     vectors.extend((0..30).map(|i| (vec![u64::from(i != 14)], vec![true])));
     compare(Case { top:"parity_clock_fixture",
-        files:vec!["examples/cntclk.v", "examples/upstream/onehzclk.v", "tests/fixtures/parity_clock_fixture.sv"],
+        files:vec!["examples/cntclk.v", "examples/verilog/onehzclk.v", "tests/fixtures/parity_clock_fixture.sv"],
         inputs:&[("rst_n",1)], outputs:&[("divided",1)], clocked:true, vectors });
 }
 
@@ -896,7 +896,7 @@ fn replacement_counter_contract_in_icarus() {
 fn bundled_traffic_light_matches_reference() {
     let mut vectors = vec![(vec![0], vec![true])];
     vectors.extend((0..80).map(|_| (vec![1], vec![true])));
-    compare(Case { top:"tlfsm", files:vec!["examples/cntclk.v", "examples/upstream/tlfsm.v"],
+    compare(Case { top:"tlfsm", files:vec!["examples/cntclk.v", "examples/verilog/tlfsm.v"],
         inputs:&[("i_rst_n",1)], outputs:&[("o_state",3)], clocked:true,
         vectors });
 }
