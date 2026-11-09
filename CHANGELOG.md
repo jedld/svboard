@@ -24,7 +24,27 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   `arboard` becomes a direct dependency for the one thing egui cannot do from a menu item — read
   the system clipboard, which has no event waiting for it the way Ctrl+V does.
 
+- **The testbench console and the terminal are tabs of one panel.** Along the bottom of the
+  window sits a single dock with a tab for the console and a tab for every shell, the way the
+  Explorer and the search share the left dock — one header, one drag handle, one height, and
+  script output readable in the same glance as the command that produced it. The **✕** on a tab
+  closes that view and the dock falls back to a tab that is actually there; **Ctrl+`** still
+  toggles the terminal, **Ctrl+Shift+\`** opens another shell, and opening a view from the
+  activity bar, the Panels menu, a session restore or a testbench run also brings its tab
+  forward.
+
+- **The shell cursor blinks.** A focused terminal pulses a block about once a second, and the
+  character under it is re-drawn so the block does not swallow the letter it sits on; an
+  unfocused shell holds a steady hollow box. A blue box that never moved read as a selection
+  rather than as "your keys land here".
+
 ### Changed
+
+- **Running a testbench leaves the middle of the window alone.** Run / **Ctrl+R** used to switch
+  the centre view to the circuit board — "watch the circuit while the script runs" — which reads
+  as the editor being taken away mid-edit. The console that receives the script's output comes up
+  instead, on its tab, and the board stays wherever it was; **Alt+B** puts it beside the code when
+  watching it is what you want.
 
 - **The borrowed Verilog is gone; `examples/verilog/` replaces it.** The eleven sources under
   `examples/upstream/` had been copied out of public GitHub repositories during development,

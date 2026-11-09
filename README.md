@@ -262,7 +262,7 @@ Icarus's dump of the same design, and the reader is tested on a file Icarus wrot
   the chip instantiates, scrolled to the declaration, with the board kept on screen
   (the code opens beside it). Hovering a chip with Ctrl held underlines its title and the
   hover text names the file and line it will open.
-- **Space** = run/pause, **→** = single full clock cycle, **Ctrl+S** = save, **Ctrl+R** = run the active `.py` testbench (use the ⟲ Reset button to reset the design).
+- **Space** = run/pause, **→** = single full clock cycle, **Ctrl+S** = save, **Ctrl+R** = run the active `.py` testbench (use the ⟲ Reset button to reset the design). Running a testbench brings up the console that will show its output; it does not move whatever you were looking at in the middle of the window.
 - **Saving a Verilog/SystemVerilog source redraws the board.** The board is a
   picture of that code, so the render is re-elaborated from disk: the drill-in
   scope, the selection, the watched signals (by name), the zoom and the pan all
@@ -566,10 +566,16 @@ was. (`session.json` is machine-local and git-ignored.)
 ### Integrated terminal
 Press **Ctrl+`** (or the `>_` icon in the activity bar) for a real OS shell,
 VS Code-style: a true PTY (works with vim, ssh, curses TUIs), colored output,
-resize, and **tabs** with `+`/close buttons and title. Each tab's working
-directory is saved in the project session. The integrated terminal is the
-**Terminal** panel in the activity bar; the **Testbench console** (the simulator
-script console) is separate.
+resize, and **tabs**. **Ctrl+Shift+\`** opens another shell; the **✕** on a shell tab
+kills that shell, leaving the others. The cursor blinks while the shell has focus —
+the pulse is what says your keys are going there — and sits as a hollow box when it
+does not. Each tab's working directory is saved in the project session, and reopening
+the project brings the shells back.
+
+The shell shares its panel with the **Testbench console**: one dock along the bottom of
+the window with a tab for the console and a tab for every shell, the way the Explorer and
+the search share the left dock. Clicking a tab switches what the panel shows; the **✕** on
+a tab closes that view, and the dock falls back to whatever tab is still there.
 
 ### Git "changed lines" gutters
 For files tracked by **git**, the editor shows VS Code–style change markers in
@@ -822,7 +828,9 @@ gains new file types and background features.
 The UI follows VS Code: an activity bar (Explorer, Testbench console, Warnings, theme toggle,
 Settings), tabbed editor with Python/SystemVerilog syntax highlighting, a blue status bar, and
 **Dark+ / Light+** themes (sun/moon button at the bottom of the activity bar; the choice is remembered
-in `~/.config/svboard/theme`). All icons are drawn as vectors, so they scale with the display.
+in `~/.config/svboard/theme`). Along the bottom, one dock holds the **Testbench console** and the
+integrated **terminal** as tabs rather than as two panels stacked over each other. All icons are
+drawn as vectors, so they scale with the display.
 
 ### Exporting the circuit as SVG / PNG
 Click the **export** icon (top-right of the breadcrumb bar) and choose a `.svg` or `.png` file name.
@@ -938,8 +946,10 @@ Dirty files still show the unsaved-dot in their tab and `●` in the explorer.
 
 Any `.py` file can drive the circuit while you watch it on the board. In the GUI:
 **🐍 New testbench** (creates a template) → edit in the Source view → **▶ Run (Ctrl+R)**.
-Output appears in the **Console**; pass/fail is shown in the status bar. The board
-switches to live view while the script runs; watched signals go to the waveforms.
+Output appears in the **Testbench console** tab of the bottom dock; pass/fail is shown in
+the status bar. Running a bench leaves the middle of the window alone — the editor you
+were holding stays held, and the board is **Alt+B** away if watching it is what you want.
+Watched signals still go to the waveforms.
 
 **Simulate → Run Testbench** (or ▶ when no `.py` tab is open) runs *this design's* bench, so the
 button always has something to run: the Explorer's Python icon group first, then `<top>_tb.py`,

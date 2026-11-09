@@ -7,6 +7,7 @@
 //! the UI with a small time budget so the interface stays responsive.
 
 use crate::App;
+use crate::BottomSel;
 use crate::pytb::Kind;
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
@@ -274,6 +275,7 @@ impl App {
         }
         self.save_all();
         self.show_console = true;
+        self.bottom_sel = BottomSel::Console;
         // auto-setup: toolchain missing → run its install steps first. The
         // resumed job (after a setup chain) sets no_auto_setup once, so a
         // setup that "succeeded" without the toolchain becoming findable

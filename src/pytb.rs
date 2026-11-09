@@ -5,6 +5,7 @@
 //   script -> svboard   "<id>\t<op>\t<arg>..."     id 0 = notification (no reply)
 //   svboard -> script   "<id>\tok\t<field>..."  or  "<id>\terr\t<message>"
 use crate::App;
+use crate::BottomSel;
 use crate::diag::{self, Diag};
 use crate::editor;
 use crate::logic4::Bit;
@@ -332,7 +333,12 @@ impl App {
             self.save_file(path);
         }
         self.show_console = true;
-        self.center_on_board(); // watch the circuit while the script runs
+        self.bottom_sel = BottomSel::Console;
+        // Do not move the circuit board in front of the script the person is holding.
+        // Running a testbench used to switch the centre view over to the board — "watch
+        // the circuit while the script runs" — which reads as the editor being taken away
+        // mid-edit. The console, which is where the script's output actually goes, still
+        // comes up; the board is Alt+B away whenever watching it is what you want.
         let sdk = match sdk_dir() {
             Ok(d) => d,
             Err(e) => {

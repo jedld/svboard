@@ -567,6 +567,39 @@ Same-word marks (`word_at`, `highlight_target`, `occurrence_ranges`):
   Marks are drawn on the shown buffer, so a name inside a collapsed fold is not marked, and a
   word occurring once is not marked at all — one box on the caret's own word says nothing.
 
+## The bottom dock: the testbench console and the shells, in one panel
+
+The Python testbench console and the integrated terminal are tabs of a single bottom
+panel (`Panel::bottom("bottomdock")`), the way the Explorer and the search are two views
+of the left dock. Two stacked panels meant two headers, two drag handles, two heights
+fighting for the same window, and script output that could not be read in the same glance
+as the shell that produced it.
+
+- `BottomSel { Console, Term(usize) }` is what the dock was last asked to show, and
+  `App::bottom_choice` is what it actually draws. The stored choice goes stale — a shell
+  closed, a console hidden, a session that lists terminals whose `open` failed — and an
+  empty panel is worse than showing what is really there, so the choice falls back.
+- The tab strip walks `self.term.tabs`, so every answer is applied **after** the strip is
+  drawn: killing a shell re-shuffles the list being walked, and picking a tab changes which
+  controls the same header row is showing. `show_console`/`show_term` stay the visibility
+  flags of the two views; the dock is drawn when either is on.
+- Anything that **opens** one of the two views must also select its tab: the activity bar,
+  the Panels menu, Ctrl+`, session restore, `new_terminal`, `pytb::run_script` and
+  `flow::start_board_flow`. Otherwise the dock opens on the other view and the thing that
+  was just opened is invisible — the same bug as the old second panel, one layer down.
+- Chord order matters: Ctrl+Shift+\` (new shell) is tested **before** Ctrl+\`, or the toggle
+  swallows the chord that means "another one". Both are gated on `term_focused` so a focused
+  shell keeps its backticks.
+- Running a testbench does not move the centre view. `run_script` used to call
+  `center_on_board()` ("watch the circuit while the script runs"), which reads as the editor
+  being taken away mid-edit; it brings up the console tab instead. Keep the centre as the
+  reader left it — the board is Alt+B away.
+- The shell cursor blinks: `term::cursor_shown(now)` (VS Code's ~1.06 s cadence) decides
+  between a filled block and nothing when the shell has focus, and a steady hollow box when
+  it does not. The character under a filled cursor is re-drawn in the paper colour, or the
+  block swallows the letter it is sitting on. Blinking needs repaints, and the dock already
+  requests one per frame while a shell is focused or dead.
+
 ## Following a declaration (Ctrl+Click / F12)
 
 `index::ProjectIndex` indexes text: `set(path, text, lang)` (hash-guarded) records

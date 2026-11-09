@@ -796,6 +796,10 @@ struct App {
     show_term: bool,
     term_font: f32,
     term_focused: bool,
+    /// Which tab the one bottom dock is showing: the Python testbench console or a
+    /// shell. The two used to be separate panels, which meant two headers, two
+    /// drag-handles and no way to get from script output to a shell in one click.
+    bottom_sel: BottomSel,
     // project session (.svboard/session.json) + global recent folders
     last_session_saved: f64,
     // autosave bookkeeping
@@ -939,6 +943,7 @@ impl App {
             console_follow: true,
             term: term::Book::new(),
             show_term: false,
+            bottom_sel: BottomSel::Console,
             term_font: 13.0,
             term_focused: false,
             last_session_saved: 0.0,
@@ -4449,6 +4454,9 @@ impl App {
             for cwd in &s.terminals {
                 self.term.open(PathBuf::from(cwd), None).ok();
             }
+            if let Some(i) = self.term.tabs.len().checked_sub(1) {
+                self.bottom_sel = BottomSel::Term(i);
+            }
         }
     }
 
@@ -4520,6 +4528,204 @@ impl App {
             self.status = format!("terminal: {e}");
         }
         self.show_term = true;
+        // ...and show it: a new shell nobody can see is the same problem as a testbench
+        // that opens a panel behind another panel.
+        if let Some(i) = self.term.tabs.len().checked_sub(1) {
+            self.term.active = i;
+            self.bottom_sel = BottomSel::Term(i);
+        }
+    }
+
+    /// Which tab the bottom dock actually draws. `bottom_sel` can name a shell that has
+    /// since closed or a console that has been hidden; the dock falls back to whatever is
+    /// really there rather than drawing a body with nothing in it.
+    fn bottom_choice(&self) -> BottomSel {
+        let shell = |i: usize| self.show_term && i < self.term.tabs.len();
+        match self.bottom_sel {
+            BottomSel::Console if self.show_console => BottomSel::Console,
+            BottomSel::Term(i) if shell(i) => BottomSel::Term(i),
+            _ => {
+                if self.show_console {
+                    BottomSel::Console
+                } else if self.show_term && !self.term.tabs.is_empty() {
+                    BottomSel::Term(self.term.active.min(self.term.tabs.len() - 1))
+                } else {
+                    BottomSel::Console
+                }
+            }
+        }
+    }
+
+    /// The bottom dock: the testbench console and every shell, as tabs of one panel.
+    fn bottom_dock(&mut self, ui: &mut egui::Ui, ctx: &Context, th: &Theme) {
+        // The strip walks `self.term.tabs`, so everything it answers is applied after it
+        // is drawn: killing a shell reshuffles the list being walked, and picking a tab
+        // changes which controls the very same row is showing.
+        let mut shown = self.bottom_choice();
+        let mut pick: Option<BottomSel> = None;
+        let mut kill: Option<usize> = None;
+        let mut hide_console = false;
+        let mut hide_shells = false;
+        let mut open_shell = false;
+        ui.horizontal(|ui| {
+            if self.show_console {
+                let (r, xc) = theme::tab(
+                    ui,
+                    th,
+                    Icon::Console,
+                    None,
+                    "Testbench Console",
+                    shown == BottomSel::Console,
+                    false,
+                );
+                if r.clicked() {
+                    pick = Some(BottomSel::Console);
+                }
+                if xc {
+                    hide_console = true;
+                }
+            }
+            if self.show_term {
+                for (i, t) in self.term.tabs.iter().enumerate() {
+                    let name = t.title.clone();
+                    let dead = t.dead;
+                    let (r, xc) = theme::tab(
+                        ui,
+                        th,
+                        Icon::Terminal,
+                        None,
+                        &name,
+                        shown == BottomSel::Term(i),
+                        dead,
+                    );
+                    if r.clicked() {
+                        pick = Some(BottomSel::Term(i));
+                    }
+                    // The ✕ on a shell tab kills that shell, as it always did: a tab you
+                    // cannot get rid of is how terminals pile up.
+                    if xc {
+                        kill = Some(i);
+                    }
+                }
+            }
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| match shown {
+                    BottomSel::Console => {
+                        if icon_button(ui, th, Icon::Close, "Hide the console", 22.0, None)
+                            .clicked()
+                        {
+                            hide_console = true;
+                        }
+                        if icon_button(ui, th, Icon::Trash, "Clear console", 22.0, None).clicked() {
+                            self.console.clear();
+                        }
+                        if icon_button(
+                            ui,
+                            th,
+                            Icon::Save,
+                            "Export svboard.py next to your scripts (editor completion)",
+                            22.0,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            let dir = self
+                                .project_root
+                                .clone()
+                                .unwrap_or_else(|| std::path::PathBuf::from("."));
+                            self.export_sdk(&dir);
+                        }
+                        ui.checkbox(&mut self.reset_before_run, "reset before run");
+                        if self.script_running() {
+                            if icon_button(ui, th, Icon::Stop, "Stop script", 22.0, Some(th.bad))
+                                .clicked()
+                            {
+                                self.stop_script();
+                            }
+                        } else if let Some(t) =
+                            self.active_tab.clone().filter(|t| t.ends_with(".py"))
+                        {
+                            if icon_button(
+                                ui,
+                                th,
+                                Icon::Play,
+                                "Run script (Ctrl+R)",
+                                22.0,
+                                Some(th.good),
+                            )
+                            .clicked()
+                            {
+                                self.run_script(&t);
+                            }
+                        }
+                    }
+                    BottomSel::Term(_) => {
+                        if icon_button(ui, th, Icon::Close, "Hide the terminal", 22.0, None)
+                            .clicked()
+                        {
+                            hide_shells = true;
+                        }
+                        if icon_button(ui, th, Icon::NewFile, "New terminal", 22.0, None).clicked()
+                        {
+                            open_shell = true;
+                        }
+                    }
+                },
+            );
+        });
+        if let Some(p) = pick {
+            self.bottom_sel = p;
+        }
+        if let Some(i) = kill {
+            self.term.close(i);
+        }
+        if hide_console {
+            self.show_console = false;
+        }
+        if hide_shells {
+            self.show_term = false;
+        }
+        if open_shell {
+            self.new_terminal();
+        }
+        let shown = self.bottom_choice();
+        if let BottomSel::Term(i) = shown {
+            self.term.active = i;
+        }
+        ui.add_space(2.0);
+        match shown {
+            BottomSel::Console => {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for (k, t) in &self.console {
+                            let col = match k {
+                                pytb::Kind::Out => th.text,
+                                pytb::Kind::Err | pytb::Kind::Bad => th.bad,
+                                pytb::Kind::Info => th.info,
+                                pytb::Kind::Good => th.good,
+                            };
+                            ui.label(egui::RichText::new(t).monospace().color(col));
+                        }
+                    });
+            }
+            BottomSel::Term(_) => {
+                if self.term.is_empty() {
+                    if ui.button("Open a terminal").clicked() {
+                        self.new_terminal();
+                    }
+                } else {
+                    let a = self.term.active.min(self.term.tabs.len() - 1);
+                    let focused = term::paint(ui, th, &mut self.term.tabs[a], self.term_font);
+                    self.term_focused = focused;
+                    if focused || self.term.tabs[a].dead {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
     }
 
     /// Keep the declaration index warm for the design's sources and the project's
@@ -6234,6 +6440,19 @@ fn welcome_areas(ui: &mut egui::Ui, th: &Theme, w: f32) {
 enum SideView {
     Files,
     Search,
+}
+
+/// Which tab the one bottom dock is showing. The testbench console and the shells sit in
+/// the same dock for the same reason the sidebar's two views do: they are read together —
+/// a script's output and the command that ran it — and two stacked panels each with their
+/// own header and drag handle leave less room for the design than one dock with tabs.
+/// The index is a position in `term.tabs`, so it goes stale when a shell is closed;
+/// [`App::bottom_choice`] is what the dock actually draws, and it falls back rather than
+/// showing an empty body.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BottomSel {
+    Console,
+    Term(usize),
 }
 
 /// What a search covers. The place is a button rather than a glob, because "search the
@@ -8980,6 +9199,9 @@ impl eframe::App for App {
                             "window.showConsole",
                         ) {
                             self.show_console = !self.show_console;
+                            if self.show_console {
+                                self.bottom_sel = BottomSel::Console;
+                            }
                             close = true;
                         }
                         if self.panel_toggle(
@@ -8992,6 +9214,9 @@ impl eframe::App for App {
                             self.show_term = !self.show_term;
                             if self.show_term && self.term.is_empty() {
                                 self.new_terminal();
+                            } else if self.show_term {
+                                self.bottom_sel =
+                                    BottomSel::Term(self.term.active.min(self.term.tabs.len() - 1));
                             }
                             close = true;
                         }
@@ -9562,6 +9787,9 @@ impl eframe::App for App {
                 .clicked()
                 {
                     self.show_console = !self.show_console;
+                    if self.show_console {
+                        self.bottom_sel = BottomSel::Console;
+                    }
                 }
                 if activity_button(
                     ui,
@@ -9576,6 +9804,9 @@ impl eframe::App for App {
                     self.show_term = !self.show_term;
                     if self.show_term && self.term.is_empty() {
                         self.new_terminal();
+                    } else if self.show_term {
+                        self.bottom_sel =
+                            BottomSel::Term(self.term.active.min(self.term.tabs.len() - 1));
                     }
                 }
                 if activity_button(
@@ -9714,94 +9945,16 @@ impl eframe::App for App {
                 });
         }
 
-        // ---- python console ----
-        if self.show_console {
-            egui::Panel::bottom("console")
+        // ---- the bottom dock: the testbench console and the shells, as tabs --
+        // One panel, not two stacked ones. A testbench and the shell that ran it belong
+        // together, and a dock with tabs keeps one header, one drag handle and one
+        // height to fight over.
+        if self.show_console || self.show_term {
+            egui::Panel::bottom("bottomdock")
                 .frame(fr(th.editor, 8, 4).stroke(Stroke::new(1.0, th.border)))
                 .resizable(true)
-                .default_size(150.0)
-                .show_inside(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("TESTBENCH CONSOLE")
-                                .size(11.0)
-                                .strong()
-                                .color(th.dim),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_button(ui, &th, Icon::Close, "Hide console", 22.0, None)
-                                .clicked()
-                            {
-                                self.show_console = false;
-                            }
-                            if icon_button(ui, &th, Icon::Trash, "Clear console", 22.0, None)
-                                .clicked()
-                            {
-                                self.console.clear();
-                            }
-                            if icon_button(
-                                ui,
-                                &th,
-                                Icon::Save,
-                                "Export svboard.py next to your scripts (editor completion)",
-                                22.0,
-                                None,
-                            )
-                            .clicked()
-                            {
-                                let dir = self
-                                    .project_root
-                                    .clone()
-                                    .unwrap_or_else(|| std::path::PathBuf::from("."));
-                                self.export_sdk(&dir);
-                            }
-                            ui.checkbox(&mut self.reset_before_run, "reset before run");
-                            if self.script_running() {
-                                if icon_button(
-                                    ui,
-                                    &th,
-                                    Icon::Stop,
-                                    "Stop script",
-                                    22.0,
-                                    Some(th.bad),
-                                )
-                                .clicked()
-                                {
-                                    self.stop_script();
-                                }
-                            } else if let Some(t) =
-                                self.active_tab.clone().filter(|t| t.ends_with(".py"))
-                            {
-                                if icon_button(
-                                    ui,
-                                    &th,
-                                    Icon::Play,
-                                    "Run script (Ctrl+R)",
-                                    22.0,
-                                    Some(th.good),
-                                )
-                                .clicked()
-                                {
-                                    self.run_script(&t);
-                                }
-                            }
-                        });
-                    });
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            for (k, t) in &self.console {
-                                let col = match k {
-                                    pytb::Kind::Out => th.text,
-                                    pytb::Kind::Err | pytb::Kind::Bad => th.bad,
-                                    pytb::Kind::Info => th.info,
-                                    pytb::Kind::Good => th.good,
-                                };
-                                ui.label(egui::RichText::new(t).monospace().color(col));
-                            }
-                        });
-                });
+                .default_size(190.0)
+                .show_inside(ui, |ui| self.bottom_dock(ui, &ctx, &th));
         }
 
         // ---- Output panel (project iverilog build/run) --------------------
@@ -10362,66 +10515,6 @@ impl eframe::App for App {
             }
         }
 
-        // ---- integrated terminal panel (with tabs) ----
-        if self.show_term {
-            egui::Panel::bottom("terminal")
-                .frame(fr(th.editor, 8, 4).stroke(Stroke::new(1.0, th.border)))
-                .resizable(true)
-                .default_size(220.0)
-                .show_inside(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        header(ui, &th, "TERMINAL");
-                        // tab strip
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_button(ui, &th, Icon::Close, "Hide Terminal", 22.0, None)
-                                .clicked()
-                            {
-                                self.show_term = false;
-                            }
-                            if icon_button(ui, &th, Icon::NewFile, "New terminal", 22.0, None)
-                                .clicked()
-                            {
-                                self.new_terminal();
-                            }
-                        });
-                        let active = self.term.active;
-                        let mut close: Option<usize> = None;
-                        let mut select: Option<usize> = None;
-                        for (i, t) in self.term.tabs.iter().enumerate() {
-                            let name = t.title.clone();
-                            let dead = t.dead;
-                            let (r, xc) =
-                                theme::tab(ui, &th, Icon::Terminal, None, &name, i == active, dead);
-                            if r.clicked() {
-                                select = Some(i);
-                            }
-                            if xc {
-                                close = Some(i);
-                            }
-                        }
-                        if let Some(i) = select {
-                            self.term.active = i;
-                        }
-                        if let Some(i) = close {
-                            self.term.close(i);
-                        }
-                    });
-                    ui.separator();
-                    if self.term.is_empty() {
-                        if ui.button("Open a terminal").clicked() {
-                            self.new_terminal();
-                        }
-                    } else {
-                        let a = self.term.active.min(self.term.tabs.len() - 1);
-                        let focused = term::paint(ui, &th, &mut self.term.tabs[a], self.term_font);
-                        self.term_focused = focused;
-                        if focused || self.term.tabs[a].dead {
-                            ctx.request_repaint();
-                        }
-                    }
-                });
-        }
-
         // ---- FPGA board panel (rightmost) ----
         if self.show_board {
             egui::Panel::right("board")
@@ -10703,6 +10796,19 @@ impl eframe::App for App {
         }
         self.run_to_window(&ctx);
 
+        // A second shell, VS Code's Ctrl+Shift+` — asked for before the plain
+        // Ctrl+`, so the toggle cannot swallow the chord that means "another one".
+        if !self.term_focused
+            && ctx.input_mut(|i| {
+                i.consume_key(
+                    egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                    egui::Key::Backtick,
+                )
+            })
+        {
+            self.new_terminal();
+        }
+
         // Terminal toggle: Ctrl+` (only when the terminal itself isn't focused,
         // so a focused terminal sends the backtick to the shell instead).
         if !self.term_focused
@@ -10711,6 +10817,8 @@ impl eframe::App for App {
             self.show_term = !self.show_term;
             if self.show_term && self.term.is_empty() {
                 self.new_terminal();
+            } else if self.show_term {
+                self.bottom_sel = BottomSel::Term(self.term.active.min(self.term.tabs.len() - 1));
             }
         }
 
@@ -17301,6 +17409,138 @@ mod gate_detail_tests {
             txt.iter().any(|s| s == "  Status Bar"),
             "and the mark goes away: {txt:?}"
         );
+    }
+
+    /// One panel at the bottom of the window, its tabs the testbench console and every
+    /// shell. Two stacked panels meant two headers, two drag handles, and a script's
+    /// output that could not be read in the same glance as the command that produced it.
+    #[test]
+    fn the_testbench_console_and_the_shells_are_tabs_of_one_dock() {
+        let mut a = App::blank();
+        a.show_console = true;
+        a.show_term = true;
+        a.term
+            .open(std::path::PathBuf::from("/tmp"), Some("/bin/sh"))
+            .expect("a shell for the dock to hold");
+        let ctx = Context::default();
+        let one = |a: &mut App, evs: Vec<egui::Event>| -> egui::FullOutput {
+            let th = a.th;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 260.0))),
+                    events: evs,
+                    ..Default::default()
+                },
+                |ui| a.bottom_dock(ui, &ctx, &th),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let first = one(&mut a, vec![]);
+        let txt = words(&first);
+        assert!(
+            txt.iter().any(|s| s.contains("Testbench Console")),
+            "the console is a tab: {txt:?}"
+        );
+        assert!(
+            txt.iter().any(|s| s.contains("/bin/sh")),
+            "so is the shell it shares the panel with: {txt:?}"
+        );
+        assert_eq!(
+            a.bottom_choice(),
+            BottomSel::Console,
+            "the console is the tab up first"
+        );
+        let shell = spot(&first, "/bin/sh").expect("the shell tab is drawn");
+        one(&mut a, left_click(shell));
+        let after = one(&mut a, vec![]);
+        assert_eq!(
+            a.bottom_choice(),
+            BottomSel::Term(0),
+            "clicking the shell tab brings that shell up"
+        );
+        assert_eq!(a.term.active, 0, "and the book agrees which one is active");
+        // The ✕ on the console tab hides the console; the dock stays for the shell.
+        // The glyph sits 16 px past the end of the tab's label, which is where the
+        // drawing above puts it: label at r.min.x + 30, tab 62 px wider than the label.
+        let (_, lp, lw, lh) = spots(&after)
+            .into_iter()
+            .find(|(t, ..)| t.contains("Testbench Console"))
+            .expect("the console tab is drawn");
+        one(&mut a, left_click(Pos2::new(lp.x + lw + 16.0, lp.y + lh * 0.5)));
+        assert!(!a.show_console, "the console tab's ✕ closes that view");
+        assert!(a.show_term, "and leaves the shell alone");
+        assert_eq!(
+            a.bottom_choice(),
+            BottomSel::Term(0),
+            "so the dock falls back to the shell that is still there"
+        );
+        a.term.close(0);
+        std::mem::drop(a);
+    }
+
+    /// The stored tab can name a shell that has since exited or a console that has been
+    /// hidden. An empty panel is worse than showing what is actually there.
+    #[test]
+    fn a_dock_tab_that_has_gone_away_falls_back_to_the_tab_that_is_there() {
+        let mut a = App::blank();
+        a.bottom_sel = BottomSel::Term(3);
+        assert_eq!(
+            a.bottom_choice(),
+            BottomSel::Console,
+            "no shells means no third shell to show"
+        );
+        a.show_console = false;
+        assert_eq!(
+            a.bottom_choice(),
+            BottomSel::Console,
+            "with nothing open the dock is not drawn at all; the choice is moot"
+        );
+        a.show_console = true;
+        a.bottom_sel = BottomSel::Console;
+        a.show_console = false;
+        assert_eq!(
+            a.bottom_choice(),
+            BottomSel::Console,
+            "a hidden console is not shown even when it is the remembered tab"
+        );
+    }
+
+    /// Running a testbench is about the script and its output. Taking the circuit board
+    /// out of the middle of the window — or putting it back — while someone is holding a
+    /// .py file reads as the editor being taken away.
+    #[test]
+    fn running_a_testbench_leaves_the_view_under_your_nose() {
+        let (mut a, dir) = design_in_a_folder("tbview");
+        let script = dir.join("go.py");
+        std::fs::write(
+            &script,
+            "import svboard as sb\nprint('hello from the bench')\n",
+        )
+        .unwrap();
+        a.center_on_board();
+        a.show_console = false;
+        a.run_script(&script.to_string_lossy());
+        assert_eq!(
+            a.center,
+            Center::Board,
+            "the centre stays whatever it was: no board, or board, or both"
+        );
+        assert!(a.show_console, "but the console that will show the run is up");
+        assert_eq!(
+            a.bottom_sel,
+            BottomSel::Console,
+            "as the tab that is actually showing"
+        );
+        // Let the run finish, so the child is not left behind by the test.
+        for _ in 0..50 {
+            if !a.script_running() {
+                break;
+            }
+            a.pump_script();
+        }
+        a.stop_script();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     // --- The base a value is shown and typed in ----------------------------
