@@ -1,12 +1,15 @@
-# Licensing boundary, not line endings: `git archive` (and the GitHub source
-# download) leave out the material this project does not own the rights to
-# redistribute on its own terms. The files stay in the repository for
-# interoperability testing and differential checks; a packaged release does not
-# carry them. See LICENSE_AUDIT.md.
+# Licensing boundary, not line endings. `git archive` (and the GitHub source
+# download) leave out the material whose terms are not settled — the borrowed
+# Verilog in examples/upstream, which stays in the repository for interop and
+# differential testing but must not be redistributed until its provenance is
+# established. See examples/upstream/PROVENANCE.md and LICENSE_AUDIT.md.
+#
+# tests/capstone/picorv32 is deliberately NOT hidden: PicoRV32 is ISC, a licence that
+# permits redistribution provided the notice travels with it, and the notice (COPYING)
+# and the pinned revision (PROVENANCE.md) sit in that same folder. Leaving it out would
+# only make a source archive unable to run `make capstone`.
 examples/upstream  export-ignore
 examples/upstream/*  export-ignore
-tests/capstone/picorv32  export-ignore
-tests/capstone/picorv32/*  export-ignore
 
 # Text, so diffs and `cargo fmt` behave the same on every machine.
 *.rs text eol=lf
