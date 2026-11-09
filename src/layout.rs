@@ -972,7 +972,15 @@ fn cross_wires(
                 if !obs.is_empty() {
                     let empty = Occ::default();
                     let sc = occ.get(&scope).unwrap_or(&empty);
-                    let best = wire_path(src, tgt, want, &obs, &fr, sc, l.sig, 1.0, lane);
+                    let r = Route {
+                        obs: &obs,
+                        frame: &fr,
+                        occ: sc,
+                        net: l.sig,
+                        pitch: 1.0,
+                        lane,
+                    };
+                    let best = wire_path(src, tgt, want, &r);
                     if score(&best, &obs, sc, l.sig) < score(&pts, &obs, sc, l.sig) {
                         pts = best;
                     }
@@ -1092,18 +1100,15 @@ fn wires(sim: &Sim, lay: &mut Layout, p: &Params) {
                 };
                 blockers_for(&blocks, parent, src, tp.pos, &mut obs);
                 let empty = Occ::default();
-                let pts = route(
-                    src,
-                    tp.pos,
-                    child_rect,
-                    gi as f32,
+                let r = Route {
+                    obs: &obs,
+                    frame: &frame,
+                    occ: occ.get(&parent).unwrap_or(&empty),
+                    net: l.sig,
                     pitch,
-                    tp.side,
-                    &obs,
-                    &frame,
-                    occ.get(&parent).unwrap_or(&empty),
-                    l.sig,
-                );
+                    lane: gi as f32,
+                };
+                let pts = route(src, tp.pos, child_rect, tp.side, &r);
                 occ.entry(parent).or_default().add(&pts, l.sig);
                 lay.wires.push(WireNode {
                     pts,
@@ -1134,18 +1139,15 @@ fn wires(sim: &Sim, lay: &mut Layout, p: &Params) {
                     let tp2 = &lay.ports[ti];
                     blockers_for(&blocks, parent, dot, tp2.pos, &mut obs);
                     let empty = Occ::default();
-                    let pts = route(
-                        dot,
-                        tp2.pos,
-                        child_rect,
-                        gi as f32,
+                    let r = Route {
+                        obs: &obs,
+                        frame: &frame,
+                        occ: occ.get(&parent).unwrap_or(&empty),
+                        net: l.sig,
                         pitch,
-                        tp2.side,
-                        &obs,
-                        &frame,
-                        occ.get(&parent).unwrap_or(&empty),
-                        l.sig,
-                    );
+                        lane: gi as f32,
+                    };
+                    let pts = route(dot, tp2.pos, child_rect, tp2.side, &r);
                     occ.entry(parent).or_default().add(&pts, l.sig);
                     lay.wires.push(WireNode {
                         pts,
@@ -1479,24 +1481,14 @@ fn tidy(pts: Vec<Pos>) -> Vec<Pos> {
 /// lying on another net's trace costs a lot, and length and bends settle what is left.
 /// The winner is normally a route that goes around the outside of everything, which is
 /// how a board is read by eye.
-fn wire_path(
-    src: Pos,
-    tgt: Pos,
-    want: f32,
-    obs: &[[f32; 4]],
-    frame: &[f32; 4],
-    occ: &Occ,
-    net: usize,
-    pitch: f32,
-    lane: f32,
-) -> Vec<Pos> {
+fn wire_path(src: Pos, tgt: Pos, want: f32, c: &Route<'_>) -> Vec<Pos> {
     let mut best: Option<(f32, Vec<Pos>)> = None;
     let offer = |pts: Vec<Pos>, best: &mut Option<(f32, Vec<Pos>)>| {
         let pts = tidy(pts);
         if pts.len() < 2 {
             return;
         }
-        let sc = score(&pts, obs, occ, net);
+        let sc = score(&pts, c.obs, c.occ, c.net);
         if best.as_ref().is_none_or(|(bs, _)| sc < *bs - 0.01) {
             *best = Some((sc, pts));
         }
@@ -1504,7 +1496,7 @@ fn wire_path(
     if (src.y - tgt.y).abs() < 1.5 || (src.x - tgt.x).abs() < 1.5 {
         offer(vec![src, tgt], &mut best);
     }
-    if obs.is_empty() {
+    if c.obs.is_empty() {
         return best.map(|(_, p)| p).unwrap_or_else(|| {
             tidy(vec![
                 src,
@@ -1517,8 +1509,8 @@ fn wire_path(
     // Two channel lists: a trace leaves home through the channel nearest its own pin and
     // arrives through the lane it was assigned, so the two ends of a route are chosen
     // against different neighbours.
-    let out = channels_x(obs, frame, src.x, pitch, lane);
-    let xs = channels_x(obs, frame, want, pitch, lane);
+    let out = channels_x(c.obs, c.frame, src.x, c.pitch, c.lane);
+    let xs = channels_x(c.obs, c.frame, want, c.pitch, c.lane);
     for x in xs.iter().take(12) {
         offer(
             vec![
@@ -1533,7 +1525,7 @@ fn wire_path(
     // No one channel does the whole job: carry the wire along a band that gets past the
     // modules, leaving through the channel nearest its start and coming back on its lane.
     let mid = (src.y + tgt.y) * 0.5;
-    for y in rails_y(obs, frame, mid, pitch, lane).iter().take(6) {
+    for y in rails_y(c.obs, c.frame, mid, c.pitch, c.lane).iter().take(6) {
         for x1 in out.iter().take(6) {
             for x2 in xs.iter().take(6) {
                 offer(
@@ -1712,20 +1704,21 @@ fn longest(pts: &[Pos]) -> f32 {
 
 /// The route to a child's pin from the driver of its net: the lane beside the child is
 /// the one asked for, and the child's siblings are what must not be cut through.
-fn route(
-    src: Pos,
-    tgt: Pos,
-    crect: [f32; 4],
-    lane: f32,
-    pitch: f32,
-    side: i8,
-    obs: &[[f32; 4]],
-    frame: &[f32; 4],
-    occ: &Occ,
+fn route(src: Pos, tgt: Pos, crect: [f32; 4], side: i8, c: &Route<'_>) -> Vec<Pos> {
+    let want = lane_x(crect, c.lane, c.pitch, side);
+    wire_path(src, tgt, want, c)
+}
+
+/// What a route has to be drawn against: the modules it must not cross, the scope it is
+/// drawn in, the traces already laid down in it, and the lane geometry that keeps two
+/// nets sharing a channel from being drawn on one line.
+struct Route<'a> {
+    obs: &'a [[f32; 4]],
+    frame: &'a [f32; 4],
+    occ: &'a Occ,
     net: usize,
-) -> Vec<Pos> {
-    let want = lane_x(crect, lane, pitch, side);
-    wire_path(src, tgt, want, obs, frame, occ, net, pitch, lane)
+    pitch: f32,
+    lane: f32,
 }
 
 fn hash_color(k: &str) -> usize {

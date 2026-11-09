@@ -7097,7 +7097,7 @@ fn draw_leaf(
         &mut goto_off,
         &regions,
         folded,
-        &editor_opts,
+        editor_opts,
     );
     if let Some(off) = goto_off {
         goto_requests.push((t.clone(), off));
