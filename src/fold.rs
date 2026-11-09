@@ -14,6 +14,7 @@
 //! folded set is empty the projection equals the buffer and write-back is the
 //! identity, so unfolded editing is byte-for-byte unchanged.
 
+use crate::editor::Lang;
 pub use crate::index::{Region, fold_regions};
 use std::collections::{BTreeSet, HashMap};
 
@@ -290,6 +291,314 @@ pub fn toggle(folded: &mut BTreeSet<usize>, regions: &[Region], real_header_line
     }
 }
 
+// -------------------------------------------------------- matching pairs
+//
+// The editor highlights a pair of related tokens — the `(` the caret is next to and
+// the `)` that closes it, or a `begin` and the `end` that belongs to it — so a
+// person can see where a block goes without scrolling to find its other half.
+
+/// A pair of related tokens, as half-open char ranges of each half plus the text of
+/// each, which is what the hover text and tests read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pair {
+    pub open: (usize, usize),
+    pub close: (usize, usize),
+    pub open_text: String,
+    pub close_text: String,
+}
+
+/// Words that open a block, with the words that can close them. Deliberately a short
+/// list: these are the pairs worth drawing a line between while typing HDL. A closer
+/// may serve several openers (`endcase` closes `case`, `casex` and `casez`), and one
+/// opener may accept several closers (`fork` ends at `join`, `join_any` or
+/// `join_none`).
+const PAIRS: &[(&str, &[&str])] = &[
+    ("begin", &["end"]),
+    ("case", &["endcase"]),
+    ("casex", &["endcase"]),
+    ("casez", &["endcase"]),
+    ("module", &["endmodule"]),
+    ("macromodule", &["endmodule"]),
+    ("function", &["endfunction"]),
+    ("task", &["endtask"]),
+    ("generate", &["endgenerate"]),
+    ("primitive", &["endprimitive"]),
+    ("table", &["endtable"]),
+    ("class", &["endclass"]),
+    ("interface", &["endinterface"]),
+    ("package", &["endpackage"]),
+    ("program", &["endprogram"]),
+    ("property", &["endproperty"]),
+    ("sequence", &["endsequence"]),
+    ("fork", &["join", "join_any", "join_none"]),
+    ("ifdef", &["endif"]),
+    ("ifndef", &["endif"]),
+];
+
+/// The closers that belong to an opening word, if it opens anything.
+fn closers_of(word: &str) -> Option<&'static [&'static str]> {
+    PAIRS.iter().find(|(o, _)| *o == word).map(|(_, c)| *c)
+}
+
+/// The openers a closing word could belong to, if it closes anything.
+fn openers_of(word: &str) -> Option<Vec<&'static str>> {
+    let out: Vec<&'static str> = PAIRS
+        .iter()
+        .filter(|(_, cs)| cs.iter().any(|c| *c == word))
+        .map(|(o, _)| *o)
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
+fn is_open_bracket(c: char) -> bool {
+    matches!(c, '(' | '[' | '{')
+}
+
+fn is_close_bracket(c: char) -> bool {
+    matches!(c, ')' | ']' | '}')
+}
+
+fn brackets_match(o: char, c: char) -> bool {
+    matches!((o, c), ('(', ')') | ('[', ']') | ('{', '}'))
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Which positions are real code — not inside a comment or a string literal. The
+/// bracket and keyword walks use this so a `(` inside `"(...)"` or a `begin` in a
+/// comment does not look like the start of a block.
+fn code_mask(chars: &[char], lang: Lang) -> Vec<bool> {
+    let n = chars.len();
+    let mut m = vec![true; n];
+    let mut i = 0usize;
+    while i < n {
+        let c = chars[i];
+        let next = if i + 1 < n { chars[i + 1] } else { '\0' };
+        if c == '/' && next == '/' {
+            while i < n && chars[i] != '\n' {
+                m[i] = false;
+                i += 1;
+            }
+        } else if c == '/' && next == '*' {
+            while i < n && !(chars[i] == '*' && i + 1 < n && chars[i + 1] == '/') {
+                m[i] = false;
+                i += 1;
+            }
+            // consume the closing `*/` too
+            for _ in 0..2 {
+                if i < n {
+                    m[i] = false;
+                    i += 1;
+                }
+            }
+        } else if c == '"' {
+            // a string literal: it ends at the closing quote, and Verilog strings do
+            // not span lines, so a newline stops the scan as well
+            m[i] = false;
+            i += 1;
+            while i < n && chars[i] != '"' && chars[i] != '\n' {
+                if chars[i] == '\\' {
+                    m[i] = false;
+                    i += 1;
+                }
+                if i < n {
+                    m[i] = false;
+                    i += 1;
+                }
+            }
+            if i < n && chars[i] == '"' {
+                m[i] = false;
+                i += 1;
+            }
+        } else if c == '#' && lang == Lang::Python {
+            while i < n && chars[i] != '\n' {
+                m[i] = false;
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    m
+}
+
+/// The whole word the position is inside, as a half-open char range.
+fn word_range(chars: &[char], code: &[bool], at: usize) -> Option<(usize, usize)> {
+    if at >= chars.len() || !code[at] || !is_word_char(chars[at]) {
+        return None;
+    }
+    let mut s = at;
+    while s > 0 && code[s - 1] && is_word_char(chars[s - 1]) {
+        s -= 1;
+    }
+    let mut e = at;
+    while e + 1 < chars.len() && code[e + 1] && is_word_char(chars[e + 1]) {
+        e += 1;
+    }
+    Some((s, e + 1))
+}
+
+fn word_of(chars: &[char], r: (usize, usize)) -> String {
+    chars[r.0..r.1].iter().collect()
+}
+
+/// The bracket pair a bracket at `at` belongs to. Other kinds of bracket may be
+/// nested inside; a closer that does not match what is open is a syntax error, and
+/// the honest answer to that is no highlight at all rather than a wrong one.
+fn bracket_pair(chars: &[char], code: &[bool], at: usize) -> Option<Pair> {
+    let c = chars[at];
+    if is_open_bracket(c) {
+        let mut open: Vec<char> = vec![c];
+        let mut i = at + 1;
+        while i < chars.len() {
+            if code[i] {
+                let x = chars[i];
+                if is_open_bracket(x) {
+                    open.push(x);
+                } else if is_close_bracket(x) {
+                    if open.last().is_some_and(|&o| brackets_match(o, x)) {
+                        open.pop();
+                        if open.is_empty() {
+                            return Some(Pair {
+                                open: (at, at + 1),
+                                close: (i, i + 1),
+                                open_text: c.to_string(),
+                                close_text: x.to_string(),
+                            });
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            i += 1;
+        }
+        None
+    } else if is_close_bracket(c) {
+        let mut close: Vec<char> = vec![c];
+        let mut i = at;
+        while i > 0 {
+            i -= 1;
+            if code[i] {
+                let x = chars[i];
+                if is_close_bracket(x) {
+                    close.push(x);
+                } else if is_open_bracket(x) {
+                    if close.last().is_some_and(|&cc| brackets_match(x, cc)) {
+                        close.pop();
+                        if close.is_empty() {
+                            return Some(Pair {
+                                open: (i, i + 1),
+                                close: (at, at + 1),
+                                open_text: x.to_string(),
+                                close_text: c.to_string(),
+                            });
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+            }
+        }
+        None
+    } else {
+        None
+    }
+}
+
+/// The keyword pair a word at `at` belongs to: `begin`…`end`, `case`…`endcase`,
+/// `module`…`endmodule`, and so on. Nesting of the same keyword is counted, so the
+/// `end` of an inner `begin` is not matched to an outer one.
+fn keyword_pair(chars: &[char], code: &[bool], at: usize) -> Option<Pair> {
+    let (s, e) = word_range(chars, code, at)?;
+    let word = word_of(chars, (s, e));
+    if let Some(closers) = closers_of(&word) {
+        let mut depth = 1usize;
+        let mut i = e;
+        while i < chars.len() {
+            if let Some(w) = word_range(chars, code, i) {
+                let wword = word_of(chars, w);
+                if wword == word {
+                    depth += 1;
+                } else if closers.contains(&wword.as_str()) {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(Pair {
+                            open: (s, e),
+                            close: w,
+                            open_text: word,
+                            close_text: wword,
+                        });
+                    }
+                }
+                i = w.1;
+            }
+            i += 1;
+        }
+    } else if let Some(openers) = openers_of(&word) {
+        let mut depth = 1usize;
+        let mut i = s;
+        while i > 0 {
+            i -= 1;
+            if let Some(w) = word_range(chars, code, i) {
+                let wword = word_of(chars, w);
+                if openers.iter().any(|o| *o == wword) {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(Pair {
+                            open: w,
+                            close: (s, e),
+                            open_text: wword,
+                            close_text: word.clone(),
+                        });
+                    }
+                } else if wword == word {
+                    depth += 1;
+                }
+                i = w.0;
+            }
+        }
+    }
+    None
+}
+
+/// What pair the caret is sitting on, if any: the bracket (or block keyword) under
+/// the caret, or the one just to its left — which is how a caret drawn *between*
+/// `(` and its neighbour still finds the `(`. Returns both halves so the editor can
+/// mark them the same way. Nothing is returned for a caret on an ordinary name, and
+/// nothing is invented when the other half is missing.
+pub fn match_pair(text: &str, lang: Lang, caret: usize) -> Option<Pair> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() || chars.len() > 400_000 {
+        return None;
+    }
+    let caret = caret.min(chars.len() - 1);
+    let code = code_mask(&chars, lang);
+    // a caret is drawn between two characters: try the one to the right, then the one
+    // to the left, so `begin|` and `|begin` both answer
+    let mut spots = vec![caret];
+    if caret > 0 {
+        spots.push(caret - 1);
+    }
+    for at in &spots {
+        if code[*at] && (is_open_bracket(chars[*at]) || is_close_bracket(chars[*at])) {
+            if let Some(p) = bracket_pair(&chars, &code, *at) {
+                return Some(p);
+            }
+        }
+    }
+    if lang == Lang::Verilog {
+        for at in &spots {
+            if let Some(p) = keyword_pair(&chars, &code, *at) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 // -------------------------------------------------------------------- tests
 
 #[cfg(test)]
@@ -388,5 +697,115 @@ mod tests {
         assert!(toggle(&mut folded, &reg, 1)); // module folds
         assert!(!toggle(&mut folded, &reg, 1)); // toggled back
         assert!(!toggle(&mut folded, &reg, 2)); // endmodule not foldable
+    }
+
+    #[test]
+    fn a_bracket_under_the_caret_finds_its_own_pair_not_a_nested_one() {
+        let src = "assign y = (a & (b | c));";
+        // the caret is just inside the inner pair
+        let inner = src.find("(b | c)").unwrap();
+        let p = match_pair(src, Lang::Verilog, inner + 1).expect("inner pair");
+        assert_eq!(p.open, (inner, inner + 1));
+        assert_eq!(p.close_text, ")");
+        assert_eq!(&src[p.close.0..p.close.1], ")");
+        // and on the outer `(` it matches the outer `)`, past the nested pair
+        let outer = src.find("(a &").unwrap();
+        let p = match_pair(src, Lang::Verilog, outer).expect("outer pair");
+        assert_eq!(p.open, (outer, outer + 1));
+        assert_eq!(p.close.0, src.len() - 2, "the last `)` of the expression");
+
+        // a different kind nested inside does not steal the match
+        let src = "x = foo(a[0]);";
+        let o = src.find("(a").unwrap();
+        let p = match_pair(src, Lang::Verilog, o + 1).expect("the call parens");
+        assert_eq!(&src[p.open.0..p.open.1], "(");
+        assert_eq!(&src[p.close.0..p.close.1], ")");
+    }
+
+    #[test]
+    fn a_bracket_in_a_string_or_comment_is_not_a_pair_to_match() {
+        let src = "initial $display(\"(\");\n// (";
+        let in_string = src.find("(\")").unwrap();
+        assert!(
+            match_pair(src, Lang::Verilog, in_string).is_none(),
+            "the `(` inside the string literal is text, not a bracket"
+        );
+        let in_comment = src.rfind('(').unwrap();
+        assert!(
+            match_pair(src, Lang::Verilog, in_comment).is_none(),
+            "the `(` in the comment is not code either"
+        );
+    }
+
+    #[test]
+    fn begin_and_end_match_each_other_and_nesting_stays_straight() {
+        let src = "always begin\n a;\n begin\n b;\n end\nend";
+        let outer_begin = src.find("begin").unwrap();
+        let inner_begin = src.rfind("begin").unwrap();
+        let inner_end = src
+            .rfind("end\nend")
+            .expect("the inner end sits just above the outer one");
+        let outer_end = src.rfind("end").unwrap();
+
+        // the last `end` belongs to the first `begin`
+        let p = match_pair(src, Lang::Verilog, outer_end + 1).expect("the outer end's begin");
+        assert_eq!(p.open, (outer_begin, outer_begin + 5), "the pair it closes");
+        assert_eq!(p.open_text, "begin");
+        assert_eq!(p.close_text, "end");
+
+        // and the inner `begin` does not reach past the `end` that closes it
+        let p = match_pair(src, Lang::Verilog, inner_begin + 2).expect("the inner begin's end");
+        assert_eq!(p.open, (inner_begin, inner_begin + 5));
+        assert_eq!(
+            p.close.0, inner_end,
+            "the first `end` it sees, not the outer one"
+        );
+    }
+
+    #[test]
+    fn block_keywords_match_their_own_closing_word() {
+        let src = "module m;\n case (s)\n 1: a;\n endcase\nendmodule";
+        let case_at = src.find("case (").unwrap();
+        let p = match_pair(src, Lang::Verilog, case_at + 2).expect("case/endcase");
+        assert_eq!(p.open_text, "case");
+        assert_eq!(p.close_text, "endcase");
+        assert_eq!(&src[p.close.0..p.close.1], "endcase");
+
+        let mod_at = src.find("module m").unwrap();
+        let p = match_pair(src, Lang::Verilog, mod_at + 3).expect("module/endmodule");
+        assert_eq!(p.open_text, "module");
+        assert_eq!(
+            p.close_text, "endmodule",
+            "the word `endmodule` is not `end`"
+        );
+    }
+
+    #[test]
+    fn an_unmatched_or_ordinary_word_gives_nothing() {
+        let src = "assign y = a;";
+        assert!(match_pair(src, Lang::Verilog, src.find('y').unwrap()).is_none());
+        let src = "always begin\n a;";
+        let b = src.find("begin").unwrap();
+        assert!(
+            match_pair(src, Lang::Verilog, b + 1).is_none(),
+            "a `begin` with no `end` is not matched to anything"
+        );
+        // the same word means nothing in another language
+        assert!(
+            match_pair("begin = 1\nend = 2\n", Lang::Python, 1).is_none(),
+            "python has no begin/end blocks to connect"
+        );
+    }
+
+    #[test]
+    fn a_caret_between_a_word_and_its_neighbour_still_finds_the_word() {
+        let src = "begin a; end";
+        // caret just after `begin`
+        let p = match_pair(src, Lang::Verilog, 5).expect("caret after the word");
+        assert_eq!(p.open, (0, 5));
+        // caret just inside `end`, whose range is (9, 12)
+        let p = match_pair(src, Lang::Verilog, 11).expect("caret inside the closing word");
+        assert_eq!(p.close, (9, 12));
+        assert_eq!(p.open_text, "begin");
     }
 }
