@@ -836,23 +836,46 @@ pub fn paint(ui: &mut egui::Ui, th: &Theme, tab: &mut TermTab, font_size: f32) -
         }
     }
     // cursor
-    if focused && !tab.dead {
+    if !tab.dead {
         let cpos = Pos2::new(
             origin.x + tab.screen.cc as f32 * cell.x,
             origin.y + tab.screen.cr as f32 * cell.y,
         );
-        p.rect_stroke(
-            Rect::from_min_size(cpos, cell),
-            0.0,
-            Stroke::new(1.0, th.accent),
-            egui::StrokeKind::Middle,
-        );
+        let cell_rect = Rect::from_min_size(cpos, cell);
+        if !focused {
+            // A steady hollow box: the cursor is *there*, but this is not where keys go.
+            p.rect_stroke(
+                cell_rect,
+                0.0,
+                Stroke::new(1.0, th.accent),
+                egui::StrokeKind::Middle,
+            );
+        } else if cursor_shown(ui.input(|i| i.time)) {
+            // A blinking block, and the character under it re-drawn in the paper colour so
+            // a cursor sitting on a letter does not swallow it.
+            p.rect_filled(cell_rect, 0.0, th.accent);
+            let cl = tab.screen.cell(
+                tab.screen.cr.min(tab.screen.rows - 1),
+                tab.screen.cc.min(tab.screen.cols - 1),
+            );
+            if cl.ch != ' ' {
+                p.text(cpos, egui::Align2::LEFT_TOP, cl.ch, font.clone(), bg);
+            }
+        }
     }
 
     if focused {
         capture_keys(ui.ctx(), tab);
     }
     focused
+}
+
+/// Whether the terminal cursor is up at this instant. A shell cursor blinks — that
+/// pulse is what says "type here" — and a steady block reads as a selection instead.
+/// The cadence is VS Code's: about half a second on, half off.
+pub fn cursor_shown(now: f64) -> bool {
+    let period = 1.06;
+    (now.rem_euclid(period)) < period / 2.0
 }
 
 /// Consume keyboard events from egui and forward them to the PTY so a focused
@@ -1025,5 +1048,32 @@ mod tests {
         }
         t.kill();
         assert!(found, "echo output not observed in terminal screen");
+    }
+
+    /// A terminal cursor pulses: it is the one moving thing that says "your keys land
+    /// here". A block that never goes away reads as a selected character, which is how
+    /// this cursor looked — a blue box, steady, indistinguishable from a highlight.
+    #[test]
+    fn the_cursor_of_a_focused_terminal_blinks() {
+        let mut on = 0;
+        let mut off = 0;
+        let mut t = 0.0;
+        while t < 4.3 {
+            if cursor_shown(t) {
+                on += 1;
+            } else {
+                off += 1;
+            }
+            t += 0.1;
+        }
+        assert!(on > 0 && off > 0, "the cursor is up and down, not one or the other");
+        // ...and it changes on a human scale, not per frame: a 100 ms sample of a second
+        // sees both halves of the pulse.
+        let secs = [0.0, 0.3, 0.6, 0.9, 1.2, 1.5];
+        let seen: Vec<bool> = secs.iter().map(|s| cursor_shown(*s)).collect();
+        assert!(
+            seen.windows(2).any(|w| w[0] != w[1]),
+            "sampling every 0.3 s of a blink should cross an edge: {seen:?}"
+        );
     }
 }
