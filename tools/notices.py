@@ -279,10 +279,9 @@ def main() -> int:
         "revision, sha256) |"
     )
     w(
-        "| `examples/upstream/*.v` | **not svboard's to license** — provenance and "
-        "licence unrecorded, three files carry another author's name | "
-        "`examples/upstream/PROVENANCE.md`; kept out of release archives by "
-        "`.gitattributes` |"
+        "| `examples/verilog/*.v` | svboard's own — written from module interfaces, not "
+        "copied; they replace a borrowed set whose provenance could not be settled | "
+        "`examples/verilog/README.md` and the *Closed* item in `LICENSE_AUDIT.md` |"
     )
     w(
         "| `boards/microphase-a7-lite.json` | svboard's own board description; the pin "

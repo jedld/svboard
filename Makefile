@@ -2,7 +2,7 @@
 #
 #   make            # build a release binary
 #   make run        # build (if needed) and launch the GUI
-#   make ARGS=examples/upstream/16by1_hier.v run
+#   make ARGS=examples/verilog/16by1_hier.v run
 #   make debug      # build a debug binary
 #   make check      # headless elaboration self-test on the bundled examples
 #   make test       # full Rust test suite
@@ -121,11 +121,11 @@ install: build
 	@mkdir -p "$(BINDIR)"
 	install -m 0755 "$(BIN)" "$(BINDIR)/svboard"
 	@# the bundled examples go under $PREFIX/share so a GUI started from the launcher
-	@# can still offer them (see `bundled_example`); build droppings are not copied,
-	@# and neither is examples/upstream — borrowed sources whose terms are not settled,
-	@# which must not end up installed on someone's machine (examples/upstream/PROVENANCE.md)
+	@# can still offer them (see `bundled_example`); build droppings are not copied.
+	@# Everything under examples/ is svboard's own or redistributable with its notice,
+	@# so the whole folder ships (LICENSE_AUDIT.md).
 	@mkdir -p "$(PREFIX)/share/svboard"
-	@tar -C "$(HERE)" --exclude='*/_build' --exclude=__pycache__ --exclude=examples/upstream -cf - examples | tar -C "$(PREFIX)/share/svboard" -xf -
+	@tar -C "$(HERE)" --exclude='*/_build' --exclude=__pycache__ -cf - examples | tar -C "$(PREFIX)/share/svboard" -xf -
 	@# an installed copy carries its own licence terms: a binary in ~/.local/bin with no
 	@# licence beside it is a licence nobody can read
 	install -m 0644 "$(HERE)/LICENSE-MIT" "$(HERE)/LICENSE-APACHE" "$(PREFIX)/share/svboard/"

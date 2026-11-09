@@ -99,7 +99,7 @@ output-line ranges that arrived through an `` `include ``, and
 declares itself. Two rules depend on that list: the top is chosen among the
 opened file's own modules (so `` `include ``ing a busy helper cannot steal the
 board — Johnson.v used to draw DFlipFlop.v), and a dependency is ambiguous only
-between files that *declare* it (examples/upstream/RippleUp.v used to fail outright
+between files that *declare* it (examples/verilog/RippleUp.v used to fail outright
 because Johnson.v contains DFlipFlop through an include of DFlipFlop.v). A `.f`
 filelist keeps the plain `pick_top` heuristic instead. On the board, port
 name/value pills are painted *inside* their scope's border, so `layout::edge_w`
@@ -485,18 +485,30 @@ Key points when editing this area:
   fold caches, `expanded`, `browser_path`, `tree_sel`, a pending delete and an
   inline rename. A move that updates only the clicked row leaves a tab pointing
   at a file that no longer exists.
-- `examples/upstream/` is third-party Verilog kept for interop testing: never edit it,
-  never re-license it, and fix the parser/elaborator when it fails to load. The folder
-  is `export-ignore` in `.gitattributes` because its provenance is unrecorded — read
-  `examples/upstream/PROVENANCE.md` and `LICENSE_AUDIT.md` before touching it, and put
-  anything genuinely new from outside the repository in a folder with a `PROVENANCE.md`
-  (URL, revision, sha256, licence) *before* committing it, not after.
-- Packaging has to honour that boundary as well as git does: `make install` copies the
-  examples to `$PREFIX/share/svboard/examples` **excluding** `examples/upstream`, and
-  installs `LICENSE-MIT`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md` beside them. A
-  binary in `~/.local/bin` with no licence next to it is a licence nobody can read.
-  `make notices-check` (part of `make ci`) compares the generated file by content rather
-  than by `git diff`, so it also works from a source archive.
+- `examples/verilog/` is plain Verilog-2001 kept to test the front end against syntax
+  nobody designed for svboard. It is svboard's own — each file was written from a module
+  interface, not copied — and the folder's README says what each file exercises. It
+  replaced a borrowed set whose provenance could not be settled; `LICENSE_AUDIT.md` keeps
+  that record, including the hashes of what was removed. The rules carried over from the
+  set it replaced: **never simplify a file to make a failure go away** — if the engine
+  fails on it, the engine is wrong — and keep the module, port and parameter names, which
+  `examples.f`, `source_resolve`'s tests and the parity vectors are written against. It was
+  renaming `onehzclk.v`'s `COMPARE` parameter that made the clock-divider parity test fail,
+  for a reason that had nothing to do with what it measures. Anything genuinely new from
+  outside the repository goes in a folder with a `PROVENANCE.md` (URL, revision, sha256,
+  licence) *before* it is committed, never as an unmarked file that happens to work.
+- Behaviour is checked differentially, which is what lets a source be rewritten at all:
+  `cargo test example_parity -- --ignored` (`make parity`) runs these same files through
+  Icarus and compares values, so a replacement has to agree with the reference simulator,
+  not merely parse. Compare the failure *set* with the recorded baseline rather than hoping
+  for zero: six timing fixtures and the board blink are accepted known failures, and
+  `tlfsm.v` mismatches in the specific way the `#1`-inside-`always @*` limitation predicts.
+- Packaging: `make install` copies the whole `examples` tree to
+  `$PREFIX/share/svboard/examples` — every example is svboard's own or redistributable with
+  its notice — and installs `LICENSE-MIT`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md`
+  beside them. A binary in `~/.local/bin` with no licence next to it is a licence nobody
+  can read. `make notices-check` (part of `make ci`) compares the generated file by content
+  rather than by `git diff`, so it also works from a source archive.
 
 ## The first screen (welcome card)
 
@@ -642,9 +654,11 @@ can identify later.
    it no longer matches the crate graph, which is what a dependency change has to clear.
    A distributed binary must carry it — the OFL/UFL font licences require the text to
    accompany the fonts compiled into the binary.
-4. A release archive must not carry `examples/upstream/` while its licence is unresolved
-   (`.gitattributes` keeps it out of `git archive`); `tests/capstone/picorv32` may be
-   shipped with its `COPYING`.
+4. A release archive carries everything in this repository: each tracked file is either
+   svboard's own or third-party material whose terms permit redistribution with a notice
+   that travels with it (`tests/capstone/picorv32` and its `COPYING`). `.gitattributes`
+   explains why there is no `export-ignore` rule, and keeps that decision visible; add one
+   there the moment unsettled material ever has to ship in the tree but not in an archive.
 
 - `Makefile` targets: `build`, `run`, `debug`, `check`, `test`, `parity`,
   `parity-extended`, `capstone`, `ci`, `notices`, `notices-full`, `notices-check`,

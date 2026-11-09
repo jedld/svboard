@@ -4,9 +4,10 @@ version = "0.2.0"
 edition = "2024"
 # edition 2024 needs 1.85; nothing newer than that is required by the code here.
 rust-version = "1.87"
-# svboard's own code. Third-party material in this repository keeps its own terms —
-# tests/capstone/picorv32 (ISC) and examples/upstream (unverified, see LICENSE_AUDIT.md)
-# — so the licence is stated in Cargo.toml rather than in a header on every file.
+# svboard's own code, which covers the sources under examples/ too (examples/verilog is
+# written from module interfaces, not copied). The one third-party source file here is
+# tests/capstone/picorv32/picorv32.v (ISC), whose notice sits beside it — so the licence is
+# stated in Cargo.toml rather than in a header on every file. See LICENSE_AUDIT.md.
 license = "MIT OR Apache-2.0"
 description = "Interactive SystemVerilog circuit-board visualizer, simulator and Python testbench host"
 authors = ["Joseph Emmanuel Dayo <joseph.dayo@gmail.com>"]

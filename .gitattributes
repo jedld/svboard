@@ -1,15 +1,16 @@
-# Licensing boundary, not line endings. `git archive` (and the GitHub source
-# download) leave out the material whose terms are not settled — the borrowed
-# Verilog in examples/upstream, which stays in the repository for interop and
-# differential testing but must not be redistributed until its provenance is
-# established. See examples/upstream/PROVENANCE.md and LICENSE_AUDIT.md.
+# There is no `export-ignore` rule here any more. Every tracked file is now either
+# svboard's own or third-party material whose terms permit redistribution provided the
+# notice travels with it — `tests/capstone/picorv32` (ISC) keeps `COPYING` and
+# `PROVENANCE.md` in its own folder for exactly that reason, and hiding it would only
+# make a source archive unable to run `make capstone`.
 #
-# tests/capstone/picorv32 is deliberately NOT hidden: PicoRV32 is ISC, a licence that
-# permits redistribution provided the notice travels with it, and the notice (COPYING)
-# and the pinned revision (PROVENANCE.md) sit in that same folder. Leaving it out would
-# only make a source archive unable to run `make capstone`.
-examples/upstream  export-ignore
-examples/upstream/*  export-ignore
+# That was not always the case: the borrowed Verilog that lived in `examples/upstream`
+# had no settled provenance and was kept out of `git archive` and the GitHub source
+# download until it could be replaced. It has been replaced by `examples/verilog` and
+# removed; LICENSE_AUDIT.md keeps the record of what was there.
+#
+# If unsettled material ever arrives again, this is the file that keeps it out of a
+# release archive.
 
 # Text, so diffs and `cargo fmt` behave the same on every machine.
 *.rs text eol=lf

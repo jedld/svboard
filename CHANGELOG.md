@@ -11,6 +11,29 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ## [Unreleased]
 
+### Changed
+
+- **The borrowed Verilog is gone; `examples/verilog/` replaces it.** The eleven sources under
+  `examples/upstream/` had been copied out of public GitHub repositories during development,
+  mostly without recording where they came from, three of them carrying another person's name
+  and course number and none of them carrying a licence. `examples/verilog/` now holds eleven
+  files written from the module interfaces instead of from someone's source — same module, port
+  and parameter names, same awkward coverage: non-ANSI port lists, gate primitives with named
+  wire intermediates, a `case` whose default drives `x`, part-select writes into a vector
+  output, two unrelated modules named `mux4` joined by a sliced select and positional
+  connections, parameters used in port widths with tasks called from a `case` and `#1` on the
+  assignments, `inout` buses released to `z`, a `not` primitive driving a second output, one
+  sensitivity list carrying two different edges, an `` `include `` that pulls a second candidate
+  definition of a module another file instantiates, and the traffic-light controller with
+  `` `define ``, `casez`, `always @*` and `#1` inside it. They are svboard's own, so
+  `examples/verilog/README.md` explains what each file is there to exercise and
+  `LICENSE_AUDIT.md` keeps the record — with hashes — of what was removed and why.
+  `cargo test example_parity -- --ignored`, which runs these sources through Icarus Verilog and
+  compares values, passes and fails identically before and after the swap (18 passed, the same
+  seven accepted timing failures), so the front end is still being judged on the same things.
+  The `export-ignore` rule in `.gitattributes`, the `examples/upstream` exclusion in
+  `make install`, and the packaging warning in `LICENSE_AUDIT.md` all went with it.
+
 ### Added
 
 - **Search — files, folders and the board at once.** **Ctrl+Shift+F** opens a search dock

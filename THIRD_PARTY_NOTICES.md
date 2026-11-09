@@ -1718,7 +1718,7 @@ the licence wording they belong to is in section 2.
 | what | terms | where the notice lives |
 | --- | --- | --- |
 | `tests/capstone/picorv32/picorv32.v` (PicoRV32) | ISC, (c) 2015-2021 Claire Xenia Wolf | `COPYING` and `PROVENANCE.md` beside the file (pinned upstream revision, sha256) |
-| `examples/upstream/*.v` | **not svboard's to license** — provenance and licence unrecorded, three files carry another author's name | `examples/upstream/PROVENANCE.md`; kept out of release archives by `.gitattributes` |
+| `examples/verilog/*.v` | svboard's own — written from module interfaces, not copied; they replace a borrowed set whose provenance could not be settled | `examples/verilog/README.md` and the *Closed* item in `LICENSE_AUDIT.md` |
 | `boards/microphase-a7-lite.json` | svboard's own board description; the pin table it transcribes should have its source recorded | `LICENSE_AUDIT.md` |
 | `svboard.svg`, `assets/icon.rgba`, `assets/make-icons.py`, `python/svboard.py`, `examples/python/*`, `examples/cntclk.v`, `examples/boards/*` | svboard's own | `LICENSE-MIT` / `LICENSE-APACHE` |
 
