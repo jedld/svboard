@@ -30,6 +30,27 @@ pub struct Parser<'a> {
 /// where people read them: the editor's squiggle tooltip, the board's
 /// diagnostics list, `--check`. So they are written the way someone would say
 /// it out loud: expected ';' near 'DFlipFlop'.
+/// True if the expression names `name` anywhere — used to spot a function body that
+/// reaches back into itself, which needs a frame svboard does not have.
+fn refs_name(e: &Expr, name: &str) -> bool {
+    match e {
+        Expr::Id(n) => n == name,
+        Expr::Call(n, args) => n == name || args.iter().any(|a| refs_name(a, name)),
+        Expr::Field(a, _) | Expr::Unary(_, a) | Expr::PostOp(_, a) => refs_name(a, name),
+        Expr::Index(a, b)
+        | Expr::Bin(_, a, b)
+        | Expr::Part(a, b, _)
+        | Expr::Cast(a, b)
+        | Expr::Repeat(a, b) => refs_name(a, name) || refs_name(b, name),
+        Expr::Range(a, b, c) | Expr::Ternary(a, b, c) => {
+            refs_name(a, name) || refs_name(b, name) || refs_name(c, name)
+        }
+        Expr::Concat(v) => v.iter().any(|a| refs_name(a, name)),
+        Expr::Scoped(v) => v.iter().any(|p| p == name),
+        _ => false,
+    }
+}
+
 fn tok_name(t: Option<&Tok>) -> String {
     match t {
         None => "end of file".to_string(),
@@ -188,6 +209,14 @@ fn stmt_needs_time(st: &Stmt) -> bool {
 }
 
 impl<'a> Parser<'a> {
+    /// A note that some legal syntax has no behaviour here. Not a parse error: the file
+    /// is well formed, it is the engine that is short of room.
+    fn note_unmodelled(&mut self, warning: &str) {
+        if !self.simulation_warnings.iter().any(|w| w == warning) {
+            self.simulation_warnings.push(warning.to_string());
+        }
+    }
+
     fn note_delay(&mut self) {
         let warning = "procedural delays are ignored in cycle-based simulation";
         if !self.simulation_warnings.iter().any(|w| w == warning) {
@@ -633,9 +662,9 @@ impl<'a> Parser<'a> {
             ));
         }
         let (items, typedefs) = self.extract_typedefs(raw_items);
-        let tasks: std::collections::HashMap<String, Stmt> = items.iter().filter_map(|item| {
-            if let GenItem::Task(name, body) = item {
-                Some((name.clone(), body.clone()))
+        let tasks: std::collections::HashMap<String, (Stmt, Vec<Formal>)> = items.iter().filter_map(|item| {
+            if let GenItem::Task(name, body, formals) = item {
+                Some((name.clone(), (body.clone(), formals.clone())))
             } else {
                 None
             }
@@ -854,18 +883,10 @@ impl<'a> Parser<'a> {
         if self.is_kw("task") {
             self.pos += 1;
             self.eat_kw("automatic");
+            self.eat_kw("static");
             let name = self.word_string().unwrap_or_default();
-            if self.is_p("(") && matches!(self.peek_at(1), Some(Tok::P(")"))) {
-                self.pos += 2;
-            }
-            if !self.eat(";") {
-                self.fail(format!("task '{}' with arguments is unsupported", name));
-                while self.peek().is_some() && !self.is_kw("endtask") {
-                    self.pos += 1;
-                }
-                self.eat_kw("endtask");
-                return None;
-            }
+            let formals = self.parse_formals();
+            self.eat(";");
             let mut body = Vec::new();
             while self.peek().is_some() && !self.is_kw("endtask") {
                 let before = self.pos;
@@ -875,15 +896,64 @@ impl<'a> Parser<'a> {
                 }
             }
             self.eat_kw("endtask");
-            return Some(GenItem::Task(name, Stmt::Seq(body)));
+            return Some(GenItem::Task(name, Stmt::Seq(body), formals));
         }
         if self.is_kw("function") {
             self.pos += 1;
-            while self.peek().is_some() && !self.is_kw("endfunction") {
+            self.eat_kw("automatic");
+            self.eat_kw("static");
+            let ret = if self.is_kw("void") {
                 self.pos += 1;
+                None
+            } else {
+                Some(self.parse_type())
+            };
+            let name = self.word_string().unwrap_or_default();
+            let formals = self.parse_formals();
+            self.eat(";");
+            let mut rets: Vec<Expr> = Vec::new();
+            let mut other = 0usize;
+            while self.peek().is_some() && !self.is_kw("endfunction") {
+                if self.is_kw("return") {
+                    self.pos += 1;
+                    if !self.is_p(";") {
+                        rets.push(self.parse_expr());
+                    }
+                    self.eat(";");
+                    continue;
+                }
+                let before = self.pos;
+                let st = self.parse_stmt();
+                if self.pos == before {
+                    self.pos += 1;
+                }
+                if !matches!(st, Stmt::Empty) {
+                    other += 1;
+                }
             }
             self.eat_kw("endfunction");
-            return None;
+            // A function body of one `return <expr>;` can be put into the middle of the
+            // caller's expression, which is where a function is called. Anything else —
+            // locals, statements between the returns, more than one return, a body that
+            // names itself — needs a call frame, and svboard has none. Saying so at the
+            // declaration is the honest version of what used to happen: the whole body was
+            // skipped and every call answered zero, silently.
+            let recursive = rets.iter().any(|e| refs_name(e, &name));
+            let inlineable = rets.len() == 1 && other == 0 && !recursive;
+            if !inlineable {
+                let why = if recursive {
+                    "it calls itself"
+                } else {
+                    "svboard inlines a body that is one `return <expr>;`"
+                };
+                self.fail(format!("function '{name}' is not modelled: {why}"));
+            }
+            return Some(GenItem::Function(FuncDef {
+                name,
+                formals,
+                ret,
+                ret_expr: if inlineable { Some(rets.remove(0)) } else { None },
+            }));
         }
         if self.is_p("#") {
             self.pos += 1;
@@ -1490,6 +1560,54 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             return Stmt::Empty;
         }
+        // `return` is legal in a task and it ends the task there. svboard expands a task
+        // into its caller and has no way to leave the middle of an expanded block, so the
+        // statement is parsed away and said out loud rather than swallowed.
+        if self.is_kw("return") {
+            self.pos += 1;
+            if !self.is_p(";") {
+                self.parse_expr();
+            }
+            self.eat(";");
+            self.note_unmodelled(
+                "an early `return` in a task is not modelled: the body runs to its end",
+            );
+            return Stmt::Empty;
+        }
+        // Event control in a statement — `@(negedge clk)`, `@(posedge a or posedge b)`,
+        // `@*`. The syntax is real; *suspending a process until an edge* is the half of
+        // the language svboard's cycle engine does not have. It is parsed, kept in the
+        // tree as a delay-shaped node, and reported once — the same treatment `#delay`
+        // gets. Falling through to the expression parser instead is what made
+        // `@(negedge clk)` come back as "expected ')' near 'clk'" plus two invented task
+        // calls.
+        if self.is_p("@") {
+            self.pos += 1;
+            if self.is_p("*") {
+                self.pos += 1;
+            } else if self.is_p("(") {
+                let mut depth = 0usize;
+                while self.peek().is_some() {
+                    if self.is_p("(") {
+                        depth += 1;
+                    } else if self.is_p(")") {
+                        depth -= 1;
+                        if depth == 0 {
+                            self.pos += 1;
+                            break;
+                        }
+                    }
+                    self.pos += 1;
+                }
+            } else {
+                self.word_string();
+            }
+            self.note_unmodelled(
+                "event control inside a process is not modelled: the statement runs in sequence, not on an edge",
+            );
+            let body = self.parse_stmt();
+            return Stmt::Delay(Expr::Call("@".into(), Vec::new()), Box::new(body));
+        }
         if self.is_kw("begin") {
             self.pos += 1;
             let mut name = None;
@@ -1609,7 +1727,8 @@ impl<'a> Parser<'a> {
             if matches!(
                 w.as_str(),
                 "int" | "integer" | "byte" | "shortint" | "longint"
-                    | "logic" | "reg" | "wire" | "bit"
+                    | "logic" | "reg" | "wire" | "bit" | "string" | "real" | "realtime"
+                    | "time" | "var"
             ) {
                 let save = self.pos;
                 self.pos += 1;
@@ -1645,6 +1764,15 @@ impl<'a> Parser<'a> {
                 }
                 if !vars.is_empty() && self.is_p(";") {
                     self.pos += 1;
+                    if w == "string" {
+                        self.note_unmodelled(
+                            "a procedural local holds 32 bits: a `string` local carries four characters, and its text is truncated",
+                        );
+                    } else if w == "real" || w == "realtime" {
+                        self.note_unmodelled(
+                            "a procedural local is an integer: a `real` local is held as a whole number",
+                        );
+                    }
                     return Stmt::Decl { vars };
                 }
                 self.pos = save;
@@ -1684,9 +1812,68 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn expand_task_item(&mut self, item: &mut GenItem, tasks: &std::collections::HashMap<String, Stmt>) {
+    /// The argument list of a task or function: `[input|output|inout] [type] name` per
+    /// formal. A bare `(a, b)` is the older style, where every formal is an input and any
+    /// type comes from a later declaration.
+    fn parse_formals(&mut self) -> Vec<Formal> {
+        let mut out = Vec::new();
+        if !self.is_p("(") {
+            return out;
+        }
+        self.pos += 1;
+        while self.peek().is_some() && !self.is_p(")") {
+            let mut dir = "input".to_string();
+            for d in ["input", "output", "inout"] {
+                if self.eat_kw(d) {
+                    dir = d.to_string();
+                    break;
+                }
+            }
+            // A formal's type and its name are both words, so a type is recognised by the
+            // ranges and keywords that can only be a type. Anything else is read as the
+            // name, which is what the bare `(a, b)` style needs.
+            let typed = self.is_p("[")
+                || matches!(self.peek(), Some(Tok::Word(w)) if matches!(
+                    w.as_str(),
+                    "logic" | "reg" | "bit" | "byte" | "int" | "integer" | "real" | "string" | "signed" | "unsigned"
+                ));
+            // The argument cells are the caller's two-state integers of at most 127 bits.
+            // A formal declared as a string, a real, a struct/enum, or an unpacked array
+            // cannot be carried by one, and the task's copy-in/copy-out quietly drops that.
+            let ty = if typed { Some(self.parse_type()) } else { None };
+            if let Some(t) = &ty {
+                if t.is_string
+                    || t.is_real
+                    || !t.struct_fields.is_empty()
+                    || !t.unpacked.is_empty()
+                {
+                    self.note_unmodelled(
+                        "task and function arguments are two-state integers of at most 127 bits: a string, real, struct, enum or array argument loses what it was",
+                    );
+                }
+            }
+            match self.word_string() {
+                Some(name) => out.push(Formal { name, dir, ty }),
+                None => {
+                    // a malformed entry: step over it rather than stop the whole list
+                    self.pos += 1;
+                }
+            }
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.expect_p(")");
+        out
+    }
+
+    fn expand_task_item(&mut self, item: &mut GenItem, tasks: &std::collections::HashMap<String, (Stmt, Vec<Formal>)>) {
         match item {
             GenItem::Always(a) => self.expand_task_stmt(&mut a.body, tasks, &mut Vec::new()),
+            // A testbench calls its tasks from an `initial` block; leaving that block
+            // unexpanded left the call as a plain statement, and the simulator answered it
+            // with "unsupported task call" while the task itself looked perfectly fine.
+            GenItem::Initial(b) => self.expand_task_stmt(b, tasks, &mut Vec::new()),
             GenItem::ForGen { items, .. } => {
                 for item in items { self.expand_task_item(item, tasks); }
             }
@@ -1697,7 +1884,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn expand_task_stmt(&mut self, stmt: &mut Stmt, tasks: &std::collections::HashMap<String, Stmt>, stack: &mut Vec<String>) {
+    fn expand_task_stmt(&mut self, stmt: &mut Stmt, tasks: &std::collections::HashMap<String, (Stmt, Vec<Formal>)>, stack: &mut Vec<String>) {
         match stmt {
             Stmt::Call(name, args) => {
                 // A `$`-led call is a system task, not one of the module's own: there is
@@ -1706,20 +1893,58 @@ impl<'a> Parser<'a> {
                 if name.starts_with('$') {
                     return;
                 }
-                if !args.is_empty() || stack.contains(name) || !tasks.contains_key(name) {
-                    // the task body is expanded after parsing, so the parser's
-                    // position no longer has anything to do with this call
+                let Some((body, formals)) = tasks.get(name).cloned() else {
+                    // Not a task of this module at all: an ordinary statement that calls
+                    // something unknown. The simulator says so where the call runs, which
+                    // is the place that knows the scope — this pass runs after parsing, so
+                    // its own position no longer lines up with the call site at all, and a
+                    // failure raised here was reported against line 1 of the file.
+                    return;
+                };
+                if stack.contains(name) {
                     self.fail_at(
-                        format!("unsupported task call '{}'", name),
+                        format!("task '{name}' calls itself; recursive tasks are unsupported"),
                         (usize::MAX, usize::MAX),
                     );
                     return;
                 }
+                if args.len() != formals.len() {
+                    self.fail_at(
+                        format!(
+                            "task '{name}' takes {} argument(s), the call gives {}",
+                            formals.len(),
+                            args.len()
+                        ),
+                        (usize::MAX, usize::MAX),
+                    );
+                    return;
+                }
+                // The body has no frame to run in, so the call becomes its own little
+                // block: the actuals are copied into the formals, the body runs, and the
+                // output and inout formals are copied back out to the actuals. A task's
+                // formals and variables live in the caller's variable cells, which is how
+                // the argument-less form already worked; they are also ordinary two-state
+                // integers, so an argument wider than 127 bits, or one carrying x, loses
+                // that, and the parse of the argument list says so once per task.
                 stack.push(name.clone());
-                let mut body = tasks[name].clone();
+                let mut body = body;
                 self.expand_task_stmt(&mut body, tasks, stack);
                 stack.pop();
-                *stmt = body;
+                let mut out: Vec<Stmt> = Vec::new();
+                out.push(Stmt::Decl {
+                    vars: formals
+                        .iter()
+                        .zip(args.iter())
+                        .map(|(f, a)| (f.name.clone(), Some(a.clone())))
+                        .collect(),
+                });
+                out.push(body);
+                for (f, a) in formals.iter().zip(args.iter()) {
+                    if f.dir != "input" {
+                        out.push(Stmt::Assign(a.clone(), Expr::Id(f.name.clone()), true));
+                    }
+                }
+                *stmt = Stmt::Seq(out);
             }
             Stmt::Seq(stmts) | Stmt::Block(_, stmts) => {
                 for stmt in stmts { self.expand_task_stmt(stmt, tasks, stack); }

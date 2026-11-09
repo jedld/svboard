@@ -245,6 +245,9 @@ pub struct Scope {
     /// Module-level `initial` statements, executed once at time 0 by
     /// `reset()` in elaboration order (see run_initials).
     pub initials: Vec<Stmt>,
+    /// The module's own `function` declarations, keyed by name. A call in this scope looks
+    /// its function up here.
+    pub functions: HashMap<String, crate::ast::FuncDef>,
     pub conns: Vec<PortConn>,
     pub ports: Vec<(String, usize, String)>, // name, sig, dir
 }
@@ -664,6 +667,7 @@ impl Sim {
             ffs: Vec::new(),
             combs: Vec::new(),
             initials: Vec::new(),
+            functions: HashMap::new(),
             conns: Vec::new(),
             ports: Vec::new(),
         });
@@ -750,8 +754,15 @@ impl Sim {
         if ty.is_int {
             return (32, 32, vec![32], true, Vec::new());
         }
-        if ty.is_real || ty.is_string {
+        if ty.is_real {
             return (64, 64, vec![64], false, Vec::new());
+        }
+        if ty.is_string {
+            // Verilog strings are unbounded; svboard holds one as a fixed field of bytes so
+            // that `$sformatf` can build a message and `%s` can print it. Sixty-four
+            // characters is long enough for the label a testbench prints when it fails, and
+            // a longer string is cut.
+            return (STRING_BITS, STRING_BITS, vec![STRING_BITS], false, Vec::new());
         }
         if ty.dims.is_empty() {
             return (1, 1, Vec::new(), ty.signed, Vec::new());
@@ -1093,7 +1104,13 @@ impl Sim {
                     }
                 }
                 GenItem::Assign(l, r) => self.scopes[sid].assigns.push((l.clone(), r.clone())),
-                GenItem::Task(_, _) => {}
+                GenItem::Task(..) => {}
+                GenItem::Function(def) => {
+                    // The definition is kept even when svboard cannot inline the body, so
+                    // a call reads as unknown rather than as the zero it used to answer —
+                    // a zero can pass a check that the unknown would fail.
+                    self.scopes[sid].functions.insert(def.name.clone(), def.clone());
+                }
                 GenItem::Initial(body) => self.scopes[sid].initials.push(body.clone()),
                 GenItem::SimulationWarning(message) => {
                     let message = if message == "procedural delays are ignored in cycle-based simulation"
@@ -2064,6 +2081,33 @@ impl Sim {
                 Ok(Val { bits: v.bits, signed })
             }
             Expr::Call(f, args) => {
+                // A call to a function of this module. svboard has no call frames, so the
+                // one shape it can evaluate at expression depth is a body that is a single
+                // `return <expr>;`: the actuals are substituted for the formals and that
+                // expression runs in the caller. Any other body was reported at its
+                // declaration, and it reads unknown here — the zero it used to answer could
+                // pass a check the unknown correctly fails.
+                if !f.starts_with('$') {
+                    return match self.scopes[env.scope].functions.get(f.as_str()) {
+                        Some(def) => match &def.ret_expr {
+                            Some(body) if def.formals.len() == args.len() => {
+                                let mut map = HashMap::new();
+                                for (fm, a) in def.formals.iter().zip(args.iter()) {
+                                    map.insert(fm.name.clone(), a.clone());
+                                }
+                                self.eval_typed(&subst(body, &map), env, ctx, sty)
+                            }
+                            // The wrong arity, or a body svboard cannot put in the middle of
+                            // an expression: unknown, which spreads through the design,
+                            // rather than the zero that nods along with every check.
+                            Some(_) | None => Ok(Val { bits: vec![Bit::X; 32], signed: false }),
+                        },
+                        // A name the module never declared as a function. Answering zero is
+                        // how a typo, a helper left out of the filelist, and a function
+                        // svboard refuses to run all came to look like a passing check.
+                        None => Ok(Val { bits: vec![Bit::X; 32], signed: false }),
+                    };
+                }
                 let av: Vec<Val> = args
                     .iter()
                     .map(|a| self.eval_expr(a, env))
@@ -3347,7 +3391,19 @@ impl Sim {
                     return;
                 }
                 if previous_previous.as_ref() == Some(&current) {
-                    self.warn("combinational simulation oscillates and did not settle");
+                    // "It will not settle" with no location is a dead end across a whole
+                    // design. The signals that differ between the last two snapshots are the
+                    // ones still flipping, and their scope paths say which block to look in.
+                    let flipping =
+                        self.flipping_signals(previous.as_ref().unwrap_or(&current), &current);
+                    self.warn(format!(
+                        "combinational simulation oscillates and did not settle{}",
+                        if flipping.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {flipping}")
+                        }
+                    ));
                     return;
                 }
                 previous_previous = previous;
@@ -3357,6 +3413,30 @@ impl Sim {
         self.warn(format!("combinational simulation did not settle after {MAX_SETTLE_PASSES} passes"));
     }
 
+    /// The signals that read differently between two snapshots of the design, named with
+    /// the path of the scope that owns them. Capped, because an oscillating counter of a
+    /// hundred bits would otherwise spend the whole message on one net.
+    fn flipping_signals(&self, a: &[Vec<Bit>], b: &[Vec<Bit>]) -> String {
+        let mut owner: HashMap<usize, String> = HashMap::new();
+        for sc in self.scopes.iter() {
+            for &sig in &sc.sig_order {
+                owner.entry(sig).or_insert_with(|| sc.path.clone());
+            }
+        }
+        let mut out: Vec<String> = Vec::new();
+        for i in 0..b.len().min(a.len()) {
+            if a.get(i) != b.get(i) {
+                if let Some(p) = owner.get(&i) {
+                    out.push(format!("{}.{}", p, self.sigs[i].name));
+                }
+            }
+            if out.len() >= 6 {
+                out.push("…".into());
+                break;
+            }
+        }
+        out.join(", ")
+    }
     /// Build the per-design edge-event table (idempotent).  Resolution is
     /// deliberately conservative: only plain identifiers are resolved to a
     /// location, everything else keeps the generic path.
@@ -3685,6 +3765,205 @@ mod tests {
 
     fn sig_id(s: &Sim, name: &str) -> usize {
         s.scopes[s.top].signals[name]
+    }
+
+    /// A warning that names no net and no scope sends people hunting through a whole
+    /// design. The nets that differ between the two identical snapshots are the loop.
+    #[test]
+    fn an_oscillating_loop_names_the_nets_that_never_settle() {
+        let mut s = sim_for(
+            "module main(input clk, output wire a, output wire b);\n\
+             assign a = ~b;\n\
+             assign b = ~a;\n\
+             endmodule",
+        );
+        s.reset();
+        assert!(
+            s.warnings
+                .iter()
+                .any(|w| w.contains("oscillates") && w.contains("main.a") && w.contains("main.b")),
+            "the message has to say what will not settle: {:?}",
+            s.warnings
+        );
+    }
+
+    /// A task with an argument list is the shape every testbench reaches for. There are no
+    /// call frames, so the call becomes a block in the caller: the actuals are copied into
+    /// the formals, the body runs, and the `output`/`inout` formals are copied back out.
+    #[test]
+    fn a_task_with_arguments_copies_in_and_copies_back_out() {
+        let mut s = sim_for(
+            "module main(input clk, output reg [7:0] sum);\n\
+             integer beats;\n\
+             task automatic run_case(input [7:0] x, input [7:0] y, output [7:0] out, inout integer n);\n\
+               out = x + y;\n\
+               n = n + 1;\n\
+             endtask\n\
+             initial begin\n\
+               beats = 0;\n\
+               sum = 8'h00;\n\
+               run_case(8'h0A, 8'h05, sum, beats);\n\
+             end\n\
+             endmodule",
+        );
+        s.reset();
+        assert_eq!(
+            rd(&s, sig_id(&s, "sum")),
+            0x0F,
+            "the output formal reaches its actual"
+        );
+        assert_eq!(
+            rd(&s, sig_id(&s, "beats")),
+            1,
+            "the inout formal reaches its actual"
+        );
+    }
+
+    /// The same task called twice with different actuals must not keep the first call's
+    /// formals: the copy-in is a copy, not a one-time binding.
+    #[test]
+    fn a_second_call_to_the_same_task_gets_its_own_actuals() {
+        let mut s = sim_for(
+            "module main(input clk, output reg [7:0] sum);\n\
+             task automatic add(input [7:0] x, input [7:0] y, output [7:0] out);\n\
+               out = x + y;\n\
+             endtask\n\
+             initial begin\n\
+               sum = 8'h00;\n\
+               add(8'h01, 8'h02, sum);\n\
+               add(8'h10, 8'h20, sum);\n\
+             end\n\
+             endmodule",
+        );
+        s.reset();
+        assert_eq!(
+            rd(&s, sig_id(&s, "sum")),
+            0x30,
+            "the second call's numbers win"
+        );
+    }
+
+    /// A function whose body is one `return <expr>;` is the one shape that can be evaluated
+    /// where it is called, and a testbench's address helpers are exactly that.
+    #[test]
+    fn a_function_of_one_return_is_evaluated_at_its_call() {
+        let mut s = sim_for(
+            "module main(input clk, output reg ok);\n\
+             function automatic [15:0] addr_of(input [15:0] addr, input int lane);\n\
+               return addr * 4 + lane;\n\
+             endfunction\n\
+             initial ok = (addr_of(16'h0010, 1) == 16'h0041);\n\
+             endmodule",
+        );
+        s.reset();
+        assert_eq!(
+            rd(&s, sig_id(&s, "ok")),
+            1,
+            "the actuals must reach the return expression"
+        );
+    }
+
+    /// A function that is not that shape — locals and statements between its returns — needs
+    /// a frame svboard does not have. It used to be skipped and every call answered zero,
+    /// which can nod along with a check. Now the declaration says so, and the call reads
+    /// unknown, which fails one.
+    #[test]
+    fn a_function_that_cannot_be_inlined_is_said_and_reads_unknown() {
+        let src = "module main(input clk, output reg [7:0] v);\n\
+             function automatic [7:0] not_inlined(input [7:0] a);\n\
+               integer t;\n\
+               t = a + 1;\n\
+               return t[7:0];\n\
+             endfunction\n\
+             initial v = not_inlined(8'h7F);\n\
+             endmodule";
+        let diags = crate::diag::check("test.sv", src);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.msg.contains("function 'not_inlined' is not modelled")),
+            "the declaration must say what svboard cannot do: {diags:?}"
+        );
+        let toks = lexer::tokenize(src);
+        let mut p = parser::Parser::new(toks, "test.v");
+        let design = p.parse_design();
+        let mut s = Sim::new(design);
+        s.build("main");
+        s.reset();
+        let v = sig_id(&s, "v");
+        let bits = s
+            .read_loc(&Loc {
+                sig: v,
+                path: vec![],
+                lo: 0,
+                w: s.sigs[v].w,
+            })
+            .bits;
+        assert!(
+            bits.iter().any(|b| matches!(b, Bit::X)),
+            "a call to it must not answer zero: {bits:?}"
+        );
+    }
+
+    /// A call by a name the design never declared is the same trap. It used to answer zero,
+    /// which let a whole check list run green against a typo.
+    #[test]
+    fn a_call_to_a_function_the_design_never_declared_reads_unknown() {
+        let mut s = sim_for(
+            "module main(input clk, output reg [7:0] v);\n\
+             initial v = typo_helper(8'h01);\n\
+             endmodule",
+        );
+        s.reset();
+        let v = sig_id(&s, "v");
+        let bits = s
+            .read_loc(&Loc {
+                sig: v,
+                path: vec![],
+                lo: 0,
+                w: s.sigs[v].w,
+            })
+            .bits;
+        assert!(
+            bits.iter().all(|b| matches!(b, Bit::X)),
+            "an unknown call must not answer zero: {bits:?}"
+        );
+    }
+
+    /// An event control inside a task, or a `return` in the middle of one, is real syntax
+    /// whose semantics svboard lacks. It used to land in the expression parser, where one
+    /// `@(negedge clk)` came out as a syntax error plus two invented task calls.
+    #[test]
+    fn a_task_body_that_waits_for_an_edge_is_one_honest_note() {
+        let src = "module main(input clk, output reg [7:0] s);\n\
+             task automatic step(input [7:0] v, output [7:0] out);\n\
+               out = v;\n\
+               if (v > 8'h10) return;\n\
+               @(negedge clk);\n\
+             endtask\n\
+             initial begin\n\
+               s = 8'h00;\n\
+               step(8'h03, s);\n\
+             end\n\
+             endmodule";
+        let diags = crate::diag::check("test.sv", src);
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.msg.contains("expected ')'") || d.msg.contains("task call 'negedge'")),
+            "one `@` must not become a syntax error and two made-up calls: {diags:?}"
+        );
+        let mut p = parser::Parser::new(lexer::tokenize(src), "test.v");
+        let design = p.parse_design();
+        let mut s = Sim::new(design);
+        s.build("main");
+        assert!(
+            s.warnings
+                .iter()
+                .any(|w| w.contains("event control inside a process is not modelled")),
+            "the wait has to be said out loud: {:?}",
+            s.warnings
+        );
     }
 
     /// An element of an unpacked array can be named two ways: the engine's own
@@ -4249,7 +4528,13 @@ mod tests {
             "module main(input clk); always @(posedge clk) loop(); task loop; loop(); endtask endmodule"
         ), "recursive.v");
         p.parse_design();
-        assert!(p.errors.iter().any(|e| e.contains("unsupported task call 'loop'")));
+        assert!(
+            p.errors
+                .iter()
+                .any(|e| e.contains("task 'loop' calls itself; recursive tasks are unsupported")),
+            "recursion has to be named in the error: {:?}",
+            p.errors
+        );
     }
 
     #[test]
@@ -5710,6 +5995,56 @@ mod semantics_regressions {
         assert_eq!(hex(&sim, "jn"), "ff");
     }
 }
+
+/// Substitute the actuals for the formals of a function whose body is being inlined into
+/// a call. The formal's name is what the body says, and it is replaced only where it is
+/// that bare name: `Expr::Scoped` is walked because `pkg::formal` means the package's, not
+/// the argument's, but a scoped name whose first piece is the formal is still a reference
+/// to it.
+fn subst(e: &Expr, map: &HashMap<String, Expr>) -> Expr {
+    match e {
+        Expr::Id(n) => map.get(n).cloned().unwrap_or_else(|| Expr::Id(n.clone())),
+        Expr::Scoped(p) => match map.get(p.first().unwrap_or(&String::new())) {
+            Some(first) => {
+                let mut out = first.clone();
+                // `formal.field` keeps its field access.
+                for piece in &p[1..] {
+                    out = Expr::Field(Box::new(out), piece.clone());
+                }
+                out
+            }
+            None => Expr::Scoped(p.clone()),
+        },
+        Expr::Field(a, f) => Expr::Field(Box::new(subst(a, map)), f.clone()),
+        Expr::Index(a, i) => Expr::Index(Box::new(subst(a, map)), Box::new(subst(i, map))),
+        Expr::Range(a, m, l) => Expr::Range(
+            Box::new(subst(a, map)),
+            Box::new(subst(m, map)),
+            Box::new(subst(l, map)),
+        ),
+        Expr::Part(a, b, w) => Expr::Part(
+            Box::new(subst(a, map)),
+            Box::new(subst(b, map)),
+            Box::new(subst(w, map)),
+        ),
+        Expr::Concat(v) => Expr::Concat(v.iter().map(|a| subst(a, map)).collect()),
+        Expr::Repeat(n, x) => Expr::Repeat(Box::new(subst(n, map)), Box::new(subst(x, map))),
+        Expr::Unary(op, x) => Expr::Unary(op, Box::new(subst(x, map))),
+        Expr::Bin(op, a, b) => Expr::Bin(op, Box::new(subst(a, map)), Box::new(subst(b, map))),
+        Expr::Ternary(c, t, f) => Expr::Ternary(
+            Box::new(subst(c, map)),
+            Box::new(subst(t, map)),
+            Box::new(subst(f, map)),
+        ),
+        Expr::Cast(w, v) => Expr::Cast(Box::new(subst(w, map)), Box::new(subst(v, map))),
+        Expr::Call(n, a) => Expr::Call(n.clone(), a.iter().map(|x| subst(x, map)).collect()),
+        Expr::PostOp(op, x) => Expr::PostOp(op, Box::new(subst(x, map))),
+        other => other.clone(),
+    }
+}
+
+/// How many bits svboard gives a `string` signal.
+pub const STRING_BITS: usize = 64 * 8;
 
 /// Pack a string the way Verilog does: eight bits per character, first character most
 /// significant, which is what makes `"abc"` the value 24'h616263.

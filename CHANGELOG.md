@@ -13,6 +13,33 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **Tasks take arguments, and functions come back.** `task automatic run_case(input string
+  name, output [7:0] got)` used to be reported as `task 'run_case' with arguments is
+  unsupported`, and a call to it as `unsupported task call 'run_case'`, because svboard had no
+  call frames — so the testbench in front of you is the one that reaches for it on the first
+  line. There is no frame: the call becomes its own block in the caller, the actuals are copied
+  into the formals, the body runs, and the `output`/`inout` formals are copied back onto the
+  actuals. A `function` whose body is one `return <expr>;` — `addr_of`, the address helpers —
+  is evaluated where it is called, with the actuals substituted for the formals. What needs a
+  real frame (a function with locals and statements around its returns, recursion) is now
+  reported **at the declaration**, and a call to it, or to a name the design never declared,
+  reads **unknown** instead of the `0` it answered before: a zero can nod along with a check,
+  an unknown fails it.
+- **A task body that waits is said once, not shredded.** `@(negedge clk)` inside a task fell
+  into the expression parser and came out as `expected ')' near 'clk'` plus two invented task
+  calls; `return` in the middle of a body vanished. Both are real syntax whose *semantics*
+  svboard lacks, so they are parsed, reported once as `event control inside a process is not
+  modelled` / `an early return in a task is not modelled`, and the statement runs in sequence.
+- **A declaration is a declaration in a procedural block, whatever the type.** `string prefix;`
+  used to degrade into `unsupported task call 'string'`. A procedural local is still a 32-bit
+  two-state cell, and it says so for `string` and `real`; a module-level `string` is a
+  64-character field, which is long enough for the label a failing testbench prints.
+- **The oscillation warning names the nets that will not settle.** `combinational simulation
+  oscillates and did not settle` across a whole design is a dead end; it now lists the signals
+  whose readings differ between the two identical snapshots, with their scope paths, which is
+  how `always #(CLK_PRD/2) clk = ~clk;` — a clock svboard's cycle engine cannot hold still —
+  identifies itself as `tb_output_stage.clk, tb_output_stage.uut.clk`.
+
 - **The editor's right-click menu, and the word you are looking at.** Right-clicking the text
   offers **Cut, Copy, Paste** (greyed when there is nothing to act on), **Select All**,
   **Find / Replace**, **Toggle Comment** and **Go to Definition**, each labelled with the

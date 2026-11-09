@@ -132,12 +132,25 @@ does not validate delayed processes or arbitrary timed stimulus.
 
 The simulator processes named rising/falling edge signals, including derived
 clocks and asynchronous resets, until they settle. It supports module-local
-tasks without arguments by expanding them into their callers; recursive tasks
-and task arguments are unsupported — a `task` with an argument list is reported
-as such rather than silently mis-parsed. This remains a two-state, cycle-oriented
-simulator without general procedural timing or four-state net resolution.
+tasks by expanding them into their callers, with the arguments copied in and the
+`output`/`inout` arguments copied back out. A `function` whose body is a single
+`return <expr>;` is evaluated where it is called, which covers the helpers a
+testbench writes. Recursive tasks, and anything that needs a call frame — a
+function with locals and statements around its returns, a function that calls
+itself — are reported at the declaration, and a call to one, or to a name the
+design never declared, reads unknown rather than the zero it used to answer, so a
+missing helper cannot pass a check. A `return` or an `@(edge)` inside a task is
+real syntax whose semantics svboard lacks: it is parsed, said out loud once, and
+the statement runs in sequence rather than on an edge. The argument cells are the
+caller's two-state integers of at most 127 bits, and a procedural local is a
+32-bit integer, so a `string` or `real` argument or local loses what it was; a
+module-level `string` is a 64-character field, which is enough for the label a
+failing testbench prints. This remains a two-state, cycle-oriented simulator
+without general procedural timing or four-state net resolution.
 Combinational logic iterates until the end-of-pass signal values stabilize,
-with warnings for a detected two-pass oscillation or after 1,024 passes. This
+with warnings for a detected two-pass oscillation — naming the signals still
+flipping, so a `always #5 clk = ~clk;` clock, which cycle-based simulation cannot
+hold still, identifies itself — or after 1,024 passes. This
 is not an event scheduler and does not model intermediate glitches.
 Elaboration warnings flag procedural delays, X/Z literals and inout ports
 encountered by the parser, but do not cover every unsupported timing or

@@ -65,6 +65,26 @@ pub enum Expr {
     Str(String),
 }
 
+/// One formal of a task or function: its name, its direction, and the type as written.
+#[derive(Clone, Debug)]
+pub struct Formal {
+    pub name: String,
+    /// `input`, `output` or `inout`.
+    pub dir: String,
+    pub ty: Option<PType>,
+}
+
+/// A `function` declaration. `ret_expr` is the single `return` expression when the body
+/// is exactly that one statement and does not name the function itself; `None` means
+/// svboard cannot inline it, which is also when the parser said so out loud.
+#[derive(Clone, Debug)]
+pub struct FuncDef {
+    pub name: String,
+    pub formals: Vec<Formal>,
+    pub ret: Option<PType>,
+    pub ret_expr: Option<Expr>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Param {
     pub name: String,
@@ -127,7 +147,14 @@ pub struct Always {
 pub enum GenItem {
     Assign(Expr, Expr),
     Always(Always),
-    Task(String, Stmt),
+    /// A module-level `task`, with its argument list kept so a call can bind its
+    /// actuals. The parser expands the body into the caller — actuals in, the body,
+    /// outputs back out — because svboard has no call frames.
+    Task(String, Stmt, Vec<Formal>),
+    /// A module-level `function`. The one shape svboard can evaluate in the middle of an
+    /// expression is a body that is a single `return <expr>;`; anything else keeps its
+    /// definition so a call can say so instead of answering zero.
+    Function(FuncDef),
     /// Module-level `initial` block: initialization statements executed once
     /// at time 0 (see `Sim::run_initials`).
     Initial(Stmt),

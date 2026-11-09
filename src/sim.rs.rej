@@ -1,0 +1,10 @@
+--- src/sim.rs
++++ src/sim.rs
+@@ -443,7 +456,6 @@ impl Sim {
+         true
+     }
+ 
+-
+     /// True when an expression holds no name that could change: a literal, or a
+     /// constant built only out of literals.  Anything else has to be re-evaluated
+     /// each pass, because writing it once at elaboration would freeze a live value.
