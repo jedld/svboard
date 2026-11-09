@@ -5981,6 +5981,18 @@ fn bundled_example() -> Option<String> {
 /// middle of the window and stack in a narrow one. Stacking them always made the card
 /// taller than a short window — with a couple of recent projects in it, the last lines
 /// fell behind a scrollbar nobody was told about.
+/// How wide the card's content is allowed to be, and the air it keeps from the left
+/// and right of the middle. Nothing may sit flush against the panel's border — a
+/// button whose edge is the panel's edge is not read as a button — and on a wide
+/// screen the card stays a card rather than stretching across the window.
+fn welcome_block(width: f32) -> (f32, f32) {
+    const MIN_PAD: f32 = 18.0;
+    const MAX_CARD: f32 = 1_040.0;
+    let content = (width - 2.0 * MIN_PAD).max(240.0).min(MAX_CARD);
+    let pad = ((width - content) * 0.5).max(MIN_PAD);
+    (content, pad)
+}
+
 fn welcome_card(
     ui: &mut egui::Ui,
     th: &Theme,
@@ -5991,62 +6003,87 @@ fn welcome_card(
 ) -> Welcome {
     let mut chose = Welcome::Nothing;
     let avail = ui.available_size();
+    let (content, pad) = welcome_block(avail.x);
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .max_width(avail.x)
         .show(ui, |ui| {
             ui.push_id("welcome-card", |ui| {
-                ui.set_max_width(avail.x.min(1_040.0));
-                let width = ui.available_width();
-                ui.add_space((avail.y * 0.04).clamp(6.0, 28.0));
+                // The card is set back from the edges of the middle rather than filling
+                // it. Flush is not a layout: a button that ends where the panel ends is
+                // not read as a button, and the words beside it look clipped.
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-                    theme::paint_icon(ui.painter(), r, theme::Icon::Chip, th.accent, th.board);
-                    ui.add_space(8.0);
+                    ui.add_space(pad);
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("svboard").size(24.0).color(th.text));
-                        ui.label(egui::RichText::new(version).size(12.0).color(th.dim));
+                        ui.set_max_width(content);
+                        let width = ui.available_width();
+                        ui.add_space((avail.y * 0.04).clamp(6.0, 28.0));
+                        ui.horizontal(|ui| {
+                            let (r, _) =
+                                ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                            theme::paint_icon(
+                                ui.painter(),
+                                r,
+                                theme::Icon::Chip,
+                                th.accent,
+                                th.board,
+                            );
+                            ui.add_space(8.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new("svboard").size(24.0).color(th.text),
+                                );
+                                ui.label(egui::RichText::new(version).size(12.0).color(th.dim));
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "an interactive circuit board: open a folder, read the design, drive it",
+                                )
+                                .color(th.text),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(14.0);
+                        let (two_columns, row_w) = welcome_layout(width);
+                        if two_columns {
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::TOP),
+                                |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_width(row_w);
+                                        chose =
+                                            welcome_actions(ui, th, row_w, recents, example, busy);
+                                    });
+                                    ui.add_space(28.0);
+                                    ui.vertical(|ui| {
+                                        welcome_areas(ui, th, ui.available_width());
+                                    });
+                                },
+                            );
+                        } else {
+                            // The column is centred by indenting it inside a horizontal
+                            // row — `vertical_centered_justified` is deliberately not used
+                            // anywhere in this card: its justify flag stretches whatever it
+                            // is given to the full width, so a row that asked for 460 px got
+                            // the whole panel.
+                            let row_pad = ((width - row_w) * 0.5).max(0.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(row_pad);
+                                ui.vertical(|ui| {
+                                    ui.set_width(row_w);
+                                    chose =
+                                        welcome_actions(ui, th, row_w, recents, example, busy);
+                                });
+                            });
+                            ui.add_space(10.0);
+                            welcome_areas(ui, th, width);
+                        }
+                        ui.add_space(pad * 0.5);
                     });
                 });
-                ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(
-                            "an interactive circuit board: open a folder, read the design, drive it",
-                        )
-                        .color(th.text),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(14.0);
-                let (two_columns, row_w) = welcome_layout(width);
-                if two_columns {
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(row_w);
-                            chose = welcome_actions(ui, th, row_w, recents, example, busy);
-                        });
-                        ui.add_space(28.0);
-                        ui.vertical(|ui| {
-                            welcome_areas(ui, th, ui.available_width());
-                        });
-                    });
-                } else {
-                    // The column is centred by indenting it inside a horizontal row —
-                    // `vertical_centered_justified` is deliberately not used anywhere in
-                    // this card: its justify flag stretches whatever it is given to the
-                    // full width, so a row that asked for 460 px got the whole panel.
-                    let pad = ((width - row_w) * 0.5).max(0.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(pad);
-                        ui.vertical(|ui| {
-                            ui.set_width(row_w);
-                            chose = welcome_actions(ui, th, row_w, recents, example, busy);
-                        });
-                    });
-                    ui.add_space(10.0);
-                    welcome_areas(ui, th, width);
-                }
             });
         });
     chose

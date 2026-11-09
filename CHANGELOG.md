@@ -31,6 +31,13 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   debounced, and the walk runs on a worker that is dropped the moment the query changes.
   `regex` 1.13 joins the dependencies for this; `THIRD_PARTY_NOTICES.md` was regenerated.
 
+### Fixed
+
+- **The welcome card keeps its margins.** An empty window's "Open folder…", "New design…"
+  and the rest sat flush against the edge of the middle panel, and at wide sizes their rows
+  ran the full width of the window. The card now keeps padding at every width and its text
+  wraps inside it.
+
 ## [0.2.0] - 2026-11-09
 
 Seven days of work after the first release, most of it spent on the parts that were
