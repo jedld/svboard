@@ -3,7 +3,9 @@
 # redistribute on its own terms. The files stay in the repository for
 # interoperability testing and differential checks; a packaged release does not
 # carry them. See LICENSE_AUDIT.md.
+examples/upstream  export-ignore
 examples/upstream/*  export-ignore
+tests/capstone/picorv32  export-ignore
 tests/capstone/picorv32/*  export-ignore
 
 # Text, so diffs and `cargo fmt` behave the same on every machine.
