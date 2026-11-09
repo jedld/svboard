@@ -8,6 +8,8 @@ pub struct BuildInfo {
     pub version: &'static str,
     pub git_hash: &'static str,
     pub git_branch: &'static str,
+    /// nearest release tag, `unknown` if the repository has none yet
+    pub git_tag: &'static str,
     pub git_dirty: bool,
     pub build_date: &'static str,
     pub rustc: &'static str,
@@ -23,6 +25,7 @@ pub const BUILD: BuildInfo = BuildInfo {
     version: env!("CARGO_PKG_VERSION"),
     git_hash: env!("SVBOARD_GIT_HASH"),
     git_branch: env!("SVBOARD_GIT_BRANCH"),
+    git_tag: env!("SVBOARD_GIT_TAG"),
     git_dirty: matches!(env!("SVBOARD_GIT_DIRTY").as_bytes(), b"true"),
     build_date: env!("SVBOARD_BUILD_DATE"),
     rustc: env!("SVBOARD_RUSTC"),
@@ -53,12 +56,41 @@ impl BuildInfo {
         )
     }
 
+    /// What release this build came from: the tag it sits on, or the nearest one
+    /// plus how many commits past it — which is what tells someone reading a bug
+    /// report whether the fix they want has been released yet.
+    pub fn release(&self) -> String {
+        if self.git_tag == "unknown" || self.git_tag.is_empty() {
+            self.version.to_string()
+        } else {
+            self.git_tag.trim_start_matches('v').to_string()
+        }
+    }
+
+    /// `0.2.0 · release · 081da22` — the line a welcome screen or a title bar shows.
+    /// When the build sits past the newest tag, the line says so, because "0.2.0" alone
+    /// would suggest the released thing when it is really the next thing.
+    pub fn version_line(&self) -> String {
+        let line = format!(
+            "{} \u{b7} {} \u{b7} {}",
+            self.version,
+            self.profile,
+            self.revision()
+        );
+        if self.release() == self.version {
+            line
+        } else {
+            format!("{line} \u{b7} past {}", self.release())
+        }
+    }
+
     /// Multi-line report suitable for pasting into a bug report.
     pub fn report(&self) -> String {
         format!(
-            "{}\nversion:  {}\nrevision: {} (branch {})\nbuilt:    {}\ntarget:   {} [{}]\ncompiler: {}\nrepo:     {}\n",
+            "{}\nversion:  {}\ntag:      {}\nrevision: {} (branch {})\nbuilt:    {}\ntarget:   {} [{}]\ncompiler: {}\nrepo:     {}\n",
             self.name,
             self.version,
+            self.git_tag,
             self.revision(),
             self.git_branch,
             self.build_date,
@@ -247,6 +279,16 @@ mod tests {
     fn build_info_is_populated() {
         assert_eq!(BUILD.name, "svboard");
         assert!(!BUILD.version.is_empty());
+        // formal version control has to be visible from the inside: the tag this
+        // build was cut from, and the one line the welcome screen shows
+        let b = BUILD.clone();
+        assert!(!b.version_line().is_empty(), "a version line for the UI");
+        assert!(
+            b.version_line().contains(b.version),
+            "and it names the version: {}",
+            b.version_line()
+        );
+        assert!(!b.release().is_empty(), "a release name even before any tag");
         assert!(BUILD.authors.contains("Dayo"));
         assert!(!BUILD.profile.is_empty() && !BUILD.target.is_empty());
     }

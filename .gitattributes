@@ -1,0 +1,27 @@
+# Licensing boundary, not line endings: `git archive` (and the GitHub source
+# download) leave out the material this project does not own the rights to
+# redistribute on its own terms. The files stay in the repository for
+# interoperability testing and differential checks; a packaged release does not
+# carry them. See LICENSE_AUDIT.md.
+examples/upstream/*  export-ignore
+tests/capstone/picorv32/*  export-ignore
+
+# Text, so diffs and `cargo fmt` behave the same on every machine.
+*.rs text eol=lf
+*.sv text eol=lf
+*.svh text eol=lf
+*.v text eol=lf
+*.vh text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.desktop text eol=lf
+*.svg text eol=lf
+Makefile text eol=lf
+*.sh text eol=lf
+
+# Binary, never to be treated as text or diffed.
+*.rgba binary
+*.png binary
+*.vcd text eol=lf

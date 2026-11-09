@@ -98,7 +98,7 @@ output-line ranges that arrived through an `` `include ``, and
 declares itself. Two rules depend on that list: the top is chosen among the
 opened file's own modules (so `` `include ``ing a busy helper cannot steal the
 board — Johnson.v used to draw DFlipFlop.v), and a dependency is ambiguous only
-between files that *declare* it (examples/RippleUp.v used to fail outright
+between files that *declare* it (examples/upstream/RippleUp.v used to fail outright
 because Johnson.v contains DFlipFlop through an include of DFlipFlop.v). A `.f`
 filelist keeps the plain `pick_top` heuristic instead. On the board, port
 name/value pills are painted *inside* their scope's border, so `layout::edge_w`
@@ -449,8 +449,41 @@ Key points when editing this area:
   fold caches, `expanded`, `browser_path`, `tree_sel`, a pending delete and an
   inline rename. A move that updates only the clicked row leaves a tab pointing
   at a file that no longer exists.
-- `examples/` are third-party Verilog for interop testing; don't "fix" them —
-  fix the parser/elaborator so they load.
+- `examples/upstream/` is third-party Verilog kept for interop testing: never edit it,
+  never re-license it, and fix the parser/elaborator when it fails to load. The folder
+  is `export-ignore` in `.gitattributes` because its provenance is unrecorded — read
+  `examples/upstream/PROVENANCE.md` and `LICENSE_AUDIT.md` before touching it, and put
+  anything genuinely new from outside the repository in a folder with a `PROVENANCE.md`
+  (URL, revision, sha256, licence) *before* committing it, not after.
+- Packaging has to honour that boundary as well as git does: `make install` copies the
+  examples to `$PREFIX/share/svboard/examples` **excluding** `examples/upstream`, and
+  installs `LICENSE-MIT`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md` beside them. A
+  binary in `~/.local/bin` with no licence next to it is a licence nobody can read.
+  `make notices-check` (part of `make ci`) compares the generated file by content rather
+  than by `git diff`, so it also works from a source archive.
+
+## The first screen (welcome card)
+
+An empty window is a documented state, not a fallback: `App::new` loads **no** design.
+`welcome_wanted(loaded, no boxes, no open tabs)` decides whether to draw the card, and
+it is false the moment a board or a text tab exists — the card that keeps coming back
+over someone's work is worse than no card.
+
+- `welcome_card` returns a `Welcome` intent (`OpenFolder` / `OpenDesign` / `NewDesign` /
+  `Demo(path)` / `Recent(path)`) and `App::welcome` performs it. A help screen that
+  *implements* its own version of "open a folder" is a help screen that goes stale.
+- `bundled_example()` looks in the source tree, the exe's dir, and
+  `<exe>/../share/svboard/examples` — that is what makes "load the bundled counter" mean
+  the same thing from `./run.sh` and from an installed launcher.
+- Every line of prose in the card is an `egui::Label` with `.wrap()`. Galleys do not wrap
+  on their own and `Label` is not inserted in `horizontal_wrapped` rows, so an unwrapped
+  sentence runs past the middle panel and loses a word off the edge — the test asserts no
+  galley is wider than the panel.
+- `welcome_layout(width)` is pure: two columns past 700 px, one below, with the action
+  rows bounded either way. Keep it a function of width, not of painted state.
+- Do **not** centre a column with `vertical_centered_justified`: its `justify` flag
+  stretches everything inside to the full available width, so a row asked for 460 px was
+  handed a 900 px panel. Indent inside a `horizontal` row instead.
 
 ## Following a declaration (Ctrl+Click / F12)
 
@@ -506,11 +539,32 @@ different file between runs).
 - egui decides hover against the **previous** frame's widgets, so a headless board test must
   paint twice before the canvas (or a chip) is known to be under the pointer.
 
-## Releasing / packaging bits
+## Releases / packaging bits
 
-- `Makefile` targets: `build`, `run`, `debug`, `check`, `install`
-  (`~/.local/bin`), `desktop` (XDG menu entry via `run.sh` + `svboard.svg`),
-  `uninstall`, `clean`.
+A release is a version number, a CHANGELOG entry and a tag — all three, in that order.
+`build.rs` feeds `git describe --tags` into the binary, so the tag is what a bug report
+names (`svboard --version`, the About window); a release without a tag is a build nobody
+can identify later.
+
+1. Put the work under `[Unreleased]` in `CHANGELOG.md` as it lands; say what a person can
+   now do that they could not before, not which files were touched.
+2. To release: move that text under `## [X.Y.Z] - YYYY-MM-DD`, bump `version` in
+   `Cargo.toml` (semver: breaking API → major, new behaviour → minor, fixes → patch),
+   run `make ci`, commit as `release: X.Y.Z`, then `git tag -a vX.Y.Z -m "svboard X.Y.Z"`
+   and push both (`git push && git push --tags`).
+3. `THIRD_PARTY_NOTICES.md` is generated (`make notices`); `make notices-check` says when
+   it no longer matches the crate graph, which is what a dependency change has to clear.
+   A distributed binary must carry it — the OFL/UFL font licences require the text to
+   accompany the fonts compiled into the binary.
+4. A release archive must not carry `examples/upstream/` while its licence is unresolved
+   (`.gitattributes` keeps it out of `git archive`); `tests/capstone/picorv32` may be
+   shipped with its `COPYING`.
+
+- `Makefile` targets: `build`, `run`, `debug`, `check`, `test`, `parity`,
+  `parity-extended`, `capstone`, `ci`, `notices`, `notices-full`, `notices-check`,
+  `install` (`~/.local/bin`, which also installs `examples/` under
+  `$PREFIX/share/svboard` so an installed binary can offer them), `desktop` (XDG menu
+  entry via `run.sh` + `svboard.svg`), `uninstall`, `clean`.
 - `run.sh` is the self-building launcher the desktop entry points at.
 - `python/svboard.py` is the testbench SDK embedded into the binary; keep the
   API in `pytb.rs`, the SDK docstring, and `examples/python/` in sync.

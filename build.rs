@@ -27,6 +27,13 @@ fn main() {
         run("git", &["rev-parse", "--abbrev-ref", "HEAD"])
     );
     println!("cargo:rustc-env=SVBOARD_GIT_DIRTY={dirty}");
+    // The release tag, formal version control made visible: `git describe` says
+    // `v0.2.0` for a tagged build and `v0.2.0-14-gabc1234` between tags, so a bug
+    // report names the release it came from instead of only a hash.
+    println!(
+        "cargo:rustc-env=SVBOARD_GIT_TAG={}",
+        run("git", &["describe", "--tags", "--abbrev=0"])
+    );
     println!(
         "cargo:rustc-env=SVBOARD_BUILD_DATE={}",
         run("date", &["-u", "+%Y-%m-%d %H:%M UTC"])

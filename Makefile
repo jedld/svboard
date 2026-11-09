@@ -2,7 +2,7 @@
 #
 #   make            # build a release binary
 #   make run        # build (if needed) and launch the GUI
-#   make ARGS=examples/16by1_hier.v run
+#   make ARGS=examples/upstream/16by1_hier.v run
 #   make debug      # build a debug binary
 #   make check      # headless elaboration self-test on the bundled examples
 #   make test       # full Rust test suite
@@ -13,7 +13,8 @@
 #   make capstone-list    # list capstone fixtures
 #   make parity-random    # seeded random differential fixtures (SEED=, N=, VECTORS=)
 #   make stats FILE=… CYCLES=…  # elaboration/simulation/schematic/memory numbers
-#   make ci           # the full required gate sequence, exactly as CI runs it#   make install    # copy the binary into ~/.local/bin (override: PREFIX=…)
+#   make ci           # the full required gate sequence, exactly as CI runs it
+#   make notices      # regenerate THIRD_PARTY_NOTICES.md from the crate graph#   make install    # copy the binary into ~/.local/bin (override: PREFIX=…)
 #   make desktop    # install an app-menu entry (GNOME/KDE) pointing at run.sh
 #   make uninstall  # remove installed binary + desktop entry
 #   make clean
@@ -76,6 +77,7 @@ parity-random: build
 # a skipped tool, a mismatch, or an unexpected pass.
 ci: build
 	$(MAKE) test
+	$(MAKE) notices-check
 	$(MAKE) parity
 	$(MAKE) parity-extended
 	$(MAKE) capstone
@@ -102,10 +104,33 @@ capstone: build
 capstone-list: build
 	$(BIN) --capstone --list --tier all
 
+# Third-party notices: what the binary links and whose licences it must carry. The
+# file is generated because a hand-written one drifts from the dependency graph, and a
+# notices file that lies about a crate is worse than none. Regenerate whenever a
+# dependency changes; `notices-check` fails if the committed copy is stale.
+notices:
+	@python3 tools/notices.py
+
+notices-full:
+	@python3 tools/notices.py --full target/notices
+
+notices-check:
+	@python3 tools/notices.py --check
+
 install: build
 	@mkdir -p "$(BINDIR)"
 	install -m 0755 "$(BIN)" "$(BINDIR)/svboard"
-	@echo "installed $(BINDIR)/svboard"
+	@# the bundled examples go under $PREFIX/share so a GUI started from the launcher
+	@# can still offer them (see `bundled_example`); build droppings are not copied,
+	@# and neither is examples/upstream — borrowed sources whose terms are not settled,
+	@# which must not end up installed on someone's machine (examples/upstream/PROVENANCE.md)
+	@mkdir -p "$(PREFIX)/share/svboard"
+	@tar -C "$(HERE)" --exclude='*/_build' --exclude=__pycache__ --exclude=examples/upstream -cf - examples | tar -C "$(PREFIX)/share/svboard" -xf -
+	@# an installed copy carries its own licence terms: a binary in ~/.local/bin with no
+	@# licence beside it is a licence nobody can read
+	install -m 0644 "$(HERE)/LICENSE-MIT" "$(HERE)/LICENSE-APACHE" "$(PREFIX)/share/svboard/"
+	install -m 0644 "$(HERE)/THIRD_PARTY_NOTICES.md" "$(PREFIX)/share/svboard/"
+	@echo "installed $(BINDIR)/svboard and $(PREFIX)/share/svboard/examples"
 
 # The launcher is also what puts the right picture in the taskbar: a Wayland
 # session looks up the app id (set by the app to "svboard") in the installed
@@ -128,6 +153,7 @@ desktop: build
 
 uninstall:
 	rm -f "$(BINDIR)/svboard"
+	rm -rf "$(PREFIX)/share/svboard"
 	rm -f "$(APPDIR)/svboard.desktop"
 	rm -f "$(ICONDIR)/svboard.svg"
 	@for d in $(ICONDIRS); do rm -f "$(PREFIX)/share/icons/hicolor/$$d/apps/svboard.png"; done
