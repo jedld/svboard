@@ -643,6 +643,7 @@ pub fn expr_str(e: &Expr) -> String {
     match e {
         Expr::Unconnected => String::new(),
         Expr::Num(s) => s.clone(),
+        Expr::Str(s) => format!("\"{s}\""),
         Expr::SizedNum(w, d) => format!("{w}'{d}"),
         Expr::Id(n) => n.clone(),
         Expr::Scoped(v) => v.join("::"),
@@ -740,6 +741,10 @@ impl Builder<'_> {
             Expr::Unconnected => self.term("<unconnected>"),
             Expr::Num(s) => self.constant(s, e),
             Expr::SizedNum(..) | Expr::Scoped(_) => self.constant(&expr_str(e), e),
+            // A string has no place in a two-state gate graph: it is not a value the
+            // logic view can draw, so it stays an open terminal rather than a made-up
+            // constant.
+            Expr::Str(_) => self.term("<string>"),
             Expr::Id(n) => {
                 if let Some(&i) = env.vals.get(n) {
                     i

@@ -600,6 +600,44 @@ as the shell that produced it.
   block swallows the letter it is sitting on. Blinking needs repaints, and the dock already
   requests one per frame while a shell is focused or dead.
 
+## What the design prints itself
+
+A `$display` in a testbench, or a `$error` in a range guard, is the **design** talking, and
+the tool has to carry those lines without inventing or swallowing anything.
+
+- A string literal is **one token** (`lexer::Tok::Str`, escapes resolved once). Before
+  that, `$error("top: K = %0d exceeds the buffer", …)` lexed as a `%`, a word `0d`, the
+  word `exceeds` and a `:` — which the parser read as an unsupported task call, two more
+  task calls, and a stray ternary colon. One `"…"` produced four diagnostics and none of
+  them named the actual gap, so "the design has 4 syntax problems" was a lexer problem
+  wearing the design's clothes. Anything downstream that matches on tokens inherits that
+  mess; fix it at the lexer.
+- `Expr::Str` evaluates through `pack_str`: storage is **LSB-first**, so the *last*
+  character sits in the bottom byte and `"abc"` is `24'h616263`. `fmt_value`'s `%s` walks
+  bytes from the top for the same reason. Getting either backwards reads `"cba"`.
+- The print family (`$display`/`$write` + `b/o/h` siblings, `$strobe`, `$monitor`) and the
+  severity tasks (`$error`/`$warning`/`$info`/`$fatal`) queue into `Sim::prints` as
+  `Print { level, text }`; `Level` exists so a `$error` can be drawn in the console's
+  error colour instead of the reader guessing from the prose. `Sim::take_prints` empties
+  the queue — the App drains it into the Testbench console tab (the bottom dock), `--check`
+  prints `out:/info:/warn:/error:` lines. `MAX_PRINTS` caps one burst and appends one
+  notice, because a `$display` inside a combinational loop prints per settle pass.
+- A design that prints nothing is not the same as one that finished: `$finish`, `$stop`
+  and `$fatal` set `Sim::finished`, the App stops the clock and says why, and `reset()`
+  clears both the flag and the pending lines so the next run starts telling its own story.
+- Formatting keeps unknowns unknown: `%d` of `4'b1x00` is `x`, not a value invented out of
+  the digit that isn't there; `%b` keeps the `x` in place. `%0d` means minimal width (the
+  `0` is a flag, not a width), which is why testbenches are full of it.
+- The parser must not try to expand a `$`-led call as a user `task` (`expand_task_stmt`
+  returns early on `$`): there is no body here, and "unsupported task call '$display'"
+  attributed the message to **line 1** of the file because the fallback position is
+  `usize::MAX`. A `$`-led name is a system task; whether svboard implements it is the
+  simulator's question, answered once where the call is executed.
+
+Still a gap, and reported as one: a `task` **with an argument list** ("task 'run_case'
+with arguments is unsupported"). Task arguments mean port bindings and in/out direction
+semantics, which is a larger piece than printing.
+
 ## Following a declaration (Ctrl+Click / F12)
 
 `index::ProjectIndex` indexes text: `set(path, text, lang)` (hash-guarded) records

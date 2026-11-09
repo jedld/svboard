@@ -255,6 +255,29 @@ pub struct Env {
     pub locals: HashMap<String, i128>,
 }
 
+/// Who printed a line. The severity tasks are how a design says it disagrees with
+/// its testbench, so a `$error` has to arrive looking different from a `$display`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level {
+    Out,
+    Info,
+    Warn,
+    Error,
+}
+
+/// One line the design printed itself, as opposed to one the tool printed about it.
+#[derive(Clone, Debug)]
+pub struct Print {
+    pub level: Level,
+    pub text: String,
+}
+
+/// A design that prints inside a combinational loop can print on every settle pass.
+/// The console is a reading surface, not a firehose, so a burst stops at this many
+/// lines and says that it stopped.
+pub const MAX_PRINTS: usize = 200;
+const PRINT_LIMIT: &str = "…output limited: further printed lines were dropped";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EdgeKind {
     Posedge,
@@ -314,6 +337,12 @@ pub struct Sim {
     pub sigs: Vec<Sig>,
     pub top: usize,
     pub warnings: Vec<String>,
+    /// Lines the design printed with `$display`/`$write`/`$error` and friends, waiting
+    /// for the UI or the command line to take them.
+    pub prints: Vec<Print>,
+    /// `$finish`, `$fatal` or `$stop` has run: the design has said its last word, and a
+    /// run that keeps clocking after that is just waiting to be wrong again.
+    pub finished: bool,
     pub clk_sig: usize,
     pub clk_high: bool,
     pub cycles: u64,
@@ -567,6 +596,8 @@ impl Sim {
             sigs: Vec::new(),
             top: 0,
             warnings: Vec::new(),
+            prints: Vec::new(),
+            finished: false,
             clk_sig: usize::MAX,
             clk_high: false,
             cycles: 0,
@@ -1737,6 +1768,7 @@ impl Sim {
                 v = v.resize(*w, v.signed);
                 Ok(v)
             }
+            Expr::Str(s) => Ok(pack_str(s)),
             Expr::Id(n) => {
                 if let Some(v) = self.lookup_param(env, n) {
                     return Ok(Val::from_i128(v, 32));
@@ -2063,6 +2095,9 @@ impl Sim {
                         }
                         Ok(Val::from_i128(r as i128, 32))
                     }
+                    // `$sformatf` is how a testbench builds a message out of the same
+                    // format the print tasks use, so it goes through the same renderer.
+                    "$sformatf" | "$psprintf" => Ok(pack_str(&self.fmt_task(env, 'd', args))),
                     _ => Ok(Val::zero(32)),
                 }
             }
@@ -2416,6 +2451,148 @@ impl Sim {
         Val { bits, signed }
     }
 
+    /// The `$display` family, the severity tasks, and `$finish`/`$stop`. Returns true
+    /// when the call was one of them; anything else is left to the caller's
+    /// "unsupported task call" warning.
+    fn system_task(&mut self, env: &Env, name: &str, args: &[Expr]) -> bool {
+        // `$fatal(code, "…")` names its exit code before its message, so the code is
+        // dropped before the arguments are read as a format string and its fills.
+        let args = if name == "$fatal" && matches!(args.first(), Some(e) if !matches!(e, Expr::Str(_))) {
+            &args[1..]
+        } else {
+            args
+        };
+        // (bare conversion, whether the line ends here, who is speaking)
+        let (verb, newline, level) = match name {
+            "$display" => ('d', true, Level::Out),
+            "$displayb" => ('b', true, Level::Out),
+            "$displayo" => ('o', true, Level::Out),
+            "$displayh" => ('h', true, Level::Out),
+            "$write" => ('d', false, Level::Out),
+            "$writeb" => ('b', false, Level::Out),
+            "$writeo" => ('o', false, Level::Out),
+            "$writeh" => ('h', false, Level::Out),
+            "$strobe" => ('d', true, Level::Out),
+            // A monitor's rule is "print again when any of these change", which a
+            // cycle engine does not track. Printing when the statement runs gets the
+            // message out; the warning says which part was given up.
+            "$monitor" => {
+                self.warn("$monitor prints when its process runs, not on every change of its arguments");
+                ('d', true, Level::Out)
+            }
+            "$error" => ('d', true, Level::Error),
+            "$warning" => ('d', true, Level::Warn),
+            "$info" => ('d', true, Level::Info),
+            "$fatal" => {
+                self.finished = true;
+                ('d', true, Level::Error)
+            }
+            "$finish" | "$stop" => {
+                self.finished = true;
+                return true;
+            }
+            _ => return false,
+        };
+        let mut text = self.fmt_task(env, verb, args);
+        // The severity says which word the message carries: a line that only the reader
+        // can tell is an error is a line that gets read as routine output.
+        text = match level {
+            Level::Error => format!("{}{text}", if name == "$fatal" { "FATAL: " } else { "ERROR: " }),
+            Level::Warn => format!("WARNING: {text}"),
+            Level::Info | Level::Out => text,
+        };
+        if text.is_empty() && !newline {
+            return true;
+        }
+        self.push_print(level, text);
+        true
+    }
+
+    /// Take the printed lines, leaving the queue empty. The UI and the command line
+    /// both show them; neither of them wants to re-show last frame's.
+    pub fn take_prints(&mut self) -> Vec<Print> {
+        std::mem::take(&mut self.prints)
+    }
+
+    fn push_print(&mut self, level: Level, text: String) {
+        if self.prints.len() < MAX_PRINTS {
+            self.prints.push(Print { level, text });
+        } else if !self.prints.iter().any(|p| p.text == PRINT_LIMIT) {
+            self.prints.push(Print {
+                level: Level::Warn,
+                text: PRINT_LIMIT.into(),
+            });
+        }
+    }
+
+    /// Render one print call. The first argument is the format string and the rest fill
+    /// its conversions; `verb` is what a bare `%d`-style conversion means for this call,
+    /// which is how `$displayh` prints its arguments in hex without one.
+    fn fmt_task(&self, env: &Env, verb: char, args: &[Expr]) -> String {
+        let mut out = String::new();
+        let Some(first) = args.first() else {
+            return out;
+        };
+        let pattern = match first {
+            Expr::Str(s) => s.clone(),
+            other => fmt_value(&self.eval_expr(other, env).unwrap_or_else(|_| Val::zero(32)), verb),
+        };
+        let cs: Vec<char> = pattern.chars().collect();
+        let mut rest = args[1..].iter();
+        let mut i = 0usize;
+        while i < cs.len() {
+            if cs[i] != '%' {
+                out.push(cs[i]);
+                i += 1;
+                continue;
+            }
+            i += 1;
+            // flags, then width, then precision. `%0d` is the common one — width zero
+            // means "as few digits as the value needs", which is why testbenches write
+            // it instead of `%d`.
+            let mut left = false;
+            let mut zero = false;
+            while i < cs.len() && matches!(cs[i], '-' | '0' | '+' | ' ') {
+                left |= cs[i] == '-';
+                zero |= cs[i] == '0';
+                i += 1;
+            }
+            let mut width = 0usize;
+            while i < cs.len() && cs[i].is_ascii_digit() {
+                width = width * 10 + (cs[i] as usize - '0' as usize);
+                i += 1;
+            }
+            if i < cs.len() && cs[i] == '.' {
+                i += 1;
+                while i < cs.len() && cs[i].is_ascii_digit() {
+                    i += 1; // precision: whole values are printed whole
+                }
+            }
+            if i >= cs.len() {
+                out.push('%');
+                break;
+            }
+            let v = cs[i];
+            i += 1;
+            if v == '%' {
+                out.push('%');
+                continue;
+            }
+            let fill = match rest.next() {
+                Some(e) => self.eval_expr(e, env).unwrap_or_else(|_| Val::zero(32)),
+                None => Val::zero(32),
+            };
+            let verb = if "bBoOdDhHxXsScCtT".contains(v) { v } else { '%' };
+            if verb == '%' {
+                out.push('%');
+                out.push(v);
+                continue;
+            }
+            out.push_str(&pad(fmt_value(&fill, verb), width, left, zero));
+        }
+        out
+    }
+
     fn parse_num(&self, s: &str) -> Val {
         // Underscores are digit separators; whitespace may separate the base
         // specifier from the digits (`3'h 0000`, `{4'b 0001, 32'b 0}`).
@@ -2489,7 +2666,11 @@ impl Sim {
     fn exec(&mut self, env: &mut Env, st: &Stmt, mut pend: Option<&mut Vec<(Loc, Val)>>) {
         match st {
             Stmt::Empty => {}
-            Stmt::Call(name, _) => self.warn(format!("unsupported task call '{}'", name)),
+            Stmt::Call(name, args) => {
+                if !self.system_task(env, name, args) {
+                    self.warn(format!("unsupported task call '{}'", name));
+                }
+            }
             Stmt::Decl { vars } => {
                 // Block-level variable: a scope-local cell (width-agnostic,
                 // 32-bit int storage, like a for-loop counter). It shadows a
@@ -3429,6 +3610,11 @@ impl Sim {
             }
         }
         self.comb_settled_at = None;
+        // A reset starts the telling-over again: the lines the old run printed belong
+        // to that run, and a `$finish` that has already happened must not hold the new
+        // one still.
+        self.finished = false;
+        self.prints.clear();
         self.clk_high = false;
         self.cycles = 0;
         self.time_ns = 0.0;
@@ -4735,6 +4921,116 @@ mod tests {
         assert_eq!(p("OUT_PORTS"), 2, "default = other param of same module");
         assert_eq!(p("GROUPS"), 1, "localparam chain must see overrides");
     }
+
+    /// A testbench that cannot say what it saw leaves its failure a mystery, so the
+    /// `$display` family renders its format string the way the format says.
+    #[test]
+    fn the_print_tasks_format_what_they_are_given() {
+        let src = r#"module main(input logic clk);
+            logic [3:0] k;
+            initial begin
+                k = 4'd9;
+                $display("K = %0d %b %h %s %c", k, k, k, "hi", 8'h41);
+                $write("no newline");
+                $displayh("hex by default: %0d", k);
+            end
+        endmodule"#;
+        let mut sim = sim_for(src);
+        sim.reset();
+        let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
+        assert_eq!(
+            got,
+            vec!["K = 9 1001 9 hi A", "no newline", "hex by default: 9"],
+            "each conversion, in the order the call lists its values"
+        );
+    }
+
+    /// The severity tasks differ from a print in who is speaking, and `$finish` differs
+    /// from both by ending the run: clocking on past the point where the design said it
+    /// was done only produces more of whatever it is complaining about.
+    #[test]
+    fn a_severity_task_says_who_is_speaking_and_finish_ends_the_run() {
+        let src = r#"module main(input logic clk);
+            initial begin
+                $error("%0d exceeds %0d", 4'd9, 4'd2);
+                $warning("careful");
+                $info("noted");
+                $finish;
+            end
+        endmodule"#;
+        let mut sim = sim_for(src);
+        sim.reset();
+        let got = sim.take_prints();
+        let lines: Vec<(Level, String)> = got.iter().map(|p| (p.level, p.text.clone())).collect();
+        assert_eq!(
+            lines,
+            vec![
+                (Level::Error, "ERROR: 9 exceeds 2".into()),
+                (Level::Warn, "WARNING: careful".into()),
+                (Level::Info, "noted".into()),
+            ],
+            "the severity is part of the line, not something the reader guesses"
+        );
+        assert!(sim.finished, "$finish ends the run");
+    }
+
+    /// A digit that is unknown is not a digit that can be skipped past: `%d` of `4'b1x00`
+    /// is `x`, because any other answer invents a value the design never had.
+    #[test]
+    fn an_unknown_digit_stays_unknown_through_a_format() {
+        let src = r#"module main(input logic clk);
+            logic [3:0] k;
+            initial begin
+                k = 4'b1x00;
+                $display("%d %b %h", k, k, k);
+            end
+        endmodule"#;
+        let mut sim = sim_for(src);
+        sim.reset();
+        let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
+        assert_eq!(got, vec!["x 1x00 x".to_string()], "{got:?}");
+    }
+
+    /// `$sformatf` builds a message with the same format the print tasks use, so it goes
+    /// through the same renderer and packs into the register the same way a string
+    /// literal does.
+    #[test]
+    fn a_message_built_with_sformatf_reads_back_whole() {
+        let src = r#"module main(input logic clk);
+            logic [8*8-1:0] msg;
+            initial begin
+                msg = $sformatf("K=%0d", 4'd9);
+                $display("%s", msg);
+            end
+        endmodule"#;
+        let mut sim = sim_for(src);
+        sim.reset();
+        let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
+        assert_eq!(got, vec!["K=9".to_string()], "{got:?}");
+    }
+
+    /// A colon inside a message used to be read as the design's own colon: `$display`
+    /// became an unsupported task call, the words of the message became task calls after
+    /// it, and the colon tripped the ternary rule. One string, four diagnostics.
+    #[test]
+    fn a_message_with_a_colon_is_still_one_message() {
+        let src = r#"module main(input logic clk);
+            initial $display("accel_top: K = %0d exceeds the buffer", 4'd9);
+        endmodule"#;
+        let toks = lexer::tokenize(src);
+        let mut p = parser::Parser::new(toks, "test.v");
+        let design = p.parse_design();
+        assert!(p.errors.is_empty(), "no diagnostics from a colon in a string: {:?}", p.errors);
+        let mut sim = Sim::new(design);
+        sim.build("main");
+        sim.reset();
+        let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
+        assert_eq!(
+            got,
+            vec!["accel_top: K = 9 exceeds the buffer".to_string()],
+            "{got:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5412,5 +5708,145 @@ mod semantics_regressions {
         assert_eq!(hex(&sim, "qb"), "78");
         assert_eq!(hex(&sim, "jm"), "00");
         assert_eq!(hex(&sim, "jn"), "ff");
+    }
+}
+
+/// Pack a string the way Verilog does: eight bits per character, first character most
+/// significant, which is what makes `"abc"` the value 24'h616263.
+fn pack_str(s: &str) -> Val {
+    // Storage is LSB-first, so the *last* character is the byte at the bottom: "abc"
+    // becomes 24'h616263, with 'a' in the top byte.
+    let chars: Vec<char> = s.chars().collect();
+    let mut bits = Vec::with_capacity(chars.len() * 8);
+    for ch in chars.iter().rev() {
+        let b = *ch as u8;
+        for k in 0..8 {
+            bits.push(if b & (1 << k) != 0 { Bit::One } else { Bit::Zero });
+        }
+    }
+    if bits.is_empty() {
+        bits.push(Bit::Zero);
+    }
+    Val { bits, signed: false }
+}
+
+/// One value in one conversion. Unknown digits stay unknown: `%d` of `4'b1x00` is `x`,
+/// not a number invented out of the digit that is missing.
+fn fmt_value(v: &Val, verb: char) -> String {
+    match verb {
+        'b' | 'B' => v.binary(),
+        'o' | 'O' => radix_grouped(v, 3),
+        'h' | 'H' | 'x' | 'X' => radix_grouped(v, 4),
+        'd' | 'D' | 't' | 'T' => {
+            if v.has_unknown() {
+                if v.bits.iter().all(|b| *b == Bit::Z) { "z".into() } else { "x".into() }
+            } else if v.signed {
+                v.as_i128().to_string()
+            } else {
+                v.as_u64().to_string()
+            }
+        }
+        'c' | 'C' => {
+            let mut byte = 0u8;
+            for (k, b) in v.bits.iter().take(8).enumerate() {
+                if *b == Bit::One {
+                    byte |= 1 << k;
+                }
+            }
+            if byte == 0 {
+                String::new()
+            } else if byte.is_ascii_graphic() || byte == b' ' {
+                (byte as char).to_string()
+            } else {
+                "?".into()
+            }
+        }
+        's' | 'S' => {
+            // The characters run most significant first, with the zero padding of a
+            // wide register trimmed off the top.
+            let mut s = String::new();
+            let mut n = v.bits.len();
+            let mut bytes: Vec<u8> = Vec::new();
+            while n >= 8 {
+                let mut byte = 0u8;
+                for k in 0..8 {
+                    if v.bits[n - 8 + k] == Bit::One {
+                        byte |= 1 << k;
+                    }
+                }
+                bytes.push(byte);
+                n -= 8;
+            }
+            for b in bytes {
+                if b != 0 {
+                    s.push(b as char);
+                }
+            }
+            if s.trim().is_empty() {
+                return fmt_value(v, 'd');
+            }
+            s
+        }
+        _ => v.binary(),
+    }
+}
+
+/// Binary digits regrouped into groups of `g` bits, MSB group first. A group with an
+/// unknown in it is `x`; a group that is all high impedance is `z`.
+fn radix_grouped(v: &Val, g: usize) -> String {
+    let radix = if g == 3 { 8 } else { 16 };
+    let mut digits: Vec<char> = Vec::new();
+    let mut start = 0usize;
+    while start < v.bits.len() {
+        let end = (start + g).min(v.bits.len());
+        let group = &v.bits[start..end];
+        let ch = if group.iter().all(|b| *b == Bit::Z) {
+            'z'
+        } else if group.iter().any(|b| matches!(b, Bit::X | Bit::Z)) {
+            'x'
+        } else {
+            let mut n = 0u32;
+            for (k, b) in group.iter().enumerate() {
+                if *b == Bit::One {
+                    n |= 1 << k;
+                }
+            }
+            std::char::from_digit(n, radix).unwrap_or('?')
+        };
+        digits.push(ch);
+        start = end;
+    }
+    if digits.is_empty() {
+        digits.push('0');
+    }
+    digits.reverse();
+    // Leading zeros are kept for an all-zero value and dropped for the rest, which is
+    // how `$display("%h", 8'h07)` reads as `7` rather than `07`.
+    let known: Vec<char> = digits.iter().copied().filter(|c| *c != 'x' && *c != 'z').collect();
+    if known.len() == digits.len() {
+        let keep = digits.iter().skip_while(|c| **c == '0').count().max(1);
+        let skip = digits.len() - keep;
+        return digits.iter().skip(skip).collect();
+    }
+    digits.into_iter().collect()
+}
+
+/// Width and alignment for one conversion.
+fn pad(s: String, width: usize, left: bool, zero: bool) -> String {
+    if s.len() >= width {
+        return s;
+    }
+    let fill = width - s.len();
+    if left {
+        format!("{s}{}", " ".repeat(fill))
+    } else if zero {
+        let sign = if s.starts_with('-') || s.starts_with('+') { &s[..1] } else { "" };
+        if sign.is_empty() {
+            format!("{}{s}", "0".repeat(fill))
+        } else {
+            format!("{sign}{}{}", "0".repeat(fill - 1), &s[1..])
+        }
+    } else {
+        format!("{}{s}", " ".repeat(fill))
     }
 }

@@ -60,6 +60,9 @@ pub enum Expr {
     Call(String, Vec<Expr>),
     PostOp(&'static str, Box<Expr>), // i++ / i-- (step position)
     SizedNum(usize, String),         // width, digits-string (radix decoded at eval)
+    /// A string literal. As a value it packs its characters ASCII-first, which is what
+    /// Verilog does, and it is what the `$display`/`$error` family formats.
+    Str(String),
 }
 
 #[derive(Clone, Debug)]

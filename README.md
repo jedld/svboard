@@ -133,7 +133,8 @@ does not validate delayed processes or arbitrary timed stimulus.
 The simulator processes named rising/falling edge signals, including derived
 clocks and asynchronous resets, until they settle. It supports module-local
 tasks without arguments by expanding them into their callers; recursive tasks
-and task arguments are unsupported. This remains a two-state, cycle-oriented
+and task arguments are unsupported — a `task` with an argument list is reported
+as such rather than silently mis-parsed. This remains a two-state, cycle-oriented
 simulator without general procedural timing or four-state net resolution.
 Combinational logic iterates until the end-of-pass signal values stabilize,
 with warnings for a detected two-pass oscillation or after 1,024 passes. This
@@ -522,6 +523,15 @@ Synthesizable-ish subset (typical RTL designs **and** the bundled public example
 - Expressions: arithmetic, bitwise, logical, comparisons, shifts, reduction,
   ternary, concat `{}`, replication `{N{}}`, part-select `x[a:b]`, indexed
   partial `x[i +: w]`, struct field access, `$signed`/`$unsigned`/`$clog2`.
+- **String literals** are one token each, escapes resolved once at lexing. The print
+  tasks — `$display` and its `$displayb/$displayo/$displayh` siblings, `$write` and its
+  siblings, `$strobe`, `$monitor` — format `%b %o %d %h %x %s %c %t %%` with widths,
+  left alignment and `%0d`, and their output goes to the **Testbench console** tab of the
+  bottom dock as it happens. The severity tasks `$error`, `$warning`, `$info` and `$fatal`
+  arrive in the colour of who is speaking, `$fatal` ends the run, and `$finish`/`$stop`
+  end it too rather than clocking on past the point where the design said it was done.
+  `$sformatf` builds the same text as a value, so a message can be assembled in a register
+  and printed later.
 - Packed + unpacked multidim arrays and packed structs, resolved to flat bit
   vectors with field maps.
 

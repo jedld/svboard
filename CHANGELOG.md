@@ -33,6 +33,19 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   activity bar, the Panels menu, a session restore or a testbench run also brings its tab
   forward.
 
+- **The design can say what it saw.** String literals are single tokens with their escapes
+  resolved at lexing, which they were not: `$error("accel_top: K = %0d exceeds the buffers", …)`
+  used to lex as a `%`, a word `0d`, the word `exceeds` and a `:` — an unsupported task call,
+  two more task calls after it, and a ternary colon that was really the middle of a message.
+  What looked like four syntax problems in `accel_top.sv` was one missing feature. The
+  `$display`/`$write` family (with the `b`/`o`/`h` siblings, `$strobe` and `$monitor`) now
+  formats `%b %o %d %h %x %s %c %t %%` with widths, left alignment and `%0d`, and its lines
+  land in the Testbench console tab as they happen; the severity tasks `$error`, `$warning`,
+  `$info` and `$fatal` arrive in the colour of whoever said them, `$sformatf` builds the same
+  text into a register, and `$finish`/`$stop`/`$fatal` end the run instead of clocking on
+  past the point where the design said it was done. Unknown digits stay unknown through a
+  format: `%d` of `4'b1x00` is `x`.
+
 - **The shell cursor blinks.** A focused terminal pulses a block about once a second, and the
   character under it is re-drawn so the block does not swallow the letter it sits on; an
   unfocused shell holds a steady hollow box. A blue box that never moved read as a selection

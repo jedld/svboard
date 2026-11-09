@@ -3,6 +3,12 @@
 pub enum Tok {
     Word(String),
     Num(String),
+    /// A string literal, with the escapes already resolved. The text is kept whole
+    /// because shredding it was not neutral: `$display("top: K = %0d wrong", k)` lexed
+    /// as a `%`, a word `0d`, the word `wrong` and a `:` — which the parser then read as
+    /// a task call, another task call and a stray ternary colon. One `"…"` in a testbench
+    /// was four diagnostics, all pointing somewhere other than the string.
+    Str(String),
     P(&'static str),
     Directive(String),
 }
@@ -73,6 +79,39 @@ pub fn tokenize_spans(src: &str) -> Vec<Spanned> {
             if name == "timescale" || name == "resetall" {
                 out.push(Spanned { tok: Tok::Directive(directive), start, end: i });
             }
+            continue;
+        }
+        if c == '"' {
+            let s = i;
+            i += 1;
+            let mut text = String::new();
+            // Verilog strings may span lines, so the scan runs to the closing quote
+            // rather than to the end of the line.
+            while i < b.len() && b[i] != '"' {
+                if b[i] == '\\' && i + 1 < b.len() {
+                    text.push(match b[i + 1] {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        '0' => '\0',
+                        'v' => '\u{0b}',
+                        'f' => '\u{0c}',
+                        'a' => '\u{07}',
+                        '\\' => '\\',
+                        '"' => '"',
+                        '\'' => '\'',
+                        other => other,
+                    });
+                    i += 2;
+                    continue;
+                }
+                text.push(b[i]);
+                i += 1;
+            }
+            if i < b.len() {
+                i += 1; // the closing quote is part of the literal, not of its text
+            }
+            out.push(Spanned { tok: Tok::Str(text), start: s, end: i });
             continue;
         }
         if is_word_start(c) {
@@ -302,6 +341,40 @@ mod tests {
 
     fn toks(src: &str) -> Vec<Tok> {
         tokenize(src)
+    }
+
+    /// A testbench message is one token. Shredding it was not harmless: a single
+    /// `$display("top: K = %0d wrong", k)` came out as a `%`, a word `0d`, the word
+    /// `wrong` and a `:` — which the parser read as an unsupported task call, two more
+    /// task calls and a stray ternary colon. One string was four diagnostics, and none
+    /// of them said what was actually missing.
+    #[test]
+    fn a_string_literal_is_one_token() {
+        let t = toks(r#"$display("top: K = %0d wrong", k);"#);
+        assert_eq!(t[0], Tok::Word("$display".into()));
+        assert_eq!(t[1], Tok::P("("));
+        assert_eq!(t[2], Tok::Str("top: K = %0d wrong".into()));
+        assert_eq!(t[3], Tok::P(","));
+        assert_eq!(t[4], Tok::Word("k".into()));
+        assert_eq!(t[5], Tok::P(")"));
+        assert_eq!(t[6], Tok::P(";"));
+    }
+
+    /// The escapes mean what they mean, once, at lexing time — so a `\n` in a message is
+    /// one newline in the printed line rather than two characters to be dealt with later.
+    #[test]
+    fn a_strings_escapes_are_resolved_when_it_is_lexed() {
+        let t = toks(r#""tab	here\nnew \"q\" back\\"" "#);
+        assert_eq!(t[0], Tok::Str("tab\there\nnew \"q\" back\\".into()));
+    }
+
+    /// Verilog strings may run across lines, so the scan goes to the closing quote and
+    /// not to the end of the line.
+    #[test]
+    fn a_string_may_span_lines() {
+        let t = toks("\"first\nsecond\" ;");
+        assert_eq!(t[0], Tok::Str("first\nsecond".into()));
+        assert_eq!(t[1], Tok::P(";"));
     }
 
     #[test]

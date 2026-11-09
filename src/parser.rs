@@ -35,6 +35,7 @@ fn tok_name(t: Option<&Tok>) -> String {
         None => "end of file".to_string(),
         Some(Tok::Word(w)) => format!("'{w}'"),
         Some(Tok::Num(n)) => n.clone(),
+        Some(Tok::Str(s)) => format!("\"{s}\""),
         Some(Tok::P(p)) => format!("'{p}'"),
         Some(Tok::Directive(d)) => d.clone(),
     }
@@ -1699,6 +1700,12 @@ impl<'a> Parser<'a> {
     fn expand_task_stmt(&mut self, stmt: &mut Stmt, tasks: &std::collections::HashMap<String, Stmt>, stack: &mut Vec<String>) {
         match stmt {
             Stmt::Call(name, args) => {
+                // A `$`-led call is a system task, not one of the module's own: there is
+                // no body here to expand, and calling it "unsupported" put a diagnostic on
+                // line 1 of the file for a perfectly ordinary `$display`.
+                if name.starts_with('$') {
+                    return;
+                }
                 if !args.is_empty() || stack.contains(name) || !tasks.contains_key(name) {
                     // the task body is expanded after parsing, so the parser's
                     // position no longer has anything to do with this call
@@ -1899,6 +1906,10 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_p("}");
                 Expr::Concat(items)
+            }
+            Some(Tok::Str(s)) => {
+                self.pos += 1;
+                Expr::Str(s)
             }
             Some(Tok::Word(w)) => {
                 self.pos += 1;

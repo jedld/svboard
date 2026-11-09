@@ -8841,6 +8841,27 @@ impl eframe::App for App {
         if self.pump_sv() {
             ctx.request_repaint();
         }
+        // What the design printed is the design talking: `$display` from a testbench,
+        // `$error` from a range guard. It goes to the console, in the colour of whoever
+        // said it, and a `$finish` stops the clock rather than carrying on clocking past
+        // the point where the design said it was done.
+        if !self.sim.prints.is_empty() {
+            for p in self.sim.take_prints() {
+                let k = match p.level {
+                    sim::Level::Out => pytb::Kind::Out,
+                    sim::Level::Info => pytb::Kind::Info,
+                    sim::Level::Warn => pytb::Kind::Err,
+                    sim::Level::Error => pytb::Kind::Bad,
+                };
+                self.console_push(k, p.text);
+            }
+            ctx.request_repaint();
+        }
+        if self.sim.finished && self.running {
+            self.running = false;
+            self.status = "the design ended the run ($finish)".into();
+            ctx.request_repaint();
+        }
         if self.run_to_tick() {
             ctx.request_repaint();
         }
@@ -13840,6 +13861,16 @@ fn main() -> eframe::Result {
         for w in &a.sim.warnings {
             println!("warn: {}", w);
         }
+        // What the design printed itself, in the order it printed it.
+        for p in a.sim.take_prints() {
+            let tag = match p.level {
+                sim::Level::Out => "out",
+                sim::Level::Info => "info",
+                sim::Level::Warn => "warn",
+                sim::Level::Error => "error",
+            };
+            println!("{tag}: {}", p.text);
+        }
         // Syntax diagnostics with the line they belong to — the same report the
         // editor squiggles, so a headless run says what a squiggle says.
         for (f, d) in &a.load_diags {
@@ -13953,6 +13984,17 @@ fn main() -> eframe::Result {
         a.run_script(script);
         let mut printed = 0;
         while a.script_running() || printed < a.console.len() {
+            // the design's own `$display` lines join the console, so the same loop that
+            // shows the script's output shows the design's
+            for p in a.sim.take_prints() {
+                let k = match p.level {
+                    sim::Level::Out => pytb::Kind::Out,
+                    sim::Level::Info => pytb::Kind::Info,
+                    sim::Level::Warn => pytb::Kind::Err,
+                    sim::Level::Error => pytb::Kind::Bad,
+                };
+                a.console_push(k, p.text);
+            }
             a.pump_script();
             while printed < a.console.len() {
                 let (k, t) = &a.console[printed];
