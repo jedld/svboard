@@ -513,8 +513,10 @@ set.
 File **→ Open Folder…** (or drag a folder onto the window) opens a project folder
 as the workspace: the Explorer roots there and the board / extensions scanners
 pick up the project. **File → Open Design…** opens a single design file.
-**File → Open Recent** lists the last 10 folders/designs (newest first,
-*Clear Recently Opened* to forget).
+**File → Open Recent** is a submenu — hover it, or click it, and the last 10
+folders open beside the menu (newest first, each one naming the design it
+remembers; *Clear Recently Opened* at the bottom). With nothing remembered the
+entry is greyed out instead of offering an empty list.
 
 Reopening a project restores how you left it. svboard saves a small session file
 at **`<project root>/.svboard/session.json`** capturing the open editor tabs and

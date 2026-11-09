@@ -322,6 +322,20 @@ automatically.
   (`App::panel_toggle`) and writes the panel's setting when it has one — the
   activity bar writes the same key. A new panel means a menu entry plus its
   setting in `config.rs` (default + README table row), not a window-only flag.
+- A menu entry that opens a **list** is a `menu_button`, never a `button` whose list
+  is built inside the `clicked()` branch. egui renders a popup's contents only while the
+  popup is open, so that branch draws its rows for one frame and then throws them away:
+  nothing in the list can ever be clicked, and the menu looks dead. egui opens a
+  `SubMenuButton` when the pointer *hovers* its parent, which is what puts the rows on
+  screen before the pointer has to hit one. `recent_menu` returns what was picked
+  (`RecentAction`) instead of acting, so the widget is testable without an `App` — and a
+  test that hovers the parent proves the shape: the old code fails it with the words
+  `File, Open Recent (2)` and nothing below.
+- Do not read a file while drawing a menu label. The Open Recent count came from
+  `session::recent()`, called every frame the menu bar painted — a `recent.json` read per
+  repaint. `App::recents` holds the list; `refresh_recents` re-reads it after
+  `push_recent`/`clear_recent` and once at start-up (`App::blank` deliberately leaves it
+  empty so a test never touches the developer's `recent.json`).
 - The middle of the window is one `Center` value (`Board` / `Source` / `Both`),
   not a `view_source` bool; the session file still carries the two-state flag
   plus `splitView`/`boardRight`. Both views share the centre through

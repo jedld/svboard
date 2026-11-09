@@ -645,6 +645,11 @@ struct App {
     src_cache: std::collections::HashMap<String, String>,
     // per-path set of folded region header lines (1-based real lines).
     fold_cache: std::collections::HashMap<String, std::collections::BTreeSet<usize>>,
+    // The remembered project folders, newest first. Read once at start-up and
+    // rewritten whenever one is added or the list is cleared — the File menu used to
+    // call `session::recent()` while drawing its label, which read `recent.json`
+    // from disk on every frame of the repaint loop.
+    recents: Vec<session::Recent>,
     // VS Code-style extension framework: registry + custom editors + services
     ext: extensions::Host,
     show_extensions: bool,
@@ -841,6 +846,7 @@ impl App {
             open_files: Vec::new(),
             src_cache: Default::default(),
             fold_cache: Default::default(),
+            recents: Vec::new(),
             ext: extensions::Host::load(None),
             show_extensions: false,
             root: Pane::leaf(0),
@@ -950,6 +956,7 @@ fn wave_key_hot(panel: egui::Rect, pointer: Option<egui::Pos2>) -> bool {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut a = App::blank();
+        a.recents = session::recent();
         a.files = std::env::args()
             .skip(2)
             .filter(|f| !f.ends_with(".py"))
@@ -3426,6 +3433,7 @@ impl App {
             self.center_on_code();
             if let Some(r) = self.project_root.clone() {
                 session::push_recent(&r, &self.files.clone());
+                self.refresh_recents();
             }
             return;
         }
@@ -3433,6 +3441,7 @@ impl App {
         self.center_on_board();
         if let Some(r) = self.project_root.clone() {
             session::push_recent(&r, &self.files.clone());
+            self.refresh_recents();
         }
     }
 
@@ -3455,7 +3464,13 @@ impl App {
         self.save_session(); // snapshot outgoing project first
         self.set_root(p.clone());
         session::push_recent(&p, &self.files.clone());
+        self.refresh_recents();
         self.restore_session(&p);
+    }
+
+    /// Re-read the remembered folders after the list changed on disk.
+    fn refresh_recents(&mut self) {
+        self.recents = session::recent();
     }
 
     /// Capture the current workspace into a `.svboard/session.json` document.
@@ -5018,6 +5033,70 @@ fn count_items(items: &[ast::GenItem]) -> usize {
 }
 
 /// Human word for a definition kind, for the goto status line.
+/// What the Open Recent submenu decided, if anything. Returned rather than acted on
+/// so the caller stays in charge of the app state (and so the widget can be tested
+/// without a whole application).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RecentAction {
+    Open(PathBuf),
+    Clear,
+}
+
+/// File → Open Recent: one entry per remembered project folder, newest first, and a
+/// way to forget them all. A `menu_button`, not a `button`: egui opens a submenu when
+/// the pointer hovers its parent entry, which is the only way the list can exist
+/// before the pointer has to hit something inside it. A plain button that builds its
+/// list after itself gets clicked once, draws the list for a frame, and answers nothing.
+fn recent_menu(ui: &mut egui::Ui, busy: bool, entries: &[session::Recent]) -> Option<RecentAction> {
+    let label = if entries.is_empty() {
+        "Open Recent".to_string()
+    } else {
+        format!("Open Recent  ({})", entries.len())
+    };
+    let why = if entries.is_empty() {
+        "no project folders remembered yet"
+    } else if busy {
+        "wait for the picker to finish"
+    } else {
+        ""
+    };
+    let mut out = None;
+    let group = ui.add_enabled_ui(!entries.is_empty() && !busy, |ui| {
+        ui.menu_button(label, |ui| {
+            for r in entries {
+                let name = Path::new(&r.root)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| r.root.clone());
+                let mut b = ui.button(format!("{name}   ·   {}", r.root));
+                if !r.design.is_empty() {
+                    let shown = if r.design.len() == 1 {
+                        r.design[0].clone()
+                    } else {
+                        format!("{} design files", r.design.len())
+                    };
+                    b = b.on_hover_text(format!("the design last opened there: {shown}"));
+                }
+                if b.clicked() {
+                    out = Some(RecentAction::Open(PathBuf::from(&r.root)));
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button("Clear Recently Opened").clicked() {
+                out = Some(RecentAction::Clear);
+                ui.close();
+            }
+        })
+    });
+    if !why.is_empty() {
+        // the menu button's own response, not the enabled-group's: a greyed entry
+        // still has to say why it is grey
+        group.inner.response.on_hover_text(why);
+    }
+    out
+}
+
 fn def_kind_word(k: index::Kind) -> &'static str {
     match k {
         index::Kind::Module => "module",
@@ -7167,36 +7246,19 @@ impl eframe::App for App {
                             self.open_folder_dialog();
                             ui.close();
                         }
-                        if ui
-                            .button(format!("Open Recent  ({})", session::recent().len()))
-                            .clicked()
-                        {
-                            let recents = session::recent();
-                            let mut pick: Option<PathBuf> = None;
-                            let mut clear = false;
-                            for r in &recents {
-                                let name = Path::new(&r.root)
-                                    .file_name()
-                                    .map(|s| s.to_string_lossy().to_string())
-                                    .unwrap_or_else(|| r.root.clone());
-                                if ui.button(format!("{name}   ·   {}", r.root)).clicked() {
-                                    pick = Some(PathBuf::from(&r.root));
-                                    break;
-                                }
-                            }
-                            if !recents.is_empty() {
-                                ui.separator();
-                                if ui.button("Clear Recently Opened").clicked() {
-                                    clear = true;
-                                }
-                            }
-                            if clear {
+                        // A **submenu**, so the list exists before the pointer reaches
+                        // it and hovering opens it. This used to be a plain button that
+                        // built its list inside the frame *after* the click: the entries
+                        // existed for one frame, so nothing was ever clickable and the
+                        // count in the label looked like a broken menu.
+                        match recent_menu(ui, dlg_busy, &self.recents) {
+                            Some(RecentAction::Open(p)) => self.open_folder(p),
+                            Some(RecentAction::Clear) => {
                                 session::clear_recent();
+                                self.recents.clear();
+                                self.status = "cleared the recently opened folders".into();
                             }
-                            if let Some(p) = pick {
-                                self.open_folder(p);
-                            }
-                            ui.close();
+                            None => {}
                         }
                         ui.separator();
                         if ui
@@ -14051,6 +14113,181 @@ mod gate_detail_tests {
     /// A panel menu entry marks what is on screen and flips what is clicked.
     /// The key is empty here on purpose: a real key would write the developer's
     /// settings file from a test.
+    /// Open Recent has to be a **submenu**: the list must exist before the pointer
+    /// reaches it, so hovering opens it and each remembered folder is a button that can
+    /// actually be clicked. It used to be a plain button that built its list inside the
+    /// frame *after* the click — the entries existed for one frame, nothing was ever
+    /// clickable, and all the menu seemed to do was count.
+    #[test]
+    fn open_recent_is_a_submenu_that_hovers_open_and_names_each_remembered_folder() {
+        let ctx = Context::default();
+        let entries = vec![
+            session::Recent {
+                root: "/home/dev/work/beta".into(),
+                design: vec!["beta.sv".into()],
+            },
+            session::Recent {
+                root: "/home/dev/work/alpha".into(),
+                design: vec!["top.sv".into(), "dut.sv".into()],
+            },
+        ];
+        let mut picked: Option<RecentAction> = None;
+        let draw = |ctx: &Context,
+                    picked: &mut Option<RecentAction>,
+                    entries: &[session::Recent],
+                    events: Vec<egui::Event>|
+         -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::containers::menu::MenuBar::new().ui(ui, |ui| {
+                        ui.menu_button("File", |ui| {
+                            *picked = recent_menu(ui, false, entries);
+                        });
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let open_file_menu = |ctx: &Context,
+                              picked: &mut Option<RecentAction>,
+                              entries: &[session::Recent]|
+         -> egui::FullOutput {
+            let bar = draw(ctx, picked, entries, vec![]);
+            let file = spot(&bar, "File").expect("the File menu is in the bar");
+            draw(ctx, picked, entries, left_click(file));
+            draw(ctx, picked, entries, vec![])
+        };
+
+        let menu = open_file_menu(&ctx, &mut picked, &entries);
+        let recent = spot_starting(&menu, "Open Recent").expect("Open Recent is in the File menu");
+        assert!(
+            words(&menu)
+                .iter()
+                .any(|w| w.starts_with("Open Recent  (2)")),
+            "the label counts what is remembered: {:?}",
+            words(&menu)
+        );
+
+        // hover it: egui opens a submenu on hover, so two more paints and the list is there
+        draw(
+            &ctx,
+            &mut picked,
+            &entries,
+            vec![egui::Event::PointerMoved(recent)],
+        );
+        let list = draw(&ctx, &mut picked, &entries, vec![]);
+        let said = words(&list);
+        assert!(
+            said.iter()
+                .any(|w| w.starts_with("beta   ·   /home/dev/work/beta")),
+            "hovering opens the list of remembered folders: {said:?}"
+        );
+        assert!(
+            said.iter()
+                .any(|w| w.starts_with("alpha   ·   /home/dev/work/alpha")),
+            "each entry names its folder and where it is: {said:?}"
+        );
+        assert!(
+            said.iter().any(|w| w == "Clear Recently Opened"),
+            "and the list can be forgotten: {said:?}"
+        );
+
+        // click one: the entry answers, rather than vanishing before it can be reached
+        let row = spot_starting(&list, "beta   ·").expect("the beta entry is drawn");
+        let _ = &said;
+        draw(
+            &ctx,
+            &mut picked,
+            &entries,
+            vec![egui::Event::PointerMoved(row)],
+        );
+        draw(
+            &ctx,
+            &mut picked,
+            &entries,
+            vec![
+                egui::Event::PointerMoved(row),
+                egui::Event::PointerButton {
+                    pos: row,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        let after = draw(
+            &ctx,
+            &mut picked,
+            &entries,
+            vec![egui::Event::PointerButton {
+                pos: row,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        assert_eq!(
+            picked,
+            Some(RecentAction::Open(PathBuf::from("/home/dev/work/beta"))),
+            "picking a folder asks for that folder: {:?}",
+            words(&after)
+        );
+    }
+
+    /// Nothing remembered is not a menu of one item: the entry says so and is greyed
+    /// out, rather than opening an empty list.
+    #[test]
+    fn with_nothing_remembered_open_recent_says_so_and_offers_nothing() {
+        let ctx = Context::default();
+        let mut picked: Option<RecentAction> = None;
+        let none: Vec<session::Recent> = Vec::new();
+        let draw = |ctx: &Context,
+                    picked: &mut Option<RecentAction>,
+                    events: Vec<egui::Event>|
+         -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::containers::menu::MenuBar::new().ui(ui, |ui| {
+                        ui.menu_button("File", |ui| {
+                            *picked = recent_menu(ui, false, &none);
+                        });
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let bar = draw(&ctx, &mut picked, vec![]);
+        let file = spot(&bar, "File").expect("the File menu is in the bar");
+        draw(&ctx, &mut picked, left_click(file));
+        let menu = draw(&ctx, &mut picked, vec![]);
+        let recent = spot(&menu, "Open Recent").expect("the entry is still there");
+        assert!(
+            !words(&menu).iter().any(|w| w.starts_with("Open Recent  (")),
+            "no count when there is nothing to count: {:?}",
+            words(&menu)
+        );
+        draw(&ctx, &mut picked, vec![egui::Event::PointerMoved(recent)]);
+        let list = draw(&ctx, &mut picked, vec![]);
+        assert!(
+            !words(&list).iter().any(|w| w == "Clear Recently Opened"),
+            "and no way to clear what was never there: {:?}",
+            words(&list)
+        );
+        assert_eq!(picked, None, "and nothing is picked");
+    }
+
     #[test]
     fn a_panel_menu_entry_marks_the_open_panel_and_clicking_it_closes_it() {
         let mut a = App::blank();
