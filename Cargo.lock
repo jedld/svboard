@@ -4159,6 +4159,7 @@ dependencies = [
 name = "svboard"
 version = "0.2.0"
 dependencies = [
+ "arboard",
  "eframe",
  "image",
  "pdf-render",

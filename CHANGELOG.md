@@ -11,6 +11,19 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ## [Unreleased]
 
+### Added
+
+- **The editor's right-click menu, and the word you are looking at.** Right-clicking the text
+  offers **Cut, Copy, Paste** (greyed when there is nothing to act on), **Select All**,
+  **Find / Replace**, **Toggle Comment** and **Go to Definition**, each labelled with the
+  shortcut it repeats. **Double-click** selects the word, and every other place that word occurs
+  in the buffer gets a soft box — whole words for a whole word, substring matching for a partial
+  selection or an operator, case-sensitive because Verilog, SystemVerilog and Python are, capped
+  at 1 000 marks, and nothing at all when the caret's word appears once. egui already moved a
+  right-click's Cut/Copy/Paste keys; this is the same behaviour for a hand on the mouse, and
+  `arboard` becomes a direct dependency for the one thing egui cannot do from a menu item — read
+  the system clipboard, which has no event waiting for it the way Ctrl+V does.
+
 ### Changed
 
 - **The borrowed Verilog is gone; `examples/verilog/` replaces it.** The eleven sources under

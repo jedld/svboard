@@ -35,6 +35,12 @@ image = { version = "0.25.10", default-features = false, features = [
 ] }
 pdf-render = "1.3.0"
 portable-pty = "0.9.0"
+# Reading the system clipboard for the editor's Paste menu item. egui only ever has
+# clipboard text pushed *to* it (a Ctrl+V arrives as a Paste event because the winit
+# backend read the clipboard first); a menu item has no such event to wait for, so the
+# read happens here. arboard is already in the graph — egui-winit uses it for exactly
+# this — so this adds a use of a crate svboard already ships, not a new dependency.
+arboard = "3.7"
 # Project-wide text search: a real regex engine is the one part of a search box that
 # must not be hand-rolled (linear time, unicode case folding, `\b`). MIT OR Apache-2.0
 # like svboard itself, so it adds nothing to carry in THIRD_PARTY_NOTICES beyond its own.

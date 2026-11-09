@@ -1128,6 +1128,158 @@ pub fn replace_all(text: &str, needle: &str, with: &str, case_sensitive: bool) -
     (out, matches.len())
 }
 
+// ---------------------------------------------------------- the clipboard
+//
+// The three words every text editor's right-click menu leads with. They are plain
+// functions over the buffer rather than clipboard calls, because what a menu item has to
+// get right is the buffer: which half of a dragged selection is which end, where the
+// caret ends up, and what a pasted block's line endings become. egui's own Ctrl+C /
+// Ctrl+X / Ctrl+V path does the same thing from a keyboard event; both have to agree, or
+// the menu and the shortcut would be two different editors.
+
+/// What a clipboard action does: the text it hands to the clipboard (`None` for a paste,
+/// which takes rather than gives), the text afterwards, and where the caret lands. Char
+/// offsets, like every other position in this module.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipEdit {
+    pub clipboard: Option<String>,
+    pub text: String,
+    pub caret: usize,
+}
+
+/// The selection as `(low, high)` whichever way it was dragged: egui's `primary` is
+/// where the caret is, not where the selection starts, so dragging right-to-left would
+/// otherwise cut an empty range and delete nothing.
+fn ordered(sel: (usize, usize)) -> (usize, usize) {
+    (sel.0.min(sel.1), sel.0.max(sel.1))
+}
+
+/// Copy hands over the selection and touches nothing. `None` when there is no selection:
+/// there is nothing to copy, which is why the menu item is greyed rather than silently
+/// doing nothing.
+pub fn copy(text: &str, sel: (usize, usize)) -> Option<String> {
+    let (a, b) = ordered(sel);
+    if b <= a {
+        return None;
+    }
+    Some(text.chars().skip(a).take(b - a).collect())
+}
+
+/// Cut is copy plus removal. The caret stays at the start of what was removed, which is
+/// where the hand already is.
+pub fn cut(text: &str, sel: (usize, usize)) -> Option<ClipEdit> {
+    let (a, b) = ordered(sel);
+    let clip = copy(text, sel)?;
+    Some(ClipEdit {
+        clipboard: Some(clip),
+        text: replace_range(text, (a, b), ""),
+        caret: a,
+    })
+}
+
+/// Paste puts `pasted` over the selection, with the caret after what arrived. Line
+/// endings are folded first: a block copied from a browser or a Windows terminal is
+/// otherwise a wall of `\r`, which in an HDL port list shows as nothing and diffs as
+/// everything.
+pub fn paste(text: &str, sel: (usize, usize), pasted: &str) -> ClipEdit {
+    let (a, b) = ordered(sel);
+    let block = pasted.replace("\r\n", "\n").replace('\r', "\n");
+    ClipEdit {
+        clipboard: None,
+        text: replace_range(text, (a, b), &block),
+        caret: a + block.chars().count(),
+    }
+}
+
+// ------------------------------------------------ same-word occurrence marks
+
+/// A selection longer than this is not a term anyone is looking for, and marking it would
+/// be a wall of boxes rather than a hint.
+pub const MAX_MARK_CHARS: usize = 200;
+/// How many marks are drawn at all. A generated netlist with 40 000 `assign` statements
+/// is not a picture of anything.
+pub const MAX_MARKS: usize = 1_000;
+
+/// The word the caret sits in, as `[start, end)` char offsets; empty when there is no
+/// word there. A caret pressed against the front of a word takes that word, so putting
+/// the caret at the start of `counter` marks what double-clicking its middle marks.
+pub fn word_at(text: &str, caret: usize) -> (usize, usize) {
+    let b: Vec<char> = text.chars().collect();
+    let at = caret.min(b.len());
+    let word = |i: usize| b.get(i).is_some_and(|c| is_ident_char(*c));
+    let anchor = if word(at) {
+        at
+    } else if at > 0 && word(at - 1) {
+        at - 1
+    } else {
+        return (at, at);
+    };
+    let mut s = anchor;
+    while s > 0 && is_ident_char(b[s - 1]) {
+        s -= 1;
+    }
+    let mut e = anchor + 1;
+    while e < b.len() && is_ident_char(b[e]) {
+        e += 1;
+    }
+    (s, e)
+}
+
+/// What the same-word marks look for: the selection when there is one, and the word under
+/// the caret when there is not. The flag says whether a match has to stand alone — whole
+/// words for a whole word, any occurrence for punctuation such as `->`, where demanding a
+/// boundary would mark nothing.
+///
+/// The distinction is what makes a partial selection honest: selecting `counte` inside
+/// `counter` is a substring search and marks inside the longer name, while a
+/// double-clicked `q` does not mark the `q` of `q_r`.
+///
+/// `None` means nothing worth marking: no word under the caret, a needle that is only
+/// whitespace, or a needle too long to be a search term.
+pub fn highlight_target(text: &str, sel: (usize, usize)) -> Option<(String, bool)> {
+    let (a, b) = ordered(sel);
+    let (a, b) = if b > a { (a, b) } else { word_at(text, a) };
+    if b <= a || b - a > MAX_MARK_CHARS {
+        return None;
+    }
+    let chars: Vec<char> = text.chars().skip(a).take(b - a).collect();
+    if chars.iter().all(|c| c.is_whitespace()) {
+        return None;
+    }
+    let all: Vec<char> = text.chars().collect();
+    let glued_left = a > 0 && is_ident_char(all[a - 1]);
+    let glued_right = all.get(b).is_some_and(|c| is_ident_char(*c));
+    let word_like = is_ident_char(chars[0]) && !glued_left && !glued_right;
+    Some((chars.into_iter().collect(), word_like))
+}
+
+/// Every place `needle` occurs, as char ranges. Whole-word matching only when asked;
+/// matching is case-sensitive because Verilog, SystemVerilog and Python all are, and a
+/// mark on a name that only looks like the one being read is a lie about the design.
+pub fn occurrence_ranges(text: &str, needle: &str, whole_word: bool, cap: usize) -> Vec<(usize, usize)> {
+    let mut hits = find_all(text, needle, true);
+    if whole_word {
+        let b: Vec<char> = text.chars().collect();
+        hits.retain(|&(s, e)| {
+            !(s > 0 && is_ident_char(b[s - 1]))
+                && !b.get(e).is_some_and(|c| is_ident_char(*c))
+        });
+    }
+    hits.truncate(cap);
+    hits
+}
+
+/// The clipboard text for a Paste menu item. egui only ever has clipboard text pushed at
+/// it — a Ctrl+V reaches a text widget as a `Paste` event because the window backend read
+/// the selection first — so a menu item, which arrives with no such event waiting, has to
+/// do that reading itself.
+fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new()
+        .and_then(|mut c| c.get_text())
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
 // --------------------------------------------------------------- the widget
 
 /// Editor UI state that persists between frames (shared by all open files).
@@ -1151,6 +1303,12 @@ pub struct EditorState {
     focus_find: bool,
     focus_goto: bool,
     scroll_to: Option<usize>,
+    /// The system clipboard, as read for the right-click menu that is open right now:
+    /// `None` until the menu has been open long enough to ask, `Some(None)` once it has
+    /// asked and found nothing usable. Asking the display server for the selection on
+    /// every repaint of a held-open menu is a request per frame, so the answer is kept
+    /// for the life of that menu and dropped when it closes.
+    clip_cache: Option<Option<String>>,
 }
 
 impl Default for EditorState {
@@ -1170,6 +1328,7 @@ impl Default for EditorState {
             focus_find: false,
             focus_goto: false,
             scroll_to: None,
+            clip_cache: None,
         }
     }
 }
@@ -1240,6 +1399,15 @@ pub(crate) fn pair_edge() -> Color32 {
 }
 pub(crate) fn fold_mark_bg() -> Color32 {
     Color32::from_rgba_unmultiplied(0x6b, 0x7a, 0x99, 46)
+}
+/// The other places the word being read occurs. Softer than a find match on purpose: a
+/// find is a question that was asked, this is only an answer to "where else is this
+/// name?", and it is drawn on every caret stop.
+pub(crate) fn word_hl() -> Color32 {
+    Color32::from_rgba_unmultiplied(0x8a, 0xb8, 0xe6, 34)
+}
+pub(crate) fn word_edge() -> Color32 {
+    Color32::from_rgba_unmultiplied(0x8a, 0xb8, 0xe6, 110)
 }
 /// Which of a row's characters deserve a whitespace mark. `All` is every space and tab;
 /// `Boundary` is only the whitespace with ink on one side — the gap that shifts a column
@@ -1719,6 +1887,12 @@ pub fn show(
     let ppos = ui.input(|i| i.pointer.hover_pos());
     let pclicked = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
     let mut fold_click: Option<usize> = None;
+    // The right-click menu is built from the text widget's own response, which lives
+    // inside the scroll area; the selection and the caret it will act on are captured
+    // while the widget is being shown, in shown coordinates, and applied after it closes.
+    let mut text_resp: Option<egui::Response> = None;
+    let mut menu_sel = (0usize, 0usize);
+    let mut menu_caret_real = 0usize;
     // boxes of the matched pair (edges are drawn above the glyphs) and the marks
     // naming what each collapsed fold hides: `(rect, label, real header line)`
     let mut pair_boxes: Vec<Rect> = Vec::new();
@@ -1756,6 +1930,12 @@ pub fn show(
                     .lock_focus(true)
                     .show(ui);
                 changed |= out.response.changed();
+                text_resp = Some(out.response.response.clone());
+                if let Some(r) = out.cursor_range {
+                    let (p, q) = (r.primary.index.0, r.secondary.index.0);
+                    menu_sel = (p.min(q), p.max(q));
+                    menu_caret_real = fold::caret_to_real(&proj, p);
+                }
                 let galley = &out.galley;
                 let origin = out.galley_pos;
                 let clip = ui.clip_rect();
@@ -1845,6 +2025,38 @@ pub fn show(
                     ));
                     if is_cur {
                         scroll_target = Some(r);
+                    }
+                }
+                // The same word, everywhere else it occurs. A name at the caret gets
+                // marked on every other place it appears, which is how a signal used nine
+                // times in a module gets seen without starting a search or holding Ctrl.
+                // Computed against the shown buffer, so a name inside a collapsed fold is
+                // not marked; and when the caret sits on the only occurrence there is
+                // nothing else to say, so no mark at all.
+                let mark_sel = out
+                    .cursor_range
+                    .map(|r| {
+                        let (p, q) = (r.primary.index.0, r.secondary.index.0);
+                        (p.min(q), p.max(q))
+                    })
+                    .unwrap_or((0, 0));
+                if let Some((needle, whole)) = highlight_target(&buf, mark_sel) {
+                    let hits = occurrence_ranges(&buf, &needle, whole, MAX_MARKS);
+                    if hits.len() > 1 {
+                        for (s, e) in hits {
+                            if s == mark_sel.0 && e == mark_sel.1 {
+                                continue;
+                            }
+                            for r in text_runs(galley, origin, s, e, clip, None) {
+                                shapes.push(Shape::rect_filled(r, 0.0, word_hl()));
+                                shapes.push(Shape::rect_stroke(
+                                    r,
+                                    0.0,
+                                    Stroke::new(1.0, word_edge()),
+                                    egui::StrokeKind::Middle,
+                                ));
+                            }
+                        }
                     }
                 }
                 // Ctrl held: a subtle underline says "this name can be followed",
@@ -2274,6 +2486,133 @@ pub fn show(
         }
     }
 
+    // ---- the right-click menu. The three clipboard words lead, as they do in every text
+    // editor, because that is what a hand reaching for the mouse after a drag is looking
+    // for; then the two things this editor has that a plain text widget does not —
+    // commenting the selection, and following the declaration of the name the caret is on.
+    // Every action works on the shown buffer in shown coordinates, so a menu edit reaches
+    // the real text through the same fold write-back a typed character uses, and agrees
+    // with what the Ctrl+C / Ctrl+X / Ctrl+V keys egui handles itself would have done.
+    if let Some(resp) = text_resp {
+        let mut act: Option<ClipAct> = None;
+        let menu = resp.context_menu(|ui| {
+            // asked once per opening, not once per repaint of a held-open menu
+            if st.clip_cache.is_none() {
+                st.clip_cache = Some(clipboard_text());
+            }
+            let have_sel = menu_sel.1 > menu_sel.0;
+            let clip = st.clip_cache.clone().flatten();
+            ui.add_enabled_ui(have_sel, |ui| {
+                if menu_row(ui, "Cut", "Ctrl+X").clicked() {
+                    act = Some(ClipAct::Cut);
+                    ui.close();
+                }
+                if menu_row(ui, "Copy", "Ctrl+C").clicked() {
+                    act = Some(ClipAct::Copy);
+                    ui.close();
+                }
+            });
+            ui.add_enabled_ui(clip.is_some(), |ui| {
+                let b = menu_row(ui, "Paste", "Ctrl+V");
+                if clip.is_none() {
+                    b.on_disabled_hover_text(
+                        "the system clipboard has nothing in it, or svboard could not read it",
+                    );
+                } else if b.clicked() {
+                    act = Some(ClipAct::Paste);
+                    ui.close();
+                }
+            });
+            ui.separator();
+            if menu_row(ui, "Select All", "Ctrl+A").clicked() {
+                act = Some(ClipAct::SelectAll);
+                ui.close();
+            }
+            ui.separator();
+            if menu_row(ui, "Find", "Ctrl+F").clicked() {
+                act = Some(ClipAct::Find);
+                ui.close();
+            }
+            if menu_row(ui, "Replace", "Ctrl+H").clicked() {
+                act = Some(ClipAct::Replace);
+                ui.close();
+            }
+            if lang != Lang::Plain {
+                ui.separator();
+                let commented = menu_row(ui, "Toggle Comment", "Ctrl+/");
+                if commented.clicked() {
+                    act = Some(ClipAct::Comment);
+                    ui.close();
+                }
+            }
+            // only offered when the caret is actually on a name this file can follow —
+            // the same rule that decides which names get underlined while Ctrl is held.
+            // The `&&` is what keeps the item off the menu at all: a shortcut that is
+            // listed for a name with no declaration is a promise the click cannot keep.
+            let define = follow
+                .iter()
+                .any(|f| f.start <= menu_caret_real && menu_caret_real <= f.end);
+            if define && menu_row(ui, "Go to Definition", "F12").clicked() {
+                act = Some(ClipAct::Define);
+                ui.close();
+            }
+        });
+        if menu.is_none() {
+            // closed: the next opening asks the display server again, so text copied
+            // elsewhere between the two is picked up
+            st.clip_cache = None;
+        }
+        match act {
+            Some(ClipAct::Cut) => {
+                if let Some(c) = cut(&buf, menu_sel) {
+                    if let Some(t) = c.clipboard {
+                        ctx.copy_text(t);
+                    }
+                    buf = c.text;
+                    set_selection(&ctx, id, (c.caret, c.caret));
+                    changed = true;
+                }
+            }
+            Some(ClipAct::Copy) => {
+                if let Some(t) = copy(&buf, menu_sel) {
+                    ctx.copy_text(t);
+                }
+            }
+            Some(ClipAct::Paste) => {
+                if let Some(t) = st.clip_cache.clone().flatten() {
+                    let p = paste(&buf, menu_sel, &t);
+                    buf = p.text;
+                    set_selection(&ctx, id, (p.caret, p.caret));
+                    changed = true;
+                }
+            }
+            Some(ClipAct::SelectAll) => {
+                let end = buf.chars().count();
+                set_selection(&ctx, id, (0, end));
+            }
+            Some(ClipAct::Find) => {
+                st.find_open = true;
+                st.replace_open = false;
+                st.focus_find = true;
+            }
+            Some(ClipAct::Replace) => {
+                st.find_open = true;
+                st.replace_open = true;
+                st.focus_find = true;
+            }
+            Some(ClipAct::Comment) => {
+                let e = toggle_comment(&buf, menu_sel, lang);
+                buf = e.text;
+                set_selection(&ctx, id, e.sel);
+                changed = true;
+            }
+            Some(ClipAct::Define) => {
+                *goto_req = Some(menu_caret_real);
+            }
+            None => {}
+        }
+    }
+
     // A chevron was clicked: toggle the fold for that real header line. The
     // projection is already built, so reflect it by flagging changed → the next
     // frame rebuilds `folded` (persisted in fold_cache) and re-renders.
@@ -2292,6 +2631,34 @@ pub fn show(
         changed = true;
     }
     changed
+}
+
+/// One line of the editor's right-click menu: what it does, and its shortcut dimmed at
+/// the right edge. An editor that names its accelerators teaches them; one that hides them
+/// behind a wiki page does not.
+fn menu_row(ui: &mut egui::Ui, what: &str, key: &str) -> egui::Response {
+    ui.horizontal(|ui| {
+        let b = ui.button(what);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(egui::RichText::new(key).weak().size(11.0));
+        });
+        b
+    })
+    .inner
+}
+
+/// What the right-click menu was asked for. Kept as a choice rather than performed inside
+/// the popup: the buffer cannot be edited while its own menu is being drawn.
+#[derive(Clone, Copy, PartialEq)]
+enum ClipAct {
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    Find,
+    Replace,
+    Comment,
+    Define,
 }
 
 /// The messages of the line the pointer is over, if any. Scoped to the row on
@@ -2781,6 +3148,86 @@ mod tests {
         assert_eq!(Whitespace::parse("selection"), Whitespace::Selection);
         assert_eq!(Whitespace::parse("all"), Whitespace::All);
         assert_eq!(Whitespace::parse(""), Whitespace::All, "unknown means visible");
+    }
+
+    /// The caret's word: the whole thing, whichever side of it the caret is on, and
+    /// nothing at all when the caret is on punctuation.
+    #[test]
+    fn the_word_under_the_caret_is_the_one_being_asked_about() {
+        //         0    6 7   10 11 12 13 14 15 16   20 21
+        //        assign  q_r  =  q  &  sel  ;
+        let t = "assign q_r = q & sel;";
+        assert_eq!(word_at(t, 8), (7, 10), "a caret inside a word takes the whole word");
+        assert_eq!(word_at(t, 7), (7, 10), "so does one pressed at its front");
+        assert_eq!(word_at(t, 10), (7, 10), "and one at its back");
+        // punctuation is not a word: nothing to mark
+        assert_eq!(word_at(t, 11), (11, 11), "an operator is not a word");
+        assert_eq!(word_at(t, 0), (0, 6));
+        assert_eq!(word_at(t, t.len()), (t.len(), t.len()), "past the last char");
+    }
+
+    #[test]
+    fn a_whole_word_is_marked_whole_and_a_part_of_one_is_marked_wherever_it_appears() {
+        let t = "reg q;\nassign q_r = q & q;\n";
+        //  0   4 5 6   7    13 14  16 17 18 19 20 21 22 23 24 25
+        //  reg q;  assign  q_r  =  q  &  q ;
+        // the caret parked on the `;` after the first q still means that q
+        let (needle, whole) = highlight_target(t, (5, 5)).expect("a word is next to the caret");
+        assert_eq!((needle.as_str(), whole), ("q", true));
+        assert_eq!(
+            occurrence_ranges(t, &needle, whole, MAX_MARKS),
+            vec![(4, 5), (20, 21), (24, 25)],
+            "three whole `q`s, and not the one glued to `_r`"
+        );
+        // `q_` taken out of the middle of a longer name is a substring search
+        let (needle, whole) = highlight_target(t, (14, 16)).expect("a selection is a search");
+        assert_eq!((needle.as_str(), whole), ("q_", false));
+        assert_eq!(occurrence_ranges(t, &needle, whole, MAX_MARKS), vec![(14, 16)]);
+        // punctuation: no boundary demanded, so every `&` is one
+        let (needle, whole) = highlight_target(t, (22, 23)).expect("the ampersand");
+        assert_eq!((needle.as_str(), whole), ("&", false));
+        assert_eq!(occurrence_ranges(t, &needle, whole, MAX_MARKS), vec![(22, 23)]);
+        // nothing worth marking: whitespace, an operator-less caret on a blank, and a
+        // selection longer than anyone's search term
+        assert!(highlight_target(t, (1, 1)).is_some(), "a caret on a word counts");
+        assert!(highlight_target("  \n", (1, 2)).is_none(), "a space is not a word");
+        let long = "a".repeat(MAX_MARK_CHARS + 1);
+        assert!(highlight_target(&long, (0, long.len())).is_none());
+    }
+
+    #[test]
+    fn marks_are_capped_and_case_matters() {
+        let t = "q q q q q".to_string();
+        assert_eq!(occurrence_ranges(&t, "q", true, 3).len(), 3, "a cap is a cap");
+        let mixed = "q Q q";
+        assert_eq!(
+            occurrence_ranges(mixed, "q", true, MAX_MARKS),
+            vec![(0, 1), (4, 5)],
+            "Verilog, SystemVerilog and Python are all case-sensitive, so a mark on a name\n             that only looks like the one being read is a lie about the design"
+        );
+    }
+
+    #[test]
+    fn cut_copy_and_paste_know_which_end_of_a_selection_is_which() {
+        //  0      6 7    11 12     16
+        //  assign  y = a   & b ;
+        let t = "assign y = a & b;";
+        // dragging right-to-left is the same selection, not an empty one
+        assert_eq!(copy(t, (12, 7)).as_deref(), Some("y = a"));
+        let c = cut(t, (12, 7)).expect("a selection to cut");
+        assert_eq!(c.clipboard.as_deref(), Some("y = a"));
+        assert_eq!(c.text, "assign  & b;");
+        assert_eq!(c.caret, 7, "the caret stays where the selection began");
+        assert!(cut(t, (4, 4)).is_none(), "nothing selected, nothing to cut");
+        assert!(copy(t, (4, 4)).is_none(), "and nothing to copy");
+        // paste puts the text over the selection and lands after it
+        let p = paste(t, (11, 16), "| c");
+        assert_eq!(p.text, "assign y = | c;");
+        assert_eq!(p.caret, 14);
+        // and a block from elsewhere stops pretending to be on one line
+        let p = paste("a\nb", (1, 1), "x\r\ny\rz");
+        assert_eq!(p.text, "ax\ny\nz\nb");
+        assert_eq!(p.caret, 6);
     }
 
     /// The marks that make column alignment visible are drawn: a dot per space, and a

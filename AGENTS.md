@@ -533,6 +533,40 @@ over someone's work is worse than no card.
   stretches everything inside to the full available width, so a row asked for 460 px was
   handed a 900 px panel. Indent inside a `horizontal` row instead.
 
+## The editor's clipboard menu and same-word marks
+
+Text editing has two paths — egui's own keyboard Cut/Copy/Paste, and the right-click menu in
+`editor::show` — and they have to agree about the buffer, so the menu does not talk to the
+clipboard widget at all. It goes through three pure functions:
+
+- `editor::copy / cut / paste`, which take the buffer and a selection and return a `ClipEdit`
+  (what to hand the clipboard, the new text, where the caret lands). egui's `primary`/`secondary`
+  ends are *caret and anchor*, not start and end: a selection dragged right-to-left would
+  otherwise read as empty and cut nothing. `paste` folds `\r\n` and `\r` — a block copied from a
+  browser or a Windows terminal is otherwise a wall of invisible characters that shows up in
+  diffs — and both the menu and the keys put the caret at the same place afterwards.
+- Reading the system clipboard needs `arboard`. egui never sees the clipboard: a Ctrl+V arrives
+  already read, as an `Event::Paste`, by the window backend. A menu item has no event to wait
+  for, so it asks — once per menu opening (`EditorState::clip_cache`, dropped when the popup
+  closes), because asking the display server on every repaint of a held-open menu is a request
+  per frame, and because text copied in another program between two openings has to be seen.
+- The menu acts on the **shown** buffer in **shown** coordinates and is applied after the popup
+  closes, so the fold write-back at the end of `show` turns it into real text exactly as a typed
+  character does. Actions are collected as `ClipAct` while the popup is drawn; editing the
+  buffer inside its own menu would be editing while displaying.
+
+Same-word marks (`word_at`, `highlight_target`, `occurrence_ranges`):
+
+- A caret with no selection marks the word under it; a selection marks what is selected. A
+  selection is treated as a **whole word** only when it is one — a whole word glued to nothing
+  on either side — so double-clicking `q` does not mark `q_r`, while selecting `q_` inside
+  `q_r` marks it, because that is a substring search and the user meant it.
+- Matching is case-sensitive, because Verilog, SystemVerilog and Python are. Marking a name
+  that merely looks like the one being read misreports the design.
+- Costs are capped: `MAX_MARK_CHARS` (nobody searches for a 5 kB needle) and `MAX_MARKS`.
+  Marks are drawn on the shown buffer, so a name inside a collapsed fold is not marked, and a
+  word occurring once is not marked at all — one box on the caret's own word says nothing.
+
 ## Following a declaration (Ctrl+Click / F12)
 
 `index::ProjectIndex` indexes text: `set(path, text, lang)` (hash-guarded) records

@@ -623,6 +623,8 @@ no gutter. Markers refresh when you reopen a tab or save the file.
 | Ctrl+Click a name | follow it to its **declaration** (module, signal, port, parameter, function) |
 | F12 | follow the declaration of the name the caret is in |
 | Ctrl+/ | toggle line comment (`//` or `#`) |
+| Right-click the text | **Cut / Copy / Paste**, Select All, Find, Replace, Toggle Comment, Go to Definition |
+| Double-click a word | select the word — and mark every other place it occurs |
 | Tab / Shift+Tab | indent / outdent (multi-line aware) |
 | Ctrl+D | duplicate line |
 | Alt+↑ / Alt+↓ | move line up / down (editor); Explorer up one level / back to the project, when nothing has the keyboard |
