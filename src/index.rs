@@ -50,6 +50,8 @@ struct Ident {
     start: usize,
     end: usize,
     name: String,
+    /// 1-based line the occurrence sits on, for nearest-definition ordering.
+    pub(crate) line: usize,
 }
 
 /// Per-file index: identifier occurrences (sorted by `start`) and definitions
@@ -196,6 +198,7 @@ impl FileIndex {
                     start,
                     end: i,
                     name: word.clone(),
+                    line: line_at[start],
                 });
 
                 let mut is_def = false;
@@ -292,6 +295,29 @@ impl FileIndex {
     pub fn defs(&self) -> &[Def] {
         &self.defs
     }
+
+    /// True when `start..end` *is* a declaration name of this file — the word
+    /// written after `module` / `function` / a net or port declaration. Following
+    /// it would only move the caret to where it already stands, so it is not
+    /// offered as a follow.
+    pub fn is_def_site(&self, start: usize, end: usize) -> bool {
+        self.defs.iter().any(|d| d.start == start && d.end == end)
+    }
+}
+
+/// A name in the file being edited that Ctrl+Click would follow, and where it
+/// would land. The editor underlines exactly these while Ctrl is held, so an
+/// underlined name is one that really jumps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Follow {
+    /// char range of the name in the file being edited
+    pub start: usize,
+    pub end: usize,
+    pub name: String,
+    pub kind: Kind,
+    /// the file the declaration lives in — the same file when it is local
+    pub path: String,
+    pub line: usize,
 }
 
 /// End (exclusive) of the string literal starting at char index `i`, honouring
@@ -555,6 +581,11 @@ struct IndexEntry {
 #[derive(Default)]
 pub struct ProjectIndex {
     files: HashMap<String, IndexEntry>,
+    /// Bumped whenever any file's index changes. A caller caching a derived list
+    /// (the underline pass) has to know that indexing a *different* file can change
+    /// the answer: `counter` in this buffer stops being unknown the moment
+    /// counter.sv is indexed.
+    stamp: u64,
 }
 
 fn fnv(s: &str) -> u64 {
@@ -581,10 +612,23 @@ impl ProjectIndex {
                 ix: FileIndex::build(text, lang),
             },
         );
+        self.stamp += 1;
+    }
+
+    /// Changes every time a file's index is rebuilt or dropped.
+    pub fn generation(&self) -> u64 {
+        self.stamp
     }
 
     pub fn remove(&mut self, path: &str) {
-        self.files.remove(path);
+        if self.files.remove(path).is_some() {
+            self.stamp += 1;
+        }
+    }
+
+    /// True when this file's text is indexed.
+    pub fn knows(&self, path: &str) -> bool {
+        self.files.contains_key(path)
     }
 
     pub fn file(&self, path: &str) -> Option<&FileIndex> {
@@ -601,21 +645,29 @@ impl ProjectIndex {
         let Some((_s, _e, name)) = fi.ident_at(idx, text) else {
             return Vec::new();
         };
+        self.candidates(path, &name, fi_line(text, idx))
+    }
+
+    /// Every definition of `name`, in the order a follow should offer them: the
+    /// file being edited first (nearest line to `line`), then every other indexed
+    /// file by path and line. `goto` and the underline pass share this, so a name
+    /// that is underlined is a name the click can actually land on.
+    fn candidates(&self, path: &str, name: &str, line: usize) -> Vec<GotoTarget> {
         let mut out: Vec<GotoTarget> = Vec::new();
-        // Same-file definitions first, closest line to the reference.
-        let mut same: Vec<Def> = fi.defs_named(&name);
-        same.sort_by_key(|d| (d.line as isize - fi_line(text, idx) as isize).abs());
-        out.extend(same.into_iter().map(|def| GotoTarget {
-            path: path.to_string(),
-            def,
-        }));
-        // Then definitions in every other indexed file.
+        if let Some(fi) = self.file(path) {
+            let mut same: Vec<Def> = fi.defs_named(name);
+            same.sort_by_key(|d| (d.line as isize - line as isize).abs());
+            out.extend(same.into_iter().map(|def| GotoTarget {
+                path: path.to_string(),
+                def,
+            }));
+        }
         let mut others: Vec<GotoTarget> = Vec::new();
         for (p, e) in &self.files {
             if p == path {
                 continue;
             }
-            for d in e.ix.defs_named(&name) {
+            for d in e.ix.defs_named(name) {
                 others.push(GotoTarget {
                     path: p.clone(),
                     def: d,
@@ -627,12 +679,85 @@ impl ProjectIndex {
         out
     }
 
+    /// Every name in `path` that Ctrl+Click would follow, with the declaration it
+    /// would land on — the underline for "Ctrl makes this clickable".
+    ///
+    /// Two things are deliberately *not* underlined: a declaration's own name
+    /// (clicking `counter` in `module counter` jumps to where the caret already
+    /// is), and any name the index does not know a definition for. A name in a
+    /// file that has never been opened or indexed is unknown, which is why
+    /// `App::index_project_files` keeps the design's and the project's HDL files
+    /// indexed: without it the underline would stop at the open tabs.
+    pub fn followable(&self, path: &str) -> Vec<Follow> {
+        let Some(fi) = self.file(path) else {
+            return Vec::new();
+        };
+        let mut out: Vec<Follow> = Vec::new();
+        // Resolve each distinct name once: a file repeats its few names many times.
+        let mut seen: HashMap<String, Option<GotoTarget>> = HashMap::new();
+        for it in &fi.idents {
+            if fi.is_def_site(it.start, it.end) {
+                continue;
+            }
+            let hit = seen
+                .entry(it.name.clone())
+                .or_insert_with_key(|name| self.candidates(path, name, it.line).into_iter().next());
+            if let Some(t) = hit {
+                out.push(Follow {
+                    start: it.start,
+                    end: it.end,
+                    name: it.name.clone(),
+                    kind: t.def.kind,
+                    path: t.path.clone(),
+                    line: t.def.line,
+                });
+            }
+        }
+        out
+    }
+
     /// Definitions of every kind in a file, in source order (for the value
     /// inlay pass and folding headers).
     pub fn decls(&self, path: &str) -> Vec<Def> {
         self.file(path)
             .map(|f| f.defs().to_vec())
             .unwrap_or_default()
+    }
+
+    /// Where a module of this name is declared, anywhere the index knows about it.
+    ///
+    /// `goto` starts from a name written in the file being edited, which is not what
+    /// the circuit board can offer: a chip on the board knows its module *type*, and
+    /// that name may not be written anywhere in an open file. `from` is the file the
+    /// question came from when there is one — a declaration there wins — and
+    /// otherwise the first by path, so the same question always gets the same answer
+    /// rather than whichever entry a HashMap happened to yield.
+    pub fn find_module(&self, name: &str, from: Option<&str>) -> Option<GotoTarget> {
+        let mut paths: Vec<&String> = self.files.keys().collect();
+        paths.sort();
+        let mut best: Option<GotoTarget> = None;
+        for path in paths {
+            let Some(def) = self.file(path).and_then(|f| {
+                f.defs_named(name)
+                    .into_iter()
+                    .find(|d| d.kind == Kind::Module)
+            }) else {
+                continue;
+            };
+            if from == Some(path.as_str()) {
+                return Some(GotoTarget {
+                    path: path.clone(),
+                    def,
+                });
+            }
+            if best.is_none() {
+                best = Some(GotoTarget {
+                    path: path.clone(),
+                    def,
+                });
+            }
+        }
+        best
     }
 }
 
@@ -706,6 +831,132 @@ mod tests {
         // The single shared-module definition lives in one.sv.
         assert_eq!(got[0].def.kind, Kind::Module);
         assert_eq!(got[0].path, "/a/one.sv");
+    }
+
+    /// The underline pass: every name Ctrl+Click would follow, with the declaration
+    /// it would land on — including a module declared in a file the editor has not
+    /// opened.
+    #[test]
+    fn a_module_instance_name_is_a_follow_to_the_file_that_declares_it() {
+        let mut ix = ProjectIndex::default();
+        let top =
+            "module top;\n  counter #(.WIDTH(8)) u0 (.clk(clk));\n  wire [7:0] q;\nendmodule\n";
+        ix.set("/a/top.sv", top, Lang::Verilog);
+        ix.set(
+            "/a/counter.sv",
+            "// the counter\nmodule counter;\n  logic [7:0] q;\nendmodule\n",
+            Lang::Verilog,
+        );
+        let f = ix.followable("/a/top.sv");
+        let want = f
+            .iter()
+            .find(|x| x.name == "counter")
+            .unwrap_or_else(|| panic!("counter is followable: {f:?}"));
+        assert_eq!(
+            &top[want.start..want.end],
+            "counter",
+            "the range is the whole word"
+        );
+        assert_eq!(want.path, "/a/counter.sv", "it lands in the other file");
+        assert_eq!(want.kind, Kind::Module);
+        assert_eq!(want.line, 2, "the line the declaration is really on");
+    }
+
+    /// Following a declaration's own name would only move the caret to where it
+    /// already stands, so it is not underlined.
+    #[test]
+    fn a_declaration_name_is_not_offered_because_following_it_goes_nowhere() {
+        let mut ix = ProjectIndex::default();
+        let src = "module counter;\n  logic [7:0] q;\nendmodule\n";
+        ix.set("/a/counter.sv", src, Lang::Verilog);
+        let f = ix.followable("/a/counter.sv");
+        assert!(
+            f.iter().all(|x| x.name != "counter"),
+            "the module's own name is not a follow: {f:?}"
+        );
+        assert!(
+            f.iter().all(|x| x.name != "q"),
+            "a declaration is not a follow either: {f:?}"
+        );
+    }
+
+    /// A name nothing declares gets no underline: an underlined name that turns
+    /// out to jump nowhere is worse than no underline at all.
+    #[test]
+    fn a_name_the_index_has_no_declaration_for_is_not_underlined() {
+        let mut ix = ProjectIndex::default();
+        let top = "module top;\n  counter u0 (.clk(clk));\nendmodule\n";
+        ix.set("/a/top.sv", top, Lang::Verilog);
+        let f = ix.followable("/a/top.sv");
+        assert!(
+            f.iter().all(|x| x.name != "counter"),
+            "no indexed file declares counter: {f:?}"
+        );
+        assert!(
+            f.iter().all(|x| x.name != "u0" && x.name != "clk"),
+            "an instance name and a port name are not declarations of anything: {f:?}"
+        );
+    }
+
+    /// The file being edited is searched too, and a name whose declaration is in it
+    /// underlines to that file — the same file, a different line.
+    /// A board chip knows its module type, not where that name happens to be
+    /// written, so the board asks by name rather than by occurrence.
+    #[test]
+    fn a_module_is_found_by_name_when_no_file_had_been_asked_about_it() {
+        let mut ix = ProjectIndex::default();
+        ix.set(
+            "/a/rtl/counter.sv",
+            "module counter(input clk);\nendmodule\n",
+            Lang::Verilog,
+        );
+        ix.set(
+            "/a/rtl/top.sv",
+            "module top(input clk);\ncounter u0(clk);\nendmodule\n",
+            Lang::Verilog,
+        );
+        let t = ix
+            .find_module("counter", None)
+            .expect("the module is findable by name alone");
+        assert_eq!(
+            t.path, "/a/rtl/counter.sv",
+            "it lands on the declaring file"
+        );
+        assert_eq!(t.def.kind, Kind::Module);
+        assert_eq!(t.def.line, 1, "with a 1-based line for the status bar");
+        assert!(
+            ix.find_module("nope", None).is_none(),
+            "a module nobody declares is not offered"
+        );
+        ix.set(
+            "/a/lib/counter.sv",
+            "module counter(input a);\nendmodule\n",
+            Lang::Verilog,
+        );
+        assert_eq!(
+            ix.find_module("counter", Some("/a/lib/counter.sv"))
+                .expect("still found")
+                .path,
+            "/a/lib/counter.sv",
+            "the file the question came from wins over an equally good match elsewhere"
+        );
+    }
+
+    #[test]
+    fn a_name_declared_later_in_the_same_file_is_still_a_follow() {
+        let mut ix = ProjectIndex::default();
+        let src = "module top;\n  assign y = q;\n  wire q;\nendmodule\n";
+        ix.set("/a/top.sv", src, Lang::Verilog);
+        let f = ix.followable("/a/top.sv");
+        let q: Vec<&Follow> = f.iter().filter(|x| x.name == "q").collect();
+        assert_eq!(
+            q.len(),
+            1,
+            "the use of q is a follow, its declaration is not: {f:?}"
+        );
+        assert_eq!(q[0].path, "/a/top.sv");
+        assert_eq!(q[0].kind, Kind::Signal);
+        assert_eq!(q[0].line, 3);
     }
 
     #[test]
