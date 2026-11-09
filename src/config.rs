@@ -86,6 +86,13 @@ pub struct Settings {
     pub board_id: String,
     /// Auto-detect the board from the project (apio.ini / boards folder).
     pub board_auto_detect: bool,
+    /// How many lines the circuit board may break a port or wire value across. A bus
+    /// wider than a byte is written on more than one line so the chip does not become as
+    /// wide as its own message; what will not fit gets an ellipsis the pointer expands.
+    /// `1` is the old single line.
+    pub board_value_lines: usize,
+    /// Characters of a value per line before the board breaks it onto the next one.
+    pub board_value_cols: usize,
 }
 
 impl Default for Settings {
@@ -114,6 +121,8 @@ impl Default for Settings {
             logic_gates: true,
             board_id: String::new(),
             board_auto_detect: true,
+            board_value_lines: 4,
+            board_value_cols: 14,
         }
     }
 }
@@ -154,6 +163,12 @@ impl Settings {
             logic_gates: get_bool(v, "layout.showLogicGates").unwrap_or(d.logic_gates),
             board_id: get_str(v, "board.id").unwrap_or("").to_string(),
             board_auto_detect: get_bool(v, "board.autoDetect").unwrap_or(d.board_auto_detect),
+            board_value_lines: get_num(v, "board.valueLines")
+                .unwrap_or(d.board_value_lines as f64)
+                .max(1.0) as usize,
+            board_value_cols: get_num(v, "board.valueWrapCols")
+                .unwrap_or(d.board_value_cols as f64)
+                .max(4.0) as usize,
         }
     }
 }
@@ -698,6 +713,22 @@ pub const DEFS: &[Def] = &[
         desc: "Detect the board from apio.ini / a boards/ folder in the project when no board id is set.",
         kind: Kind::Bool,
         default_json: "true",
+    },
+    Def {
+        key: "board.valueLines",
+        category: "Board",
+        label: "Value Lines",
+        desc: "How many lines the circuit board may break a value across. A bus wider than 8 bits is written on several lines so a 128-bit value does not make the chip as wide as its own message; what still will not fit shows an ellipsis that expands on mouseover. Set to 1 for one line.",
+        kind: Kind::Num { min: 1.0, max: 8.0 },
+        default_json: "4",
+    },
+    Def {
+        key: "board.valueWrapCols",
+        category: "Board",
+        label: "Value Line Width",
+        desc: "Characters of a value per line on the circuit board before it is broken onto the next line.",
+        kind: Kind::Num { min: 4.0, max: 60.0 },
+        default_json: "14",
     },
 ];
 

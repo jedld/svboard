@@ -619,6 +619,10 @@ struct App {
     path_chain: Vec<usize>,
     hover_port: Option<usize>,
     hover_net: Option<usize>,
+    /// A value clicked on the circuit board, and the moment it was clicked. The Inspector
+    /// reads this to list the scope that owns the value, scroll its row into view and ring
+    /// it for a moment, so the eye can follow the click from the picture to the panel.
+    insp_jump: Option<(Loc, f64)>,
     hover_gate_wire: Option<(usize, usize)>,
     /// Canvas hover targets for the kind-of-component tooltip: a gate symbol
     /// (scope, node index) or a module/gen box (scope).
@@ -867,6 +871,7 @@ impl App {
             path_chain: Vec::new(),
             hover_port: None,
             hover_net: None,
+            insp_jump: None,
             hover_gate_wire: None,
             hover_gate: None,
             hover_box: None,
@@ -7951,6 +7956,25 @@ impl App {
 
     fn inspector(&mut self, ui: &mut egui::Ui) {
         let th = self.th;
+        // A value clicked on the circuit board asked to be brought here. The ring fades on
+        // its own, so the panel keeps repainting while it is up.
+        let now = ui.ctx().input(|i| i.time);
+        if self
+            .insp_jump
+            .as_ref()
+            .is_some_and(|(_, t)| now - *t > INSPECTOR_JUMP_SECONDS)
+        {
+            self.insp_jump = None;
+        }
+        let jump_age = self.insp_jump.as_ref().map(|(_, t)| now - *t);
+        let jumping = jump_age.is_some();
+        if jumping {
+            ui.ctx().request_repaint();
+        }
+        let ring = |age: f64| {
+            1.0f32 - (age as f32 / INSPECTOR_JUMP_SECONDS as f32).clamp(0.0, 0.85)
+        };
+        let block_top = ui.cursor().min;
         if let Some(loc) = self.selected.clone() {
             let v = self.sim.read(&loc);
             let signed = self.sim.sigs[loc.sig].signed;
@@ -8034,6 +8058,18 @@ impl App {
             }
             if ui.button("+ Add to waveforms").clicked() {
                 self.add_watch(loc.clone(), self.sel_name.clone());
+            }
+            if jumping {
+                let rect = Rect::from_min_max(
+                    block_top,
+                    Pos2::new(ui.max_rect().max.x - 4.0, ui.cursor().min.y),
+                );
+                ui.painter().rect_stroke(
+                    rect.expand(3.0),
+                    6.0,
+                    Stroke::new(1.5, th.accent.gamma_multiply(ring(jump_age.unwrap_or(0.0)))),
+                    egui::StrokeKind::Middle,
+                );
             }
         } else {
             ui.label(
@@ -8142,12 +8178,27 @@ impl App {
             // virtualized rows (row height = 22.0, matches theme::list_row);
             // scrolls both ways so wide values can be read in full
             let view_w = ui.available_width();
-            egui::ScrollArea::both()
+            // The row the board clicked for, if this scope list has it. Rows are
+            // virtualized, so an off-screen row is brought in by its own offset rather
+            // than by laying out everything above it.
+            let jump_row = self
+                .insp_jump
+                .as_ref()
+                .filter(|(l, _)| l.path.is_empty())
+                .and_then(|(l, _)| vis.iter().position(|&(_, sid)| sid == l.sig));
+            let view_h = ui.available_height();
+            let mut list = egui::ScrollArea::both()
                 .id_salt(("signals-list", sc))
-                .auto_shrink([false, false])
-                .show_rows(ui, 22.0, shown, |ui, range| {
+                .auto_shrink([false, false]);
+            if let (Some(row), true) = (jump_row, jumping) {
+                let want = (row as f32 * 22.0 - view_h * 0.5 + 11.0).max(0.0);
+                list = list.scroll_offset(egui::Vec2::new(0.0, want));
+            }
+            list.show_rows(ui, 22.0, shown, |ui, range| {
                     let scpath = self.sim.scopes[sc].path.clone();
-                    for &(ref n, sid) in &vis[range] {
+                    let base = range.start;
+                    for (k, &(ref n, sid)) in vis[range.clone()].iter().enumerate() {
+                        let row = base + k;
                         let w = self.sim.sigs[sid].w;
                         let v = self.sim.read(&Loc {
                             sig: sid,
@@ -8202,6 +8253,19 @@ impl App {
                             });
                             self.sel_name = format!("{scpath}.{n}");
                             self.edit_buf.clear();
+                        }
+                        // the row the board clicked for keeps a ring while the click is
+                        // still fresh, so the eye can find it in a list of hundreds
+                        if jump_row == Some(row) && jumping {
+                            ui.painter_at(r.rect).rect_stroke(
+                                r.rect.expand(2.0),
+                                4.0,
+                                Stroke::new(
+                                    1.6,
+                                    th.accent.gamma_multiply(ring(jump_age.unwrap_or(0.0))),
+                                ),
+                                egui::StrokeKind::Middle,
+                            );
                         }
                     }
                 });
@@ -8815,6 +8879,21 @@ fn parse_val(s: &str) -> Option<Val> {
 fn pal_rgb(i: usize) -> Color32 {
     let h = PALETTE[i % PALETTE.len()];
     Color32::from_rgb(hex_r(h), hex_g(h), hex_b(h))
+}
+
+/// How long the Inspector keeps ringing at a value that was clicked on the circuit board.
+/// Long enough to catch with the eye, short enough that it is gone before the next click.
+const INSPECTOR_JUMP_SECONDS: f64 = 1.2;
+
+/// One port's written name and value: the laid-out lines, what an ellipsis left out, and
+/// both rectangles it covers (screen for drawing, world for the click).
+struct PortPill {
+    port: usize,
+    galleys: Vec<std::sync::Arc<egui::Galley>>,
+    hidden: Option<String>,
+    rect: Rect,
+    world: [f32; 4],
+    is_out: bool,
 }
 
 impl eframe::App for App {
@@ -11778,6 +11857,103 @@ impl App {
         }
     }
 
+    /// What the written name and value of each port say, and the rectangle they cover.
+    ///
+    /// Worked out once per frame, before anything is drawn or clicked. The pill — the text
+    /// along the chip's edge, not just the four pixel dot of the pin — is the thing a person
+    /// aims at, the chip's title has to leave room for it, and the drawing has to say exactly
+    /// what the click test measured. Three places, one layout.
+    fn port_pills(&self, painter: &egui::Painter, zoom: f32) -> Vec<PortPill> {
+        let th = self.th;
+        let cols = self.cfg.merged.board_value_cols;
+        let lines = self.cfg.merged.board_value_lines;
+        let font = egui::FontId::monospace(10.0 * zoom);
+        let mut out: Vec<PortPill> = Vec::new();
+        for (i, p) in self.lay.ports.iter().enumerate() {
+            let v = self.sim.read(&p.loc);
+            let is_out = p.dir == "output";
+            // A single bit has no number to write: the pin itself is the value. Anything
+            // wider is a bus, and a bus is written as its name and then the value across as
+            // few lines as its column budget asks for.
+            let vt = layout::value_text(&v, cols, lines);
+            let mut rows: Vec<String> = Vec::new();
+            if p.loc.w <= 1 {
+                rows.push(if v.top() {
+                    format!("{} \u{25cf}", p.name)
+                } else {
+                    p.name.clone()
+                });
+            } else if vt.lines.len() == 1 {
+                rows.push(format!("{} {}", p.name, vt.lines[0]));
+            } else {
+                rows.push(p.name.clone());
+                rows.extend(vt.lines.iter().cloned());
+            }
+            let galleys: Vec<std::sync::Arc<egui::Galley>> = rows
+                .iter()
+                .map(|l| painter.layout_no_wrap(l.clone(), font.clone(), th.text))
+                .collect();
+            let wide = galleys.iter().map(|g| g.rect.width()).fold(0.0f32, f32::max);
+            let tall = galleys.iter().map(|g| g.rect.height()).sum::<f32>()
+                + (galleys.len().saturating_sub(1) as f32) * 1.0;
+            let sp = self.to_screen(Pos2::new(p.pos.x, p.pos.y));
+            let off = 8.0 * zoom.max(0.6);
+            // the text runs inward from the pin: right for an input, left for an output
+            let x = if is_out { sp.x - off - wide } else { sp.x + off };
+            let mut y = sp.y - tall / 2.0;
+            // A value broken across lines is taller than the pin it belongs to, and a
+            // centred block would hang out of the chip — over its corner, or over the
+            // chip next door. Slide the whole block back inside the box it is written on.
+            if let Some(b) = self.lay.box_for(p.scope) {
+                let top = self.to_screen(Pos2::new(b.rect[0], b.rect[1])).y + 2.0;
+                let bot = self.to_screen(Pos2::new(b.rect[2], b.rect[3])).y - 2.0;
+                if tall <= bot - top {
+                    y = y.clamp(top, bot - tall);
+                }
+            }
+            let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(wide, tall));
+            let w0 = self.to_world(r.min);
+            let w1 = self.to_world(r.max);
+            out.push(PortPill {
+                port: i,
+                galleys,
+                hidden: vt.hidden,
+                rect: r,
+                world: [w0.x, w0.y, w1.x, w1.y],
+                is_out,
+            });
+        }
+        out
+    }
+
+    /// The scope whose signal list owns a signal id, for a click on a wire: a port knows
+    /// its own scope, a net only knows its signal.
+    fn scope_of_sig(&self, sig: usize) -> Option<usize> {
+        (0..self.sim.scopes.len()).find(|&sc| {
+            self.sim.scopes[sc]
+                .sig_order
+                .iter()
+                .any(|&s| s == sig || self.sim.sigs[s].children.contains(&sig))
+        })
+    }
+
+    /// A value clicked on the board asks the Inspector to bring it forward: the scope that
+    /// owns it is the one listed, its row scrolled to and ringed. With the Inspector hidden
+    /// the click still selects; the panel is never forced open by somebody else's click.
+    fn insp_jump_to(&mut self, loc: &Loc, scope: Option<usize>, now: f64) {
+        if !self.show_inspector {
+            return;
+        }
+        if let Some(sc) = scope.filter(|sc| *sc != self.focus && *sc != usize::MAX) {
+            self.focus = sc;
+            // the breadcrumb stays honest about where the list is looking
+            self.set_chain(sc);
+            // and a filter left over from an earlier hunt would hide the row just clicked for
+            self.sig_filter.clear();
+        }
+        self.insp_jump = Some((loc.clone(), now));
+    }
+
     fn paint_board(
         &mut self,
         resp: &egui::Response,
@@ -11806,6 +11982,16 @@ impl App {
             }
         }
 
+        // The written port values, laid out once for this frame. Everything below reads
+        // this: where a click lands, how much clear space a chip's title has left, and what
+        // the pill actually says.
+        let pills = if zoom > 0.45 {
+            self.port_pills(painter, zoom)
+        } else {
+            Vec::new()
+        };
+        let pill_boxes: Vec<(usize, [f32; 4])> = pills.iter().map(|pl| (pl.port, pl.world)).collect();
+
         // hover: ports, wires, gate symbols and module boxes — drives the
         // highlight plus the "what kind of thing is this" tooltip
         self.hover_port = None;
@@ -11816,7 +12002,8 @@ impl App {
         if let Some(mp) = resp.hover_pos() {
             let wp = self.to_world(mp);
             let hit = 9.0 / zoom;
-            self.hover_port = nearest_port(&self.lay.ports, wp, hit);
+            self.hover_port = nearest_port(&self.lay.ports, wp, hit)
+                .or_else(|| layout::pill_at(&pill_boxes, layout::Pos { x: wp.x, y: wp.y }));
             if self.hover_port.is_none() {
                 self.hover_net = nearest_wire(&self.lay.wires, wp, hit);
             }
@@ -11990,10 +12177,17 @@ impl App {
         {
             let wp = self.to_world(pp);
             let hit = 9.0 / zoom;
-            let hit_port = nearest_port(&self.lay.ports, wp, hit);
+            let on_pin = nearest_port(&self.lay.ports, wp, hit);
+            // The pill of written text counts as the port it names: aiming at a value and
+            // missing the pin dot by three pixels, to select nothing, was the usual complaint.
+            let hit_port =
+                on_pin.or_else(|| layout::pill_at(&pill_boxes, layout::Pos { x: wp.x, y: wp.y }));
+            let now = ctx.input(|i| i.time);
             if let Some(pi) = hit_port {
                 let p = self.lay.ports[pi].clone();
-                if p.dir != "output" && !self.running {
+                // The pin dot is the switch. The written value is not: clicking a number
+                // should read it, not change it.
+                if on_pin.is_some() && p.dir != "output" && !self.running {
                     let cur = self.sim.read(&p.loc);
                     let nv = Val::from_i128((cur.as_u64() ^ 1) as i128, p.loc.w.max(1));
                     self.sim.set_val(&p.loc, nv);
@@ -12002,13 +12196,16 @@ impl App {
                 self.selected = Some(p.loc.clone());
                 self.sel_name = format!("{}.{}", self.sim.scopes[p.scope].path, p.name);
                 self.edit_buf.clear();
+                self.insp_jump_to(&p.loc, Some(p.scope), now);
             } else {
                 let hit_wire = nearest_wire(&self.lay.wires, wp, hit);
                 if let Some(wi) = hit_wire {
                     let w = self.lay.wires[wi].clone();
+                    let sc = self.scope_of_sig(w.loc.sig);
                     self.selected = Some(w.loc.clone());
                     self.sel_name = w.label.clone();
                     self.edit_buf.clear();
+                    self.insp_jump_to(&w.loc, sc, now);
                 }
             }
         }
@@ -12075,27 +12272,22 @@ impl App {
                 // drawn *inside* the border, so a left-aligned title used to
                 // be obscured by e.g. the clk pill. Center the title and
                 // elide it to the clear space actually left by the pills.
-                let port_font = egui::FontId::monospace(10.0 * zoom);
                 let mut clear_l = 0.0f32;
                 let mut clear_r = 0.0f32;
-                if zoom > 0.45 {
-                    for p in self.lay.ports.iter().filter(|p| p.scope == b.scope) {
-                        let mut txt = p.name.clone();
-                        if p.loc.w > 1 {
-                            txt = format!("{} {}", txt, self.sim.read(&p.loc).fmt_compact());
-                        } else if self.sim.read(&p.loc).top() {
-                            txt = format!("{} ●", txt);
-                        }
-                        let g = painter.layout_no_wrap(txt, port_font.clone(), th.box_label);
-                        // pin sits on the border; pill starts 8 world px in
-                        // and extends by the galley width
-                        let reach =
-                            (8.0 * zoom.max(0.6) + g.rect.width() + 7.0).min(r.width() * 0.42);
-                        if p.dir == "output" {
-                            clear_r = clear_r.max(reach);
-                        } else {
-                            clear_l = clear_l.max(reach);
-                        }
+                // The pills, measured once for the frame: the title has to get out of the
+                // way of the widest line of each one, which is what the click test used too.
+                for pl in pills.iter().filter(|pl| self.lay.ports[pl.port].scope == b.scope) {
+                    let p = &self.lay.ports[pl.port];
+                    let wide = pl
+                        .galleys
+                        .iter()
+                        .map(|g| g.rect.width())
+                        .fold(0.0f32, f32::max);
+                    let reach = (8.0 * zoom.max(0.6) + wide + 7.0).min(r.width() * 0.42);
+                    if p.dir == "output" {
+                        clear_r = clear_r.max(reach);
+                    } else {
+                        clear_l = clear_l.max(reach);
                     }
                 }
                 let font = egui::FontId::proportional(12.5 * zoom);
@@ -12394,15 +12586,9 @@ impl App {
                     if hot { th.text } else { body },
                 );
             }
-            if zoom > 0.45 {
-                let mut txt = p.name.clone();
-                if p.loc.w > 1 {
-                    // Full value: wide buses (e.g. a 26-bit counter as
-                    // 26'h04c4b20) must be readable, not elided.
-                    txt = format!("{} {}", p.name, v.fmt_compact());
-                } else if v.top() {
-                    txt = format!("{} ●", p.name);
-                }
+            if let Some(pl) = pills.iter().find(|pl| pl.port == i) {
+                // The lines were laid out for the frame, and the rectangle they occupy is
+                // the same one a click was tested against.
                 let col = if hot {
                     th.text
                 } else if is_out {
@@ -12410,17 +12596,18 @@ impl App {
                 } else {
                     th.in_text
                 };
-                let align = if is_out {
-                    egui::Align2::RIGHT_CENTER
-                } else {
-                    egui::Align2::LEFT_CENTER
-                };
-                let font = egui::FontId::monospace(10.0 * zoom);
-                let anchor = sp + Vec2::new(-(p.side as f32) * 8.0 * zoom.max(0.6), 0.0);
-                let galley = painter.layout_no_wrap(txt, font, col);
-                let r = align.anchor_size(anchor, galley.size());
-                painter.rect_filled(r.expand(1.5), 2.0, th.pill);
-                painter.galley(r.min, galley, col);
+                let mut y = pl.rect.min.y;
+                for g in &pl.galleys {
+                    let gx = if pl.is_out {
+                        pl.rect.max.x - g.rect.width()
+                    } else {
+                        pl.rect.min.x
+                    };
+                    let row = Rect::from_min_size(Pos2::new(gx, y), g.rect.size());
+                    painter.rect_filled(row.expand(1.5), 2.0, th.pill);
+                    painter.galley(row.min, g.clone(), col);
+                    y += g.rect.height() + 1.0;
+                }
             }
         }
 
@@ -12454,11 +12641,16 @@ impl App {
                 self.paint_search_dismiss(painter, d);
             }
         }
+        // An ellipsis over a value is a promise the pointer can keep: while that pill is
+        // hovered, the tooltip says the whole number.
+        let hover_hidden = self
+            .hover_port
+            .and_then(|pi| pills.iter().find(|pl| pl.port == pi).and_then(|pl| pl.hidden.clone()));
         if let Some(hp) = resp.hover_pos() {
             if over_mark.is_some() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             } else {
-                self.canvas_tooltip(ctx, hp);
+                self.canvas_tooltip(ctx, hp, hover_hidden.as_deref());
             }
         }
     }
@@ -12605,7 +12797,9 @@ impl App {
     /// Floating tooltip naming the kind of thing the pointer is over on the
     /// canvas: a logic-gate symbol (with its current live value), a module
     /// instance, a generate block, or the top module.
-    fn canvas_tooltip(&self, ctx: &Context, at: Pos2) {
+    /// The "what is under the pointer" note. `hidden` is the whole value a port's pill had
+    /// to shorten, which is exactly what the pointer came to ask for.
+    fn canvas_tooltip(&self, ctx: &Context, at: Pos2, hidden: Option<&str>) {
         let th = self.th;
         let mut lines: Vec<(String, String)> = Vec::new();
         if self.hover_port.is_some() || self.hover_net.is_some() {
@@ -12631,12 +12825,17 @@ impl App {
             };
             let title = if let Some(pi) = self.hover_port {
                 let p = &self.lay.ports[pi];
+                // The pill on the board had to shorten this value; the pointer is here to
+                // unshorten it, so the tooltip writes it whole, in groups of four.
+                let whole = hidden.map(|h| layout::group_value(h, 4)).unwrap_or_else(|| {
+                    self.sim.read(&p.loc).fmt_compact()
+                });
                 format!(
                     "{} — {}.{} · {}",
                     p.dir,
                     self.sim.scopes[p.scope].path,
                     p.name,
-                    self.sim.read(&p.loc).fmt_compact()
+                    whole
                 )
             } else {
                 {
@@ -12780,6 +12979,9 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(10, 7))
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                        // A whole 128-bit value is longer than any chip it came off; the
+                        // note has to be allowed to be wide, and to break the line.
+                        ui.set_max_width(520.0);
                         for (t, d) in lines {
                             ui.label(egui::RichText::new(t).strong().color(th.text));
                             if !d.is_empty() {
@@ -16247,6 +16449,297 @@ mod gate_detail_tests {
     /// The same move, done with a real pointer drag through the pane drawing code.
     /// `move_tab` cannot check the payload plumbing, which tabs are drag sources,
     /// or that a drop on the far half of a tab means "after it".
+    /// A design with a bus too wide for one line, used by the tests below: the top port
+    /// carries it in, and the instance underneath sees it undriven.
+    fn wide_bus_project(tag: &str) -> (App, std::path::PathBuf) {
+        let dir = tree_project(tag);
+        std::fs::write(
+            dir.join("top.sv"),
+            "module top(input clk, input [127:0] data, output [127:0] q);\n\
+             \x20 sub u_sub (.data(data), .q(q));\n\
+             endmodule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("sub.sv"),
+            "module sub(input [127:0] data, output [127:0] q);\n\
+             \x20 reg [127:0] r;\n\
+             endmodule\n",
+        )
+        .unwrap();
+        let top = dir.join("top.sv").to_string_lossy().to_string();
+        let sub = dir.join("sub.sv").to_string_lossy().to_string();
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        assert!(
+            a.load_files(&[top.clone(), sub], &top),
+            "the design elaborates: {}",
+            a.status
+        );
+        a.zoom = 1.0;
+        a.need_fit = false;
+        a.origin = Vec2::ZERO;
+        a.cam = Pos2::new(420.0, 300.0).to_vec2();
+        (a, dir)
+    }
+
+    /// Paint just the board, as the tests below see it.
+    fn paint_only_board(a: &mut App, ctx: &Context, view: Rect) -> egui::FullOutput {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(view),
+                events: vec![egui::Event::PointerMoved(view.center())],
+                ..Default::default()
+            },
+            |ui| {
+                let (resp, painter) = ui.allocate_painter(view.size(), Sense::click_and_drag());
+                a.origin = resp.rect.min.to_vec2();
+                a.paint_board(&resp, &painter, resp.rect, ctx);
+            },
+        );
+        out.textures_delta.clear();
+        out
+    }
+
+    /// A 128-bit bus written on one line makes the chip as wide as its own message and
+    /// pushes the rest of the board off screen. On the board it is written across lines.
+    #[test]
+    fn a_wide_bus_is_written_across_lines_on_its_pill() {
+        let (mut a, dir) = wide_bus_project("wideval");
+        let pi = a
+            .lay
+            .ports
+            .iter()
+            .position(|p| p.name == "data" && p.scope == a.sim.top)
+            .expect("the top's data port is on the board");
+        let loc = a.lay.ports[pi].loc.clone();
+        a.sim
+            .set_val(&loc, Val::from_i128(0x0000_dead_beef_c0de_1234_i128, 128));
+        a.sample_all();
+        let ctx = Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
+        let out = paint_only_board(&mut a, &ctx, view);
+        let said = words(&out);
+        let head = said.iter().find(|w| w.starts_with("128'h"));
+        assert!(
+            head.is_some(),
+            "the value starts where the name ends: {said:?}"
+        );
+        assert!(
+            head.unwrap().chars().count() <= 20,
+            "the first line of a value keeps its column budget: {:?}",
+            head.unwrap()
+        );
+        // The other port on the chip is undriven and *is* shortened; the point here is
+        // that this one — 32 hex digits, which four lines can hold — is not.
+        assert!(
+            !said.iter().any(|w| w.starts_with("128'h") && w.ends_with('\u{2026}')),
+            "32 hex digits fit in four lines, so nothing is hidden: {said:?}"
+        );
+        assert!(
+            said.iter().any(|w| w.starts_with("128'h"))
+                && said
+                    .iter()
+                    .filter(|w| w.chars().all(|c| c.is_ascii_hexdigit()) && w.len() >= 8)
+                    .count()
+                    >= 2,
+            "the value is spread over more than one line: {said:?}"
+        );
+        // the digits are spread over more than one drawn line, and they add up to the
+        // same number the inspector would show
+        let digits: String = said
+            .iter()
+            .filter(|w| w.chars().all(|c| c.is_ascii_hexdigit()))
+            .cloned()
+            .collect();
+        assert!(
+            digits.contains("DEADBEEFC0DE1234"),
+            "the bus reads whole across its lines: {said:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A value that will not fit even across the lines is shortened with an ellipsis —
+    /// and the pointer that came to read it gets the whole number, grouped so it can be
+    /// read and so the tooltip can break its line.
+    #[test]
+    fn an_elided_value_expands_under_the_pointer() {
+        let (mut a, dir) = wide_bus_project("widehide");
+        // undriven, so its 128 bits of x are far too long for the pill
+        let ctx = Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
+        let pi = a
+            .lay
+            .ports
+            .iter()
+            .position(|p| p.name == "data" && p.scope == a.sim.top)
+            .expect("the top's data port is on the board");
+        let pin = a.to_screen(Pos2::new(
+            a.lay.ports[pi].pos.x,
+            a.lay.ports[pi].pos.y,
+        ));
+        paint_only_board(&mut a, &ctx, view);
+        let out = paint_only_board(&mut a, &ctx, view);
+        let said = words(&out);
+        assert!(
+            said.iter().any(|w| w.ends_with('\u{2026}')),
+            "an unknown 128-bit bus cannot fit four lines: {said:?}"
+        );
+        // hover the written value, not the pin dot, and the whole value is said
+        let over = pin + Vec2::new(26.0, 0.0);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(view),
+                events: vec![egui::Event::PointerMoved(over)],
+                ..Default::default()
+            },
+            |ui| {
+                let (resp, painter) = ui.allocate_painter(view.size(), Sense::click_and_drag());
+                a.origin = resp.rect.min.to_vec2();
+                a.paint_board(&resp, &painter, resp.rect, &ctx);
+            },
+        );
+        out.textures_delta.clear();
+        let said = words(&out);
+        assert!(
+            said.iter().any(|w| w.matches('x').count() >= 64),
+            "the hover says the whole 128-bit value: {:?}",
+            said.iter().filter(|w| w.contains('x')).collect::<Vec<_>>()
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A value clicked on the board is the value the Inspector should be looking at: the
+    /// port is selected, its scope's list is the one shown, and the click reads the number
+    /// rather than changing it.
+    #[test]
+    fn clicking_a_written_value_selects_it_and_points_the_inspector_at_it() {
+        let (mut a, dir) = wide_bus_project("wideclick");
+        a.show_inspector = true;
+        let pi = a
+            .lay
+            .ports
+            .iter()
+            .position(|p| p.name == "data" && p.scope == a.sim.top)
+            .expect("the top's data port is on the board");
+        let port = a.lay.ports[pi].clone();
+        a.sim
+            .set_val(&port.loc, Val::from_i128(0x0000_dead_beef_c0de_1234_i128, 128));
+        a.sample_all();
+        let before = a.sim.read(&port.loc).as_u64();
+        let ctx = Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
+        let pin = a.to_screen(Pos2::new(port.pos.x, port.pos.y));
+        // the written value lies inward from the pin; the dot itself is four pixels
+        let over = pin + Vec2::new(30.0, 0.0);
+        paint_only_board(&mut a, &ctx, view);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(view),
+                events: left_click(over),
+                ..Default::default()
+            },
+            |ui| {
+                let (resp, painter) = ui.allocate_painter(view.size(), Sense::click_and_drag());
+                a.origin = resp.rect.min.to_vec2();
+                a.paint_board(&resp, &painter, resp.rect, &ctx);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            a.selected.is_some(),
+            "the click on the value text landed on its port"
+        );
+        assert_eq!(
+            a.sim.read(&port.loc).as_u64(),
+            before,
+            "clicking a number reads it, it does not change it"
+        );
+        assert!(
+            a.insp_jump.is_some(),
+            "the Inspector was asked to bring the value forward"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A hidden Inspector is not forced open by a click on the board; the value is still
+    /// selected, because that is what the board click has always meant.
+    #[test]
+    fn a_value_click_does_not_force_the_inspector_open() {
+        let (mut a, dir) = wide_bus_project("widehidepanel");
+        a.show_inspector = false;
+        let pi = a
+            .lay
+            .ports
+            .iter()
+            .position(|p| p.name == "data" && p.scope == a.sim.top)
+            .expect("the top's data port is on the board");
+        let port = a.lay.ports[pi].clone();
+        let ctx = Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
+        let pin = a.to_screen(Pos2::new(port.pos.x, port.pos.y));
+        paint_only_board(&mut a, &ctx, view);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(view),
+                events: left_click(pin + Vec2::new(30.0, 0.0)),
+                ..Default::default()
+            },
+            |ui| {
+                let (resp, painter) = ui.allocate_painter(view.size(), Sense::click_and_drag());
+                a.origin = resp.rect.min.to_vec2();
+                a.paint_board(&resp, &painter, resp.rect, &ctx);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(a.selected.is_some(), "the value is still selected");
+        assert!(
+            a.insp_jump.is_none() && !a.show_inspector,
+            "no panel was dragged into view"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A value that belongs to an instance, not to the top: the Inspector's scope list has
+    /// to be the one that actually holds the signal, or the row it scrolled to is a row of
+    /// something else.
+    #[test]
+    fn a_value_click_lists_the_scope_that_owns_the_value() {
+        let (mut a, dir) = wide_bus_project("widescope");
+        a.show_inspector = true;
+        let child = a.sim.scopes[a.sim.top].children[0];
+        assert_ne!(a.focus, child, "the list starts looking somewhere else");
+        let pi = a
+            .lay
+            .ports
+            .iter()
+            .position(|p| p.name == "data" && p.scope == child)
+            .expect("the instance's data port is on the board");
+        let port = a.lay.ports[pi].clone();
+        let ctx = Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
+        let pin = a.to_screen(Pos2::new(port.pos.x, port.pos.y));
+        paint_only_board(&mut a, &ctx, view);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(view),
+                events: left_click(pin + Vec2::new(30.0, 0.0)),
+                ..Default::default()
+            },
+            |ui| {
+                let (resp, painter) = ui.allocate_painter(view.size(), Sense::click_and_drag());
+                a.origin = resp.rect.min.to_vec2();
+                a.paint_board(&resp, &painter, resp.rect, &ctx);
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(
+            a.focus, child,
+            "the Inspector is now listing the instance that holds the value"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn dragging_a_tab_across_the_strip_reorders_what_the_strip_shows() {
         let mut a = App::blank();

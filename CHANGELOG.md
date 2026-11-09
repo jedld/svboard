@@ -13,6 +13,33 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **A wide value on the circuit board is written across lines, not cut off or blown up.**
+  A 128-bit bus beside its pin used to be one long word, which made the chip as wide as its
+  own message and pushed the rest of the board out of the view; the old compact form
+  (`128'hDEAD…BEEF`) hid the middle of a number nobody had asked to shorten. A port or wire
+  value wider than a byte is now broken across up to four lines of fourteen characters —
+  `board.valueLines` and `board.valueWrapCols` in settings, 1 line for anyone who wants the
+  old shape back — and what four lines cannot hold ends in an ellipsis that the pointer
+  expands: hover the pill and the tooltip says the whole value, grouped in fours so it is
+  readable and so the tooltip can break its line. A tall pill is slid back inside the chip it
+  is written on rather than hanging over its corner.
+- **Click a value and the Inspector goes to it.** The written text beside a pin counts as a
+  click on that port, not just the four-pixel dot — aiming at a number and selecting nothing
+  was the usual complaint — and the click selects the port or wire, switches the Inspector's
+  scope list to the one that actually owns the signal, scrolls the signal's row into view and
+  rings it, and rings the selected block at the top of the panel for as long as the click is
+  recent. A hidden Inspector is not forced open. Clicking a number never changes it: toggling
+  stays where it was, on the pin dot.
+- Ten tests, five of the arithmetic and five of the painted board. The pure half: a wide
+  value is broken across lines and reads back as the same number, an overflowing value keeps
+  an ellipsis and the whole text, a byte is never broken up and `lines = 1` is the old single
+  shortened line, the written text hit-tests to the port it names, and a whole value is
+  grouped for reading. The painted half, driving the real board painter and clicking real
+  coordinates: the lines arrive on the canvas and are not shortened when four lines can hold
+  them, hovering an elided pill says the whole value, a value click selects the port without
+  changing it, a hidden Inspector is not forced open, and a value that belongs to an instance
+  switches the Inspector's list to the scope that owns it.
+
 - **Tasks take arguments, and functions come back.** `task automatic run_case(input string
   name, output [7:0] got)` used to be reported as `task 'run_case' with arguments is
   unsupported`, and a call to it as `unsupported task call 'run_case'`, because svboard had no

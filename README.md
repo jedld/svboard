@@ -260,7 +260,7 @@ Icarus's dump of the same design, and the reader is tested on a file Icarus wrot
 | **Left panel** | **Project browser** (📂 native folder/file dialogs, drag-and-drop, or paste a path; **New file / New folder** buttons): browse `.sv`/`.v` files, ▶ Load project (all sources). Clicking a file opens it in a source tab; a clicked row can be **cut / copied / pasted** (**Ctrl+X / Ctrl+C / Ctrl+V**), and **↑** takes the tree one level up — out of the project folder if need be — without changing the project. |
 | **Center tabs** | tabbed editor strip (double-click / ✕ to close, **drag a tab** to reorder it or drop it into another split) with a **⚡ Board / Source** toggle; Source view is a full code editor (see below), ▶ load compiles it. Lines the front end could not parse are squiggled, dotted in the gutter and ticked on the overview rail; the status bar counts them |
 | **2nd bar** | 🔍 fit · ＋/－ zoom · breadcrumb of the zoom scope chain (`top › u_core › g_pe_rows[0] › …`) |
-| **Canvas** | the circuit board: nested chips, routed wires, live per-port value badges. Hovering a gate symbol, module instance, or generate block shows a tooltip naming its kind (e.g. *D flip-flop — clocked storage*, with its live value); state symbols (FFs such as a counter's) pulse a subtle ring for a moment after they update. Wide-bus values print in full (`26'h04c4b20`, never elided) |
+| **Canvas** | the circuit board: nested chips, routed wires, live per-port value badges. Hovering a gate symbol, module instance, or generate block shows a tooltip naming its kind (e.g. *D flip-flop — clocked storage*, with its live value); state symbols (FFs such as a counter's) pulse a subtle ring for a moment after they update. A bus wider than 8 bits is written across up to four lines beside its pin, so a 128-bit value does not make the chip as wide as its own message; what will not fit ends in an ellipsis, and hovering that pill shows the whole value grouped for reading |
 | **Right panel** | Inspector (selected port/net value with **base buttons** — auto/bin/oct/dec/signed/hex/ascii — set 0/1, text entry) + a filterable **signal browser** of any scope in the design (scope chooser, **double-click** a row to watch/unwatch, a wave button that watches everything the filter matches) |
 | **Bottom panel** | **waveform inspector** — watched signals as rows on a real time axis: 1-bit signals draw square waves, wider signals draw bus bands with a printed value, and `x`/`z` are drawn and printed as unknown/floating rather than as a level or a `0`. Records *value changes*, so zooming out costs no extra recording. Wheel zooms/scrolls, drag pans, markers and edge search read exact times. See [Waveform inspector](#waveform-inspector) |
 | **Board panel** | FPGA-board activity-bar icon (chip): board picker, one-click Build/Deploy, constraint + apio.ini scaffolding, and interactive on-board I/O widgets (see [FPGA board support](#fpga-board-support)) |
@@ -683,6 +683,24 @@ load keeps the board it had, and the panel names the file, the reason, and whose
 circuit is actually on screen. `svboard --check design.v` prints the same report
 as `diag: file:line: message`, so a headless run says what a squiggle says.
 
+A value on the board is written beside the pin it belongs to: the port's name, then its
+number. Anything wider than a byte is broken across lines — by default up to four lines of
+fourteen characters, set by `board.valueLines` and `board.valueWrapCols` — because a 128-bit
+value on one line makes the chip as wide as its own message and pushes the rest of the board
+off screen. What even four lines cannot hold ends in an ellipsis, and the pointer that came
+to read it is answered: hover the pill and the tooltip says the whole value, grouped in
+fours so it can be read and so the tooltip can break its line. The board never claims a bus
+is shorter than it is.
+
+Clicking a value does two things. It selects the port or wire — the written text counts, not
+just the four-pixel pin dot, which is what people aim at — and it asks the **Inspector** to
+bring that value forward: the scope that owns the signal becomes the one its list shows, the
+signal's row is scrolled into view and ringed, and the selected block at the top of the panel
+is ringed too, for as long as the click is still the thing you just did. A hidden Inspector
+is not forced open by a click on the board; the value is still selected, because that is what
+a board click has always meant. Clicking the *number* reads it; clicking the pin dot on an
+input still toggles it, which is how pins are driven by hand.
+
 What that panel says can be copied, even though the board paints it rather than
 drawing a text widget: **right-click any row** for *copy this line* or *copy all
 N line(s)*. What reaches the clipboard is the whole line, never the shortened
@@ -953,7 +971,8 @@ Example `settings.json`:
 | `simulation.resetBeforeRun` | bool | reset the design before a testbench |
 | `layout.componentGap / pinSpacing / wireSpacing` | number | board layout spacing |
 | `layout.showLogicGates` | bool | draw internal gate schematics |
-| `board.id` | string | board id for one-click build/deploy + I/O simulator ("" = auto-detect) |
+| `board.valueLines` | 1–8 | lines the circuit board may break a value across (1 = one line, shortened) |
+| `board.valueWrapCols` | 4–60 | characters of a value per line before the board breaks it |
 | `board.autoDetect` | bool | detect the board from apio.ini / a boards/ folder in the project |
 
 ### Auto save

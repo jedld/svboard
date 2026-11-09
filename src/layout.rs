@@ -2,13 +2,109 @@
 // between ports (Manhattan traces with lane offsets).
 #![allow(dead_code)]
 
-use crate::sim::{Loc, Sim};
+use crate::sim::{Loc, Sim, Val};
 use std::collections::HashMap;
 
 pub const PALETTE: [&str; 14] = [
     "#e6b45a", "#e07a5f", "#6bb7e0", "#7fd67f", "#c98fe0", "#e0e07a", "#7fe0c9", "#e07f9f",
     "#9fb8e0", "#b0e07f", "#e09f5f", "#5fc9b0", "#d0d0e0", "#e06b6b",
 ];
+
+/// How a port or wire value is written on the board.
+///
+/// A 128-bit bus written on one line makes the chip as wide as its own message and shoves
+/// the rest of the board off screen, so a value wider than a byte is broken across lines.
+/// When even that will not hold it, the last line says so with an ellipsis and the whole
+/// text is kept for the pointer to expand — the board never claims a bus is shorter than
+/// it is, and never hides a value the reader can ask for.
+pub struct ValueText {
+    /// The lines to draw, first on top. Never empty.
+    pub lines: Vec<String>,
+    /// The whole value, when `lines` left part of it out.
+    pub hidden: Option<String>,
+}
+
+/// Values narrower than this are never broken up: a byte is one short word, and wrapping
+/// it costs more room than it saves.
+pub const VALUE_WRAP_FROM: usize = 9;
+
+/// Break a value's text into at most `lines` lines of `cols` characters each. The radix
+/// prefix (`128'h`) rides the first line; the continuation lines carry digits, so they all
+/// start where the number does.
+pub fn value_text(v: &Val, cols: usize, lines: usize) -> ValueText {
+    let full = v.fmt_auto();
+    let cols = cols.clamp(4, 200);
+    if v.bits.len() < VALUE_WRAP_FROM || lines < 1 {
+        return ValueText { lines: vec![full], hidden: None };
+    }
+    let (head, digits) = split_radix(&full);
+    let chars: Vec<char> = digits.chars().collect();
+    // One line is allowed to be shorter because the prefix sits in front of it.
+    let first_cols = cols.saturating_sub(head.chars().count()).max(2);
+    // The lines are filled as they are counted, rather than worked out from a division:
+    // the first line holds fewer digits than the ones below it, and a plan based on the
+    // digit count alone could decide a value overflowed when one more line would have
+    // taken it.
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() && out.len() < lines {
+        let take = if out.is_empty() { first_cols } else { cols };
+        let take = take.min(cols);
+        let chunk: String = chars[i..(i + take).min(chars.len())].iter().collect();
+        out.push(if out.is_empty() { format!("{head}{chunk}") } else { chunk });
+        i += take;
+    }
+    if i < chars.len() {
+        // More digits than the lines can hold: the last line keeps the front of what is
+        // left, and the ellipsis is a promise the pointer can keep.
+        let last = out.len() - 1;
+        let keep: String = out[last].chars().take(cols - 1).collect();
+        out[last] = format!("{keep}…");
+        return ValueText { lines: out, hidden: Some(full) };
+    }
+    ValueText { lines: out, hidden: None }
+}
+
+/// The `128'h` in front of a number, and the digits that follow it. A bare run of bits
+/// (`fmt_auto` of an unknown value has no prefix) splits into an empty head.
+fn split_radix(text: &str) -> (String, String) {
+    if let Some(k) = text.find("'") {
+        let marker = &text[k + 1..];
+        if marker.len() > 1 && marker.starts_with(['b', 'o', 'd', 'h']) {
+            // the prefix is `W'h`; the digits begin after the radix letter
+            return (text[..k + 2].to_string(), text[k + 2..].to_string());
+        }
+    }
+    (String::new(), text.to_string())
+}
+
+/// Space a long number into groups, so it can be read — and so a wrapped label can break
+/// between them, which a single 128-character word cannot. The radix prefix stays attached
+/// to the first group.
+pub fn group_value(text: &str, group: usize) -> String {
+    let group = group.max(1);
+    let (head, digits) = split_radix(text);
+    let mut out = head;
+    for (k, c) in digits.chars().enumerate() {
+        if k > 0 && k % group == 0 {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The port whose written name and value — the pill along the chip's edge, not just the
+/// pin dot on it — covers a point. A person aiming at a value aims at the text, and
+/// missing the four pixel dot and selecting nothing is the usual complaint.
+pub fn pill_at(pills: &[(usize, [f32; 4])], at: Pos) -> Option<usize> {
+    pills
+        .iter()
+        .find(|(_, r)| {
+            at.x >= r[0] && at.x <= r[2] && at.y >= r[1] && at.y <= r[3]
+        })
+        .map(|(i, _)| *i)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pos {
@@ -1737,7 +1833,88 @@ fn pname_net(sim: &Sim, l: &Loc) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{lexer, parser::Parser};
+    use crate::{lexer, parser::Parser, sim::Val};
+
+    /// A 128-bit value on one line makes a chip as wide as its message. It is broken
+    /// across lines instead, with the radix prefix only on the first of them.
+    #[test]
+    fn a_wide_bus_value_is_broken_across_lines() {
+        let v = Val::from_i128(0xdead_beef_c0de_1234, 64);
+        let t = value_text(&v, 8, 4);
+        assert!(t.lines[0].starts_with("64'h"), "{:?}", t.lines[0]);
+        assert!(
+            t.lines.iter().all(|l| l.chars().count() <= 8),
+            "each line keeps its column budget: {:?}",
+            t.lines
+        );
+        assert_eq!(t.lines.len(), 3, "the digits fit in three short lines: {:?}", t.lines);
+        assert_eq!(t.hidden, None, "it fits, so nothing is hidden");
+        // read the lines back together and they are still the same number
+        let joined: String = t.lines.iter().map(|l| l.split("'h").nth(1).unwrap_or(l)).collect();
+        assert_eq!(
+            joined,
+            format!("{:016X}", 0xdead_beef_c0de_1234_i128),
+            "the lines read back as the same number"
+        );
+        // a wider column budget needs fewer of them
+        let wide = value_text(&v, 20, 4);
+        assert_eq!(wide.lines.len(), 1, "{:?}", wide.lines);
+    }
+
+    /// What will not fit in four lines is elided, and the whole text is kept for the
+    /// pointer — the board says "there is more", it does not pretend the bus is short.
+    #[test]
+    fn a_value_that_will_not_fit_elides_and_keeps_the_whole_text() {
+        let v = Val { bits: vec![crate::logic4::Bit::X; 128], signed: false };
+        let t = value_text(&v, 12, 4);
+        assert_eq!(t.lines.len(), 4, "{:?}", t.lines);
+        assert!(
+            t.lines.last().unwrap().ends_with('…'),
+            "the last line has to say there is more: {:?}",
+            t.lines
+        );
+        assert_eq!(t.hidden.as_deref(), Some(v.fmt_auto().as_str()));
+    }
+
+    /// A byte, and anything narrower, stays one word: wrapping it costs more room than
+    /// it saves, and `lines = 1` is the setting for a person who wants the old one line.
+    #[test]
+    fn a_byte_or_narrower_is_never_broken_up() {
+        let v = Val::from_i128(0xa5, 8);
+        let t = value_text(&v, 4, 4);
+        assert_eq!(t.lines.len(), 1, "{:?}", t.lines);
+        assert_eq!(t.hidden, None);
+        // asking for a single line is the setting for the old behaviour: the value is
+        // shortened, and what was left out is still available to the pointer
+        let wide = Val::from_i128(0xdead_beef, 32);
+        let one = value_text(&wide, 6, 1);
+        assert_eq!(one.lines.len(), 1, "one line was asked for: {:?}", one.lines);
+        assert!(one.lines[0].ends_with('…'), "{:?}", one.lines);
+        assert_eq!(one.hidden.as_deref(), Some(wide.fmt_auto().as_str()));
+    }
+
+    /// The whole value behind an ellipsis is grouped for the tooltip, so it can be read
+    /// and so the label can break its line.
+    #[test]
+    fn a_whole_value_is_grouped_for_reading() {
+        let v = Val::from_i128(0xdead_beef_c0de_1234, 64);
+        assert_eq!(group_value(&v.fmt_auto(), 4), "64'hDEAD BEEF C0DE 1234");
+        let bits = Val {
+            bits: vec![crate::logic4::Bit::X; 5],
+            signed: false,
+        };
+        assert_eq!(group_value(&bits.fmt_auto(), 2), "xx xx x");
+    }
+
+    /// A value is written along the chip edge, well away from the pin dot it belongs to.
+    /// A click on the text means the port the text names.
+    #[test]
+    fn a_click_on_the_written_value_means_the_port_it_names() {
+        let pills = [(3usize, [10.0f32, 20.0, 90.0, 34.0])];
+        assert_eq!(pill_at(&pills, Pos { x: 60.0, y: 26.0 }), Some(3));
+        assert_eq!(pill_at(&pills, Pos { x: 60.0, y: 60.0 }), None);
+        assert_eq!(pill_at(&pills, Pos { x: 5.0, y: 26.0 }), None);
+    }
 
     const SV: &str = "module leaf(input logic a, input logic b, output logic y);\n  assign y = a & b;\nendmodule\n\
                       module top(input logic a, input logic b, output logic y);\n  leaf u(.a(a), .b(b), .y(y));\nendmodule\n";
