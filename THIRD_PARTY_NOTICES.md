@@ -11,7 +11,7 @@ its own terms.
 
 ## 1. What the binary links
 
-555 packages, from `cargo metadata`. The crate svboard asks for directly is in the first column in **bold**; the licence string is what the
+559 packages, from `cargo metadata`. The crate svboard asks for directly is in the first column in **bold**; the licence string is what the
 crate's own manifest declares.
 
 | crate | version | declared licence |
@@ -29,6 +29,7 @@ crate's own manifest declares.
 | `adler2` | 2.0.1 | `0BSD OR MIT OR Apache-2.0` |
 | `aes` | 0.8.4 | `MIT OR Apache-2.0` |
 | `ahash` | 0.8.12 | `MIT OR Apache-2.0` |
+| `aho-corasick` | 1.1.5 | `Unlicense OR MIT` |
 | `aligned` | 0.4.3 | `MIT OR Apache-2.0` |
 | `aligned-vec` | 0.6.4 | `MIT` |
 | `alloc-no-stdlib` | 2.0.4 | `BSD-3-Clause` |
@@ -373,6 +374,9 @@ crate's own manifest declares.
 | `redox_syscall` | 0.4.1 | `MIT` |
 | `redox_syscall` | 0.5.18 | `MIT` |
 | `redox_syscall` | 0.9.5 | `MIT` |
+| `regex` | 1.13.1 | `MIT OR Apache-2.0` |
+| `regex-automata` | 0.4.18 | `MIT OR Apache-2.0` |
+| `regex-syntax` | 0.8.11 | `MIT OR Apache-2.0` |
 | `renderdoc-sys` | 1.1.0 | `MIT OR Apache-2.0` |
 | `resvg` | 0.49.0 | `Apache-2.0 OR MIT` |
 | `rfd` | 0.17.2 | `MIT` |
@@ -581,7 +585,7 @@ wants them crate by crate.
 
 ### Apache License 2.0
 
-Shipped by 362 package(s): `ab_glyph 0.2.32`, `ab_glyph_rasterizer 0.1.10`, `adler2 2.0.1`, `aes 0.8.4`, `ahash 0.8.12`, `aligned 0.4.3`, `allocator-api2 0.2.21`, `android-activity 0.6.1`, `android-activity 0.6.1`, `android_system_properties 0.1.6`, `anyhow 1.0.104`, `arbitrary 1.5.0` …
+Shipped by 365 package(s): `ab_glyph 0.2.32`, `ab_glyph_rasterizer 0.1.10`, `adler2 2.0.1`, `aes 0.8.4`, `ahash 0.8.12`, `aligned 0.4.3`, `allocator-api2 0.2.21`, `android-activity 0.6.1`, `android-activity 0.6.1`, `android_system_properties 0.1.6`, `anyhow 1.0.104`, `arbitrary 1.5.0` …
 
 ```
                                  Apache License
@@ -764,7 +768,7 @@ Shipped by 362 package(s): `ab_glyph 0.2.32`, `ab_glyph_rasterizer 0.1.10`, `adl
 
 ### MIT License
 
-Shipped by 435 package(s): `adler2 2.0.1`, `aes 0.8.4`, `ahash 0.8.12`, `aligned 0.4.3`, `aligned-vec 0.6.4`, `allocator-api2 0.2.21`, `android-activity 0.6.1`, `android-properties 0.2.2`, `android_system_properties 0.1.6`, `anyhow 1.0.104`, `arbitrary 1.5.0`, `arboard 3.7.0` …
+Shipped by 439 package(s): `adler2 2.0.1`, `aes 0.8.4`, `ahash 0.8.12`, `aho-corasick 1.1.5`, `aligned 0.4.3`, `aligned-vec 0.6.4`, `allocator-api2 0.2.21`, `android-activity 0.6.1`, `android-properties 0.2.2`, `android_system_properties 0.1.6`, `anyhow 1.0.104`, `arbitrary 1.5.0` …
 
 ```
 Permission is hereby granted, free of charge, to any
@@ -1302,6 +1306,7 @@ the licence wording they belong to is in section 2.
 
 - `aes 0.8.4` — Copyright (c) 2018 Artyom Pavlov
 - `ahash 0.8.12` — Copyright (c) 2018 Tom Kaitchuck
+- `aho-corasick 1.1.5` — Copyright (c) 2015 Andrew Gallant
 - `aligned 0.4.3` — Copyright (c) 2017 Jorge Aparicio
 - `aligned-vec 0.6.4` — Copyright (c) 2022 sarah
 - `alloc-no-stdlib 2.0.4` — Copyright (c) 2016 Dropbox, Inc.
@@ -1558,6 +1563,9 @@ the licence wording they belong to is in section 2.
 - `redox_syscall 0.4.1` — Copyright (c) 2017 Redox OS Developers
 - `redox_syscall 0.5.18` — Copyright (c) 2017 Redox OS Developers
 - `redox_syscall 0.9.5` — Copyright (c) 2017 Redox OS Developers
+- `regex 1.13.1` — Copyright (c) 2014 The Rust Project Developers
+- `regex-automata 0.4.18` — Copyright (c) 2014 The Rust Project Developers
+- `regex-syntax 0.8.11` — Copyright (c) 2014 The Rust Project Developers
 - `renderdoc-sys 1.1.0` — Copyright (c) 2022 Eyal Kalderon
 - `resvg 0.49.0` — Copyright 2017 the Resvg Authors
 - `rfd 0.17.2` — Copyright (c) 2022 Bartłomiej Maryńczak

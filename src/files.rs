@@ -392,6 +392,23 @@ const SKIP_DIRS: &[&str] = &[
 /// breadth-first with a depth cap and stops at `limit`, because a vendor tree is
 /// not what a person is trying to jump to and indexing it is not free.
 pub fn hdls_under(dir: &Path, limit: usize) -> Vec<PathBuf> {
+    walk_under(dir, limit, 8, &mut |p| p.to_str().is_some_and(is_hdl))
+}
+
+/// The one directory walk the app has, shared by the declaration index
+/// (`hdls_under`) and project-wide search (`crate::search`). Hidden entries and
+/// build output are never descended into: a vendor tree or a `target/` is not what
+/// a person is searching for, and walking it is not free.
+///
+/// Depth is a parameter because the two callers want different caps — jumping to a
+/// declaration cares about the project's own few levels, while "search everything I
+/// have" cares about a deeply nested `ip/` tree.
+pub fn walk_under(
+    dir: &Path,
+    limit: usize,
+    max_depth: usize,
+    accept: &mut impl FnMut(&Path) -> bool,
+) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     let mut queue: std::collections::VecDeque<(PathBuf, usize)> =
         std::collections::VecDeque::from([(dir.to_path_buf(), 0)]);
@@ -409,13 +426,12 @@ pub fn hdls_under(dir: &Path, limit: usize) -> Vec<PathBuf> {
                 .map(|n| n.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
             if path.is_dir() {
-                if depth >= 8 || name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
+                if depth >= max_depth || name.starts_with('.') || SKIP_DIRS.contains(&name.as_str())
+                {
                     continue;
                 }
                 queue.push_back((path, depth + 1));
-            } else if let Some(s) = path.to_str()
-                && is_hdl(s)
-            {
+            } else if accept(&path) {
                 out.push(path);
                 if out.len() >= limit {
                     return out;
