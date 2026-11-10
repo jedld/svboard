@@ -727,6 +727,22 @@ to read it is answered: hover the pill and the tooltip says the whole value, gro
 fours so it can be read and so the tooltip can break its line. The board never claims a bus
 is shorter than it is.
 
+Where that pill **sits** is worked out, not fixed. It used to be pinned a set distance from
+its pin, which is where the stub is: the name and number lay along their own copper, over the
+symbols of the schematic drawn inside the chip, and on top of the label of the port above. A
+number lying on a trace reads as a trace that changed shape, which is a lie about the design.
+So each label scores the places it could sit along the edge of its own chip -- slid up or
+down, and deeper into the field -- against the traces of other nets, the child chips and
+schematic symbols drawn inside, the labels already parked, and the edge of the chip it belongs
+to. Copper is the costliest thing to cover, then a symbol, then another label, then the edge
+of the chip; a label that has slid off its own chip is read as the neighbour's port, so
+hanging over the edge costs more than anything drawn on it. The label is written along its own
+stub, though -- that is what the text is written along -- and it stays near its pin, because a
+port label two fields over is not that port's label. The whole field of traces and symbols is
+built once per board and carried on the layout, and the answers are remembered until a value
+changes width, a pin moves or the board is rebuilt, so panning the view or a counter keeping
+the same number of digits costs nothing.
+
 Clicking a value does two things. It selects the port or wire — the written text counts, not
 just the four-pixel pin dot, which is what people aim at — and it asks the **Inspector** to
 bring that value forward: the scope that owns the signal becomes the one its list shows, the

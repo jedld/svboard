@@ -13,6 +13,21 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **A chip's port labels keep off its own copper, its children and its schematic.** The
+  written name and value used to be pinned a fixed stand-off from the pin, which is exactly
+  where the stub is: the text lay along its own trace, over the symbols of the gate schematic
+  drawn inside the same chip, and under the label of the port above it -- and a number lying
+  on a trace reads as a trace that changed shape. Each label now scores the places along the
+  edge of its own chip, slid up or down and deeper into the field, against the traces of other
+  nets, the child chips and schematic symbols inside them, the labels already parked, and the
+  chip's own edge -- copper costliest, then a symbol, then another label, then hanging off the
+  chip, since a label that has slid onto the neighbour's field is read as the neighbour's
+  port. Writing along its own stub is still allowed, that is what the text is written along,
+  and it stays near the pin it names. The field of traces, boxes and symbols is built once per
+  board and carried on the layout, and the places are remembered until a value changes width,
+  a pin moves or the board is rebuilt: panning, or a counter keeping the same number of
+  digits, costs nothing. Measured on the capstone board -- 24 labels, 346 gate symbols -- the
+  per-frame cost went from 27 ms to under 2.
 - **A schematic writes its numbers beside the trace, not across it.** Values and signal
   names used to be pinned relative to their output pin — three pixels right, six above the
   wire — which is on the wire, and on whatever else crosses that corner: another net, the

@@ -677,6 +677,10 @@ struct App {
     file_flags: std::collections::HashMap<String, (u64, diag::Flag)>,
     /// Files the Explorer may still read for their flag this frame.
     probe_left: usize,
+    /// The pills as laid out, with the signature of everything that decides their places.
+    /// A frame that only moves the camera, or ticks a value whose digits are the same
+    /// length, asks the same question and gets the same answer.
+    pill_cache: Option<(u64, Vec<PortPill>)>,
     hover_gate_wire: Option<(usize, usize)>,
     /// Canvas hover targets for the kind-of-component tooltip: a gate symbol
     /// (scope, node index) or a module/gen box (scope).
@@ -928,6 +932,7 @@ impl App {
             insp_jump: None,
             file_flags: Default::default(),
             probe_left: 0,
+            pill_cache: None,
             hover_gate_wire: None,
             hover_gate: None,
             hover_box: None,
@@ -9200,6 +9205,7 @@ fn probe_stamp(md: &std::fs::Metadata) -> u64 {
 
 /// One port's written name and value: the laid-out lines, what an ellipsis left out, and
 /// both rectangles it covers (screen for drawing, world for the click).
+#[derive(Clone)]
 struct PortPill {
     port: usize,
     galleys: Vec<std::sync::Arc<egui::Galley>>,
@@ -12195,12 +12201,25 @@ impl App {
     /// along the chip's edge, not just the four pixel dot of the pin — is the thing a person
     /// aims at, the chip's title has to leave room for it, and the drawing has to say exactly
     /// what the click test measured. Three places, one layout.
-    fn port_pills(&self, painter: &egui::Painter, zoom: f32) -> Vec<PortPill> {
+    fn port_pills(&mut self, painter: &egui::Painter, zoom: f32) -> Vec<PortPill> {
         let th = self.th;
         let cols = self.cfg.merged.board_value_cols;
         let lines = self.cfg.merged.board_value_lines;
         let font = egui::FontId::monospace(10.0 * zoom);
-        let mut out: Vec<PortPill> = Vec::new();
+
+        // What each pill says, and where its pin is -- before anywhere to put it.
+        struct Written {
+            port: usize,
+            scope: usize,
+            rows: Vec<String>,
+            galleys: Vec<std::sync::Arc<egui::Galley>>,
+            hidden: Option<String>,
+            wide: f32,
+            tall: f32,
+            is_out: bool,
+            pin: layout::Pos,
+        }
+        let mut written: Vec<Written> = Vec::new();
         for (i, p) in self.lay.ports.iter().enumerate() {
             let v = self.sim.read(&p.loc);
             let is_out = p.dir == "output";
@@ -12221,40 +12240,108 @@ impl App {
                 rows.push(p.name.clone());
                 rows.extend(vt.lines.iter().cloned());
             }
-            let galleys: Vec<std::sync::Arc<egui::Galley>> = rows
+            written.push(Written {
+                port: i,
+                scope: p.scope,
+                rows,
+                galleys: Vec::new(),
+                hidden: vt.hidden,
+                wide: 0.0,
+                tall: 0.0,
+                is_out,
+                pin: p.pos,
+            });
+        }
+
+        // What decides where a pill goes: what it says, where its pin is, how big the board
+        // is drawn, and which build of the board this is. A leaf's schematic is several
+        // hundred symbols to score a place against, so the answer is kept until one of
+        // those moves -- panning the view, or a value keeping the same number of digits,
+        // then costs nothing.
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.lay.id().hash(&mut h);
+        zoom.to_bits().hash(&mut h);
+        cols.hash(&mut h);
+        lines.hash(&mut h);
+        // the cached rectangles are screen rectangles: a pan moves every one of them
+        for v in [self.cam.x, self.cam.y, self.origin.x, self.origin.y] {
+            v.to_bits().hash(&mut h);
+        }
+        for w in &written {
+            w.port.hash(&mut h);
+            w.pin.x.to_bits().hash(&mut h);
+            w.pin.y.to_bits().hash(&mut h);
+            w.is_out.hash(&mut h);
+            for r in &w.rows {
+                r.hash(&mut h);
+            }
+        }
+        let sig = h.finish();
+        if let Some((was, pills)) = &self.pill_cache {
+            if *was == sig {
+                return pills.clone();
+            }
+        }
+
+        // The text is laid out in screen pixels: that is what gets painted, and what the
+        // click has to have been measured against.
+        for w in &mut written {
+            w.galleys = w
+                .rows
                 .iter()
                 .map(|l| painter.layout_no_wrap(l.clone(), font.clone(), th.text))
                 .collect();
-            let wide = galleys.iter().map(|g| g.rect.width()).fold(0.0f32, f32::max);
-            let tall = galleys.iter().map(|g| g.rect.height()).sum::<f32>()
-                + (galleys.len().saturating_sub(1) as f32) * 1.0;
-            let sp = self.to_screen(Pos2::new(p.pos.x, p.pos.y));
-            let off = 8.0 * zoom.max(0.6);
-            // the text runs inward from the pin: right for an input, left for an output
-            let x = if is_out { sp.x - off - wide } else { sp.x + off };
-            let mut y = sp.y - tall / 2.0;
-            // A value broken across lines is taller than the pin it belongs to, and a
-            // centred block would hang out of the chip — over its corner, or over the
-            // chip next door. Slide the whole block back inside the box it is written on.
-            if let Some(b) = self.lay.box_for(p.scope) {
-                let top = self.to_screen(Pos2::new(b.rect[0], b.rect[1])).y + 2.0;
-                let bot = self.to_screen(Pos2::new(b.rect[2], b.rect[3])).y - 2.0;
-                if tall <= bot - top {
-                    y = y.clamp(top, bot - tall);
-                }
-            }
-            let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(wide, tall));
-            let w0 = self.to_world(r.min);
-            let w1 = self.to_world(r.max);
-            out.push(PortPill {
-                port: i,
-                galleys,
-                hidden: vt.hidden,
-                rect: r,
-                world: [w0.x, w0.y, w1.x, w1.y],
-                is_out,
-            });
+            w.wide = w.galleys.iter().map(|g| g.rect.width()).fold(0.0f32, f32::max);
+            w.tall = w.galleys.iter().map(|g| g.rect.height()).sum::<f32>()
+                + (w.galleys.len().saturating_sub(1) as f32) * 1.0;
         }
+
+        // Everything a written label must not lie on. The layout keeps this to hand: the
+        // copper of every trace on the board and inside the schematics, and the boxes and
+        // symbols underneath, each trace carrying the box it fits in.
+        let field = self.lay.label_field();
+
+        // The pills of one chip are placed together, against that chip: they belong to
+        // each other's edges, and one that has slid onto the chip next door is read as that
+        // chip's port, which is a lie about the design.
+        let mut out: Vec<PortPill> = Vec::new();
+        let mut scopes: Vec<usize> = written.iter().map(|w| w.scope).collect();
+        scopes.sort_unstable();
+        scopes.dedup();
+        for sc in scopes {
+            let group: Vec<&Written> = written.iter().filter(|w| w.scope == sc).collect();
+            let Some(b) = self.lay.box_for(sc) else {
+                continue;
+            };
+            let sheet = b.rect;
+            let specs: Vec<layout::PillSpec> = group
+                .iter()
+                .map(|w| layout::PillSpec {
+                    pin: w.pin,
+                    w: w.wide / zoom,
+                    h: w.tall / zoom,
+                    inward: if w.is_out { -1 } else { 1 },
+                })
+                .collect();
+            let at = layout::place_pills(&specs, field, sheet);
+            for (w, q) in group.iter().zip(at) {
+                let min = self.to_screen(Pos2::new(q.x, q.y));
+                let r = Rect::from_min_size(min, Vec2::new(w.wide, w.tall));
+                let w0 = self.to_world(r.min);
+                let w1 = self.to_world(r.max);
+                out.push(PortPill {
+                    port: w.port,
+                    galleys: w.galleys.clone(),
+                    hidden: w.hidden.clone(),
+                    rect: r,
+                    world: [w0.x, w0.y, w1.x, w1.y],
+                    is_out: w.is_out,
+                });
+            }
+        }
+        out.sort_by_key(|pl| pl.port);
+        self.pill_cache = Some((sig, out.clone()));
         out
     }
 
@@ -12609,14 +12696,16 @@ impl App {
                 // The pills, measured once for the frame: the title has to get out of the
                 // way of the widest line of each one, which is what the click test used too.
                 for pl in pills.iter().filter(|pl| self.lay.ports[pl.port].scope == b.scope) {
-                    let p = &self.lay.ports[pl.port];
-                    let wide = pl
-                        .galleys
-                        .iter()
-                        .map(|g| g.rect.width())
-                        .fold(0.0f32, f32::max);
-                    let reach = (8.0 * zoom.max(0.6) + wide + 7.0).min(r.width() * 0.42);
-                    if p.dir == "output" {
+                    // how far the label reaches in from each side edge, measured from the
+                    // pill the board actually placed -- it may have slid deeper than the
+                    // stand-off to get clear of a trace or a symbol
+                    let reach = if pl.is_out {
+                        r.max.x - pl.rect.min.x
+                    } else {
+                        pl.rect.max.x - r.min.x
+                    }
+                    .min(r.width() * 0.42);
+                    if pl.is_out {
                         clear_r = clear_r.max(reach);
                     } else {
                         clear_l = clear_l.max(reach);
@@ -16943,6 +17032,265 @@ mod gate_detail_tests {
         out
     }
 
+    /// Where the board wrote a port's name and value, on screen. The place is the board's
+    /// decision -- the label is slid along the chip edge to get clear of copper, symbols and
+    /// the neighbouring port's label -- so a test aiming at a written value asks where it
+    /// went rather than assuming a fixed offset from the pin.
+    /// The pills as the board laid them out this frame -- the same call the drawing and the
+    /// click tests use, so a test aims at what is actually on screen.
+    fn frame_pills(a: &mut App, ctx: &Context, view: Rect) -> Vec<PortPill> {
+        let zoom = a.zoom;
+        let mut got: Vec<PortPill> = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(view),
+                ..Default::default()
+            },
+            |ui| {
+                let (resp, painter) = ui.allocate_painter(view.size(), Sense::hover());
+                a.origin = resp.rect.min.to_vec2();
+                got = a.port_pills(&painter, zoom);
+            },
+        );
+        // a headless frame does not apply its texture deltas; dropping them unapplied
+        // trips epaint, and this frame was only ever here to measure
+        out.textures_delta.clear();
+        got
+    }
+
+    fn pill_spot(a: &mut App, ctx: &Context, view: Rect, port: usize) -> Pos2 {
+        frame_pills(a, ctx, view)
+            .into_iter()
+            .find(|pl| pl.port == port)
+            .map(|pl| pl.rect.center())
+            .expect("that port has a written label on the board")
+    }
+
+    /// A design whose leaf has logic inside it, so its chip's edge carries labels over a
+    /// schematic: `top` wires a bus through `u`, and `u` is registers, a mux and an adder.
+    fn labelled_leaf_project(tag: &str) -> (App, std::path::PathBuf) {
+        let dir = tree_project(tag);
+        std::fs::write(
+            dir.join("top.sv"),
+            "module top(input clk, input rst_n, input [31:0] data, output [31:0] q);\n\
+             \x20 sub u(.clk(clk), .rst_n(rst_n), .data(data), .q(q));\n\
+             endmodule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("sub.sv"),
+            "module sub(input clk, input rst_n, input [31:0] data, output reg [31:0] q);\n\
+             \x20 always @(posedge clk) if (!rst_n) q <= 32'h0; else q <= q + data;\n\
+             endmodule\n",
+        )
+        .unwrap();
+        let top = dir.join("top.sv").to_string_lossy().to_string();
+        let sub = dir.join("sub.sv").to_string_lossy().to_string();
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        assert!(
+            a.load_files(&[top.clone(), sub], &top),
+            "the design elaborates: {}",
+            a.status
+        );
+        a.zoom = 1.0;
+        a.need_fit = false;
+        a.origin = Vec2::ZERO;
+        a.cam = Pos2::new(300.0, 240.0).to_vec2();
+        (a, dir)
+    }
+
+    /// Is `c` drawn inside `anc`'s box on the board.
+    fn drawn_within(a: &App, anc: usize, c: usize) -> bool {
+        let mut sc = c;
+        while sc != usize::MAX {
+            let p = a.sim.scopes[sc].parent;
+            if p == anc {
+                return true;
+            }
+            sc = p;
+        }
+        false
+    }
+
+    /// The port labels are written on the chip's edge, and everything else -- the child
+    /// chips, the schematic, the copper of other nets -- is drawn inside that same edge.
+    /// A value over a symbol is neither a value nor a schematic, and a number lying on a
+    /// trace reads as a trace that changed shape.
+    #[test]
+    fn an_edge_label_keeps_off_the_chips_symbols_and_copper_inside_its_chip() {
+        let (mut a, dir) = labelled_leaf_project("edgeplace");
+        let ctx = Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
+        let pills = frame_pills(&mut a, &ctx, view);
+        assert!(
+            pills.len() >= 8,
+            "two chips of four ports each have labels to write: {}",
+            pills.len()
+        );
+        assert!(
+            !a.lay.gates.is_empty(),
+            "the leaf has a schematic drawn inside it"
+        );
+
+        // labels of the same chip never pile into one unreadable block
+        for (i, x) in pills.iter().enumerate() {
+            for y in pills.iter().skip(i + 1) {
+                let (sx, sy) = (a.lay.ports[x.port].scope, a.lay.ports[y.port].scope);
+                if sx == sy {
+                    assert!(
+                        !x.rect.intersects(y.rect),
+                        "ports `{}` and `{}` of the same chip write on top of each other: {:?} {:?}",
+                        a.lay.ports[x.port].name,
+                        a.lay.ports[y.port].name,
+                        x.rect,
+                        y.rect
+                    );
+                }
+            }
+        }
+
+        for pl in &pills {
+            let sc = a.lay.ports[pl.port].scope;
+            // not over a chip drawn inside the one the label belongs to
+            for b in &a.lay.boxes {
+                if drawn_within(&a, sc, b.scope) {
+                    let r = Rect::from_min_max(
+                        a.to_screen(Pos2::new(b.rect[0], b.rect[1])),
+                        a.to_screen(Pos2::new(b.rect[2], b.rect[3])),
+                    );
+                    assert!(
+                        !pl.rect.intersects(r),
+                        "the label of `{}` sits over the chip `{}` drawn inside its own: {:?} vs {:?}",
+                        a.lay.ports[pl.port].name,
+                        b.label,
+                        pl.rect,
+                        r
+                    );
+                }
+            }
+            // not over a symbol of the schematic drawn inside it
+            for (sid, net) in &a.lay.gates {
+                if *sid != sc && !drawn_within(&a, sc, *sid) {
+                    continue;
+                }
+                let Some(o) = a.lay.gate_origin.get(sid).copied() else {
+                    continue;
+                };
+                for n in &net.nodes {
+                    if n.kind == crate::gates::Kind::Dummy {
+                        continue;
+                    }
+                    let r = Rect::from_min_max(
+                        a.to_screen(Pos2::new(o[0] + n.x, o[1] + n.y)),
+                        a.to_screen(Pos2::new(o[0] + n.x + n.w, o[1] + n.y + n.h)),
+                    );
+                    assert!(
+                        !pl.rect.intersects(r),
+                        "the label of `{}` sits over the {} symbol of `{}`: {:?} vs {:?}",
+                        a.lay.ports[pl.port].name,
+                        if n.label.is_empty() {
+                            format!("{:?}", n.kind)
+                        } else {
+                            n.label.clone()
+                        },
+                        a.sim.scopes[*sid].name,
+                        pl.rect,
+                        r
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The copper rule at the same level: a label may lie along its own stub, because that
+    /// is what the text is written along, but not along anybody else's.
+    #[test]
+    fn dbg_edge() {
+        let (mut a, dir) = labelled_leaf_project("dbgedge");
+        let ctx = Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
+        eprintln!("DBG ports={} wires={} boxes={} gates={}", a.lay.ports.len(), a.lay.wires.len(), a.lay.boxes.len(), a.lay.gates.len());
+        for p in &a.lay.ports { eprintln!("DBG port {} scope={} {:?} pos=({},{}) loc.w={}", p.name, p.scope, p.dir, p.pos.x, p.pos.y, p.loc.w); }
+        for b in &a.lay.boxes { eprintln!("DBG box scope={} {} rect={:?} depth={}", b.scope, b.label, b.rect, b.depth); }
+        for w in &a.lay.wires { eprintln!("DBG wire {} pts={:?}", w.label, w.pts.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>()); }
+        let pills = frame_pills(&mut a, &ctx, view);
+        for pl in &pills { eprintln!("DBG pill port={} rect={:?}", pl.port, pl.rect); }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[ignore = "timing probe, not a check"]
+    fn dbg_timing_pills() {
+        let dir = tree_project("pilltime");
+        let files = [
+            "tests/capstone/harness/cpu_top.v",
+        ];
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        let paths: Vec<String> = files
+            .iter()
+            .map(|f| std::path::Path::new(f).to_string_lossy().to_string())
+            .collect();
+        assert!(a.load_files(&paths, &paths[0]), "{}", a.status);
+        a.zoom = 1.0;
+        let ctx = Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0));
+        eprintln!("DBG ports={} wires={} boxes={} gates={} nodes={}",
+            a.lay.ports.len(), a.lay.wires.len(), a.lay.boxes.len(), a.lay.gates.len(),
+            a.lay.gates.values().map(|n| n.nodes.len()).sum::<usize>());
+        let t = std::time::Instant::now();
+        let mut n = 0;
+        for _ in 0..20 {
+            let got = frame_pills(&mut a, &ctx, view);
+            n = got.len();
+        }
+        eprintln!("DBG {} pills per frame, {:.2} ms per frame", n, t.elapsed().as_secs_f64() * 1000.0 / 20.0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_edge_label_lies_along_its_own_stub_and_nobody_elses() {
+        let (mut a, dir) = labelled_leaf_project("edgestub");
+        let ctx = Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
+        let pills = frame_pills(&mut a, &ctx, view);
+        let zoom = a.zoom;
+        let tol = 4.0 * zoom.max(0.4);
+        let mut crossed = 0;
+        for pl in &pills {
+            let pin = a.to_screen(Pos2::new(
+                a.lay.ports[pl.port].pos.x,
+                a.lay.ports[pl.port].pos.y,
+            ));
+            for w in &a.lay.wires {
+                for pr in w.pts.windows(2) {
+                    let (a0, b0) = (
+                        a.to_screen(Pos2::new(pr[0].x, pr[0].y)),
+                        a.to_screen(Pos2::new(pr[1].x, pr[1].y)),
+                    );
+                    // its own stub: the label is written along it
+                    if a0.distance(pin) <= tol || b0.distance(pin) <= tol {
+                        continue;
+                    }
+                    let seg = Rect::from_min_max(a0.min(b0), a0.max(b0));
+                    assert!(
+                        !pl.rect.intersects(seg) || pl.rect.contains(a0) || pl.rect.contains(b0),
+                        "the label of `{}` lies across the trace of net `{}`: {:?} vs {:?}",
+                        a.lay.ports[pl.port].name,
+                        w.label,
+                        pl.rect,
+                        seg
+                    );
+                    crossed += 1;
+                }
+            }
+        }
+        assert!(crossed > 0, "the labels were checked against copper");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A 128-bit bus written on one line makes the chip as wide as its own message and
     /// pushes the rest of the board off screen. On the board it is written across lines.
     #[test]
@@ -17028,7 +17376,8 @@ mod gate_detail_tests {
             "an unknown 128-bit bus cannot fit four lines: {said:?}"
         );
         // hover the written value, not the pin dot, and the whole value is said
-        let over = pin + Vec2::new(26.0, 0.0);
+        let over = pill_spot(&mut a, &ctx, view, pi);
+        assert_ne!(over, pin, "the value is written away from the pin dot itself");
         let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(view),
@@ -17071,9 +17420,9 @@ mod gate_detail_tests {
         let before = a.sim.read(&port.loc).as_u64();
         let ctx = Context::default();
         let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
-        let pin = a.to_screen(Pos2::new(port.pos.x, port.pos.y));
-        // the written value lies inward from the pin; the dot itself is four pixels
-        let over = pin + Vec2::new(30.0, 0.0);
+        // the written value sits somewhere along the chip edge, not at a fixed offset from
+        // the pin, so the test asks the board where it put it and aims there
+        let over = pill_spot(&mut a, &ctx, view, pi);
         paint_only_board(&mut a, &ctx, view);
         let mut out = ctx.run_ui(
             egui::RawInput {
@@ -17116,15 +17465,14 @@ mod gate_detail_tests {
             .iter()
             .position(|p| p.name == "data" && p.scope == a.sim.top)
             .expect("the top's data port is on the board");
-        let port = a.lay.ports[pi].clone();
         let ctx = Context::default();
         let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
-        let pin = a.to_screen(Pos2::new(port.pos.x, port.pos.y));
+        let over = pill_spot(&mut a, &ctx, view, pi);
         paint_only_board(&mut a, &ctx, view);
         let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(view),
-                events: left_click(pin + Vec2::new(30.0, 0.0)),
+                events: left_click(over),
                 ..Default::default()
             },
             |ui| {
@@ -17157,15 +17505,14 @@ mod gate_detail_tests {
             .iter()
             .position(|p| p.name == "data" && p.scope == child)
             .expect("the instance's data port is on the board");
-        let port = a.lay.ports[pi].clone();
         let ctx = Context::default();
         let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
-        let pin = a.to_screen(Pos2::new(port.pos.x, port.pos.y));
+        let over = pill_spot(&mut a, &ctx, view, pi);
         paint_only_board(&mut a, &ctx, view);
         let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(view),
-                events: left_click(pin + Vec2::new(30.0, 0.0)),
+                events: left_click(over),
                 ..Default::default()
             },
             |ui| {

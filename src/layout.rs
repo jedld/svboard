@@ -97,6 +97,191 @@ pub fn group_value(text: &str, group: usize) -> String {
 /// The port whose written name and value — the pill along the chip's edge, not just the
 /// pin dot on it — covers a point. A person aiming at a value aims at the text, and
 /// missing the four pixel dot and selecting nothing is the usual complaint.
+/// What a port's written name and value needs to sit down: the size of the text block,
+/// where the pin is, and which way the text runs away from the pin.
+#[derive(Clone, Copy, Debug)]
+pub struct PillSpec {
+    pub pin: Pos,
+    pub w: f32,
+    pub h: f32,
+    /// `+1` writes the text to the right of the pin (an input), `-1` to the left (an
+    /// output). The direction is the way *in*: a label is written inside the chip it
+    /// belongs to, never out over the field of its neighbour.
+    pub inward: i8,
+}
+
+/// Two rectangles that overlap at all.
+pub fn crosses(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+/// Whether a trace end is this pin: the stub a pill is written along is its own copper.
+fn at_pin(a: Pos, b: Pos) -> bool {
+    (a.x - b.x).hypot(a.y - b.y) < 3.0
+}
+
+fn shared(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let w = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
+    let h = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+    w * h
+}
+
+/// The stand-off from pin to text the board draws with.
+pub const PILL_STANDOFF: f32 = 8.0;
+
+/// Everything a written label has to keep off: the copper of every trace on the board and
+/// inside the schematics, and the boxes and symbols drawn underneath.
+///
+/// Each trace carries the box it fits in. A pill's place is scored against the field over
+/// and over, and almost all of it is nowhere near the place being tried -- without the box,
+/// a leaf with a few hundred gate symbols takes more than a frame to lay its own port
+/// labels out.
+#[derive(Default)]
+pub struct LabelField {
+    pub traces: Vec<([f32; 4], Vec<Pos>)>,
+    pub symbols: Vec<[f32; 4]>,
+}
+
+fn box_of(pts: &[Pos]) -> [f32; 4] {
+    let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for p in pts {
+        b[0] = b[0].min(p.x);
+        b[1] = b[1].min(p.y);
+        b[2] = b[2].max(p.x);
+        b[3] = b[3].max(p.y);
+    }
+    b
+}
+
+/// Where every port's written name and value goes.
+///
+/// A port label used to be pinned at a fixed offset from its pin, which is exactly where
+/// the stub is. The text lay along its own copper, over the symbols of the schematic drawn
+/// inside the chip, and on top of the label of the port above it -- and a number lying on a
+/// trace reads as a trace that changed shape. Pills are placed rather than pinned: slid
+/// along the edge, bitten deeper into the chip, and scored against the traces of other
+/// nets, the boxes and symbols drawn in the same scope, the pills already parked, and the
+/// edge of the chip they belong to. The one stub a pill may lie on is its own: that is what
+/// the text is written along.
+///
+/// Returns the top-left corner of each pill, in world coordinates, in the order of `spec`.
+pub fn place_pills(spec: &[PillSpec], field: &LabelField, sheet: [f32; 4]) -> Vec<Pos> {
+    const ON_COPPER: f32 = 60.0;
+    const ON_SYMBOL: f32 = 45.0;
+    // hanging off the chip is worse than anything drawn on it: a label that has slid onto
+    // the neighbour's field is read as the neighbour's, which is a lie about the design
+    const OFF_EDGE: f32 = 400.0;
+    const ON_PILL: f32 = 55.0;
+    // A label two fields over is not that port's label, so distance from the pin costs --
+    // but it costs less than anything it would otherwise sit on.
+    const SLID: f32 = 0.8;
+    const DEEP: f32 = 1.4;
+
+    let mut parked: Vec<[f32; 4]> = Vec::with_capacity(spec.len());
+    let mut out: Vec<Pos> = Vec::with_capacity(spec.len());
+    for s in spec {
+        let mut best: Option<(f32, Pos)> = None;
+        // scored against the best place found so far, and given up on the moment it is
+        // already worse: a board with a hundred traces is redrawn every frame
+        let score = |r: [f32; 4], base: f32, worst: f32| -> Option<f32> {
+            let mut cost = base;
+            for (tb, pts) in &field.traces {
+                if !crosses(r, *tb) {
+                    continue;
+                }
+                for pr in pts.windows(2) {
+                    // the trace that leaves this very pin is the pill's own copper
+                    if at_pin(pr[0], s.pin) || at_pin(pr[1], s.pin) {
+                        continue;
+                    }
+                    if through(r, pr[0], pr[1]) {
+                        cost += ON_COPPER;
+                        if cost >= worst {
+                            return None;
+                        }
+                    }
+                }
+            }
+            for b in &field.symbols {
+                if crosses(r, *b) {
+                    cost += ON_SYMBOL;
+                    if cost >= worst {
+                        return None;
+                    }
+                }
+            }
+            for p in &parked {
+                if crosses(r, *p) {
+                    cost += ON_PILL;
+                    if cost >= worst {
+                        return None;
+                    }
+                }
+            }
+            let off = (s.w * s.h - shared(r, sheet)).max(0.0);
+            if off > 0.0 {
+                cost += OFF_EDGE * (off / (s.w * s.h)).min(1.0);
+            }
+            Some(cost)
+        };
+        // the places nearest the pin first, so the first one that is clear of everything
+        // wins outright: on a board with room to spare that is a single look per pill
+        let mut tries: Vec<(i32, i32)> = Vec::new();
+        // nearest the pin first
+        for deep in 0..4i32 {
+            for slid in 0..=5i32 {
+                for s in [slid, -slid] {
+                    if s != 0 || slid == 0 {
+                        tries.push((s, deep));
+                    }
+                    if s == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        tries.sort_by_key(|(s, d)| (s.abs() + d, *d, *s));
+        let mut done = false;
+        for (slid, deep) in tries {
+            if done {
+                break;
+            }
+            {
+                let worst = best.map(|(c, _)| c).unwrap_or(f32::MAX);
+                // half steps along the edge, so a pill can ease past a neighbour's pill
+                // without jumping a whole row of them
+                let along = slid as f32 * (s.h + 2.0) * 0.5;
+                let gap = PILL_STANDOFF + deep as f32 * 10.0;
+                let x = if s.inward >= 0 {
+                    s.pin.x + gap
+                } else {
+                    s.pin.x - gap - s.w
+                };
+                let y = s.pin.y - s.h / 2.0 + along;
+                let r = [x, y, x + s.w, y + s.h];
+                let base = along.abs() * SLID + (gap - PILL_STANDOFF) * DEEP;
+                let Some(cost) = score(r, base, worst) else {
+                    continue;
+                };
+                if best.is_none_or(|(c, _)| cost < c) {
+                    best = Some((cost, Pos { x, y }));
+                    // the most natural place is also free of everything: take it
+                    if cost == 0.0 {
+                        done = true;
+                    }
+                }
+            }
+        }
+        let at = best.map(|(_, p)| p).unwrap_or(Pos {
+            x: s.pin.x,
+            y: s.pin.y - s.h / 2.0,
+        });
+        parked.push([at.x, at.y, at.x + s.w, at.y + s.h]);
+        out.push(at);
+    }
+    out
+}
+
 pub fn pill_at(pills: &[(usize, [f32; 4])], at: Pos) -> Option<usize> {
     pills
         .iter()
@@ -169,6 +354,8 @@ pub struct Layout {
     pub gates: HashMap<usize, crate::gates::Net>,
     pub gate_origin: HashMap<usize, [f32; 2]>,
     connections: Connections,
+    field: std::cell::OnceCell<LabelField>,
+    id: u64,
     size: HashMap<usize, (f32, f32)>,
     rect: HashMap<usize, [f32; 4]>,
     bounds: [f32; 4],
@@ -283,6 +470,53 @@ fn edge_w(sim: &Sim, sid: usize) -> f32 {
 }
 
 impl Layout {
+    /// Which build of the board this is: two layouts of the same design share an id only if
+    /// they are the same object.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// What the written labels of this board must keep off, worked out once and kept for as
+    /// long as the layout lives: the board's traces, the traces drawn inside each leaf's
+    /// schematic, and the boxes and symbols under them.
+    pub fn label_field(&self) -> &LabelField {
+        self.field.get_or_init(|| {
+            let mut f = LabelField::default();
+            for w in &self.wires {
+                f.traces.push((box_of(&w.pts), w.pts.clone()));
+            }
+            for (sid, net) in &self.gates {
+                let Some(o) = self.gate_origin.get(sid).copied() else {
+                    continue;
+                };
+                for w in &net.wires {
+                    let pts: Vec<Pos> = w
+                        .pts
+                        .iter()
+                        .map(|q| Pos {
+                            x: o[0] + q.0,
+                            y: o[1] + q.1,
+                        })
+                        .collect();
+                    f.traces.push((box_of(&pts), pts));
+                }
+                for n in &net.nodes {
+                    if n.kind == crate::gates::Kind::Dummy {
+                        continue;
+                    }
+                    f.symbols
+                        .push([o[0] + n.x, o[1] + n.y, o[0] + n.x + n.w, o[1] + n.y + n.h]);
+                }
+            }
+            for b in &self.boxes {
+                f.symbols.push(b.rect);
+            }
+            f
+        })
+    }
+}
+
+impl Layout {
     /// Whether the schematic of `scope` sits on a leaf-module background.
     pub fn gate_on_leaf(&self, scope: usize) -> bool {
         self.box_for(scope).is_some_and(|b| b.leaf)
@@ -394,8 +628,15 @@ impl Layout {
     }
 }
 
+/// Counts the layouts the board has built, so a frame can tell a fresh one from a redraw
+/// of the same one.
+static LAYOUT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub fn build_layout(sim: &Sim, p: &Params) -> Layout {
-    let mut lay = Layout::default();
+    let mut lay = Layout {
+        id: LAYOUT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ..Default::default()
+    };
     measure(sim, sim.top, &mut lay, 0, p);
     place(sim, sim.top, MARGIN, MARGIN, &mut lay, 0, p);
     ports(sim, &mut lay, p);
@@ -1908,6 +2149,145 @@ mod tests {
 
     /// A value is written along the chip edge, well away from the pin dot it belongs to.
     /// A click on the text means the port the text names.
+    /// A field to place pills against, from traces and symbols given by hand.
+    fn field_of(tr: &[Vec<Pos>], sym: &[[f32; 4]]) -> LabelField {
+        LabelField {
+            traces: tr.iter().map(|p| (box_of(p), p.clone())).collect(),
+            symbols: sym.to_vec(),
+        }
+    }
+
+    /// The rectangle a placed pill covers, from where it was put and how big it is.
+    fn pill_box(w: f32, h: f32, at: Pos) -> [f32; 4] {
+        [at.x, at.y, at.x + w, at.y + h]
+    }
+
+    fn hits_pill(tr: &[Vec<Pos>], r: [f32; 4]) -> bool {
+        tr.iter()
+            .any(|pts| pts.windows(2).any(|pr| through(r, pr[0], pr[1])))
+    }
+
+    /// A port label used to be pinned at a fixed stand-off from its pin, which is exactly
+    /// where the stub is -- so the name and value lay along the copper, and a number lying
+    /// on a trace reads as a trace that changed shape. It slides along the edge instead.
+    #[test]
+    fn a_port_label_keeps_off_the_copper_it_is_not_written_on() {
+        let spec = [PillSpec {
+            pin: Pos { x: 10.0, y: 50.0 },
+            w: 40.0,
+            h: 12.0,
+            inward: 1,
+        }];
+        let tr = vec![
+            // the pin's own stub: the text is written along this, and that is the idea
+            vec![Pos { x: 10.0, y: 50.0 }, Pos { x: 70.0, y: 50.0 }],
+            // a foreign net crossing the chip at the height the pinned pill used to sit at
+            vec![Pos { x: 0.0, y: 58.0 }, Pos { x: 160.0, y: 58.0 }],
+        ];
+        let at = place_pills(&spec, &field_of(&tr, &[]), [0.0, 0.0, 200.0, 120.0]);
+        let r = pill_box(40.0, 12.0, at[0]);
+        assert!(
+            !hits_pill(&tr[1..], r),
+            "the pill of the port at (10,50) lies across another net's trace: {r:?}"
+        );
+    }
+
+    /// The same chip has a schematic drawn inside it. A value written over the symbols of
+    /// that schematic is neither a value nor a schematic.
+    #[test]
+    fn a_port_label_keeps_off_the_symbols_drawn_inside_its_chip() {
+        let spec = [PillSpec {
+            pin: Pos { x: 10.0, y: 50.0 },
+            w: 40.0,
+            h: 12.0,
+            inward: 1,
+        }];
+        let sym = [[18.0, 42.0, 80.0, 62.0]];
+        let at = place_pills(&spec, &field_of(&[], &sym), [0.0, 0.0, 200.0, 120.0]);
+        let r = pill_box(40.0, 12.0, at[0]);
+        assert!(
+            !crosses(r, sym[0]),
+            "the pill sits over a symbol: pill {r:?} vs {sym:?}"
+        );
+    }
+
+    #[test]
+    fn two_port_labels_never_pile_on_the_same_place() {
+        let spec = [
+            PillSpec {
+                pin: Pos { x: 10.0, y: 40.0 },
+                w: 40.0,
+                h: 12.0,
+                inward: 1,
+            },
+            PillSpec {
+                pin: Pos { x: 10.0, y: 46.0 },
+                w: 40.0,
+                h: 12.0,
+                inward: 1,
+            },
+        ];
+        let at = place_pills(&spec, &field_of(&[], &[]), [0.0, 0.0, 200.0, 120.0]);
+        let a = pill_box(40.0, 12.0, at[0]);
+        let b = pill_box(40.0, 12.0, at[1]);
+        assert!(
+            !crosses(a, b),
+            "two ports 6 apart stack their labels into one unreadable block: {a:?} {b:?}"
+        );
+    }
+
+    /// The chip is only so big. A label that has slid off its own chip is a label on top of
+    /// whatever lives next to it -- and at the zoomed-out levels, that is another chip.
+    #[test]
+    fn a_port_label_stays_on_the_chip_it_is_written_on() {
+        let spec = [PillSpec {
+            pin: Pos { x: 10.0, y: 30.0 },
+            w: 40.0,
+            h: 12.0,
+            inward: 1,
+        }];
+        // copper and symbols everywhere: the only place left is along the edge, in the chip
+        let tr = (0..12)
+            .map(|i| {
+                vec![
+                    Pos {
+                        x: 0.0,
+                        y: 8.0 + i as f32 * 8.0,
+                    },
+                    Pos {
+                        x: 100.0,
+                        y: 8.0 + i as f32 * 8.0,
+                    },
+                ]
+            })
+            .collect::<Vec<_>>();
+        let sheet = [0.0, 0.0, 60.0, 44.0];
+        let at = place_pills(&spec, &field_of(&tr, &[]), sheet);
+        let r = pill_box(40.0, 12.0, at[0]);
+        assert!(
+            r[0] >= sheet[0] && r[2] <= sheet[2] && r[1] >= sheet[1] && r[3] <= sheet[3],
+            "the pill {r:?} hangs off its {} x {} chip",
+            sheet[2] - sheet[0],
+            sheet[3] - sheet[1]
+        );
+    }
+
+    /// And when nothing is in the way, the label stays exactly where the pin says it
+    /// belongs: placement is there to get out of trouble, not to wander.
+    #[test]
+    fn a_port_label_stays_put_when_nothing_is_in_its_way() {
+        let pin = Pos { x: 10.0, y: 50.0 };
+        let spec = [PillSpec {
+            pin,
+            w: 40.0,
+            h: 12.0,
+            inward: 1,
+        }];
+        let at = place_pills(&spec, &field_of(&[], &[]), [0.0, 0.0, 200.0, 120.0]);
+        assert_eq!(at[0].x, pin.x + PILL_STANDOFF);
+        assert_eq!(at[0].y, pin.y - 6.0);
+    }
+
     #[test]
     fn a_click_on_the_written_value_means_the_port_it_names() {
         let pills = [(3usize, [10.0f32, 20.0, 90.0, 34.0])];
