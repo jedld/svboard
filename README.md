@@ -798,6 +798,22 @@ the bottom). A chip whose module has no declaration in the index stays plain, be
 that goes nowhere is worse than no underline, and the status bar says so rather than
 inventing a file.
 
+### A bad file, coloured where it is listed
+
+A source file that **will not parse** is reddened in the Explorer's tree; a file that
+parsed but contains something svboard's engine has no behaviour for — a `#delay`, an
+`@(negedge clk)` in a process, a `string` local — is ambered. Both are tints rather than
+coloured names, so a folder of flagged files still reads as a folder, and the difference
+matters: red says the file cannot be read as written, amber says it was read and something
+in it was dropped. Opening either still shows the same diagnostics in the editor and on the
+board; the point is to see which file to open at all.
+
+The verdict for a file you have open comes from the editor, so unsaved typing is judged, not
+the copy on disk. Otherwise the file is read as its row scrolls into view — a few files per
+painted frame, cached until the file's own modification time changes — so a tree of two
+thousand sources colours itself in without turning every repaint into two thousand parses.
+Languages svboard has no checker for (Markdown, waveforms, a `.f` filelist) are left alone.
+
 ### Searching — the project, a folder, and the board
 
 **Ctrl+Shift+F** opens it. The left dock is one panel with two views, the way an

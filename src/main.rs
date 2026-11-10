@@ -44,7 +44,9 @@ use logic4::Bit;
 use sim::{Loc, Sim, Val};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use theme::{Icon, Theme, activity_button, header, icon_button, list_row_scroll};
+use theme::{
+    Icon, Theme, activity_button, header, icon_button, list_row_flag, list_row_scroll,
+};
 
 /// Inline Explorer prompt: what the typed name will be used for.
 #[derive(Clone, PartialEq)]
@@ -623,6 +625,12 @@ struct App {
     /// reads this to list the scope that owns the value, scroll its row into view and ring
     /// it for a moment, so the eye can follow the click from the picture to the panel.
     insp_jump: Option<(Loc, f64)>,
+    /// What the Explorer knows about each file it has judged: the stamp of the contents
+    /// the answer was taken from, and the flag. Filled lazily as rows are painted, a few
+    /// files per frame, so a big folder cannot stall a repaint.
+    file_flags: std::collections::HashMap<String, (u64, diag::Flag)>,
+    /// Files the Explorer may still read for their flag this frame.
+    probe_left: usize,
     hover_gate_wire: Option<(usize, usize)>,
     /// Canvas hover targets for the kind-of-component tooltip: a gate symbol
     /// (scope, node index) or a module/gen box (scope).
@@ -872,6 +880,8 @@ impl App {
             hover_port: None,
             hover_net: None,
             insp_jump: None,
+            file_flags: Default::default(),
+            probe_left: 0,
             hover_gate_wire: None,
             hover_gate: None,
             hover_box: None,
@@ -5682,6 +5692,7 @@ impl App {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let view = (view_w, ui.cursor().min.x);
+                    self.probe_left = MAX_PROBE_PER_FRAME;
                     if !self.tree_dir(ui, &tree_from, &q, 0, view) {
                         ui.label(egui::RichText::new("nothing to show").small().weak());
                     }
@@ -5742,6 +5753,61 @@ impl App {
 
     /// Render one folder's children as an expandable tree. Returns whether
     /// anything was shown (used to hide folders with no filter matches).
+    /// What the Explorer paints for a file: red for a syntax error, amber for something
+    /// svboard read but could not give behaviour to.
+    ///
+    /// Answers come from what has already been looked at — the open editors and the
+    /// loaded design — and otherwise the file is read and judged here, as its row comes
+    /// into view and a few files per frame at most. A tree of two thousand sources must
+    /// not turn a repaint into two thousand parses; the flag shows up a moment later, the
+    /// same way a linter's marks do.
+    fn file_flag(&mut self, path: &std::path::Path) -> diag::Flag {
+        let key = path.to_string_lossy().to_string();
+        // No checker for this language: nothing is known, and nothing is guessed.
+        if diag::checker(editor::lang_of(&key)).is_none() {
+            return diag::Flag::Clean;
+        }
+        // A file open under the cursor with unsaved text is the editor's business: it
+        // checks what is typed, not what is on disk, and its answer is already on
+        // record. Reading the disk here would paint a stale verdict on live work.
+        if self.dirty.contains(&key) {
+            return match self.diag_cache.get(&key) {
+                Some((_, _, d)) if !d.is_empty() => diag::Flag::Bad,
+                _ => diag::Flag::Clean,
+            };
+        }
+        let md = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(_) => return diag::Flag::Clean,
+        };
+        if md.len() > MAX_PROBE_BYTES {
+            // a generated or vendored megasource is not worth reading to colour a row
+            return diag::Flag::Clean;
+        }
+        let stamp = probe_stamp(&md);
+        if let Some((h, f)) = self.file_flags.get(&key) {
+            if *h == stamp {
+                return *f;
+            }
+        }
+        if self.probe_left == 0 {
+            // the answer on record is stale, but it is truer than calling it clean
+            return self
+                .file_flags
+                .get(&key)
+                .map(|(_, f)| *f)
+                .unwrap_or(diag::Flag::Clean);
+        }
+        self.probe_left -= 1;
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(_) => return diag::Flag::Clean,
+        };
+        let flag = diag::flag_of(&diag::report(&key, &text));
+        self.file_flags.insert(key, (stamp, flag));
+        flag
+    }
+
     fn tree_dir(
         &mut self,
         ui: &mut egui::Ui,
@@ -5842,8 +5908,22 @@ impl App {
                     .reg
                     .icon_for(&name)
                     .unwrap_or_else(|| file_icon(&name));
-                let r = list_row_scroll(ui, &th, ic, icol, &name, fill, selected)
-                    .on_hover_text("click: open in editor · double-click: load as design (.sv/.f) · right-click: cut / copy / rename / delete");
+                // A file that will not parse, or that svboard had to approximate
+                // something in, is reddened or ambered here: the place a broken file has
+                // to be visible is the list you are still looking through, not only the
+                // editor it opens into.
+                let flag = self.file_flag(&path);
+                let r = list_row_flag(
+                    ui,
+                    &th,
+                    ic,
+                    icol,
+                    &name,
+                    fill,
+                    selected,
+                    theme::flag_tint(&th, flag),
+                )
+                .on_hover_text("click: open in editor · double-click: load as design (.sv/.f) · right-click: cut / copy / rename / delete");
                 let design = [".sv", ".v", ".vh", ".svh", ".f"]
                     .iter()
                     .any(|e| name.ends_with(e));
@@ -8884,6 +8964,27 @@ fn pal_rgb(i: usize) -> Color32 {
 /// How long the Inspector keeps ringing at a value that was clicked on the circuit board.
 /// Long enough to catch with the eye, short enough that it is gone before the next click.
 const INSPECTOR_JUMP_SECONDS: f64 = 1.2;
+
+/// How much of a source file the Explorer will read in order to tint its row. Past this
+/// the file is treated as generated or vendored, and a row is not worth a megabyte.
+const MAX_PROBE_BYTES: u64 = 512 * 1024;
+
+/// Files the Explorer may read for their flag in one painted frame. The tree is painted
+/// every frame; two thousand sources cannot be parsed every frame. The tint arrives a
+/// moment later, the way a linter's marks do.
+const MAX_PROBE_PER_FRAME: usize = 24;
+
+/// What a file's contents were when the Explorer judged them: modified time and length,
+/// mixed. A file nobody has touched is not worth reading again to colour its row.
+fn probe_stamp(md: &std::fs::Metadata) -> u64 {
+    let since = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    let secs = since.map(|d| d.as_secs()).unwrap_or(0);
+    let nanos = since.map(|d| d.subsec_nanos() as u64).unwrap_or(0);
+    secs.rotate_left(21) ^ nanos ^ md.len().wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
 
 /// One port's written name and value: the laid-out lines, what an ellipsis left out, and
 /// both rectangles it covers (screen for drawing, world for the click).
@@ -15981,6 +16082,116 @@ mod gate_detail_tests {
         );
         app.dirty.insert(path.to_string());
         app.dirty_since.insert(path.to_string(), 0.0);
+    }
+
+    /// A file the parser cannot read, and a file svboard had to approximate something in,
+    /// are findable while still browsing: their rows are reddened and ambered
+    /// respectively. Nobody has to open a file to know it is the one to fix.
+    #[test]
+    fn a_file_that_will_not_parse_is_tinted_in_the_tree() {
+        let dir = tree_project("tint");
+        std::fs::write(dir.join("good.sv"), "module good; endmodule\n").unwrap();
+        std::fs::write(
+            dir.join("bad.sv"),
+            "module bad(input a);\n  assign a = ;\nendmodule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("noted.sv"),
+            "module noted(input clk);\n  reg q;\n  task sync;\n    @(negedge clk) q = 1'b1;\n  endtask\nendmodule\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("notes.md"), "# no checker, no verdict\n").unwrap();
+
+        let a0 = App::blank();
+        let th = a0.th;
+        let red = theme::flag_tint(&th, diag::Flag::Bad).expect("an unreadable file is tinted");
+        let amber = theme::flag_tint(&th, diag::Flag::Warn).expect("an approximated file is tinted");
+        assert_ne!(red, amber, "the two states are told apart by eye, not by name");
+        for c in [red, amber] {
+            assert!(
+                (c.a() as u32) < 96,
+                "#{c:?} is a tint, not a highlight: the tree still has to read"
+            );
+        }
+
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        let mut ex = Explorer::new(&mut a);
+        let out = ex.run(vec![]);
+        let filled = |out: &egui::FullOutput, y: f32, want: egui::Color32| {
+            out.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Rect(r) => r.fill == want && r.rect.y_range().contains(y),
+                _ => false,
+            })
+        };
+
+        let bad = spot(&out, "bad.sv").expect("the broken file is listed");
+        assert!(
+            filled(&out, bad.y, red),
+            "a file that will not parse is reddened where it is listed"
+        );
+        let noted = spot(&out, "noted.sv").expect("the approximated file is listed");
+        assert!(
+            filled(&out, noted.y, amber),
+            "a file svboard had to approximate something in is ambered"
+        );
+        assert!(
+            !filled(&out, noted.y, red),
+            "a note is not painted as an error: {:?} on {:?}",
+            ex.app.file_flags.get(&noted.to_string()),
+            amber
+        );
+        let good = spot(&out, "good.sv").expect("the clean file is listed");
+        assert!(
+            !filled(&out, good.y, red) && !filled(&out, good.y, amber),
+            "a file with nothing wrong with it carries no colour"
+        );
+    }
+
+    /// Judging a file means reading and parsing it, and the tree is painted every frame:
+    /// a folder of two thousand sources cannot be parsed twice a second. The verdicts
+    /// arrive a few files at a time, like a linter's marks, and are kept until the file
+    /// itself changes.
+    #[test]
+    fn the_tree_judges_a_few_files_per_frame_and_remembers_the_verdicts() {
+        let dir = tree_project("tintbudget");
+        let n = MAX_PROBE_PER_FRAME + 16;
+        for i in 0..n {
+            std::fs::write(
+                dir.join(format!("m{i}.sv")),
+                "module x(input a);\n  assign a = ;\nendmodule\n",
+            )
+            .unwrap();
+        }
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        let mut ex = Explorer::new(&mut a);
+        ex.run(vec![]);
+        assert!(
+            ex.app.file_flags.len() <= MAX_PROBE_PER_FRAME,
+            "one frame reads at most what it can afford: {} judged",
+            ex.app.file_flags.len()
+        );
+        assert!(
+            ex.app.file_flags.len() >= 4,
+            "and it makes a start: {} judged",
+            ex.app.file_flags.len()
+        );
+        let first = ex.app.file_flags.len();
+        ex.run(vec![]);
+        assert!(
+            ex.app.file_flags.len() > first,
+            "the rest of the folder is judged on the frames after it"
+        );
+        let judged = ex.app.file_flags.len();
+        ex.run(vec![]);
+        ex.run(vec![]);
+        assert_eq!(
+            ex.app.file_flags.len(),
+            judged,
+            "a file nobody has touched is not read again to colour its row"
+        );
     }
 
     /// The up button is not decoration at the project root: the tree is drawn from

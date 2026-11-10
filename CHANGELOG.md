@@ -13,6 +13,20 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **A file that will not parse is reddened in the Explorer, and one svboard had to
+  approximate something in is ambered.** Finding the broken file used to mean opening
+  candidates until one came back with squiggles. Now the tree says it: red for syntax
+  errors, amber for legal syntax the cycle-based engine has no behaviour for — a `#delay`,
+  an `@(negedge clk)` inside a process, a `string` local. The two are told apart because
+  they ask for different fixes, and errors outrank notes when a file has both. The tints are
+  slight (both under a third opacity), so a flagged folder still reads as a folder. The
+  front end grew a matching split — `diag::Report { errors, notes }` — with `check()`
+  keeping its old errors-only meaning for the editor's squiggles and the board's list.
+  A file open with unsaved typing is judged from the buffer, not from disk; the rest are
+  read as their rows come into view, a few per painted frame (`MAX_PROBE_PER_FRAME`), and
+  the verdict is cached until the file's modification time moves — so a huge tree colours
+  itself without reparsing on every frame. Files in languages with no checker are left
+  alone.
 - **A wide value on the circuit board is written across lines, not cut off or blown up.**
   A 128-bit bus beside its pin used to be one long word, which made the chip as wide as its
   own message and pushed the rest of the board out of the view; the old compact form

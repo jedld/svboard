@@ -885,6 +885,35 @@ pub fn list_row_scroll(
     min_w: f32,
     selected: bool,
 ) -> Response {
+    list_row_flag(ui, th, icon, icon_col, label, min_w, selected, None)
+}
+
+/// How a flagged file's row is tinted, and deliberately slightly: enough to catch the eye
+/// while scanning a tree, not enough to make the whole tree look broken. `bad` reddens a
+/// file that will not parse; `warn` ambers one svboard had to approximate something in.
+pub fn flag_tint(th: &Theme, flag: crate::diag::Flag) -> Option<Color32> {
+    use crate::diag::Flag;
+    match flag {
+        Flag::Clean => None,
+        Flag::Warn => Some(th.warn.linear_multiply(0.18)),
+        Flag::Bad => Some(th.bad.linear_multiply(0.22)),
+    }
+}
+
+/// A list row that has something to say about the file it names. `tint` is painted under
+/// the text — a reddened row for a file with a syntax error, an ambered one for a file
+/// svboard had to approximate — because a file that cannot be read should be findable
+/// while still browsing, without opening it.
+pub fn list_row_flag(
+    ui: &mut Ui,
+    th: &Theme,
+    icon: Icon,
+    icon_col: Option<Color32>,
+    label: &str,
+    min_w: f32,
+    selected: bool,
+    tint: Option<Color32>,
+) -> Response {
     const MAX_CHARS: usize = 20_000;
     let text: String = label.chars().take(MAX_CHARS).collect();
     let col = th.text;
@@ -897,6 +926,11 @@ pub fn list_row_scroll(
         ui.painter().rect_filled(r, 2.0, th.select);
     } else if resp.hovered() {
         ui.painter().rect_filled(r, 2.0, th.hover);
+    }
+    if let Some(c) = tint {
+        // over the selection, under the text: a row can be both the one you picked and
+        // the one that will not parse
+        ui.painter().rect_filled(r, 2.0, c);
     }
     paint_icon(
         ui.painter(),

@@ -20,7 +20,10 @@ pub struct Parser<'a> {
     /// Stray top-level tokens already reported (see `parse_design`): a file that
     /// loses its way reports once per token otherwise.
     strays: usize,
-    simulation_warnings: Vec<String>,
+    /// Legal syntax svboard has no behaviour for — a delay, an event control, a
+    /// `string` local. Not parse errors: the file is well formed, the engine is the
+    /// one that is short. The Explorer tints a file amber for these.
+    pub simulation_warnings: Vec<String>,
     timescale: Option<Result<TimeScale, String>>,
     _f: &'a str,
 }

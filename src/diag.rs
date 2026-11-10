@@ -16,7 +16,7 @@
 // through `check()`, so they pick it up with no further change. `pytb`'s Python
 // checker is the worked example: Python has no Verilog-style parser here, so it
 // registers a structural one instead.
-use crate::{editor, lexer, parser, preproc};
+use crate::{ast::GenItem, editor, lexer, parser, preproc};
 
 /// One reported problem, placed on a line of the file the user is looking at.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,9 +26,49 @@ pub struct Diag {
     pub msg: String,
 }
 
+/// What one file looks like once its diagnostics are in hand — the Explorer's whole
+/// vocabulary, and deliberately three words: clean, something approximated, broken.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Flag {
+    /// Nothing to report.
+    #[default]
+    Clean,
+    /// It read, but svboard dropped or approximated something in it.
+    Warn,
+    /// It did not read.
+    Bad,
+}
+
+/// Errors outrank notes: a file that cannot be parsed is the one to find first, whatever
+/// else it also does.
+pub fn flag_of(rep: &Report) -> Flag {
+    if !rep.errors.is_empty() {
+        Flag::Bad
+    } else if !rep.notes.is_empty() {
+        Flag::Warn
+    } else {
+        Flag::Clean
+    }
+}
+
 /// Most diagnostics are useful; a file that has lost its way entirely should not
 /// bury the UI in hundreds of near-identical rows. Checkers clamp to this.
 pub const MAX_DIAGS: usize = 200;
+
+/// What a front end says about a file, split by what it costs.
+///
+/// The split matters because the two want saying in different voices: an error means the
+/// file cannot be read as it stands, a note means it was read and something in it had to
+/// be dropped or approximated. A red row and an amber row mean those two things; merging
+/// them would make a file that merely uses a `#delay` look as broken as one with a
+/// missing `endmodule`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    /// The file could not be read as written.
+    pub errors: Vec<Diag>,
+    /// It was read, and something in it has no behaviour here.
+    pub notes: Vec<Diag>,
+}
 
 /// What a language's front end can say about a file.
 pub trait Checker {
@@ -43,6 +83,16 @@ pub trait Checker {
     /// lines for problems found in them: the editor can only squiggle the file it
     /// is showing, and a line number from some other file would be misleading.
     fn check(&self, path: &str, text: &str) -> Vec<Diag>;
+
+    /// `check`, plus what the front end had to drop or approximate. A language whose
+    /// front end has nothing to approximate — Python is checked for syntax only — keeps
+    /// the default and costs nothing.
+    fn report(&self, path: &str, text: &str) -> Report {
+        Report {
+            errors: self.check(path, text),
+            notes: Vec::new(),
+        }
+    }
 }
 
 static VERILOG: VerilogChecker = VerilogChecker;
@@ -70,6 +120,15 @@ pub fn supported() -> Vec<&'static str> {
         }
     }
     out
+}
+
+/// Analyze `text` with the checker for `path`'s language, keeping errors and notes
+/// apart. The Explorer tints a file by this; the editor squiggles only `errors`.
+pub fn report(path: &str, text: &str) -> Report {
+    match checker(editor::lang_of(path)) {
+        Some(c) => c.report(path, text),
+        None => Report::default(),
+    }
 }
 
 /// Analyze `text` with the checker for `path`'s language. Empty for a language
@@ -134,6 +193,10 @@ impl Checker for VerilogChecker {
     }
 
     fn check(&self, path: &str, text: &str) -> Vec<Diag> {
+        self.report(path, text).errors
+    }
+
+    fn report(&self, path: &str, text: &str) -> Report {
         let dir = std::path::Path::new(path)
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -142,7 +205,7 @@ impl Checker for VerilogChecker {
         pp.add_include_dir(dir);
         let pre = pp.run(text, dir);
         let mut p = parser::Parser::with_spans(lexer::tokenize_spans(&pre), path);
-        let _ = p.parse_design();
+        let design = p.parse_design();
 
         // The parser's error spans are char offsets in the *preprocessed* text.
         let starts = line_starts(&pre);
@@ -219,7 +282,31 @@ impl Checker for VerilogChecker {
             out.push(Diag { line, msg });
         }
         normalize(&mut out);
-        out
+        // What the front end read but could not give behaviour to. These are notes, not
+        // errors: the file is well formed, the cycle-based engine is the one without
+        // room for a `#delay` or an `@(edge)`. They reach the design as
+        // `GenItem::SimulationWarning`, which is where the elaborator sees them too — the
+        // same note, said the same way in both places. They carry no line for the reason
+        // the parser's own position-free notes do not, so they sit on line 1, where a row
+        // in the Explorer or the board's list can still name the file they came from.
+        let noted = |items: &[GenItem]| -> Vec<String> {
+            items
+                .iter()
+                .filter_map(|it| match it {
+                    GenItem::SimulationWarning(m) => Some(m.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut warned: Vec<String> = design
+            .modules
+            .iter()
+            .flat_map(|m| noted(&m.items))
+            .chain(design.packages.iter().flat_map(|p| noted(&p.items)))
+            .collect();
+        let mut notes: Vec<Diag> = warned.drain(..).map(|m| Diag { line: 1, msg: m }).collect();
+        normalize(&mut notes);
+        Report { errors: out, notes }
     }
 }
 
@@ -337,6 +424,46 @@ mod tests {
         let src = "module m(\n  input a,\n  input b\n);\n  wire w;\nendmodule\n";
         assert_eq!(check("dut.v", src), vec![], "legal SV flagged: {:?}", check("dut.v", src));
         assert_eq!(check("dut.v", "module m(input a,);\nendmodule\n"), vec![]);
+    }
+
+    /// The two halves of what the front end says are kept apart, because the Explorer
+    /// paints them apart: red for a file that cannot be read, amber for one it read and
+    /// had to approximate something in.
+    #[test]
+    fn a_note_is_not_reported_as_an_error() {
+        let broken = report("m.v", "module m(input a);\n  assign a = ;\nendmodule\n");
+        assert!(!broken.errors.is_empty(), "{broken:?}");
+        assert_eq!(flag_of(&broken), Flag::Bad);
+
+        // legal syntax whose behaviour svboard does not have: a note, not an error
+        let approx = report(
+            "m.v",
+            "module m(input clk);\n  reg q;\n  task sync;\n    @(negedge clk) q = 1'b1;\n  endtask\nendmodule\n",
+        );
+        assert!(approx.errors.is_empty(), "{:?}", approx.errors);
+        assert!(!approx.notes.is_empty(), "the event control should be noted");
+        assert_eq!(flag_of(&approx), Flag::Warn);
+
+        // and a file with both is the one to hunt down first
+        let both = report(
+            "m.v",
+            "module m(input clk, input a);\n  reg q;\n  task sync;\n    @(negedge clk) q = 1'b1;\n  endtask\n  assign a = ;\nendmodule\n",
+        );
+        assert!(!both.errors.is_empty() && !both.notes.is_empty());
+        assert_eq!(flag_of(&both), Flag::Bad, "errors outrank notes");
+
+        // `check` stays what it always was: the errors half, nothing else. Every
+        // existing caller — the editor's squiggles, the board's list — depends on that.
+        assert_eq!(
+            check(
+                "m.v",
+                "module m(input clk);\n  reg q;\n  task sync;\n    @(negedge clk) q = 1'b1;\n  endtask\nendmodule\n"
+            ),
+            vec![]
+        );
+        assert_eq!(report("m.v", "module m; endmodule\n"), Report::default());
+        // a language with nothing to approximate leaves the notes empty
+        assert_eq!(report("t.py", "def wait():\n  return 1\n").notes, vec![]);
     }
 
     #[test]
