@@ -91,6 +91,9 @@ pub struct Settings {
     /// children, below the title band.
     pub inner_pad: f32,
     pub logic_gates: bool,
+    /// Draw a `case` / `if` ladder that is one multiplexer as one multiplexer (the circuit
+    /// synthesis builds) rather than a comparator and a two-way pick per arm.
+    pub fold_case_mux: bool,
     /// Selected board id ("" = auto-detect only).
     pub board_id: String,
     /// Auto-detect the board from the project (apio.ini / boards folder).
@@ -134,6 +137,7 @@ impl Default for Settings {
             inner_margin: 110.0,
             inner_pad: 12.0,
             logic_gates: true,
+            fold_case_mux: true,
             board_id: String::new(),
             board_auto_detect: true,
             board_value_lines: 4,
@@ -183,6 +187,7 @@ impl Settings {
                 .unwrap_or(d.inner_pad as f64)
                 .clamp(0.0, 120.0) as f32,
             logic_gates: get_bool(v, "layout.showLogicGates").unwrap_or(d.logic_gates),
+            fold_case_mux: get_bool(v, "layout.foldCaseMuxes").unwrap_or(d.fold_case_mux),
             board_id: get_str(v, "board.id").unwrap_or("").to_string(),
             board_auto_detect: get_bool(v, "board.autoDetect").unwrap_or(d.board_auto_detect),
             board_value_lines: get_num(v, "board.valueLines")
@@ -728,6 +733,16 @@ pub const DEFS: &[Def] = &[
             max: 120.0,
         },
         default_json: "12.0",
+    },
+    Def {
+        key: "layout.foldCaseMuxes",
+        category: "Layout",
+        label: "Fold Case Multiplexers",
+        desc: "Draw a case (or an if ladder that says the same thing) as the one multiplexer \
+               synthesis builds for it, with the labels on the inputs they choose, instead of \
+               a comparator and a two-way pick per arm.",
+        kind: Kind::Bool,
+        default_json: "true",
     },
     Def {
         key: "layout.showLogicGates",

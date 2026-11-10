@@ -727,13 +727,20 @@ to read it is answered: hover the pill and the tooltip says the whole value, gro
 fours so it can be read and so the tooltip can break its line. The board never claims a bus
 is shorter than it is.
 
-A `case` is drawn the way it reads: **one comparison per arm, against that arm's labels**,
-with the arms chained into picks tried in order — the same shape as the `if` ladder the same
-logic can be written as, so the two ways of writing a multiplexer draw the same board. A `case`
-whose arms do not cover every value ends with a pick against the old value of the signal, which
-is what an incomplete combinational `case` means in hardware. The labels themselves
-(`2'b00`, `2'b01`, …) stay on the drawing, and a `case` on a select wider than one bit never
-collapses into a single "is the select nonzero" bit.
+A `case` — and the `if (sel == …) else if …` ladder that says the same thing — is drawn as
+**the one multiplexer it is**: each arm's value on the input its label numbers, the case
+expression on the select at its full width, and every number with no arm of its own on the
+default. That is the circuit synthesis builds for those four lines of Verilog, and the labels
+are still on the drawing — as the words written beside the inputs they choose. An incomplete
+`case` shows its holes: the unlabelled numbers sit on the signal's own value, which is the
+latch it means, and a label-less `else` gets a `-` on its pin instead of a number it never
+had. Turn **Fold Case Multiplexers** (`layout.foldCaseMuxes`) off and the board instead spells
+out what the source text reads as: a comparison per arm against its label, and the arms chained
+in the order written — the better picture while learning the language, the worse one while
+reading a chip. Some cases will not fold and keep the spelled-out form whatever the setting: a
+label with a wildcard in it is not an input number, and two arms out of sixteen numbers is a
+decoder and a mux, not a mux. A `case` on a select wider than one bit never collapses into a
+single "is the select nonzero" bit either way.
 
 Where that pill **sits** is worked out, not fixed. It used to be pinned a set distance from
 its pin, which is where the stub is: the name and number lay along their own copper, over the
@@ -1038,6 +1045,7 @@ Example `settings.json`:
   "layout.wireSpacing": 7.0,
   "layout.innerMargin": 110.0,
   "layout.innerPad": 12.0,
+  "layout.foldCaseMuxes": true,
   "layout.showLogicGates": true
 }
 ```
@@ -1060,6 +1068,7 @@ Example `settings.json`:
 | `sim.resetHoldCycles` | number | clock cycles the Reset button holds a detected reset pin at its active level (`0` = no cycle between) |
 | `layout.componentGap / pinSpacing / wireSpacing` | number | board layout spacing |
 | `layout.innerMargin / innerPad` | number | room a chip keeps inside its own edges, for its written port labels |
+| `layout.foldCaseMuxes` | bool | draw a case (or an if ladder) as the one multiplexer it is |
 | `layout.showLogicGates` | bool | draw internal gate schematics |
 | `board.valueLines` | 1–8 | lines the circuit board may break a value across (1 = one line, shortened) |
 | `board.valueWrapCols` | 4–60 | characters of a value per line before the board breaks it |

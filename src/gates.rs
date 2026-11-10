@@ -321,6 +321,222 @@ fn const_int(e: &Expr, p: &HashMap<String, i128>) -> Option<i128> {
     }
 }
 
+/// The widest mux a folded `case` or `if` ladder is drawn as. Past this the symbol is
+/// taller than the sheet it sits on, and the comparators are the honest picture anyway.
+const MAX_MUX_ARMS: usize = 16;
+
+/// The number a `case` label, or an `if` comparison against a constant, is asking for: a
+/// decimal, a parameter, or a based literal. Unknown digits — which is what a
+/// `casez`/`casex` wildcard looks like here — answer `None` on purpose: a wildcard is not an
+/// input number, and a mux that pretended it was would select a different input than the
+/// source says it does.
+fn lit_value(e: &Expr, p: &HashMap<String, i128>) -> Option<i128> {
+    if let Some(v) = const_int(e, p) {
+        return Some(v);
+    }
+    let raw = match e {
+        Expr::Num(s) => s,
+        _ => return None,
+    };
+    let clean: String = raw
+        .chars()
+        .filter(|c| *c != '_' && !c.is_whitespace())
+        .collect();
+    let (_, rest) = clean.split_once('\'')?;
+    let rest = rest.trim_start_matches('s'); // `8'shFF` — the sign does not change the digits
+    let (radix, digits): (u32, &str) = match rest.chars().next()? {
+        'h' | 'H' => (16, &rest[1..]),
+        'b' | 'B' => (2, &rest[1..]),
+        'd' | 'D' => (10, &rest[1..]),
+        'o' | 'O' => (8, &rest[1..]),
+        _ => return None,
+    };
+    if digits.is_empty() || digits.chars().any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z')) {
+        return None;
+    }
+    let mut v: i128 = 0;
+    for c in digits.chars() {
+        v = v
+            .checked_mul(radix as i128)?
+            .checked_add(c.to_digit(radix)? as i128)?;
+    }
+    Some(v)
+}
+
+/// The one assignment a branch does, looking through a single-statement `begin ... end` —
+/// because `2'b00: begin y = a; end` and `2'b00: y = a;` are the same piece of hardware.
+fn one_assign(s: &Stmt) -> Option<(&Expr, &Expr, bool)> {
+    match s {
+        Stmt::Assign(l, r, b) => Some((l, r, *b)),
+        Stmt::DelayedAssign(l, r, b, _) => Some((l, r, *b)),
+        Stmt::Block(_, v) | Stmt::Seq(v) if v.len() == 1 => one_assign(&v[0]),
+        _ => None,
+    }
+}
+
+/// A `case`, or an `if` ladder, that *is* a multiplexer: one select, one lvalue, one value
+/// per arm. Synthesis builds exactly one N-way mux for that, which is why drawing a
+/// comparator per arm turns four lines of Verilog into a schematic with four comparators,
+/// four constants and a chain of two-way picks in it.
+struct MuxShape<'a> {
+    /// what the arm is chosen by — the mux's select, kept as wide as the source wrote it
+    sel: &'a Expr,
+    /// input number -> (the label text to write on that pin, the arm's assignment)
+    arms: Vec<(i128, String, &'a Stmt)>,
+    /// what an input number with no arm of its own drives
+    rest: Option<&'a Stmt>,
+}
+
+/// How many input numbers the fold needs. The select's width sets the floor — a 2-bit
+/// select has four numbers whether or not the source wrote an arm for every one of them —
+/// and a label beyond that raises it. Past a point the fold stops being the clearer
+/// picture: a case that uses two of sixteen numbers is a decoder and a mux, and sixteen
+/// inputs is a taller symbol than the two arms it is supposed to explain. `None` means
+/// "do not fold this one".
+fn fold_inputs(width: Option<usize>, max_label: i128, arms: usize) -> Option<usize> {
+    let from_labels = ((max_label + 1) as usize).next_power_of_two().max(2);
+    let from_width = match width {
+        Some(w) if (1..=4).contains(&w) => 1usize << w,
+        _ => 2,
+    };
+    let n = from_labels.max(from_width);
+    if n > MAX_MUX_ARMS || n > 2 * arms.max(1) {
+        None
+    } else {
+        Some(n)
+    }
+}
+
+/// The shared shape check both spellings go through: every branch has to drive the same
+/// thing, the same way, or the fold is describing a circuit the source did not write.
+fn same_branch(
+    lvalue: &mut Option<String>,
+    flavor: &mut Option<bool>,
+    lhs: &Expr,
+    blocking: bool,
+) -> bool {
+    match lvalue.as_deref() {
+        Some(prev) if prev != expr_str(lhs) => false,
+        Some(_) => {
+            *flavor = Some(flavor.unwrap_or(blocking) && blocking);
+            true
+        }
+        None => {
+            *lvalue = Some(expr_str(lhs));
+            *flavor = Some(blocking);
+            true
+        }
+    }
+}
+
+fn case_shape<'a>(
+    expr: &'a Expr,
+    items: &'a [(Vec<Expr>, Stmt)],
+    default: Option<&'a Stmt>,
+    p: &HashMap<String, i128>,
+) -> Option<MuxShape<'a>> {
+    if items.is_empty() || items.len() > MAX_MUX_ARMS {
+        return None;
+    }
+    let mut arms: Vec<(i128, String, &'a Stmt)> = Vec::new();
+    let mut lvalue: Option<String> = None;
+    let mut flavor: Option<bool> = None;
+    for (labels, body) in items {
+        let (lhs, _, blk) = one_assign(body)?;
+        if !same_branch(&mut lvalue, &mut flavor, lhs, blk) {
+            return None;
+        }
+        if labels.is_empty() {
+            return None;
+        }
+        for lab in labels {
+            let v = lit_value(lab, p)?;
+            // a label repeated in two arms means the order of the arms decides, and an input
+            // number can only hold one of them
+            if v < 0 || v >= MAX_MUX_ARMS as i128 || arms.iter().any(|(x, _, _)| *x == v) {
+                return None;
+            }
+            arms.push((v, short(&expr_str(lab), 8), body));
+        }
+    }
+    if let Some(d) = default {
+        let (lhs, _, blk) = one_assign(d)?;
+        if !same_branch(&mut lvalue, &mut flavor, lhs, blk) {
+            return None;
+        }
+    }
+    Some(mux_shape(expr, arms, default))
+}
+
+/// The same shape written `if (sel == 0) … else if (sel == 1) …`. Both spellings get
+/// folded, because they are the same circuit and the drawing has to agree with that.
+fn ladder_shape<'a>(s: &'a Stmt, p: &HashMap<String, i128>) -> Option<MuxShape<'a>> {
+    let mut sel: Option<&'a Expr> = None;
+    let mut arms: Vec<(i128, String, &'a Stmt)> = Vec::new();
+    let mut lvalue: Option<String> = None;
+    let mut flavor: Option<bool> = None;
+    let mut rest: Option<&'a Stmt> = None;
+    let mut cur = s;
+    loop {
+        let Stmt::If(c, t, e) = cur else { return None };
+        let Expr::Bin(op, a, b) = c else { return None };
+        if *op != "==" {
+            return None;
+        }
+        // `sel == 2'b01` and `2'b01 == sel` ask the same question: the select is the half
+        // that is not a number, and the number is what belongs on the pin
+        let (key, lab, v) = match (lit_value(a, p), lit_value(b, p)) {
+            (None, Some(v)) => (a.as_ref(), b.as_ref(), v),
+            (Some(v), None) => (b.as_ref(), a.as_ref(), v),
+            _ => return None,
+        };
+        match sel {
+            Some(prev) if expr_str(prev) != expr_str(key) => return None,
+            Some(_) => {}
+            None => sel = Some(key),
+        }
+        let (lhs, _, blk) = one_assign(t)?;
+        if !same_branch(&mut lvalue, &mut flavor, lhs, blk) {
+            return None;
+        }
+        if v < 0 || v >= MAX_MUX_ARMS as i128 || arms.iter().any(|(x, _, _)| *x == v) {
+            return None;
+        }
+        arms.push((v, short(&expr_str(lab), 8), t.as_ref()));
+        match e {
+            Some(nb) => match nb.as_ref() {
+                inner @ Stmt::If(..) => cur = inner,
+                other => {
+                    let (lhs, _, blk) = one_assign(other)?;
+                    if !same_branch(&mut lvalue, &mut flavor, lhs, blk) {
+                        return None;
+                    }
+                    rest = Some(other);
+                    break;
+                }
+            },
+            None => break,
+        }
+    }
+    Some(mux_shape(sel?, arms, rest))
+}
+
+/// How many inputs the fold needs, and whether the fold is worth it: a case that picks
+/// three numbers out of sixteen is a decoder and a mux, and the comparators describe that
+/// better than a symbol taller than the logic it explains.
+fn mux_shape<'a>(
+    sel: &'a Expr,
+    arms: Vec<(i128, String, &'a Stmt)>,
+    rest: Option<&'a Stmt>,
+) -> MuxShape<'a> {
+    MuxShape { sel, arms, rest }
+}
+/// The largest label the arms use, which is what tells the fold whether it needs more
+/// numbers than the select's width implies.
+fn top_label(arms: &[(i128, String, &Stmt)]) -> i128 {
+    arms.iter().map(|(v, _, _)| *v).max().unwrap_or(0)
+}
+
 fn cond_holds(e: &Expr, p: &HashMap<String, i128>) -> Option<bool> {
     if let Expr::Bin(op, a, b) = e {
         let (x, y) = (const_int(a, p)?, const_int(b, p)?);
@@ -392,12 +608,20 @@ fn bind_index(e: &Expr, params: &HashMap<String, i128>) -> Expr {
     }
 }
 
-/// Build the schematic of `scope`, or `None` when it has no logic.
-pub fn from_scope(sim: &Sim, sid: usize) -> Option<Net> {
-    build(&Source::from_scope(sim, sid))
+/// Build the schematic of `scope`, or `None` when it has no logic. `fold` decides whether a
+/// `case` or `if` ladder that is one multiplexer gets drawn as one multiplexer.
+pub fn from_scope(sim: &Sim, sid: usize, fold: bool) -> Option<Net> {
+    build_with(&Source::from_scope(sim, sid), fold)
 }
 
+/// The fold-on default, kept for the tests that build a schematic by hand. Production goes
+/// through `from_scope`, which takes the fold from the layout settings.
+#[cfg(test)]
 pub fn build(src: &Source) -> Option<Net> {
+    build_with(src, true)
+}
+
+pub fn build_with(src: &Source, fold: bool) -> Option<Net> {
     if src.assigns.is_empty() && src.always.is_empty() && src.initials.is_empty() {
         return None;
     }
@@ -408,6 +632,7 @@ pub fn build(src: &Source) -> Option<Net> {
         defs: HashMap::new(),
         w: Writes::default(),
         at_zero: false,
+        fold,
     };
     for (lhs, rhs) in &src.assigns {
         let v = b.expr(rhs, &Env0::default());
@@ -612,6 +837,8 @@ struct Builder<'a> {
     /// time 0, which is not the same thing as a combinational or clocked write,
     /// and the schematic must not blur the two.
     at_zero: bool,
+    /// Fold a `case` / `if` ladder that is one multiplexer into one multiplexer.
+    fold: bool,
 }
 
 /// The `[m:l]`, `[i]` or `.f` suffix an lvalue piece selects; empty when the
@@ -923,6 +1150,57 @@ impl Builder<'_> {
     /// reduction it simulates instead of as if it were a 1-bit select.
     /// One arm of a `case`, and everything after it, merged under that arm's condition --
     /// the shape a `case` has when it is read: try this arm, otherwise try the next.
+    /// One multiplexer for a `case`, or for an `if` ladder that says the same thing: each
+    /// arm's value on the input its label numbers, the case expression itself on the select,
+    /// and every number with no arm of its own on the default. That is the circuit synthesis
+    /// builds for those four lines of Verilog, and it is what the reader should be shown —
+    /// not a comparator, a constant and a two-way pick per arm, which they then have to
+    /// reassemble in their head to find the one four-input pick underneath.
+    /// The width of a select written as a plain name. Anything more complicated — a slice,
+    /// a concatenation, an expression — has no width to look up here, and the fold then
+    /// sizes itself from the labels alone.
+    fn sel_width(&self, e: &Expr) -> Option<usize> {
+        match e {
+            Expr::Id(n) => self.src.widths.get(n).copied(),
+            _ => None,
+        }
+    }
+
+    fn mux_case(&mut self, base: &mut Env0, sh: &MuxShape, inputs: usize) {
+        let sel = self.expr(sh.sel, base);
+        let mut rest: Option<Env0> = None;
+        let mut branches: Vec<(String, Env0)> = Vec::new();
+        for i in 0..inputs {
+            match sh.arms.iter().find(|(v, _, _)| *v == i as i128) {
+                Some((_, text, body)) => {
+                    let mut e = base.clone();
+                    self.stmt(body, &mut e);
+                    branches.push((text.clone(), e));
+                }
+                None => {
+                    // One env shared by every number that has no arm: it leaves the signal
+                    // alone, which is what an incomplete `case` means in hardware — a latch
+                    // holding whatever it had.
+                    if rest.is_none() {
+                        let mut e = base.clone();
+                        if let Some(d) = sh.rest {
+                            self.stmt(d, &mut e);
+                        }
+                        rest = Some(e);
+                    }
+                    branches.push(("-".into(), rest.clone().unwrap()));
+                }
+            }
+        }
+        self.merge(base, branches, sel);
+    }
+
+    /// The fallback drawing when a `case` will not fold — wildcards, labels that are not
+    /// plain numbers, arms that do more than one assignment, or labels sparse enough that
+    /// the mux would need a decoder in front of it. Then the honest picture is the one the
+    /// source spells: the arm that fires is the arm whose labels equal the case expression,
+    /// tried in order. (Wildcards are not kept by the parser: `casez`/`casex` reach here as
+    /// a plain `case`, and a `4'b1z01` label is drawn as an ordinary equality.)
     fn case_chain(
         &mut self,
         base: &mut Env0,
@@ -1024,6 +1302,16 @@ impl Builder<'_> {
             }
             Stmt::Delay(_, body) => self.stmt(body, env),
             Stmt::If(c, t, e) => {
+                if self.fold {
+                    if let Some(sh) = ladder_shape(s, &self.src.params) {
+                        if let Some(n) =
+                            fold_inputs(self.sel_width(sh.sel), top_label(&sh.arms), sh.arms.len())
+                        {
+                            self.mux_case(env, &sh, n);
+                            return;
+                        }
+                    }
+                }
                 let c0 = self.expr(c, env);
                 let sel = self.pred(c0);
                 let mut te = env.clone();
@@ -1049,6 +1337,17 @@ impl Builder<'_> {
                 // arms nobody could tell apart, and no trace of the labels that chose them.
                 // (Wildcards are not kept: `casez`/`casex` reach here as a plain `case`, and
                 // a `4'b1z01` label is drawn as an ordinary equality.)
+                if self.fold {
+                    if let Some(sh) = case_shape(expr, items, default.as_deref(), &self.src.params)
+                    {
+                        if let Some(n) =
+                            fold_inputs(self.sel_width(expr), top_label(&sh.arms), sh.arms.len())
+                        {
+                            self.mux_case(env, &sh, n);
+                            return;
+                        }
+                    }
+                }
                 let sel_expr = self.expr(expr, env);
                 let arms: Vec<(&Vec<Expr>, &Stmt)> = items.iter().map(|(l, b)| (l, b)).collect();
                 self.case_chain(env, sel_expr, &arms, default.as_deref());
@@ -2191,6 +2490,18 @@ mod tests {
         build(&source(sv)).expect("schematic")
     }
 
+    /// The same, through the real front end — elaborated scope and all — because the
+    /// hand-built `Source` above does not know the width of a port written in the ANSI
+    /// header, and a fold that sizes a mux from a select's width needs it.
+    fn net_of(sv: &str, top: &str) -> Net {
+        let mut p = parser::Parser::new(lexer::tokenize(sv), "test.sv");
+        let design = p.parse_design();
+        assert!(p.errors.is_empty(), "parse errors: {:?}", p.errors);
+        let mut sim = Sim::new(design);
+        sim.build(top);
+        from_scope(&sim, sim.top, true).expect("schematic")
+    }
+
     fn count(n: &Net, k: Kind) -> usize {
         n.nodes.iter().filter(|x| x.kind == k).count()
     }
@@ -2471,56 +2782,77 @@ mod tests {
             .count()
     }
 
-    /// A `case` on a select wider than one bit is a set of comparisons against the arm
-    /// labels. It used to be drawn as one wide mux under the case *expression* reduced to
-    /// a bit -- an OR of `sel`'s bits -- which threw the labels away and made the arms
-    /// indistinguishable.
+    /// The ask: the arms of a `case` are one multiplexer, the way synthesis maps them — not
+    /// a comparator, a constant and a two-way pick per arm, which the reader then has to
+    /// reassemble in their head to find the one four-input pick underneath. The labels do not
+    /// disappear in the process: they move to the inputs they choose.
     #[test]
-    fn case_arms_are_compared_against_the_case_expression() {
-        let n = net("module m(input [1:0] s, input a, input b, output logic y);
-               always_comb case (s) 2'd0: y = a; 2'd1: y = b; default: y = 1'b0; endcase
-             endmodule");
+    fn a_case_is_folded_into_one_multiplexer_with_its_labels_on_the_inputs() {
+        let n = net_of(
+            "module m(input [1:0] s, input a, input b, output logic y); \
+             always_comb case (s) 2'd0: y = a; 2'd1: y = b; default: y = 1'b0; endcase \
+             endmodule",
+            "m",
+        );
+        assert_eq!(count(&n, Kind::Mux), 1, "one pick for the whole case");
+        let mux = n.nodes.iter().find(|x| x.kind == Kind::Mux).unwrap();
+        // four input numbers (two of them the default's), plus the select
+        assert_eq!(mux.ins.len(), 5, "{:?}", mux.pin_labels);
+        assert_eq!(
+            mux.pin_labels.last().map(String::as_str),
+            Some("S"),
+            "the last pin is the select"
+        );
+        assert_eq!(
+            &mux.pin_labels[..4],
+            ["2'd0", "2'd1", "-", "-"],
+            "every arm on the input its label numbers, the unlabelled numbers on the default"
+        );
         assert_eq!(
             compares(&n),
-            2,
-            "one comparison per arm, against the labels"
+            0,
+            "no comparator per arm once the labels are inputs"
         );
         assert_eq!(
             count(&n, Kind::Or),
             0,
-            "the select is never folded into `is it nonzero`: that bit cannot choose four arms"
+            "and the select is never folded into `is it nonzero`: that bit cannot choose four arms"
         );
-        assert_eq!(count(&n, Kind::Mux), 2, "the arms chain, tried in order");
-        for x in n.nodes.iter().filter(|x| x.kind == Kind::Mux) {
-            assert_eq!(
-                x.ins.len(),
-                3,
-                "a two-way pick plus its select: {:?}",
-                x.ins.len()
-            );
-            assert_eq!(x.pin_labels.last().map(String::as_str), Some("S"));
-        }
-        // `2'd0`, `2'd1` and the `1'b0` the default arm assigns
-        assert_eq!(count(&n, Kind::Const), 3, "the labels stay on the drawing");
     }
 
+    /// `sample.sv`: four arms on a 2-bit select, no default. One 4-input pick, with the four
+    /// labels written on the inputs they choose.
     #[test]
-    fn a_four_arm_case_keeps_its_four_labels() {
-        let n = net(
+    fn a_four_arm_case_is_one_pick_with_four_labels() {
+        let n = net_of(
             "module mux_case(input [1:0] sel, input a, b, c, d, output reg y); \
              always @(*) case (sel) 2'b00: y = a; 2'b01: y = b; 2'b10: y = c; \
              2'b11: y = d; endcase endmodule",
+            "mux_case",
         );
-        assert_eq!(compares(&n), 4);
-        assert_eq!(count(&n, Kind::Const), 4);
-        // four arms, and no default: the last arm is picked against the old value of `y`,
-        // which is what a `case` that may match nothing means
-        assert_eq!(count(&n, Kind::Mux), 4, "every arm gets its own pick");
+        assert_eq!(count(&n, Kind::Mux), 1, "one multiplexer, not a chain");
+        let mux = n.nodes.iter().find(|x| x.kind == Kind::Mux).unwrap();
+        assert_eq!(mux.ins.len(), 5, "four data inputs and the select");
+        for lab in ["2'b00", "2'b01", "2'b10", "2'b11"] {
+            assert!(
+                mux.pin_labels.iter().any(|l| l == lab),
+                "the label {lab} belongs on the input it chooses: {:?}",
+                mux.pin_labels
+            );
+        }
+        assert_eq!(compares(&n), 0);
         assert_eq!(count(&n, Kind::Or), 0);
+        let src = |k: usize| n.nodes[mux.ins[k]].label.as_str();
+        assert_eq!(
+            (src(0), src(1), src(2), src(3)),
+            ("a", "b", "c", "d"),
+            "an arm's value has to sit on the input its label numbers"
+        );
     }
 
-    /// The two ways this is written ought to draw the same logic: an exhaustive `case` with
-    /// a `default`, and the `if` ladder it is equivalent to. They no longer differ.
+    /// A `case` and the `if` ladder that says the same thing draw the same circuit — which
+    /// is also why both are folded: a fold applied to one spelling and not the other would
+    /// put the two back into different pictures.
     #[test]
     fn a_case_and_the_equivalent_if_ladder_draw_the_same_logic() {
         let c = net(
@@ -2546,7 +2878,127 @@ mod tests {
                 "a `case` and its `if` ladder disagree about {k:?}"
             );
         }
-        assert_eq!(compares(&c), 3, "the case is compared, like the if ladder");
+        assert_eq!(count(&c, Kind::Mux), 1, "both fold to one pick");
+        let labels = |n: &Net| {
+            let m = n.nodes.iter().find(|x| x.kind == Kind::Mux).unwrap();
+            m.pin_labels.clone()
+        };
+        assert_eq!(
+            labels(&c),
+            labels(&i),
+            "and put the same words on the same pins"
+        );
+    }
+
+    /// The select of a folded mux is the case expression, kept as wide as the source wrote
+    /// it. Collapsing `sel [1:0]` to a single bit — which is what the first version of this
+    /// drawing did, by handing the case expression to `pred` — cannot choose four arms, and
+    /// the mux underneath would be lying about what decides it.
+    #[test]
+    fn a_folded_case_selects_with_the_case_expression_not_a_bit_of_it() {
+        let n = net_of(
+            "module mux_case(input [1:0] sel, input a, b, c, d, output reg y); \
+             always @(*) case (sel) 2'b00: y = a; 2'b01: y = b; 2'b10: y = c; \
+             2'b11: y = d; endcase endmodule",
+            "mux_case",
+        );
+        let mux = n.nodes.iter().find(|x| x.kind == Kind::Mux).unwrap();
+        let sel = &n.nodes[*mux.ins.last().unwrap()];
+        assert!(
+            matches!(sel.kind, Kind::Input | Kind::Tap),
+            "the select pin is driven by the select itself, not by a reduction of it: {:?}",
+            sel.kind
+        );
+        assert!(
+            sel.label.starts_with("sel"),
+            "and it is still the select the source named: {}",
+            sel.label
+        );
+        assert_eq!(
+            count(&n, Kind::Or),
+            0,
+            "no OR reducing the select to a single bit anywhere in it"
+        );
+    }
+
+    /// A `case` that may match nothing keeps a latch, and the fold has to show that rather
+    /// than pretend the labels were dense: the numbers with no arm of their own sit on the
+    /// signal's own value.
+    #[test]
+    fn a_folded_case_with_a_hole_holds_what_it_had() {
+        let n = net_of(
+            "module m(input [1:0] sel, input a, b, output reg y); \
+             always @(*) case (sel) 2'b00: y = a; 2'b01: y = b; endcase endmodule",
+            "m",
+        );
+        let mux = n.nodes.iter().find(|x| x.kind == Kind::Mux).unwrap();
+        assert_eq!(mux.ins.len(), 5, "the two holes still get inputs");
+        assert_eq!(
+            &mux.pin_labels[..4],
+            ["2'b00", "2'b01", "-", "-"],
+            "and say so on the pin"
+        );
+        assert_eq!(
+            mux.ins[2], mux.ins[3],
+            "both unlabelled numbers are driven by the same thing: the value it already had"
+        );
+        assert_ne!(
+            mux.ins[2], mux.ins[0],
+            "which is not the same thing as arm 0"
+        );
+    }
+
+    /// Not every `case` is a multiplexer. A label with a wildcard in it is not an input
+    /// number, and labels far apart need a decoder in front of the pick — in both cases the
+    /// honest drawing goes back to spelling out the comparison the source makes.
+    #[test]
+    fn a_case_that_is_not_a_multiplexer_keeps_its_comparators() {
+        // `casez` reaches the drawing as a plain case (the parser drops the kind) and a `z`
+        // digit is not a number: this cannot be input 9 of anything.
+        let wild = net("module m(input [3:0] sel, input a, b, output reg y); \
+             always @(*) casez (sel) 4'b1z01: y = a; 4'b0000: y = b; endcase endmodule");
+        assert!(
+            compares(&wild) >= 1,
+            "a wildcard label is a comparison, not an input number"
+        );
+        assert!(
+            count(&wild, Kind::Mux) >= 2,
+            "so the arms chain instead of folding: {}",
+            count(&wild, Kind::Mux)
+        );
+        // two arms out of sixteen numbers: that is a decoder and a mux, and sixteen inputs
+        // would be a taller symbol than the two arms it is explaining
+        let sparse = net("module m(input [3:0] sel, input a, b, output reg y); \
+             always @(*) case (sel) 4'd0: y = a; 4'd8: y = b; endcase endmodule");
+        assert!(
+            compares(&sparse) >= 2,
+            "sparse labels are compared, not indexed"
+        );
+    }
+
+    /// The fold is a setting, and off has to mean the spelled-out form: a comparator per arm
+    /// against its label, and the arms chained in the order the source wrote them.
+    #[test]
+    fn switching_the_fold_off_spells_out_the_arms_again() {
+        let src = source(
+            "module mux_case(input [1:0] sel, input a, b, c, d, output reg y); \
+             always @(*) case (sel) 2'b00: y = a; 2'b01: y = b; 2'b10: y = c; \
+             2'b11: y = d; endcase endmodule",
+        );
+        let folded = build(&src).expect("logic");
+        let spelled = build_with(&src, false).expect("logic");
+        assert_eq!(count(&folded, Kind::Mux), 1);
+        assert_eq!(count(&spelled, Kind::Mux), 4, "a pick per arm");
+        assert_eq!(
+            compares(&spelled),
+            4,
+            "one comparison per arm, against its label"
+        );
+        assert_eq!(
+            count(&spelled, Kind::Const),
+            4,
+            "and the labels come back as the constants they are compared against"
+        );
     }
 
     #[test]
@@ -3064,7 +3516,7 @@ mod board_render_tests {
     #[test]
     fn a_schematic_writes_its_numbers_beside_the_traces_not_across_them() {
         let sim = sim_of_source(COUNTER, "counter_with_reset");
-        let net = from_scope(&sim, sim.top).expect("the counter renders a schematic");
+        let net = from_scope(&sim, sim.top, true).expect("the counter renders a schematic");
         assert!(
             net.nodes.iter().any(|n| n.bits > 1),
             "this is where bus widths show up"
@@ -3146,7 +3598,7 @@ mod board_render_tests {
             "picorv32_ez_top",
             "tests/capstone/harness",
         );
-        let net = from_scope(&sim, sim.top).expect("the capstone harness renders");
+        let net = from_scope(&sim, sim.top, true).expect("the capstone harness renders");
         let booted: Vec<&Node> = net
             .nodes
             .iter()
@@ -3170,7 +3622,7 @@ mod board_render_tests {
             "parity_lvalue",
             ".",
         );
-        let net = from_scope(&sim, sim.top).expect("fixture renders");
+        let net = from_scope(&sim, sim.top, true).expect("fixture renders");
         let label = |k: Kind| -> Vec<String> {
             net.nodes
                 .iter()

@@ -7867,6 +7867,7 @@ impl App {
             "layout.componentGap",
             "layout.pinSpacing",
             "layout.wireSpacing",
+            "layout.foldCaseMuxes",
             "layout.innerMargin",
             "layout.innerPad",
             "layout.showLogicGates",
@@ -7879,6 +7880,7 @@ impl App {
                 port_pitch: s.port_pitch,
                 lane_pitch: s.lane_pitch,
                 logic: s.logic_gates,
+                fold_mux: s.fold_case_mux,
                 inner_margin: s.inner_margin,
                 inner_pad: s.inner_pad,
             };
@@ -14703,7 +14705,7 @@ mod gate_detail_tests {
         let design = parser::Parser::new(lexer::tokenize(&sv), "test.sv").parse_design();
         let mut sim = Sim::new(design);
         sim.build("top");
-        let summary = gates::from_scope(&sim, sim.top).unwrap();
+        let summary = gates::from_scope(&sim, sim.top, true).unwrap();
         let index = summary
             .nodes
             .iter()
@@ -17072,6 +17074,29 @@ mod gate_detail_tests {
 
     /// A design whose leaf has logic inside it, so its chip's edge carries labels over a
     /// schematic: `top` wires a bus through `u`, and `u` is registers, a mux and an adder.
+    /// A design with one four-arm `case` in a leaf, for the tests that care about how the
+    /// arms are drawn.
+    fn case_project(tag: &str) -> (App, std::path::PathBuf) {
+        let dir = tree_project(tag);
+        std::fs::write(
+            dir.join("mux_case.sv"),
+            "module mux_case(input [1:0] sel, input a, b, c, d, output reg y);\n\x20\
+             \x20 always @(*) case (sel) 2'b00: y = a; 2'b01: y = b; 2'b10: y = c;\n\x20\
+             \x20 2'b11: y = d; endcase\nendmodule\n",
+        )
+        .unwrap();
+        let top = dir.join("mux_case.sv").to_string_lossy().to_string();
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        assert!(
+            a.load_files(std::slice::from_ref(&top), &top),
+            "the design elaborates: {}",
+            a.status
+        );
+        a.relayout();
+        (a, dir)
+    }
+
     fn labelled_leaf_project(tag: &str) -> (App, std::path::PathBuf) {
         let dir = tree_project(tag);
         std::fs::write(
@@ -17234,6 +17259,34 @@ mod gate_detail_tests {
             wide_before,
             b[2] - b[0]
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The other half of a setting: it has to change what is drawn, not only what is saved.
+    /// Turning the mux fold off in the settings file has to put the comparators back on the
+    /// leaf's schematic.
+    #[test]
+    fn the_settings_panel_fold_switch_reaches_the_board() {
+        let (mut a, dir) = case_project("foldsetting");
+        let leaf = a
+            .sim
+            .scopes
+            .iter()
+            .position(|s| s.module == "mux_case")
+            .expect("mux scope");
+        let blocks = |a: &App| {
+            let net = a.lay.gates.get(&leaf).expect("a schematic");
+            net.nodes
+                .iter()
+                .filter(|n| n.kind == gates::Kind::Mux)
+                .count()
+        };
+        assert_eq!(blocks(&a), 1, "folded by default");
+        a.cfg.doc = serde_json::json!({ "layout.foldCaseMuxes": false });
+        a.cfg.merged = config::Settings::from_json(&a.cfg.doc);
+        a.apply_settings();
+        assert!(!a.params.fold_mux);
+        assert_eq!(blocks(&a), 4, "and the four arms come back");
         std::fs::remove_dir_all(&dir).ok();
     }
 

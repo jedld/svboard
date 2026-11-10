@@ -396,6 +396,13 @@ pub struct Params {
     pub lane_pitch: f32,
     /// Draw internal logic gates inside leaf modules.
     pub logic: bool,
+    /// Fold a `case` — or an `if` ladder that says the same thing — into the one multiplexer
+    /// it is. Synthesis builds a single N-way pick for those four lines of Verilog, so that
+    /// is what the schematic shows: the labels written on the inputs they choose, and the
+    /// select as wide as the source wrote it. Off, the board instead spells out the
+    /// comparison per arm that the source text reads as, which is the better picture while
+    /// learning the language and the worse one while reading a chip.
+    pub fold_mux: bool,
     /// Space a chip keeps inside its own left and right edges, between its border and
     /// whatever is drawn in there: a leaf's schematic, or its children. The written port
     /// labels live in this band, so it is the distance between the copper a port pin
@@ -414,6 +421,7 @@ impl Default for Params {
             port_pitch: 24.0,
             lane_pitch: 7.0,
             logic: true,
+            fold_mux: true,
             inner_margin: GATE_MARGIN,
             inner_pad: GATE_PAD,
         }
@@ -670,7 +678,7 @@ pub fn build_layout(sim: &Sim, p: &Params) -> Layout {
 fn measure(sim: &Sim, sid: usize, lay: &mut Layout, depth: usize, p: &Params) -> (f32, f32) {
     let kids = n_children(sim, sid);
     if p.logic {
-        if let Some(net) = crate::gates::from_scope(sim, sid) {
+        if let Some(net) = crate::gates::from_scope(sim, sid, p.fold_mux) {
             lay.gates.insert(sid, net);
         }
     }

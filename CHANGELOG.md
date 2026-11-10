@@ -13,6 +13,22 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **A `case` is drawn as the one multiplexer it is.** `sample.sv` is four lines of `case`
+  and a reader should not have to reassemble a comparator, a constant and a two-way pick per
+  arm into the single four-input pick that is actually there. Each arm's value now sits on the
+  input its label numbers, the case expression sits on the select at its full width, and the
+  labels are written beside the inputs they choose — the circuit synthesis builds. Holes stay
+  visible: a `case` that may match nothing puts its unlabelled input numbers on the signal's
+  own value (the latch it means), and a label-less `else` in an equivalent `if` ladder gets a
+  `-` on its pin rather than a number it never wrote. Both spellings fold, because they are the
+  same circuit and a fold applied to one and not the other would put them back in different
+  pictures. What will not fold keeps the spelled-out form: a wildcard label (`4'b1z01`) is not
+  an input number, and two arms out of sixteen numbers is a decoder and a mux. **Fold Case
+  Multiplexers** (`layout.foldCaseMuxes`, default on) gives the arms-back version whenever you
+  want the drawing to read like the source.
+
+### Added
+
 - **Room inside a chip is now yours to set.** Two Layout settings — `layout.innerMargin`
   (default 110) and `layout.innerPad` (default 12) — control the band a chip keeps between
   its own border and whatever is drawn in there: a leaf's schematic, or its children. That
