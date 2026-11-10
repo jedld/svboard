@@ -4508,6 +4508,70 @@ mod tests {
         assert_eq!(rd(&s, sig_id(&s, "neg")), 1);
     }
 
+    /// A counter with an asynchronous, low-asserted reset says three things at once, and
+    /// each is what a real simulator would say. `count` is born unknown; a reset line
+    /// nobody is driving reads unknown, so `!nrst` matches neither branch and the
+    /// register never leaves x — which is exactly how it looks when a testbench "forgets"
+    /// the reset. Pull `nrst` low and the register clears without waiting for a clock
+    /// edge; let it go and the counter runs in whichever direction `up` says.
+    #[test]
+    fn an_async_reset_clears_only_when_the_reset_line_is_actually_low() {
+        let src = "module main(input clk, input nrst, input up, output reg [3:0] count); always @(posedge clk or negedge nrst) begin if (!nrst) count <= 4'b0000; else if (up) count <= count + 1; else count <= count - 1; end endmodule";
+        let show = |s: &Sim, name: &str| -> String {
+            let id = s.scopes[s.top].signals[name];
+            s.read(&Loc {
+                sig: id,
+                path: vec![],
+                lo: 0,
+                w: s.sigs[id].w,
+            })
+            .bits
+            .iter()
+            .rev()
+            .map(|b| b.as_char())
+            .collect()
+        };
+        let mut s = sim_for(src);
+        let nrst = sig_id(&s, "nrst");
+        let up = sig_id(&s, "up");
+        s.reset();
+        s.full_cycle();
+        s.full_cycle();
+        assert_eq!(
+            show(&s, "count"),
+            "xxxx",
+            "an undriven reset is unknown, so no branch runs: a register that starts              unknown stays unknown however many cycles go past"
+        );
+
+        // the reset itself is asynchronous: the level does the work, not the clock
+        set(&mut s, nrst, 1, 1);
+        s.full_cycle();
+        set(&mut s, nrst, 0, 1);
+        assert_eq!(show(&s, "count"), "0000", "nrst low clears without a clock edge");
+
+        // released, and the same process counts the other way on the same line
+        set(&mut s, nrst, 1, 1);
+        set(&mut s, up, 1, 1);
+        s.full_cycle();
+        assert_eq!(show(&s, "count"), "0001", "the cleared value is the one that counts on");
+        s.full_cycle();
+        s.full_cycle();
+        assert_eq!(show(&s, "count"), "0011");
+        set(&mut s, up, 0, 1);
+        s.full_cycle();
+        assert_eq!(show(&s, "count"), "0010", "up low counts back down");
+
+        // an input that was never driven, taken straight to 0, still brings the level up
+        // on the next settle: less demanding than a simulator that insists on seeing the
+        // 1 first, and said out loud rather than left looking like a stuck counter.
+        let mut t = sim_for(src);
+        let nrst = sig_id(&t, "nrst");
+        t.reset();
+        set(&mut t, nrst, 0, 1);
+        t.full_cycle();
+        assert_eq!(show(&t, "count"), "0000", "held low from the start still clears it");
+    }
+
     #[test]
     fn local_task_calls_execute_in_order_and_reject_recursion() {
         let source = "module main(input clk, output reg [7:0] q);
