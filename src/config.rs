@@ -93,6 +93,10 @@ pub struct Settings {
     pub board_value_lines: usize,
     /// Characters of a value per line before the board breaks it onto the next one.
     pub board_value_cols: usize,
+    /// Clock cycles the Reset button holds a detected reset pin at its active level before
+    /// letting go. One cycle is what a board does coming out of power-up; 0 asserts and
+    /// releases without stepping the clock between.
+    pub reset_hold_cycles: usize,
 }
 
 impl Default for Settings {
@@ -123,6 +127,7 @@ impl Default for Settings {
             board_auto_detect: true,
             board_value_lines: 4,
             board_value_cols: 14,
+            reset_hold_cycles: 1,
         }
     }
 }
@@ -169,6 +174,9 @@ impl Settings {
             board_value_cols: get_num(v, "board.valueWrapCols")
                 .unwrap_or(d.board_value_cols as f64)
                 .max(4.0) as usize,
+            reset_hold_cycles: get_num(v, "sim.resetHoldCycles")
+                .unwrap_or(d.reset_hold_cycles as f64)
+                .clamp(0.0, 1024.0) as usize,
         }
     }
 }
@@ -723,6 +731,14 @@ pub const DEFS: &[Def] = &[
         default_json: "4",
     },
     Def {
+        key: "sim.resetHoldCycles",
+        category: "Simulation",
+        label: "Reset Hold Cycles",
+        desc: "Clock cycles the Reset button holds a detected reset pin at its active level, then releases it. The pin is read from its name: `nrst`/`rst_n`/`resetn` are driven low, `rst`/`reset`/`areset` high. One cycle is what a board does coming out of power-up; 0 asserts and releases without stepping the clock.",
+        kind: Kind::Num { min: 0.0, max: 1024.0 },
+        default_json: "1",
+    },
+    Def {
         key: "board.valueWrapCols",
         category: "Board",
         label: "Value Line Width",
@@ -831,6 +847,32 @@ mod tests {
         let s = Settings::from_json(&v);
         assert_eq!(s.font_size, 17.0);
         assert_eq!(s.auto_save, AutoSave::AfterDelay);
+    }
+
+    /// The length of a pulsed reset lives in settings, so it has to survive the settings
+    /// file: 0 is a legitimate value (assert and release without a cycle between), and a
+    /// wild number is clamped rather than obeyed.
+    #[test]
+    fn the_reset_hold_length_comes_from_settings() {
+        assert_eq!(Settings::default().reset_hold_cycles, 1);
+        assert_eq!(
+            Settings::from_json(&json!({"sim.resetHoldCycles": 3.0})).reset_hold_cycles,
+            3
+        );
+        assert_eq!(
+            Settings::from_json(&json!({"sim.resetHoldCycles": 0.0})).reset_hold_cycles,
+            0,
+            "0 means assert and release without stepping the clock"
+        );
+        assert_eq!(
+            Settings::from_json(&json!({"sim.resetHoldCycles": -4.0})).reset_hold_cycles,
+            0
+        );
+        assert_eq!(
+            Settings::from_json(&json!({"sim.resetHoldCycles": 1e9})).reset_hold_cycles,
+            1024,
+            "a wild number is clamped, not obeyed"
+        );
     }
 
     #[test]

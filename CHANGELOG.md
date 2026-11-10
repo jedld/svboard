@@ -13,6 +13,23 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **The Reset button drives the design's reset pin, the way its name says.** A design with
+  nothing driving `nrst` never leaves reset: `!nrst` is unknown, so no reset branch runs, and
+  an unknown register stays unknown forever — which reads as "the async reset doesn't work".
+  The amber ⟲ now puts time and values back *and* pulses the pins: an `nrst`/`rst_n`/`resetn`
+  is driven low, an `rst`/`reset`/`areset` high, held for a configured number of clock cycles
+  (default 1, what a board does out of power-up), then released. Names are matched on
+  `_`-separated segments — `por_rst_n`, `sync_reset`, `arst` read; `burst_mode` and `first`
+  do not — and only one-bit top-level inputs qualify. Right-click says which pins were found
+  and at which level, offers **Reset + pulse**, **Reset only**, **Hold in reset** (no cycle
+  spent) and **Release reset**, and picks the hold length; a design with no such pin is told
+  so plainly and the pin entries are greyed out. The length is `sim.resetHoldCycles`
+  (*Simulation → Reset Hold Cycles*).
+- **A Python testbench and the button now agree on which pin is the reset.** The client used
+  to keep its own list of plausible names and its own polarity rule, which drifted from what
+  the UI inferred. `sb.reset_pins()` asks the app (`nrst:low`, `por_rst_n:low`), and
+  `sb.apply_reset()` holds what the app found — `apply_reset(signal=dut.my_rst, cycles=4)`
+  still drives one named pin with an overridden level if asked.
 - **A file that will not parse is reddened in the Explorer, and one svboard had to
   approximate something in is ambered.** Finding the broken file used to mean opening
   candidates until one came back with squiggles. Now the tree says it: red for syntax

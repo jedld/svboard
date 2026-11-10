@@ -491,6 +491,52 @@ enum SimAct {
     RunAll,
 }
 
+/// What the Reset button was asked to do. Chosen while its menu is open and applied once
+/// the menu has closed, because driving pins and walking clock cycles changes the very
+/// design state the menu is listing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ResetAct {
+    /// Time and values back to where the design started; the pins are left alone.
+    Plain,
+    /// Back to the start, then the reset pin to its active level for the configured
+    /// number of clock cycles, then released. What a board does at power-up.
+    Pulse,
+    /// Drive the pin to its active level and leave it there: hold the design in reset.
+    Assert,
+    /// Drive the pin to its inactive level, letting the design run.
+    Release,
+}
+
+/// What a plain click on the Reset button means: a pin pulse when the design names a
+/// reset pin, an ordinary reset when it does not. The second case still has to say what
+/// it looked for, or a person hunting an uninitialised register is left wondering whether
+/// the button saw the pin and did nothing, or never looked.
+fn reset_click(pins: &[sim::ResetPin]) -> ResetAct {
+    if pins.is_empty() {
+        ResetAct::Plain
+    } else {
+        ResetAct::Pulse
+    }
+}
+
+/// How detected reset pins read out loud, each with the level that holds the design still.
+fn pin_list(pins: &[sim::ResetPin]) -> String {
+    pins.iter()
+        .map(|p| {
+            format!(
+                "{} ({})",
+                p.name,
+                if p.active_low {
+                    "active low"
+                } else {
+                    "active high"
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn design_stamp(p: &str) -> Option<Vec<(std::path::PathBuf, std::time::SystemTime, u64)>> {
     let path = std::path::Path::new(p);
     let mut paths = vec![path.to_path_buf()];
@@ -1475,6 +1521,172 @@ impl App {
         } else {
             self.need_fit = true;
         }
+    }
+
+    /// What the Reset button does with the design on screen.
+    ///
+    /// The reset pin — if the top level has one — is driven the way its name says, held
+    /// for the configured number of clock cycles, then released. That sequence is what a
+    /// board performs coming out of power-up, and skipping it is the usual reason a
+    /// design "does not seem to reset": an undriven `nrst` reads `x`, `!nrst` matches
+    /// neither branch of the `always`, and a register that starts unknown never gets a
+    /// chance to stop being unknown.
+    fn apply_reset(&mut self, act: ResetAct) {
+        let pins = if self.loaded {
+            self.sim.reset_pins()
+        } else {
+            Vec::new()
+        };
+        // the two that only move the pin level, and do not touch time or values
+        if matches!(act, ResetAct::Assert | ResetAct::Release) {
+            if pins.is_empty() {
+                self.status = "no reset pin at the top level to hold or release".into();
+                return;
+            }
+            let hold = matches!(act, ResetAct::Assert);
+            for p in &pins {
+                self.sim.force_input(p.sig, hold != p.active_low);
+            }
+            self.sample_all();
+            self.status = format!(
+                "reset: {} held {}",
+                pin_list(&pins),
+                if hold { "asserted — the design stays in reset" } else { "released" }
+            );
+            return;
+        }
+        self.reset_sim();
+        if pins.is_empty() {
+            self.status = "design reset — no reset pin at the top level (a one-bit input                            named rst, reset, areset, rst_n, nrst, resetn … would be driven)"
+                .into();
+            return;
+        }
+        if act == ResetAct::Plain {
+            self.status = "design reset — the reset pin was left alone".into();
+            return;
+        }
+        let cycles = self.cfg.merged.reset_hold_cycles;
+        // assert: the active level of each pin, whatever its polarity is spelled as
+        for p in &pins {
+            self.sim.force_input(p.sig, !p.active_low);
+        }
+        self.sample_all();
+        for _ in 0..cycles {
+            self.step_cycle();
+        }
+        for p in &pins {
+            self.sim.force_input(p.sig, p.active_low);
+        }
+        self.sample_all();
+        let held = pins
+            .iter()
+            .map(|p| format!("{} {}", p.name, if p.active_low { "low" } else { "high" }))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.status = format!(
+            "reset: {held} held for {}, then released",
+            match cycles {
+                0 => "no clock cycle".to_string(),
+                1 => "1 clock cycle".to_string(),
+                n => format!("{n} clock cycles"),
+            }
+        );
+    }
+
+    /// The Reset button's menu: which pins were found and what level they are held at,
+    /// the four things the button can do with them, and how long a pulse is held. The act
+    /// is returned rather than performed, so the driving happens once the menu has closed
+    /// and is not changing the design the menu is describing.
+    fn reset_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        pins: &[sim::ResetPin],
+        th: &Theme,
+    ) -> Option<ResetAct> {
+        let mut act: Option<ResetAct> = None;
+        if pins.is_empty() {
+            // Two short lines rather than one long one: a menu sizes
+            // itself to the longest thing in it, and a wide menu over
+            // the toolbar covers half the board.
+            ui.label(
+                egui::RichText::new("no reset pin at the top level")
+                    .small()
+                    .color(th.dim),
+            );
+            ui.label(
+                egui::RichText::new("a 1-bit input named rst, reset,\nareset, rst_n, nrst, resetn …")
+                    .small()
+                    .color(th.dim),
+            );
+        } else {
+            ui.label(
+                egui::RichText::new(format!("reset pins: {}", pin_list(pins)))
+                    .small(),
+            );
+        }
+        ui.separator();
+        let has = !pins.is_empty();
+        if ui
+            .add_enabled(has, egui::Button::new("Reset + pulse"))
+            .on_hover_text("back to the start, then the pin to its active level, held, released")
+            .clicked()
+        {
+            act = Some(ResetAct::Pulse);
+            ui.close();
+        }
+        if ui.button("Reset only").clicked() {
+            act = Some(ResetAct::Plain);
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(has, egui::Button::new("Hold in reset"))
+            .on_hover_text("drive the pin to its active level and leave it there")
+            .clicked()
+        {
+            act = Some(ResetAct::Assert);
+            ui.close();
+        }
+        if ui
+            .add_enabled(has, egui::Button::new("Release reset"))
+            .on_hover_text("drive the pin to its inactive level so the design runs")
+            .clicked()
+        {
+            act = Some(ResetAct::Release);
+            ui.close();
+        }
+        ui.separator();
+        // The hold length, picked rather than typed: a menu is a poor place
+        // to drag a number around in, and four choices cover what a board
+        // does (one cycle), what a slow board does (a few), and what a
+        // level-only assert needs (none between).
+        ui.label(
+            egui::RichText::new("hold the pulse for")
+                .small()
+                .color(th.dim),
+        );
+        ui.horizontal(|ui| {
+            for n in [0usize, 1, 2, 5, 10] {
+                let on = self.cfg.merged.reset_hold_cycles == n;
+                let label = if on {
+                    format!("• {n}")
+                } else {
+                    format!("{n}")
+                };
+                if ui
+                    .small_button(label)
+                    .on_hover_text(format!("sim.resetHoldCycles = {n}"))
+                    .clicked()
+                {
+                    self.cfg.set(
+                        self.settings_scope_user,
+                        "sim.resetHoldCycles",
+                        Some(serde_json::json!(n)),
+                    );
+                }
+            }
+        });
+        act
     }
 
     fn reset_sim(&mut self) {
@@ -9637,17 +9849,36 @@ impl eframe::App for App {
                     {
                         self.step_cycle();
                     }
-                    if icon_button(
-                        ui,
-                        &th,
-                        Icon::Reset,
-                        "Reset the design",
-                        28.0,
-                        Some(th.warn),
-                    )
-                    .clicked()
-                    {
-                        self.reset_sim();
+                    // A reset pin the design names is driven the way the name says and
+                    // held for a configured number of cycles, which is the sequence a
+                    // board performs at power-up. Right-click says what was found and
+                    // offers the plain reset, the hold, the release and the cycle count.
+                    let pins = if self.loaded {
+                        self.sim.reset_pins()
+                    } else {
+                        Vec::new()
+                    };
+                    let hold = self.cfg.merged.reset_hold_cycles;
+                    let tip = if pins.is_empty() {
+                        "Reset the design".to_string()
+                    } else {
+                        format!(
+                            "Reset the design, holding {} for {hold} cycle(s) \u{b7} right-click: options",
+                            pin_list(&pins)
+                        )
+                    };
+                    let r = icon_button(ui, &th, Icon::Reset, &tip, 28.0, Some(th.warn));
+                    let mut act: Option<ResetAct> = None;
+                    if r.clicked() {
+                        act = Some(reset_click(&pins));
+                    }
+                    r.context_menu(|ui| {
+                        if let Some(a) = self.reset_menu(ui, &pins, &th) {
+                            act = Some(a);
+                        }
+                    });
+                    if let Some(a) = act {
+                        self.apply_reset(a);
                     }
                     if icon_button(ui, &th, Icon::Reload, "Reload design from disk", 28.0, None)
                         .clicked()
@@ -19722,6 +19953,362 @@ mod wave_panel_tests {
             lo: 0,
             w: app.sim.sigs[sid].w,
         }
+    }
+
+    /// A counter with a low-asserted asynchronous reset: the shape that most often looks
+    /// like a broken reset, because nothing is driving the pin.
+    const RST_LOW: &str = "module top(input clk, input nrst, input up, output reg [3:0] count); \
+         always @(posedge clk or negedge nrst) begin if (!nrst) count <= 4'b0000; \
+         else if (up) count <= count + 1; else count <= count - 1; end endmodule";
+    const RST_HIGH: &str = "module top(input clk, input rst, input up, output reg [3:0] count); \
+         always @(posedge clk or posedge rst) begin if (rst) count <= 4'b0000; \
+         else if (up) count <= count + 1; else count <= count - 1; end endmodule";
+    const NO_RST: &str = "module top(input clk, input en, output reg [3:0] q); \
+         always @(posedge clk) if (en) q <= q + 1; endmodule";
+
+    fn bits_of(app: &App, name: &str) -> String {
+        app.sim
+            .read(&loc_of(app, name))
+            .bits
+            .iter()
+            .rev()
+            .map(|b| b.as_char())
+            .collect()
+    }
+
+    /// The Reset button's menu, painted on its own into a headless frame. One frame only
+    /// sees the clicks of the frame before it, so the harness keeps its context between
+    /// calls the way the Explorer harness does.
+    struct Menu<'a> {
+        app: &'a mut App,
+        ctx: Context,
+        /// What the menu was last asked to do. The menu only decides; the toolbar applies
+        /// the act, so a test that clicks has to look here rather than at the design.
+        act: Option<ResetAct>,
+    }
+
+    impl Menu<'_> {
+        fn new(app: &mut App) -> Menu<'_> {
+            Menu {
+                app,
+                ctx: Context::default(),
+                act: None,
+            }
+        }
+
+        fn run(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(560.0, 460.0))),
+                events,
+                ..Default::default()
+            };
+            let Self { app, ctx, act } = self;
+            let pins = app.sim.reset_pins();
+            let th = app.th;
+            let mut out = ctx.run_ui(input, |ui| {
+                *act = app.reset_menu(ui, &pins, &th);
+            });
+            // egui wants its texture deltas applied or explicitly dropped; nothing here
+            // rasterises glyphs into a texture, so there is nothing to apply
+            out.textures_delta.clear();
+            out
+        }
+    }
+
+    fn spots_of(out: &egui::FullOutput) -> Vec<(String, Pos2, f32)> {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_string(),
+                    t.pos,
+                    t.galley.rect.width(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The middle of a drawn string, so the entry it belongs to can be clicked.
+    fn spot_in(out: &egui::FullOutput, what: &str) -> Option<Pos2> {
+        spots_of(out)
+            .into_iter()
+            .find(|(t, ..)| t == what)
+            .map(|(_, p, w)| p + Vec2::new(w * 0.5, 8.0))
+    }
+
+    fn click_at(pos: Pos2) -> Vec<egui::Event> {
+        let m = egui::Modifiers::default();
+        vec![
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: m,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: m,
+            },
+        ]
+    }
+
+    /// Point the app's settings at a scratch file: pressing a settings button in a test
+    /// has no business rewriting the settings of the machine the test runs on.
+    fn scratch_settings(app: &mut App, tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("svrstcfg_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        app.cfg.user_path = dir.join("settings.json");
+        app.cfg.ws_path = None;
+        dir
+    }
+
+    /// How wide the widest thing drawn in a frame reaches. A menu that grows to fit a
+    /// long sentence covers the board it is opened over.
+    fn widest(out: &egui::FullOutput) -> f32 {
+        spots_of(out)
+            .iter()
+            .map(|(_, p, w)| p.x + w)
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn a_reset_click_pulses_a_named_pin_and_plain_resets_when_there_is_none() {
+        let pin = sim::ResetPin {
+            name: "nrst".into(),
+            sig: 0,
+            active_low: true,
+        };
+        assert_eq!(reset_click(&[pin]), ResetAct::Pulse);
+        assert_eq!(reset_click(&[]), ResetAct::Plain);
+    }
+
+    /// The whole point of the button: a register that starts unknown never stops being
+    /// unknown unless something drives the reset line, which is exactly what a board does
+    /// at power-up and what a bare design on the screen never does by itself.
+    #[test]
+    fn the_reset_button_drives_the_reset_pin_the_way_its_name_says() {
+        let mut a = app_for(RST_LOW, "top");
+        // back to the starting point first, which is also where the design is when it has
+        // just been loaded and nobody has driven the pin yet
+        a.reset_sim();
+        a.step_cycle();
+        assert_eq!(
+            bits_of(&a, "count"),
+            "xxxx",
+            "with `nrst` undriven, no reset branch runs and the register stays unknown"
+        );
+
+        a.apply_reset(ResetAct::Pulse);
+        assert_eq!(
+            bits_of(&a, "count"),
+            "0000",
+            "the pin was driven low for the configured cycle and let go"
+        );
+        assert_eq!(bits_of(&a, "nrst"), "1", "an active-low pin is released high");
+        assert!(
+            a.status.contains("nrst low") && a.status.contains("released"),
+            "the status says what was driven and for how long: {:?}",
+            a.status
+        );
+
+        // and the cleared value is the one the counter counts on
+        let up = loc_of(&a, "up").sig;
+        a.sim.force_input(up, true);
+        a.step_cycle();
+        assert_eq!(bits_of(&a, "count"), "0001");
+    }
+
+    #[test]
+    fn a_high_active_reset_is_the_pin_held_high() {
+        let mut a = app_for(RST_HIGH, "top");
+        a.apply_reset(ResetAct::Pulse);
+        assert_eq!(bits_of(&a, "count"), "0000", "`rst` without an n is held high");
+        assert_eq!(bits_of(&a, "rst"), "0", "and released back low");
+        assert!(a.status.contains("rst high"), "{:?}", a.status);
+    }
+
+    /// The hold length is a setting, not a guess: a slow board or a synchronous reset
+    /// needs more than one cycle, and the cycles it costs should be the ones it says.
+    #[test]
+    fn the_reset_hold_costs_the_cycles_settings_say_it_does() {
+        let period = 10.0; // the 100 MHz clock `app_for` runs at
+        let mut one = app_for(RST_LOW, "top");
+        one.apply_reset(ResetAct::Pulse);
+        assert!(
+            (one.sim.time_ns - period).abs() < 1e-9,
+            "the default is one cycle: time {}",
+            one.sim.time_ns
+        );
+
+        let mut many = app_for(RST_LOW, "top");
+        // the in-memory merge, not the settings file: a test has no business
+        // rewriting the settings on the machine it runs on
+        many.cfg.merged.reset_hold_cycles = 3;
+        many.apply_reset(ResetAct::Pulse);
+        assert!(
+            (many.sim.time_ns - 3.0 * period).abs() < 1e-9,
+            "three configured cycles, three clock cycles of time: {}",
+            many.sim.time_ns
+        );
+        assert_eq!(bits_of(&many, "count"), "0000");
+        assert!(many.status.contains("3 clock cycles"), "{:?}", many.status);
+    }
+
+    #[test]
+    fn holding_a_design_in_reset_costs_no_clock_cycle() {
+        let mut a = app_for(RST_LOW, "top");
+        a.apply_reset(ResetAct::Assert);
+        assert_eq!(bits_of(&a, "nrst"), "0", "held at the active level");
+        assert_eq!(bits_of(&a, "count"), "0000");
+        assert!(
+            a.sim.time_ns.abs() < 1e-9,
+            "holding a pin is not a clock cycle: {}",
+            a.sim.time_ns
+        );
+        for _ in 0..3 {
+            a.step_cycle();
+        }
+        assert_eq!(
+            bits_of(&a, "count"),
+            "0000",
+            "held in reset, the counter cannot count"
+        );
+        a.apply_reset(ResetAct::Release);
+        assert_eq!(bits_of(&a, "nrst"), "1", "released, the design is free to run");
+        let up = loc_of(&a, "up").sig;
+        a.sim.force_input(up, true);
+        a.step_cycle();
+        assert_eq!(bits_of(&a, "count"), "0001");
+    }
+
+    /// The menu says which pin it found and which level holds the design still, so the
+    /// guess the button made is on the record rather than hidden behind an icon.
+    #[test]
+    fn the_reset_menu_names_the_pin_and_the_level_it_is_held_at() {
+        let mut a = app_for(RST_LOW, "top");
+        let mut m = Menu::new(&mut a);
+        let out = m.run(vec![]);
+        let w = words(&out);
+        assert!(
+            w.iter().any(|t| t.contains("reset pins: nrst (active low)")),
+            "the menu has to name the pin and its level: {w:?}"
+        );
+        for want in [
+            "Reset + pulse",
+            "Reset only",
+            "Hold in reset",
+            "Release reset",
+            "hold the pulse for",
+        ] {
+            assert!(w.iter().any(|t| t == want), "{want} should be offered: {w:?}");
+        }
+        assert!(
+            widest(&out) < 360.0,
+            "a menu {} pt wide covers the board it opens over",
+            widest(&out)
+        );
+    }
+
+    #[test]
+    fn a_menu_with_no_reset_pin_says_so_and_refuses_the_pin_actions() {
+        let mut a = app_for(NO_RST, "top");
+        a.status = "nothing happened".into();
+        let mut m = Menu::new(&mut a);
+        let out = m.run(vec![]);
+        let w = words(&out);
+        assert!(
+            w.iter().any(|t| t.contains("no reset pin at the top level")),
+            "{w:?}"
+        );
+        assert!(
+            w.iter().any(|t| t.contains("rst_n")),
+            "the menu should say what name would have been driven: {w:?}"
+        );
+        // the pin actions are drawn but disabled: clicking one must not invent a drive
+        let pos = spot_in(&out, "Hold in reset").expect("the entry is drawn even disabled");
+        m.run(click_at(pos));
+        assert_eq!(
+            m.app.status, "nothing happened",
+            "a disabled entry does nothing"
+        );
+        // the same click on an entry that is offered does land, so the assertion above
+        // says "disabled", not "my click never got through"
+        let pos = spot_in(&out, "Reset only").expect("the plain reset is always offered");
+        m.run(click_at(pos));
+        assert_eq!(
+            m.act,
+            Some(ResetAct::Plain),
+            "an enabled entry answers the click that a disabled one refused"
+        );
+        assert!(
+            widest(&out) < 360.0,
+            "the explanation is wrapped, not one long line: {} pt",
+            widest(&out)
+        );
+    }
+
+    /// The hold length is picked in the menu and kept in settings, which is what makes it
+    /// survive a restart — and the pulse has to honour the number that was picked.
+    #[test]
+    fn the_menu_picks_how_long_the_pulse_is_held() {
+        let mut a = app_for(RST_LOW, "top");
+        let dir = scratch_settings(&mut a, "hold");
+        assert_eq!(a.cfg.merged.reset_hold_cycles, 1, "the default is one cycle");
+        let mut m = Menu::new(&mut a);
+        let out = m.run(vec![]);
+        let pos = spot_in(&out, "5").expect("five cycles is offered as a hold length");
+        m.run(click_at(pos));
+        assert_eq!(m.app.cfg.merged.reset_hold_cycles, 5, "the pick is kept");
+        m.app.apply_reset(ResetAct::Pulse);
+        assert!(
+            m.app.status.contains("5 clock cycles"),
+            "the pulse honours the picked length: {:?}",
+            m.app.status
+        );
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            written["sim.resetHoldCycles"],
+            serde_json::json!(5),
+            "the choice is in the settings file, so it comes back next run"
+        );
+    }
+
+    #[test]
+    fn a_design_without_a_reset_pin_says_so_rather_than_inventing_one() {
+        let mut a = app_for(NO_RST, "top");
+        a.apply_reset(ResetAct::Pulse);
+        assert!(
+            a.status.contains("no reset pin"),
+            "the button has to say it found nothing to drive: {:?}",
+            a.status
+        );
+        a.apply_reset(ResetAct::Assert);
+        assert!(a.status.contains("no reset pin"), "{:?}", a.status);
+        // a plain reset is still a plain reset
+        a.apply_reset(ResetAct::Plain);
+        assert!(a.status.contains("design reset"), "{:?}", a.status);
+    }
+
+    #[test]
+    fn reset_only_leaves_the_reset_pin_to_its_own_devices() {
+        let mut a = app_for(RST_LOW, "top");
+        a.apply_reset(ResetAct::Plain);
+        assert_eq!(
+            bits_of(&a, "nrst"),
+            "x",
+            "the pin is nobody's business unless the pulse was asked for"
+        );
+        assert!(
+            a.status.contains("left alone"),
+            "and the status says that is what happened: {:?}",
+            a.status
+        );
     }
 
     /// Paint the panel into a headless egui frame and return the frame output

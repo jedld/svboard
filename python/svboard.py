@@ -6,7 +6,7 @@ connection to the simulated design.  Everything you do shows up on the board.
     import svboard as sb
 
     dut = sb.dut                      # the top module of the loaded design
-    sb.apply_reset()                  # pulse nrst / rst for 2 cycles (auto-detected)
+    sb.apply_reset()                  # hold every pin the app reads as a reset
 
     dut.a.value = 3                   # drive an input
     dut.b.value = 4
@@ -32,6 +32,8 @@ Control
     run_until(pred, max_cycles=10000)   step until pred() is truthy
     wait_until(sig, value, timeout=10000)
     apply_reset(signal=None, cycles=2, active_low=None)
+                              hold what `reset_pins` reports; `signal=` drives one
+    reset_pins()            [(name, active_low)] the app itself considers resets
     sim_reset()               zero all state and restart simulation time
     cycle(), time_ns()
 
@@ -48,7 +50,8 @@ import sys
 
 __all__ = [
     "dut", "Signal", "Scope", "SvboardError", "step", "half", "run_until", "wait_until",
-    "apply_reset", "sim_reset", "cycle", "time_ns", "check", "expect", "fail", "log",
+    "apply_reset", "reset_pins", "sim_reset", "cycle", "time_ns",
+    "check", "expect", "fail", "log",
     "signals", "find", "watch",
 ]
 
@@ -344,26 +347,70 @@ def sim_reset():
     _get_link().call("reset")
 
 
-def apply_reset(signal=None, cycles=2, active_low=None):
-    """Pulse the design's reset for `cycles` clock cycles.
+def reset_pins():
+    """The pins svboard reads as resets: a list of (name, active_low).
 
-    The reset signal is auto-detected (nrst, rst_n, rstn, resetn, rst, reset) unless given.
+    The app decides, because it is the same answer the Reset button uses: `nrst`,
+    `rst_n`, `resetn`, `por_rst_n` are held low; `rst`, `reset`, `areset` are held high.
+    Returns None when the app is too old to have the `reset_pins` operation.
     """
-    if signal is None:
-        for cand in ("nrst", "rst_n", "rstn", "resetn", "areset_n", "rst", "reset", "areset"):
-            if cand in _index().sigs:
-                signal = dut[cand]
-                break
-        else:
-            raise SvboardError("no reset signal found; pass apply_reset(signal=dut.my_rst)")
-    elif isinstance(signal, str):
+    try:
+        out = _get_link().call("reset_pins")
+    except SvboardError:
+        return None
+    pins = []
+    for item in out:
+        name, _, level = item.partition(":")
+        pins.append((name, level == "low"))
+    return pins
+
+
+def _name_says_low(name):
+    n = name.lower()
+    return n.startswith("n") or n.endswith("n") or n.endswith("_n") or "_n_" in n
+
+
+def apply_reset(signal=None, cycles=2, active_low=None):
+    """Hold every detected reset pin at its active level for `cycles` clock cycles,
+    then release it and step one more cycle.
+
+    Which pins, and which level, is the app's answer (see `reset_pins`), so a script and
+    the Reset button drive the same pins in the same way. Pass `signal=dut.my_rst` -- a
+    signal or its name -- to drive one pin instead, and `active_low=` to override the
+    level its name implies.
+    """
+    if isinstance(signal, str):
         signal = find(signal)
-    if active_low is None:
-        n = signal.name.lower()
-        active_low = n.startswith("n") or n.endswith("n") or n.endswith("_n") or n.startswith("rst_n")
-    signal.value = 0 if active_low else 1
+    if signal is not None:
+        low = _name_says_low(signal.name) if active_low is None else active_low
+        pins = [(signal, low)]
+    else:
+        found = reset_pins()
+        if found is None:
+            # an app that cannot say: look for the names ourselves
+            found = [
+                (cand, True)
+                for cand in ("nrst", "rst_n", "rstn", "resetn", "areset_n")
+                if cand in _index().sigs
+            ] + [
+                (cand, False)
+                for cand in ("rst", "reset", "areset")
+                if cand in _index().sigs
+            ]
+        if not found:
+            raise SvboardError("no reset pin found; pass apply_reset(signal=dut.my_rst)")
+        pins = [
+            (dut[name], active_low if active_low is not None else low)
+            for (name, low) in found
+        ]
+
+    def hold(asserted):
+        for sig, low in pins:
+            sig.value = (0 if asserted else 1) if low else (1 if asserted else 0)
+
+    hold(True)
     step(cycles)
-    signal.value = 1 if active_low else 0
+    hold(False)
     step(1)
 
 

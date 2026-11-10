@@ -225,6 +225,41 @@ pub struct PortConn {
     pub pscope: usize,
 }
 
+/// A top-level pin that reads as a reset, and which level of it holds the design still.
+///
+/// The name carries the polarity, because that is where designers put it: `nrst`,
+/// `rst_n`, `resetn` are held *low*; `rst`, `reset`, `areset` are held *high*. Guessing
+/// the level from the name is what makes a reset button actually clear a counter instead
+/// of leaving it unknown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResetPin {
+    pub name: String,
+    pub sig: usize,
+    pub active_low: bool,
+}
+
+/// Does this port name say "reset", and does it say it in the active-low way?
+///
+/// Matched on `_`-separated segments so `por_rst_n`, `sync_reset` and `n_rst` all read.
+/// The segment holding the token may carry the polarity letter glued to either end —
+/// `nrst`, `rstn`, `rstb` — and a separate `n`/`b` segment beside it counts too. The rest
+/// of the segment has to be the token itself, which is what keeps `burst_mode` and
+/// `first` from being mistaken for a reset line.
+fn reset_active_low(name: &str) -> Option<bool> {
+    let folded = name.to_lowercase();
+    let parts: Vec<&str> = folded.split('_').collect();
+    for (i, seg) in parts.iter().enumerate() {
+        let core = seg.trim_start_matches(['n', 'a']).trim_end_matches(['n', 'b']);
+        if !matches!(core, "rst" | "reset") {
+            continue;
+        }
+        let beside_n = (i > 0 && matches!(parts[i - 1], "n" | "b"))
+            || (i + 1 < parts.len() && matches!(parts[i + 1], "n" | "b"));
+        return Some(seg.starts_with('n') || seg.ends_with(['n', 'b']) || beside_n);
+    }
+    None
+}
+
 #[derive(Clone, Debug)]
 pub struct Scope {
     pub name: String,
@@ -3516,6 +3551,44 @@ impl Sim {
         self.settle_with_updates(Vec::new());
     }
 
+    /// Which of the top scope's pins read as reset lines, in declaration order.
+    ///
+    /// Only one-bit *inputs* are offered. A "reset" that is several bits wide is not a
+    /// reset pin but a bus of them, and a reset pin inside a submodule is not something
+    /// a top-level button can drive — the parent's own port, or a wire to it, is.
+    pub fn reset_pins(&self) -> Vec<ResetPin> {
+        let sc = &self.scopes[self.top];
+        sc.ports
+            .iter()
+            .filter(|(_, sig, dir)| dir == "input" && self.sigs[*sig].w == 1)
+            .filter_map(|(name, sig, _)| {
+                reset_active_low(name).map(|active_low| ResetPin {
+                    name: name.clone(),
+                    sig: *sig,
+                    active_low,
+                })
+            })
+            .collect()
+    }
+
+    /// Tell a top-level signal to hold a known bit, and let the design settle on it: what
+    /// clicking a pin on the board does, and what a reset pulse does between cycles.
+    pub fn force_input(&mut self, sig: usize, level: bool) {
+        self.write_loc(
+            &Loc {
+                sig,
+                path: vec![],
+                lo: 0,
+                w: 1,
+            },
+            Val {
+                bits: vec![if level { Bit::One } else { Bit::Zero }],
+                signed: false,
+            },
+        );
+        self.settle();
+    }
+
     fn settle_with_updates(&mut self, mut scheduled: Vec<(Loc, Val)>) {
         self.settle_combinational();
         self.ff_table();
@@ -4506,6 +4579,47 @@ mod tests {
         assert_eq!(rd(&s, sig_id(&s, "a")), 0);
         assert_eq!(rd(&s, sig_id(&s, "b")), 0);
         assert_eq!(rd(&s, sig_id(&s, "neg")), 1);
+    }
+
+    /// The name of the reset pin is where its polarity lives, and the Reset button has to
+    /// read it correctly or it drives the design the wrong way and leaves the person
+    /// hunting for a bug that is in the button.
+    #[test]
+    fn a_reset_pin_is_known_by_the_way_its_name_is_written() {
+        let src = "module main(input rst, input reset, input areset, input arst, input rst_n, \
+                   input n_reset, input reset_n, input resetn, input rstb, input por_rst_n, \
+                   input [1:0] rst_bus, output rst_out, input burst_mode, input first, \
+                   input clear, input clk); endmodule";
+        let s = sim_for(src);
+        let pins = s.reset_pins();
+        let got: Vec<(&str, bool)> = pins
+            .iter()
+            .map(|p| (p.name.as_str(), p.active_low))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("rst", false),
+                ("reset", false),
+                ("areset", false),
+                ("arst", false),
+                ("rst_n", true),
+                ("n_reset", true),
+                ("reset_n", true),
+                ("resetn", true),
+                ("rstb", true),
+                ("por_rst_n", true),
+            ],
+            "the names people actually write, with the level each one is held at"
+        );
+        // a bus of resets is not a reset pin, an output is not a pin to drive, and words
+        // that merely contain the letters are not reset lines
+        for skip in ["rst_bus", "rst_out", "burst_mode", "first", "clear", "clk"] {
+            assert!(
+                !pins.iter().any(|p| p.name == skip),
+                "{skip} should not be offered as a reset pin"
+            );
+        }
     }
 
     /// A counter with an asynchronous, low-asserted reset says three things at once, and

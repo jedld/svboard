@@ -161,7 +161,7 @@ pub fn template(top: &str, ports: &[(String, String, usize)]) -> String {
         ));
     }
     s.push_str(
-        "\nsb.apply_reset()          # pulses nrst/rst if the design has one\n\
+        "\nsb.apply_reset()          # holds every detected reset pin for two cycles\n\
          \n\
          # dut.some_input.value = 1    # drive an input\n\
          sb.step(10)                    # run 10 clock cycles\n\
@@ -597,6 +597,22 @@ impl App {
                     self.running = false;
                     Ok(vec![])
                 }
+                // Which pins read as a reset, and the level each is held at. A script asks
+                // the app instead of keeping its own list of plausible names: two lists of
+                // "what counts as a reset" drift apart, and then the button and the script
+                // drive different pins in the same design.
+                "reset_pins" => Ok(self
+                    .sim
+                    .reset_pins()
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "{}:{}",
+                            p.name,
+                            if p.active_low { "low" } else { "high" }
+                        )
+                    })
+                    .collect()),
                 "watch" => {
                     let name = arg(0)?.to_string();
                     let loc = self.resolve_sig(&name)?;
@@ -997,6 +1013,42 @@ mod tests {
         assert_eq!(
             app.serve(&mut run, 7, "time", &[]).unwrap().unwrap(),
             vec!["0", "0.000"]
+        );
+        run.child.wait().unwrap();
+    }
+
+    /// A script asks the app which pins are resets rather than keeping its own list of
+    /// plausible names: two such lists drift, and then the Reset button and the testbench
+    /// drive different pins in the same design.
+    #[test]
+    fn a_script_asks_the_app_which_pins_are_resets() {
+        let design = parser::Parser::new(
+            lexer::tokenize(
+                "module top(input clk, input nrst, input por_rst_n, input burst_mode); endmodule",
+            ),
+            "rst.sv",
+        )
+        .parse_design();
+        let mut app = App::blank();
+        app.sim = Sim::new(design);
+        app.sim.build("top");
+        let (_tx, rx) = channel();
+        let mut run = PyRun {
+            child: Command::new("true").spawn().unwrap(),
+            stdin: None,
+            rx,
+            out_eof: false,
+            err_eof: false,
+            pending: None,
+            passed: 0,
+            failed: 0,
+            started: Instant::now(),
+            script: String::new(),
+        };
+        assert_eq!(
+            app.serve(&mut run, 1, "reset_pins", &[]).unwrap().unwrap(),
+            vec!["nrst:low", "por_rst_n:low"],
+            "`burst_mode` contains the letters, and is not a reset"
         );
         run.child.wait().unwrap();
     }

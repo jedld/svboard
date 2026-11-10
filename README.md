@@ -256,7 +256,7 @@ Icarus's dump of the same design, and the reader is tested on a file Icarus wrot
 
 | Region | What it does |
 |---|---|
-| **Top bar** | 📂 Open design · 🗂 Project (toggle browser) · ⟲ Reload · ▶ Run / ⏸ Pause · ⏭ Step · ⟲ Reset · 🔨 Build / 🚀 Deploy (FPGA board) · clock-rate slider (MHz) · cycle + time counters · warnings |
+| **Top bar** | 📂 Open design · 🗂 Project (toggle browser) · ⟲ Reload · ▶ Run / ⏸ Pause · ⏭ Step · ⟲ Reset (right-click: pulse options) · 🔨 Build / 🚀 Deploy (FPGA board) · clock-rate slider (MHz) · cycle + time counters · warnings |
 | **Left panel** | **Project browser** (📂 native folder/file dialogs, drag-and-drop, or paste a path; **New file / New folder** buttons): browse `.sv`/`.v` files, ▶ Load project (all sources). Clicking a file opens it in a source tab; a clicked row can be **cut / copied / pasted** (**Ctrl+X / Ctrl+C / Ctrl+V**), and **↑** takes the tree one level up — out of the project folder if need be — without changing the project. |
 | **Center tabs** | tabbed editor strip (double-click / ✕ to close, **drag a tab** to reorder it or drop it into another split) with a **⚡ Board / Source** toggle; Source view is a full code editor (see below), ▶ load compiles it. Lines the front end could not parse are squiggled, dotted in the gutter and ticked on the overview rail; the status bar counts them |
 | **2nd bar** | 🔍 fit · ＋/－ zoom · breadcrumb of the zoom scope chain (`top › u_core › g_pe_rows[0] › …`) |
@@ -308,6 +308,41 @@ Icarus's dump of the same design, and the reader is tested on a file Icarus wrot
   **Run to Time…** (type a time like `2us` or `40ns`; the clock walks to it and stops, the jump is
   refused when that time has already passed), and **Reset**. The menu titles mark what is happening;
   **Run to Time…** is greyed while the design is free-running, since a jump only makes sense stopped.
+
+### A reset that is actually driven
+
+A design whose reset pin nobody drives never comes out of reset: an undriven `nrst` reads
+`x`, `!nrst` matches neither branch of the `always`, and `x + 1` is still `x` — so a counter
+that starts unknown stays unknown through any number of cycles, in svboard as anywhere else.
+The **Reset** button (⟲, amber) therefore does both halves: time and values go back to where
+the design started, **and** the reset pins are driven the way their names say.
+
+A pin reads as a reset when one of its `_`-separated name segments is `rst` or `reset` —
+`rst`, `reset`, `areset`, `arst`, `sync_reset`, `por_rst_n` — and the level comes from the
+`n`/`b` marker: a leading `n`, or a trailing `n`/`b`, joined or separate (`nrst`, `rstn`,
+`rst_n`, `reset_n`, `rstb`) is held **low**; the others are held **high**. Only one-bit
+top-level inputs qualify — a several-bit "reset" is a bus of them, and a pin deeper in the
+hierarchy is the parent's port to drive. Words that merely contain the letters, such as
+`burst_mode` or `first`, are left alone.
+
+Right-clicking the button says what it found and offers the choices:
+
+| entry | what it does |
+|---|---|
+| **Reset + pulse** | back to the start, then every detected pin to its active level, held, released |
+| **Reset only** | time and values back; the pins are nobody's business |
+| **Hold in reset** | drive the pins to the active level and leave them there — without spending a clock cycle |
+| **Release reset** | drive them to the inactive level, so the design runs |
+| **hold the pulse for** | `0 / 1 / 2 / 5 / 10` clock cycles, marked where it stands |
+
+The length is `sim.resetHoldCycles` (**Simulation → Reset Hold Cycles**, default `1`): one
+cycle is what a board does coming out of power-up, `0` asserts and releases without stepping
+the clock. A design with no reset pin is not left guessing — the button says so, names the
+shapes it looks for, and greys out the entries that would drive a pin.
+
+A Python testbench gets the same answer instead of a second one: `sb.reset_pins()` asks the
+app which pins it detected and at which level, and `sb.apply_reset()` holds them all;
+`apply_reset(signal=dut.my_rst, cycles=4)` drives one pin for a chosen length.
 
 ### How the picture is "derived from the Verilog"
 - Each module **instance** becomes a box on the board, nested inside its
@@ -985,6 +1020,7 @@ Example `settings.json`:
 | `files.autoSaveDelay` | ms | delay for `afterDelay` |
 | `simulation.clockRateMHz` | 0.001–500 | starting clock rate |
 | `simulation.resetBeforeRun` | bool | reset the design before a testbench |
+| `sim.resetHoldCycles` | number | clock cycles the Reset button holds a detected reset pin at its active level (`0` = no cycle between) |
 | `layout.componentGap / pinSpacing / wireSpacing` | number | board layout spacing |
 | `layout.showLogicGates` | bool | draw internal gate schematics |
 | `board.valueLines` | 1–8 | lines the circuit board may break a value across (1 = one line, shortened) |
@@ -1019,7 +1055,8 @@ it — the Console says that it created the file.
 ```python
 import svboard as sb
 dut = sb.dut                      # top module of the loaded design
-sb.apply_reset()                  # auto-detects nrst / rst_n / rst ...
+sb.apply_reset()                  # holds every pin the app reads as a reset
+sb.reset_pins()                     # what it detected, and at which level
 for i in range(10):
     sb.step()                     # one clock cycle
     sb.check(dut.count.value == i + 1, "count")
@@ -1031,7 +1068,7 @@ API summary (full docs in [python/svboard.py](python/svboard.py)):
 | Area | Calls |
 |---|---|
 | Signals | `dut.name`, `dut.child.name`, `dut["g_row[0]"]`, `dut.mem[i]`; `.value` (get/set), `.signed`, `.width`, `.watch()` |
-| Time | `step(n)`, `half(n)`, `run_until(cond, max)`, `wait_until`, `apply_reset()`, `sim_reset()`, `cycle`, `time_ns` |
+| Time | `step(n)`, `half(n)`, `run_until(cond, max)`, `wait_until`, `apply_reset(signal=, cycles=, active_low=)`, `reset_pins()`, `sim_reset()`, `cycle`, `time_ns` |
 | Checks | `check(cond, msg)`, `expect(sig, val)`, `fail(msg)`, `log(...)`; `print()` goes to the Console |
 | Lookup | `signals(glob)`, `find(path)`, `watch(...)` |
 
