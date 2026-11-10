@@ -378,7 +378,9 @@ pub struct Highlight {
 
 const MARGIN: f32 = 34.0;
 const HEADER: f32 = 26.0;
-/// Space kept free on the left/right of a schematic for the port labels.
+/// The default of the space kept free on the left/right of a schematic for the port
+/// labels, and of the band kept clear along the top and bottom inside a chip. Both are
+/// settings (`layout.innerMargin`, `layout.innerPad`); these are what a fresh install gets.
 const GATE_MARGIN: f32 = 110.0;
 const GATE_PAD: f32 = 12.0;
 const MAX_LANES: usize = 24;
@@ -394,6 +396,15 @@ pub struct Params {
     pub lane_pitch: f32,
     /// Draw internal logic gates inside leaf modules.
     pub logic: bool,
+    /// Space a chip keeps inside its own left and right edges, between its border and
+    /// whatever is drawn in there: a leaf's schematic, or its children. The written port
+    /// labels live in this band, so it is the distance between the copper a port pin
+    /// leaves and the chips and symbols it must not sit on. Labels wider than this push it
+    /// out further on their own.
+    pub inner_margin: f32,
+    /// Space a chip keeps inside its own top and bottom edges, around its schematic or its
+    /// children. The header band is separate: this is the room between it and the contents.
+    pub inner_pad: f32,
 }
 
 impl Default for Params {
@@ -403,6 +414,8 @@ impl Default for Params {
             port_pitch: 24.0,
             lane_pitch: 7.0,
             logic: true,
+            inner_margin: GATE_MARGIN,
+            inner_pad: GATE_PAD,
         }
     }
 }
@@ -461,12 +474,14 @@ fn pill_w(name: &str, bits: usize) -> f32 {
 /// full of children has to hold its children back by this much, otherwise its
 /// output pill lands on the outermost child's own port pills (a leaf keeps
 /// this space as `GATE_MARGIN` around its schematic instead).
-fn edge_w(sim: &Sim, sid: usize) -> f32 {
+fn edge_w(sim: &Sim, sid: usize, p: &Params) -> f32 {
     let mut w = 0.0f32;
     for (name, sig, _) in &sim.scopes[sid].ports {
         w = w.max(pill_w(name, sim.sigs[*sig].w));
     }
-    (w + 6.0).min(GATE_MARGIN) // 6 px kept clear of the child border
+    // `inner_margin` is what the chip reserves for its labels, not a ceiling on them: a
+    // label wider than the reservation takes more room rather than landing on a child
+    p.inner_margin.max(w + 6.0)
 }
 
 impl Layout {
@@ -641,7 +656,7 @@ pub fn build_layout(sim: &Sim, p: &Params) -> Layout {
     place(sim, sim.top, MARGIN, MARGIN, &mut lay, 0, p);
     ports(sim, &mut lay, p);
     wires(sim, &mut lay, p);
-    port_stubs(sim, &mut lay);
+    port_stubs(sim, &mut lay, p.inner_pad);
     // Every trace is down, so the joins can be marked and each bus given the one trace
     // that will carry its width.
     post_routes(&mut lay);
@@ -671,12 +686,15 @@ fn measure(sim: &Sim, sid: usize, lay: &mut Layout, depth: usize, p: &Params) ->
             &cells(sim, sid, &sizes),
             kids,
             channel_w(sim, sid, p),
-            edge_w(sim, sid),
+            edge_w(sim, sid, p),
             p,
         );
         match lay.gates.get(&sid) {
             // the module's own (glue) logic gets a strip below its children
-            Some(n) => (gw.max(n.w + 2.0 * GATE_MARGIN), gh + strip_h(n)),
+            Some(n) => (
+                gw.max(n.w + 2.0 * p.inner_margin),
+                gh + strip_h(n, p.inner_pad),
+            ),
             None => (gw, gh),
         }
     };
@@ -685,8 +703,8 @@ fn measure(sim: &Sim, sid: usize, lay: &mut Layout, depth: usize, p: &Params) ->
 }
 
 /// Height of the strip below the child grid that hosts a module's own logic.
-fn strip_h(net: &crate::gates::Net) -> f32 {
-    net.h + 2.0 * GATE_PAD + lane_room(net)
+fn strip_h(net: &crate::gates::Net, pad: f32) -> f32 {
+    net.h + 2.0 * pad + lane_room(net)
 }
 
 /// Room for the horizontal wire lanes between the child grid and the strip.
@@ -708,8 +726,8 @@ fn leaf_size(sim: &Sim, sid: usize, p: &Params, net: Option<&crate::gates::Net>)
     );
     match net {
         Some(n) => (
-            w.max(n.w + 2.0 * GATE_MARGIN),
-            h.max(HEADER + n.h + 2.0 * GATE_PAD),
+            w.max(n.w + 2.0 * p.inner_margin),
+            h.max(HEADER + n.h + 2.0 * p.inner_pad),
         ),
         None => (w, h),
     }
@@ -731,7 +749,10 @@ fn grid_size(
     let h = row_h.iter().sum::<f32>() + p.gap * (row_h.len() - 1) as f32;
     // left pad hosts the lanes of the first column *and* this scope's input
     // pills; the right pad is its lip, enough for its output pills
-    (w + gx.max(edge) + edge, h + HEADER + 16.0 + 16.0)
+    (
+        w + gx.max(edge) + edge,
+        h + HEADER + (p.inner_pad + 4.0) + (p.inner_pad + 4.0),
+    )
 }
 
 /// One child dwarfs its siblings: put it in the middle column and stack the
@@ -910,9 +931,9 @@ fn place(sim: &Sim, sid: usize, x: f32, y: f32, lay: &mut Layout, depth: usize, 
     if let Some(net) = lay.gates.get(&sid) {
         let ox = x + (w - net.w) / 2.0;
         let oy = if kids.is_empty() {
-            y + HEADER + GATE_PAD + (h - HEADER - 2.0 * GATE_PAD - net.h) / 2.0
+            y + HEADER + p.inner_pad + (h - HEADER - 2.0 * p.inner_pad - net.h) / 2.0
         } else {
-            y + h - GATE_PAD - net.h
+            y + h - p.inner_pad - net.h
         };
         lay.gate_origin.insert(sid, [ox, oy]);
     }
@@ -921,7 +942,7 @@ fn place(sim: &Sim, sid: usize, x: f32, y: f32, lay: &mut Layout, depth: usize, 
     }
     let n = kids.len();
     let gx = channel_w(sim, sid, p);
-    let edge = edge_w(sim, sid);
+    let edge = edge_w(sim, sid, p);
     let sizes: Vec<(f32, f32)> = kids.iter().map(|c| lay.size[c]).collect();
     let cl = cells(sim, sid, &sizes);
     let (_cols, col_w, row_h) = grid_dims(&sizes, &cl, n);
@@ -1048,7 +1069,7 @@ fn overlaps_stubs(used: &[(Vec<Pos>, usize)], pts: &[Pos], sig: usize) -> usize 
     n
 }
 
-fn port_stubs(sim: &Sim, lay: &mut Layout) {
+fn port_stubs(sim: &Sim, lay: &mut Layout, pad: f32) {
     let mut new = Vec::new();
     let mut sids: Vec<usize> = lay.gates.keys().copied().collect();
     sids.sort_unstable();
@@ -1061,7 +1082,7 @@ fn port_stubs(sim: &Sim, lay: &mut Layout) {
             continue;
         };
         let has_kids = !sim.scopes[sid].children.is_empty();
-        let strip_top = rect[3] - strip_h(net);
+        let strip_top = rect[3] - strip_h(net, pad);
         // The stubs drawn inside this scope so far, with the signal each one carries: the
         // next one is steered off them.
         let mut used: Vec<(Vec<Pos>, usize)> = Vec::new();
@@ -2339,6 +2360,104 @@ endmodule
     /// hovering one names the other. Labelling the parent's output port as a
     /// *driver* of that net (rather than its load) left the pair with two sources
     /// and no target, so no wire was ever drawn.
+    /// The space a chip keeps inside its own edges is a setting, and it has to move the
+    /// things that crowd. A leaf's schematic is laid out with that band on each side of it;
+    /// a parent holds its children back from its own border by the band its port labels
+    /// live in. Widening the band has to widen the chip and push the contents inward —
+    /// which is what people reach for the setting when a board reads cramped.
+    #[test]
+    fn a_wider_inner_margin_widens_a_chip_and_pushes_its_contents_inward() {
+        let with = |margin: f32| {
+            let mut sim = Sim::new(
+                Parser::new(lexer::tokenize(CHAIN), "simple_logic_unit.sv").parse_design(),
+            );
+            sim.build("simple_logic_unit");
+            let p = Params {
+                inner_margin: margin,
+                ..Params::default()
+            };
+            let lay = build_layout(&sim, &p);
+            let leaf = sim
+                .scopes
+                .iter()
+                .position(|s| s.module == "bitwise_and")
+                .expect("leaf");
+            let net = &lay.gates[&leaf];
+            let leaf = lay
+                .boxes
+                .iter()
+                .find(|b| b.scope == leaf)
+                .expect("leaf box")
+                .rect;
+            let parent = lay
+                .boxes
+                .iter()
+                .find(|b| b.depth == 0)
+                .expect("parent")
+                .rect;
+            let first_kid = lay
+                .boxes
+                .iter()
+                .filter(|b| b.depth == 1)
+                .map(|b| b.rect[0])
+                .min_by(f32::total_cmp)
+                .expect("a child");
+            (
+                leaf[2] - leaf[0] - net.w,
+                parent[2] - parent[0],
+                first_kid - parent[0],
+            )
+        };
+        let (band_t, wide_t, kid_t) = with(110.0);
+        let (band_r, wide_r, kid_r) = with(200.0);
+        // the leaf keeps the band it was told to keep, on both sides of its schematic
+        assert!(
+            (band_r - band_t - 2.0 * 90.0).abs() < 1.0,
+            "the band inside a leaf should follow the setting: {band_t} -> {band_r}"
+        );
+        assert!(wide_r > wide_t, "and the parent chip grows with it");
+        // its children start further from the border, off the copper the labels sit on
+        assert!(
+            kid_r - kid_t >= 85.0,
+            "children should be held further in: {kid_t} -> {kid_r}"
+        );
+    }
+
+    /// The same knob vertically, on a chip whose schematic is what decides its height: the
+    /// band under the title band is the setting, and the schematic has to start inside it.
+    #[test]
+    fn a_taller_inner_padding_lifts_a_leafs_schematic_off_its_title_band() {
+        let with = |pad: f32| {
+            let mut sim = Sim::new(
+                Parser::new(lexer::tokenize(CHAIN), "simple_logic_unit.sv").parse_design(),
+            );
+            sim.build("simple_logic_unit");
+            let p = Params {
+                inner_pad: pad,
+                ..Params::default()
+            };
+            let lay = build_layout(&sim, &p);
+            let sid = sim
+                .scopes
+                .iter()
+                .position(|s| s.module == "bitwise_and")
+                .expect("leaf");
+            let b = lay.boxes.iter().find(|b| b.scope == sid).expect("box").rect;
+            (b[3] - b[1], lay.gate_origin[&sid][1] - b[1])
+        };
+        // roomy enough at both ends that the schematic, not the port stack, sets the height
+        let (h0, o0) = with(30.0);
+        let (h1, o1) = with(58.0);
+        assert!(
+            (h1 - h0 - 2.0 * 28.0).abs() < 1.0,
+            "the chip grows by the band at top and bottom: {h0} -> {h1}"
+        );
+        assert!(
+            (o1 - o0 - 28.0).abs() < 1.0,
+            "and the schematic starts that much further down: {o0} -> {o1}"
+        );
+    }
+
     /// Two nets must not lie on top of one another. A shared run reads as one wire, and
     /// a reader who follows it ends up at the wrong pin — so every net is scored against
     /// the traces already laid down, and the ones that would overlap are routed

@@ -1036,6 +1036,8 @@ Example `settings.json`:
   "layout.componentGap": 60.0,
   "layout.pinSpacing": 24.0,
   "layout.wireSpacing": 7.0,
+  "layout.innerMargin": 110.0,
+  "layout.innerPad": 12.0,
   "layout.showLogicGates": true
 }
 ```
@@ -1057,6 +1059,7 @@ Example `settings.json`:
 | `simulation.resetBeforeRun` | bool | reset the design before a testbench |
 | `sim.resetHoldCycles` | number | clock cycles the Reset button holds a detected reset pin at its active level (`0` = no cycle between) |
 | `layout.componentGap / pinSpacing / wireSpacing` | number | board layout spacing |
+| `layout.innerMargin / innerPad` | number | room a chip keeps inside its own edges, for its written port labels |
 | `layout.showLogicGates` | bool | draw internal gate schematics |
 | `board.valueLines` | 1–8 | lines the circuit board may break a value across (1 = one line, shortened) |
 | `board.valueWrapCols` | 4–60 | characters of a value per line before the board breaks it |

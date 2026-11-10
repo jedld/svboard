@@ -7867,6 +7867,8 @@ impl App {
             "layout.componentGap",
             "layout.pinSpacing",
             "layout.wireSpacing",
+            "layout.innerMargin",
+            "layout.innerPad",
             "layout.showLogicGates",
         ]
         .iter()
@@ -7877,6 +7879,8 @@ impl App {
                 port_pitch: s.port_pitch,
                 lane_pitch: s.lane_pitch,
                 logic: s.logic_gates,
+                inner_margin: s.inner_margin,
+                inner_pad: s.inner_pad,
             };
             if p != self.params {
                 self.params = p;
@@ -17201,6 +17205,35 @@ mod gate_detail_tests {
                 }
             }
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The Settings panel is the only place most people will look, so the two padding knobs
+    /// have to reach the layout: writing them into the settings file and applying settings
+    /// has to re-layout the board with wider chips, not just change a number somewhere.
+    #[test]
+    fn the_settings_panel_room_inside_a_chip_reach_the_board() {
+        let (mut a, dir) = labelled_leaf_project("padsettings");
+        let leaf = a
+            .sim
+            .scopes
+            .iter()
+            .position(|s| s.module == "sub")
+            .expect("leaf scope");
+        let wide_before = a.lay.boxes.iter().find(|b| b.scope == leaf).unwrap().rect[2]
+            - a.lay.boxes.iter().find(|b| b.scope == leaf).unwrap().rect[0];
+        a.cfg.doc = serde_json::json!({ "layout.innerMargin": 210.0, "layout.innerPad": 44.0 });
+        a.cfg.merged = config::Settings::from_json(&a.cfg.doc);
+        a.apply_settings();
+        assert_eq!(a.params.inner_margin, 210.0);
+        assert_eq!(a.params.inner_pad, 44.0);
+        let b = a.lay.boxes.iter().find(|x| x.scope == leaf).unwrap().rect;
+        assert!(
+            b[2] - b[0] > wide_before + 150.0,
+            "the leaf chip should have grown by the wider band on each side: {} -> {}",
+            wide_before,
+            b[2] - b[0]
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

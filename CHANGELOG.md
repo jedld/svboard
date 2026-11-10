@@ -11,6 +11,20 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ## [Unreleased]
 
+### Added
+
+- **Room inside a chip is now yours to set.** Two Layout settings — `layout.innerMargin`
+  (default 110) and `layout.innerPad` (default 12) — control the band a chip keeps between
+  its own border and whatever is drawn in there: a leaf's schematic, or its children. That
+  band is where the written port labels live, so it is also the distance between the copper
+  leaving a port pin and the chips and symbols the text must not sit on; when a board reads
+  cramped, the answer used to be "zoom out and squint". Raising the margin widens the chip
+  and pulls its children off the labels; raising the padding drops the schematic below the
+  title band and gives the copper inside room to run. The margin is a reservation rather
+  than a ceiling — a port label wider than the band claims more room instead of landing on a
+  child, which is the one case the old fixed constant used to lose. Both live in the
+  Settings panel under Layout and both take effect without a restart.
+
 ### Fixed
 
 - **A `case` on a wide select stopped being drawn as "is the select nonzero".** The schematic

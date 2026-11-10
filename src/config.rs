@@ -81,6 +81,15 @@ pub struct Settings {
     pub gap: f32,
     pub port_pitch: f32,
     pub lane_pitch: f32,
+    /// Space a chip keeps inside its own left and right edges, between its border and what
+    /// is drawn in there — a leaf's schematic, or its children. The written port labels sit
+    /// in this band, so it is also the distance between the copper leaving a port pin and
+    /// the chips and symbols that text must not lie on. A label wider than this claims more
+    /// room by itself; the setting is the reservation, not a ceiling.
+    pub inner_margin: f32,
+    /// Space a chip keeps inside its own top and bottom edges, around its schematic or its
+    /// children, below the title band.
+    pub inner_pad: f32,
     pub logic_gates: bool,
     /// Selected board id ("" = auto-detect only).
     pub board_id: String,
@@ -122,6 +131,8 @@ impl Default for Settings {
             gap: 60.0,
             port_pitch: 24.0,
             lane_pitch: 7.0,
+            inner_margin: 110.0,
+            inner_pad: 12.0,
             logic_gates: true,
             board_id: String::new(),
             board_auto_detect: true,
@@ -165,6 +176,12 @@ impl Settings {
             gap: get_num(v, "layout.componentGap").unwrap_or(d.gap as f64) as f32,
             port_pitch: get_num(v, "layout.pinSpacing").unwrap_or(d.port_pitch as f64) as f32,
             lane_pitch: get_num(v, "layout.wireSpacing").unwrap_or(d.lane_pitch as f64) as f32,
+            inner_margin: get_num(v, "layout.innerMargin")
+                .unwrap_or(d.inner_margin as f64)
+                .clamp(0.0, 400.0) as f32,
+            inner_pad: get_num(v, "layout.innerPad")
+                .unwrap_or(d.inner_pad as f64)
+                .clamp(0.0, 120.0) as f32,
             logic_gates: get_bool(v, "layout.showLogicGates").unwrap_or(d.logic_gates),
             board_id: get_str(v, "board.id").unwrap_or("").to_string(),
             board_auto_detect: get_bool(v, "board.autoDetect").unwrap_or(d.board_auto_detect),
@@ -691,6 +708,28 @@ pub const DEFS: &[Def] = &[
         default_json: "7.0",
     },
     Def {
+        key: "layout.innerMargin",
+        category: "Layout",
+        label: "Inner Margin",
+        desc: "Space kept inside a chip's left and right edges for its written port labels:                raises a leaf's schematic and holds its children off the copper.",
+        kind: Kind::Num {
+            min: 0.0,
+            max: 400.0,
+        },
+        default_json: "110.0",
+    },
+    Def {
+        key: "layout.innerPad",
+        category: "Layout",
+        label: "Inner Padding",
+        desc: "Space kept inside a chip's top and bottom edges, below the title band.",
+        kind: Kind::Num {
+            min: 0.0,
+            max: 120.0,
+        },
+        default_json: "12.0",
+    },
+    Def {
         key: "layout.showLogicGates",
         category: "Layout",
         label: "Show Logic Gates",
@@ -871,6 +910,23 @@ mod tests {
         assert_eq!(
             Settings::from_json(&json!({"sim.resetHoldCycles": 1e9})).reset_hold_cycles,
             1024,
+            "a wild number is clamped, not obeyed"
+        );
+    }
+
+    /// "The board reads cramped" is a thing people see, and what fixes it is the room a
+    /// chip keeps inside its own edges — so both bands come from settings, and a wild
+    /// number gets clamped rather than turned into a board nobody can read.
+    #[test]
+    fn the_room_inside_a_chip_comes_from_settings() {
+        assert_eq!(Settings::default().inner_margin, 110.0);
+        assert_eq!(Settings::default().inner_pad, 12.0);
+        let s = Settings::from_json(&json!({"layout.innerMargin": 190.0, "layout.innerPad": 40.0}));
+        assert_eq!((s.inner_margin, s.inner_pad), (190.0, 40.0));
+        let s = Settings::from_json(&json!({"layout.innerMargin": -20.0, "layout.innerPad": 1e6}));
+        assert_eq!(
+            (s.inner_margin, s.inner_pad),
+            (0.0, 120.0),
             "a wild number is clamped, not obeyed"
         );
     }
