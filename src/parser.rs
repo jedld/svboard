@@ -20,6 +20,11 @@ pub struct Parser<'a> {
     /// Stray top-level tokens already reported (see `parse_design`): a file that
     /// loses its way reports once per token otherwise.
     strays: usize,
+    /// Blocks that ran to the end of the file without their closer. Once one has been
+    /// named, the outer ones -- and the module that contains them -- are left alone: the
+    /// innermost `begin` is the mistake, and everything past it is the same mistake
+    /// counted again.
+    open_blocks: usize,
     /// Legal syntax svboard has no behaviour for — a delay, an event control, a
     /// `string` local. Not parse errors: the file is well formed, the engine is the
     /// one that is short. The Explorer tints a file amber for these.
@@ -236,6 +241,7 @@ impl<'a> Parser<'a> {
             errors: Vec::new(),
             error_spans: Vec::new(),
             strays: 0,
+            open_blocks: 0,
             simulation_warnings: Vec::new(),
             timescale: None,
             _f: f,
@@ -253,6 +259,7 @@ impl<'a> Parser<'a> {
             errors: Vec::new(),
             error_spans: Vec::new(),
             strays: 0,
+            open_blocks: 0,
             simulation_warnings: Vec::new(),
             timescale: None,
             _f: f,
@@ -300,6 +307,31 @@ impl<'a> Parser<'a> {
             _ => None,
         }
     }
+    /// A block-closing keyword, if that is what is under the pointer. These never start a
+    /// statement, so meeting one in statement position means the block it belongs to has
+    /// already been lost.
+    fn stray_closer(&self) -> Option<&'static str> {
+        const CLOSERS: [&str; 16] = [
+            "endcase",
+            "endfunction",
+            "endtask",
+            "endmodule",
+            "endgenerate",
+            "endclass",
+            "endinterface",
+            "endpackage",
+            "endproperty",
+            "endgroup",
+            "endsequence",
+            "endchecker",
+            "endtable",
+            "endprimitive",
+            "endspecify",
+            "endconfig",
+        ];
+        CLOSERS.into_iter().find(|k| self.is_kw(k))
+    }
+
     fn is_kw(&self, kw: &str) -> bool {
         matches!(self.peek(), Some(Tok::Word(w)) if w == kw)
     }
@@ -657,8 +689,9 @@ impl<'a> Parser<'a> {
             }
         }
         self.eat(";");
+        let opened_before = self.open_blocks;
         let raw_items = self.parse_items(&["endmodule"]);
-        if !self.eat_kw("endmodule") {
+        if !self.eat_kw("endmodule") && self.open_blocks == opened_before {
             self.fail(format!(
                 "expected 'endmodule' to close module '{name}' near {}",
                 tok_name(self.peek())
@@ -1612,6 +1645,7 @@ impl<'a> Parser<'a> {
             return Stmt::Delay(Expr::Call("@".into(), Vec::new()), Box::new(body));
         }
         if self.is_kw("begin") {
+            let opened = self.at_span();
             self.pos += 1;
             let mut name = None;
             if self.eat(":") {
@@ -1630,7 +1664,14 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                 }
             }
-            self.eat_kw("end");
+            if !self.eat_kw("end") {
+                self.open_blocks += 1;
+                self.fail_at(
+                    "'begin' is never closed by 'end': a `//` comment on the same line \
+                     can hide the `end` that was meant to close it",
+                    opened,
+                );
+            }
             return Stmt::Block(name.unwrap_or_default(), body);
         }
         if self.is_kw("if") {
@@ -1647,6 +1688,7 @@ impl<'a> Parser<'a> {
             return Stmt::If(c, Box::new(t), e);
         }
         if self.is_kw("case") || self.is_kw("casez") || self.is_kw("casex") {
+            let opened_case = self.at_span();
             self.pos += 1;
             self.expect_p("(");
             let e = self.parse_expr();
@@ -1670,12 +1712,24 @@ impl<'a> Parser<'a> {
                 let s = self.parse_stmt();
                 items.push((vals, s));
             }
-            self.eat_kw("endcase");
+            if !self.eat_kw("endcase") {
+                self.open_blocks += 1;
+                self.fail_at("'case' is never closed by 'endcase'", opened_case);
+            }
             return Stmt::Case {
                 expr: e,
                 items,
                 default,
             };
+        }
+        // A closer with nothing to close. Read as a name, `endcase` becomes a call to a
+        // task called `endcase`, which stacks a second wrong answer on the first.
+        if let Some(kw) = self.stray_closer() {
+            self.fail(format!(
+                "unexpected '{kw}': nothing is open to close at this point"
+            ));
+            self.pos += 1;
+            return Stmt::Empty;
         }
         if self.is_kw("for") {
             self.pos += 1;

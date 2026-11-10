@@ -11,6 +11,23 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ## [Unreleased]
 
+### Fixed
+
+- **An unclosed block says which block, and stops inventing tasks.** A `//` comment that
+  runs past the end of a line — what happens when a file is pasted out of a document — can
+  swallow the statement and the `end` that closes a `begin`. The report on such a file said
+  `expected 'endmodule' to close module 'mux_case'` on **line 1**, `expected ':' near end of
+  file`, and `unsupported task call 'endcase'`: it blamed the header and the end of the file
+  for a mistake made in the middle, and read a keyword as a call to a task named after it.
+  A `begin` or `case` that runs to the end of the file is now reported at **its own** `begin`
+  / `case` — which is where the missing `end` has to be written — with a note that a same-line
+  `//` can hide the `end` that was meant to close it; a closer with nothing to close (`endcase`,
+  `endfunction`, `endtask`, `join*`, …) is reported as the syntax problem it is instead of
+  becoming an identifier; and a module whose body lost its own closer is not also reported as a
+  missing `endmodule`, which is the same mistake counted again. Verified against Icarus on the
+  reported file: both reject it, both for the same reason, and the corrected file is clean in
+  both.
+
 ### Added
 
 - **A chip's port labels keep off its own copper, its children and its schematic.** The

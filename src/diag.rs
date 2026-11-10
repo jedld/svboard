@@ -367,6 +367,72 @@ mod tests {
         assert!(d[0].msg.contains(';'), "{:?}", d[0].msg);
     }
 
+    /// A `//` comment that runs past the end of a line -- common when a file is pasted out
+    /// of a document -- can swallow the statement and the `end` that closes a `begin`. The
+    /// old report said the module was never closed, on line 1, and invented a call to a task
+    /// named `endcase`. Both blamed everything except the line that needs editing.
+    #[test]
+    fn an_unclosed_block_is_placed_on_the_block_not_on_the_end_of_the_file() {
+        let src = "module mux_case(\n\
+                    input [1:0] sel,\n\
+                    input a, b,\n\
+                    output reg y\n\
+                 );\n\
+                    always @(*) begin\n\
+                        case (sel)\n\
+                            2'b00: begin   // note   y = a;             end\n\
+                            2'b01: y = b;\n\
+                        endcase\n\
+                    end\n\
+                 endmodule\n";
+        let rep = report("dut.sv", src);
+        assert!(
+            rep.errors
+                .iter()
+                .any(|d| d.line > 1 && d.msg.contains("never closed by 'end'")),
+            "a block that never got its `end` is named, inside the body where it is \
+             missing, and not as a module problem on line 1: {:?}",
+            rep.errors
+        );
+        assert!(
+            rep.errors
+                .iter()
+                .any(|d| d.line >= 8 && d.msg.contains("endcase")),
+            "the `endcase` that closes nothing is the clue to where the block went: {:?}",
+            rep.errors
+        );
+        assert!(
+            !rep.errors.iter().any(|d| d.msg.contains("endmodule")),
+            "a module left open by an unclosed block is the same mistake counted again: {:?}",
+            rep.errors
+        );
+        assert!(
+            !rep.errors.iter().any(|d| d.msg.contains("task call"))
+                && !rep.notes.iter().any(|d| d.msg.contains("task call")),
+            "a keyword is never a call to a task named after it: errors {:?} notes {:?}",
+            rep.errors,
+            rep.notes
+        );
+    }
+
+    #[test]
+    fn a_closer_with_nothing_to_close_says_so() {
+        let src = "module m(input a, output reg y);\n\
+                    always @(*) begin\n\
+                        y = a;\n\
+                        endcase\n\
+                    end\n\
+                 endmodule\n";
+        let rep = report("dut.sv", src);
+        assert!(
+            rep.errors
+                .iter()
+                .any(|d| d.line == 4 && d.msg.contains("endcase")),
+            "an `endcase` with no `case` open is a syntax problem on line 4: {:?}",
+            rep.errors
+        );
+    }
+
     #[test]
     fn an_unclosed_module_is_placed_on_its_header() {
         let d = check("dut.v", "module m(input a);\n  wire w;\n");
