@@ -256,7 +256,7 @@ Icarus's dump of the same design, and the reader is tested on a file Icarus wrot
 
 | Region | What it does |
 |---|---|
-| **Top bar** | 📂 Open design · 🗂 Project (toggle browser) · ⟲ Reload · ▶ Run / ⏸ Pause · ⏭ Step · ⟲ Reset (right-click: pulse options) · 🔨 Build / 🚀 Deploy (FPGA board) · clock-rate slider (MHz) · cycle + time counters · warnings |
+| **Top bar** | 📂 Open design · 🗂 Project (toggle browser) · ⟲ Reload · ▶ Run / ⏸ Pause · ⏭ Step · half-step (Shift+→) · ⟲ Reset (right-click: pulse options) · 🔨 Build / 🚀 Deploy (FPGA board) · clock-rate slider (MHz) · cycle + time counters · warnings |
 | **Left panel** | **Project browser** (📂 native folder/file dialogs, drag-and-drop, or paste a path; **New file / New folder** buttons): browse `.sv`/`.v` files, ▶ Load project (all sources). Clicking a file opens it in a source tab; a clicked row can be **cut / copied / pasted** (**Ctrl+X / Ctrl+C / Ctrl+V**), and **↑** takes the tree one level up — out of the project folder if need be — without changing the project. |
 | **Center tabs** | tabbed editor strip (double-click / ✕ to close, **drag a tab** to reorder it or drop it into another split) with a **⚡ Board / Source** toggle; Source view is a full code editor (see below), ▶ load compiles it. Lines the front end could not parse are squiggled, dotted in the gutter and ticked on the overview rail; the status bar counts them |
 | **2nd bar** | 🔍 fit · ＋/－ zoom · breadcrumb of the zoom scope chain (`top › u_core › g_pe_rows[0] › …`) |
@@ -276,7 +276,7 @@ Icarus's dump of the same design, and the reader is tested on a file Icarus wrot
   the chip instantiates, scrolled to the declaration, with the board kept on screen
   (the code opens beside it). Hovering a chip with Ctrl held underlines its title and the
   hover text names the file and line it will open.
-- **Space** = run/pause, **→** = single full clock cycle, **Ctrl+S** = save, **Ctrl+R** = run the active `.py` testbench (use the ⟲ Reset button to reset the design). Running a testbench brings up the console that will show its output; it does not move whatever you were looking at in the middle of the window.
+- **Space** = run/pause, **→** = single full clock cycle, **Shift+→** = half a clock cycle (advance to the next edge, rising or falling, and sample there — a hand-stepped trace then records the watched clock's falling edges too, the way running it does), **Ctrl+S** = save, **Ctrl+S** = save, **Ctrl+R** = run the active `.py` testbench (use the ⟲ Reset button to reset the design). Running a testbench brings up the console that will show its output; it does not move whatever you were looking at in the middle of the window.
 - **Saving a Verilog/SystemVerilog source redraws the board.** The board is a
   picture of that code, so the render is re-elaborated from disk: the drill-in
   scope, the selection, the watched signals (by name), the zoom and the pan all

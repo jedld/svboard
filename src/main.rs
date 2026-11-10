@@ -1940,6 +1940,20 @@ impl App {
         self.sample_all();
     }
 
+    /// Advance to the next clock edge only, and sample there. The point of
+    /// stepping by halves is the same as stepping by whole cycles in two
+    /// samples: a watched signal is recorded at the edge it changed on, so a
+    /// hand-stepped trace matches what the design showed at speed — and a
+    /// negedge-triggered register can be seen settling between the edges.
+    fn step_half_cycle(&mut self) {
+        if let Err(message) = self.sim.set_clock_rate_mhz(self.rate_mhz) {
+            self.status = message;
+            return;
+        }
+        self.sim.step_half();
+        self.sample_all();
+    }
+
     fn tick_simulation(&mut self, dt: f64) {
         if !self.running || !self.loaded {
             return;
@@ -9734,6 +9748,16 @@ impl eframe::App for App {
                             ui.close();
                         }
                         if ui
+                            .button("Step Half Cycle")
+                            .on_hover_text(
+                                "advance to the next clock edge only, rising or falling (Shift+→)",
+                            )
+                            .clicked()
+                        {
+                            self.step_half_cycle();
+                            ui.close();
+                        }
+                        if ui
                             .button("Run to Time…")
                             .on_hover_text("advance the design to a time, e.g. 2us or 800ns")
                             .clicked()
@@ -9860,6 +9884,18 @@ impl eframe::App for App {
                     .clicked()
                     {
                         self.step_cycle();
+                    }
+                    if icon_button(
+                        ui,
+                        &th,
+                        Icon::StepHalf,
+                        "Step half a clock cycle — one edge (Shift+→)",
+                        28.0,
+                        Some(th.info),
+                    )
+                    .clicked()
+                    {
+                        self.step_half_cycle();
                     }
                     // A reset pin the design names is driven the way the name says and
                     // held for a configured number of cycles, which is the sequence a
@@ -11473,7 +11509,13 @@ impl eframe::App for App {
                     self.running = !self.running;
                 }
                 if i.key_pressed(egui::Key::ArrowRight) {
-                    self.step_cycle();
+                    // Shift takes the half step: → is a full cycle, so the
+                    // chord has to be read first or it would also step whole.
+                    if i.modifiers.shift {
+                        self.step_half_cycle();
+                    } else {
+                        self.step_cycle();
+                    }
                 }
                 // The waveform keys are scoped to the pointer being over the
                 // panel: `,`, `.` and `m` are ordinary characters to a terminal
@@ -18912,6 +18954,59 @@ mod gate_detail_tests {
     // --- The base a value is shown and typed in ----------------------------
 
     // ---------- saving and restoring the state of the design ----------
+
+    /// The half-cycle step of the simulation controls: the clock stops on one
+    /// edge at a time, sampled there — the same reason `step_cycle` samples at
+    /// both halves, so a hand-stepped trace shows the watched clock's edges.
+    /// Two half steps must land where one full step lands.
+    #[test]
+    fn the_half_step_stops_on_each_clock_edge_in_turn() {
+        let (mut a, _dir) = design_in_a_folder("halfstep");
+        a.reset_sim();
+        let clk = a.sim.scopes[a.sim.top].signals["clk"];
+        let high = |a: &App| {
+            a.sim
+                .read(&Loc {
+                    sig: clk,
+                    path: vec![],
+                    lo: 0,
+                    w: 1,
+                })
+                .top()
+        };
+        assert!(!high(&a), "reset leaves the clock not-high");
+        a.step_half_cycle();
+        assert!(high(&a), "one half step stops on the rising edge");
+        assert_eq!(a.sim.cycles, 1, "the rising edge opens exactly one cycle");
+        a.step_half_cycle();
+        assert!(
+            !high(&a),
+            "the next half step stops on the falling edge, still inside the cycle"
+        );
+        assert_eq!(a.sim.cycles, 1, "the falling edge opens no second cycle");
+        let (mut b, _dir) = design_in_a_folder("halfstepfull");
+        b.reset_sim();
+        b.step_cycle();
+        assert_eq!(
+            (a.sim.cycles, a.sim.time_ns),
+            (b.sim.cycles, b.sim.time_ns),
+            "two half steps walk the same ground as one full step"
+        );
+        let q = |a: &App| {
+            a.sim
+                .read(&Loc {
+                    sig: a.sim.scopes[a.sim.top].signals["q"],
+                    path: vec![],
+                    lo: 0,
+                    w: 8,
+                })
+                .bits
+                .iter()
+                .map(|b| b.as_char())
+                .collect::<String>()
+        };
+        assert_eq!(q(&a), q(&b), "and the register holds the same thing there");
+    }
 
     #[test]
     fn a_checkpoint_takes_the_run_back_to_the_cycle_it_was_taken_at() {

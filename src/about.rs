@@ -112,6 +112,7 @@ impl BuildInfo {
 pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Space", "run / pause the simulation"),
     ("→", "step one clock cycle"),
+    ("Shift+→", "step half a clock cycle (one edge)"),
     ("Scroll", "zoom the board"),
     ("Drag", "pan the board"),
     ("Double-click a chip", "zoom in to that module"),

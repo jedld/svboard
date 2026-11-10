@@ -223,6 +223,7 @@ pub enum Icon {
     Play,
     Pause,
     Step,
+    StepHalf,
     Stop,
     Reset,
     FolderOpen,
@@ -407,6 +408,12 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, col: Color32, bg: Colo
         Icon::Step => {
             fill_poly(vec![pt(-0.7, -0.7), pt(0.35, 0.0), pt(-0.7, 0.7)]);
             p.rect_filled(Rect::from_min_max(pt(0.5, -0.7), pt(0.8, 0.7)), 1.0, col);
+        }
+        Icon::StepHalf => {
+            // The arrow reaches only half the bar: one edge, not a whole cycle.
+            fill_poly(vec![pt(-0.7, -0.7), pt(0.35, 0.0), pt(-0.7, 0.7)]);
+            line(pt(0.65, -0.7), pt(0.65, -0.15));
+            line(pt(0.65, 0.15), pt(0.65, 0.7));
         }
         Icon::Stop => {
             p.rect_filled(Rect::from_center_size(c, Vec2::splat(s * 1.3)), 1.5, col);

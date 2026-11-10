@@ -13,6 +13,16 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **Half a clock cycle, when you want to see an edge.** **Shift+→** (and a second toolbar
+  button, and *Simulate → Step Half Cycle*) advances to the next clock edge — rising or
+  falling — and samples there. A whole cycle steps high and low and samples at both halves,
+  so a falling-edge register is only ever caught in its settled state: two half steps land
+  exactly where one full step lands, and everything in between becomes visible. The waveform
+  panel's own half-step keys (`,`, `.`) already worked this way; the toolbar now agrees with
+  them.
+
+### Added
+
 - **A `case` is drawn as the one multiplexer it is.** `sample.sv` is four lines of `case`
   and a reader should not have to reassemble a comparator, a constant and a two-way pick per
   arm into the single four-input pick that is actually there. Each arm's value now sits on the
