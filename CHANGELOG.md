@@ -13,6 +13,19 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **The view is the file's, not the last button's.** Put `top.sv` on the circuit board and
+  `tb_top.sv` in the code, and switching between them — by clicking a tab, a file in the
+  Explorer, or a jump from a search hit — puts back the view each was last left in. Before
+  this, clicking another file in the tree dropped the board you had opened and brought the
+  code back up, so looking something up cost you the picture you were reading, and opening a
+  design threw whatever view you were working in away. A file you have not opened before
+  keeps whatever view is already up: opening something to read one line of it is a lookup,
+  not a change of scenery. The per-file views are written into the project session
+  (`viewModes`), and a session written by an older svboard — with no such entry — still
+  loads.
+
+### Added
+
 - **Half a clock cycle, when you want to see an edge.** **Shift+→** (and a second toolbar
   button, and *Simulate → Step Half Cycle*) advances to the next clock edge — rising or
   falling — and samples there. A whole cycle steps high and low and samples at both halves,

@@ -290,7 +290,11 @@ Icarus's dump of the same design, and the reader is tested on a file Icarus wrot
   render on the other, divider draggable, and Alt+Shift+B moves the board to the
   bottom when the window is tall rather than wide. The ⌗ button closes the split
   and goes back to whichever single view was up before; opening a file never
-  closes it.
+  closes it. **The view belongs to the file you are looking at**: put a file on the
+  circuit board and another one in the code, and switching between them — by tab, by the
+  Explorer, by a jump — puts back the view each was last left in. A file you have not
+  opened before keeps whatever view is already up, so looking something up never changes
+  the scenery, and the per-file views are saved with the project session.
 - **Ctrl+Shift+F** = search the project, the folder the Explorer is looking at, the
   design's sources or the open tabs — with the editor's selection used as the query. The
   same query marks up the circuit board; see *Searching — the project, a folder, and the

@@ -88,6 +88,25 @@ impl Center {
         !matches!(self, Center::Board)
     }
 
+    /// The name a session file writes for this view.
+    fn as_str(self) -> &'static str {
+        match self {
+            Center::Board => "board",
+            Center::Source => "source",
+            Center::Both => "both",
+        }
+    }
+
+    /// ...and reads back.
+    fn from_name(s: &str) -> Option<Center> {
+        match s {
+            "board" => Some(Center::Board),
+            "source" => Some(Center::Source),
+            "both" => Some(Center::Both),
+            _ => None,
+        }
+    }
+
     /// The session's `viewSource` flag: the two-state view this enum came from.
     fn from_view_source(view_source: bool) -> Center {
         if view_source {
@@ -778,6 +797,13 @@ struct App {
     entry_dir: Option<std::path::PathBuf>,
     pending_delete: Option<std::path::PathBuf>,
     center: Center,
+    /// Which view each open file was last left in. The middle area shows one thing at a
+    /// time, but what it shows belongs to the file in front of you: switching files in the
+    /// tree or clicking another tab used to leave you in whatever view the last button
+    /// press had put up, so the board you had opened vanished when you looked something up.
+    view_modes: std::collections::HashMap<String, Center>,
+    /// The file whose view `center` currently is.
+    view_tab: Option<String>,
     /// In the split view, is the board on the right (vs below)?
     board_right: bool,
     /// The single view to come back to when a split view is turned off.
@@ -990,6 +1016,8 @@ impl App {
             entry_dir: None,
             pending_delete: None,
             center: Center::Board,
+            view_modes: std::collections::HashMap::new(),
+            view_tab: None,
             board_right: true,
             was_center: Center::Board,
             show_browser: true,
@@ -3006,6 +3034,7 @@ impl App {
             leaf.active_tab = Some(path.to_string());
         }
         self.active_tab = Some(path.to_string());
+        self.sync_view_mode();
     }
 
     /// Split the focused pane along `dir` into two leaves (VS Code Ctrl+\ or
@@ -3165,6 +3194,43 @@ impl App {
             .root
             .find_leaf(self.active_pane)
             .and_then(|l| l.active_tab.clone());
+        self.sync_view_mode();
+    }
+
+    /// The middle area keeps the view of the file in front of you. Leaving a tab writes
+    /// down what was on screen for it; coming back puts that back — so the circuit board
+    /// you opened does not disappear because you looked at another file in the tree, and a
+    /// file you had open in code does not turn into a board on its own. A file seen for the
+    /// first time keeps whatever view is already up, which is what makes opening something
+    /// a lookup rather than a change of scenery.
+    fn sync_view_mode(&mut self) {
+        if self.view_tab != self.active_tab {
+            if let Some(prev) = self.view_tab.take() {
+                // `center` is still the view of the file being left
+                self.view_modes.insert(prev, self.center);
+            }
+            if let Some(&seen) = self
+                .active_tab
+                .as_ref()
+                .and_then(|t| self.view_modes.get(t))
+            {
+                self.set_center(seen);
+            }
+            self.view_tab = self.active_tab.clone();
+        } else if let Some(t) = self.active_tab.clone() {
+            // same file: keep the note current, so a session saved without a tab change in
+            // between still records the view that is up
+            self.view_modes.insert(t, self.center);
+        }
+    }
+
+    /// Put a view on screen, keeping the "back to the single view I was using" memory of a
+    /// split view sensible.
+    fn set_center(&mut self, c: Center) {
+        if c == Center::Both && self.center != Center::Both {
+            self.was_center = self.center;
+        }
+        self.center = c;
     }
 
     /// Draw the editor-pane tree (one tab bar + editor per leaf) inside the
@@ -4620,6 +4686,11 @@ impl App {
             view_source: matches!(self.center, Center::Source),
             split_view: self.center == Center::Both,
             board_right: self.board_right,
+            view_modes: self
+                .view_modes
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_str().to_string()))
+                .collect(),
             active_pane: self.active_pane,
             show_browser: self.show_browser,
             show_console: self.show_console,
@@ -4644,6 +4715,7 @@ impl App {
 
     /// Write the current session to disk (no-op with no project root).
     fn save_session(&mut self) {
+        self.sync_view_mode();
         if let Some(r) = self.project_root.clone() {
             let snap = self.snapshot_session();
             let _ = session::Session::save(&r, &snap);
@@ -4669,6 +4741,14 @@ impl App {
         };
         self.was_center = Center::from_view_source(s.view_source);
         self.board_right = s.board_right;
+        // Per-file views, installed before the tabs reopen so the active file's own view
+        // wins over the global one above.
+        self.view_modes = s
+            .view_modes
+            .iter()
+            .filter_map(|(k, v)| Center::from_name(v).map(|c| (k.clone(), c)))
+            .collect();
+        self.view_tab = None;
         if let Some(r) = s.rate_mhz {
             self.rate_mhz = r;
         }
@@ -6166,7 +6246,6 @@ impl App {
                         self.browser_path = p.to_string_lossy().to_string();
                     }
                     self.open_file_tab(&path.to_string_lossy());
-                    self.center_on_code();
                 }
                 self.row_menu(&r, &path, &name);
             }
@@ -19942,6 +20021,200 @@ b11111111 \"
         a.flip_board_side();
         assert_eq!(a.center, Center::Both);
         assert!(!a.board_right, "the board moved to the bottom");
+    }
+
+    /// The middle area shows the view of the file in front of you, not the view the last
+    /// button press left behind. Opening another file — from the tree, a tab, or a jump —
+    /// used to bring the code back up and drop the circuit board you had opened, so looking
+    /// something up cost you the picture you were reading.
+    #[test]
+    fn the_circuit_board_stays_up_when_you_open_another_file() {
+        let (mut a, dir) = labelled_leaf_project("viewkeep");
+        let top = dir.join("top.sv").to_string_lossy().to_string();
+        let sub = dir.join("sub.sv").to_string_lossy().to_string();
+        a.open_file_tab(&top);
+        a.center = Center::Board;
+        a.open_file_tab(&sub);
+        assert_eq!(a.center, Center::Board, "the board is still up");
+        // a split survives opening a file you have not looked at yet
+        std::fs::write(dir.join("notes.txt"), "read me\n").unwrap();
+        let note = dir.join("notes.txt").to_string_lossy().to_string();
+        a.center = Center::Both;
+        a.open_file_tab(&note);
+        assert_eq!(a.center, Center::Both, "the split is not thrown away");
+        // and the file you left on the board comes back to the board, not to the split
+        a.open_file_tab(&top);
+        assert_eq!(a.center, Center::Board);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Each file keeps the view it was last left in, so moving between tabs puts back what
+    /// you had put up for that file: the counter's source in one tab, its circuit in
+    /// another, without either of them deciding to swap.
+    #[test]
+    fn each_file_keeps_the_view_it_was_left_in() {
+        let (mut a, dir) = labelled_leaf_project("viewperfile");
+        let top = dir.join("top.sv").to_string_lossy().to_string();
+        let sub = dir.join("sub.sv").to_string_lossy().to_string();
+        a.open_file_tab(&top);
+        a.center = Center::Source;
+        a.open_file_tab(&sub);
+        a.center = Center::Board;
+        assert_eq!(a.center, Center::Board, "the sub's board is up");
+        a.open_file_tab(&top);
+        assert_eq!(a.center, Center::Source, "the top was left in code, so code comes back");
+        a.open_file_tab(&sub);
+        assert_eq!(a.center, Center::Board, "and the board comes back for the sub");
+        // a deliberate change follows the file it was made on, not every file
+        a.center = Center::Both;
+        a.open_file_tab(&top);
+        assert_eq!(a.center, Center::Source);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A file you have not looked at before keeps the view that is already up: opening
+    /// something to read a line of it is a lookup, not a change of scenery.
+    #[test]
+    fn a_file_seen_for_the_first_time_keeps_the_view_that_is_already_up() {
+        let (mut a, dir) = labelled_leaf_project("viewnewfile");
+        let top = dir.join("top.sv").to_string_lossy().to_string();
+        let sub = dir.join("sub.sv").to_string_lossy().to_string();
+        a.open_file_tab(&top);
+        a.center = Center::Source;
+        a.open_file_tab(&sub);
+        assert_eq!(a.center, Center::Source, "a new file does not put a board up");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The tab strip and the tree reach the same rule by different doors: the strip changes
+    /// the focused pane's active tab, and the pane tree re-syncs from there.
+    #[test]
+    fn clicking_a_tab_puts_back_the_view_that_tab_was_left_in() {
+        let (mut a, dir) = labelled_leaf_project("viewtabs");
+        let top = dir.join("top.sv").to_string_lossy().to_string();
+        let sub = dir.join("sub.sv").to_string_lossy().to_string();
+        a.open_file_tab(&top);
+        a.open_file_tab(&sub);
+        a.center = Center::Both;
+        a.open_file_tab(&top);
+        a.center = Center::Source;
+        // what clicking the other tab does to the pane tree
+        if let Some(leaf) = a.root.find_leaf_mut(a.active_pane) {
+            leaf.active_tab = Some(sub.clone());
+        }
+        a.sync_active_tab();
+        assert_eq!(a.center, Center::Both, "the split the sub was left in");
+        if let Some(leaf) = a.root.find_leaf_mut(a.active_pane) {
+            leaf.active_tab = Some(top.clone());
+        }
+        a.sync_active_tab();
+        assert_eq!(a.center, Center::Source);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Sessions already remember the split and which side the board was on; they now carry
+    /// the per-file views too, and a session written by an older svboard — which has no
+    /// such entry — still loads.
+    #[test]
+    fn the_view_of_every_open_file_comes_back_with_the_session() {
+        let (mut a, dir) = labelled_leaf_project("viewsession");
+        let top = dir.join("top.sv").to_string_lossy().to_string();
+        let sub = dir.join("sub.sv").to_string_lossy().to_string();
+        a.open_file_tab(&top);
+        a.center = Center::Source;
+        a.open_file_tab(&sub);
+        a.center = Center::Both;
+        a.save_session();
+        let s = session::Session::load(&dir).expect("the session was written");
+        assert_eq!(s.view_modes.len(), 2);
+        assert_eq!(
+            s.view_modes.get(&top).map(String::as_str),
+            Some("source"),
+            "{:?}",
+            s.view_modes
+        );
+        let mut b = App::blank();
+        b.set_root(dir.clone());
+        b.restore_session(&dir);
+        assert_eq!(b.view_modes.get(&top), Some(&Center::Source));
+        assert_eq!(b.view_modes.get(&sub), Some(&Center::Both));
+        assert_eq!(
+            b.center,
+            Center::Both,
+            "and the file that had focus came back showing what it was showing"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The claim, checked where it is made: open a file from the tree while the circuit
+    /// board has the middle to itself, and the board still has it afterwards — no tab strip,
+    /// no editor, nothing but the render.
+    #[test]
+    fn the_board_owns_the_middle_after_opening_another_file() {
+        let (mut a, dir, _ps) = design_with_a_buffer("viewpaint");
+        let other = dir.join("notes.txt");
+        std::fs::write(&other, "a note\n").unwrap();
+        let ctx = Context::default();
+        let run = |a: &mut App| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
+                    ..Default::default()
+                },
+                |ui| a.center_view(ui, &ctx),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        a.center = Center::Board;
+        let _ = run(&mut a);
+        assert!(
+            a.avail.x > 950.0,
+            "unsplit, the canvas is the whole centre: {:?}",
+            a.avail
+        );
+        a.open_file_tab(&other.to_string_lossy());
+        let out = run(&mut a);
+        assert!(
+            a.avail.x > 950.0,
+            "and still is after the file switch: {:?}",
+            a.avail
+        );
+        let txt = words(&out);
+        assert!(
+            !txt.iter().any(|w| w.contains("notes.txt")),
+            "the editor did not come between you and the board: {txt:?}"
+        );
+        // and each file keeps its own: a split put on the note file comes back when you go
+        // to it, while the design file you left on the board still takes the whole middle
+        a.center = Center::Both;
+        a.board_right = true;
+        let _ = run(&mut a);
+        assert!(
+            a.avail.x > 200.0 && a.avail.x < 950.0,
+            "the note file is in a split: {:?}",
+            a.avail
+        );
+        a.open_file_tab(_ps.as_str());
+        let _ = run(&mut a);
+        assert!(
+            a.avail.x > 950.0,
+            "the design file was left on the board, so the board has the middle again: {:?}",
+            a.avail
+        );
+        a.open_file_tab(&other.to_string_lossy());
+        let out = run(&mut a);
+        assert!(
+            a.avail.x > 200.0 && a.avail.x < 950.0,
+            "and the note file comes back to its split: {:?}",
+            a.avail
+        );
+        let txt = words(&out);
+        assert!(
+            txt.iter().any(|w| w.contains("notes.txt")),
+            "with its editors painted beside it: {txt:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

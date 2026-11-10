@@ -14,6 +14,7 @@
 //! `serde_json::Value` (no derive feature in this crate).
 
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The per-project session document.
@@ -31,6 +32,11 @@ pub struct Session {
     pub split_view: bool,
     /// Which side the board was on in the split view: right, or below.
     pub board_right: bool,
+    /// Which view each open file was last left in — `source`, `board` or `both`. The
+    /// middle area shows one thing at a time, but *what* it shows belongs to the file you
+    /// are looking at: switching files in the tree or clicking another tab used to leave
+    /// you in whatever view the last button press had put up.
+    pub view_modes: BTreeMap<String, String>,
     /// Active editor pane id (best-effort; panes are rebuilt lazily).
     pub active_pane: u32,
     /// Docked panel visibility.
@@ -119,6 +125,19 @@ fn opt_str(v: Option<&Value>) -> Option<String> {
 fn boolean(v: Option<&Value>, d: bool) -> bool {
     v.and_then(Value::as_bool).unwrap_or(d)
 }
+/// A `{path: view}` object: which view each open file was left in. Anything that is not
+/// a pair of strings is skipped rather than trusted.
+fn mode_map(v: Option<&Value>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Some(o) = v.and_then(Value::as_object) {
+        for (k, val) in o {
+            if let Some(m) = val.as_str() {
+                out.insert(k.clone(), m.to_string());
+            }
+        }
+    }
+    out
+}
 
 impl Session {
     fn path(root: &Path) -> PathBuf {
@@ -134,6 +153,7 @@ impl Session {
             "viewSource": self.view_source,
             "splitView": self.split_view,
             "boardRight": self.board_right,
+            "viewModes": self.view_modes,
             "activePane": self.active_pane,
             "panels": {
                 "browser": self.show_browser,
@@ -174,6 +194,7 @@ impl Session {
             view_source: boolean(v.get("viewSource"), false),
             split_view: boolean(v.get("splitView"), false),
             board_right: boolean(v.get("boardRight"), true),
+            view_modes: mode_map(v.get("viewModes")),
             active_pane: v.get("activePane").and_then(Value::as_u64).unwrap_or(0) as u32,
             show_browser: boolean(p.get("browser"), true),
             show_console: boolean(p.get("console"), false),
@@ -285,6 +306,26 @@ mod tests {
         let d = std::env::temp_dir().join(format!("svboard-session-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    /// A session written before per-file views existed has no `viewModes` entry, and a
+    /// session written after may carry one an older reader does not care about: both load.
+    #[test]
+    fn view_modes_survive_a_session_and_an_older_file_loads_without_them() {
+        let mut s = Session {
+            open_files: vec!["top.sv".into(), "sub.sv".into()],
+            active_file: Some("sub.sv".into()),
+            ..Default::default()
+        };
+        s.view_modes.insert("top.sv".into(), "source".to_string());
+        s.view_modes.insert("sub.sv".into(), "both".to_string());
+        let got = Session::from_json(&s.to_json()).expect("parse");
+        assert_eq!(got.view_modes, s.view_modes);
+        let old = Session::from_json(r#"{"openFiles":["a.sv"],"viewSource":true}"#).expect("parse");
+        assert!(old.view_modes.is_empty(), "an older session has none");
+        // anything that is not a pair of strings is skipped, not trusted
+        let odd = Session::from_json(r#"{"viewModes":{"a.sv":"board","b.sv":7}}"#).expect("parse");
+        assert_eq!(odd.view_modes.len(), 1);
     }
 
     #[test]
