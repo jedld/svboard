@@ -4622,6 +4622,56 @@ mod tests {
         }
     }
 
+    /// Which arm a `case` takes is decided by comparing the case expression against each
+    /// arm's labels, in order. The engine has always done that; the *drawing* used to
+    /// collapse `case (sel)` on a wide `sel` into "is sel nonzero" and hang every arm off
+    /// that one bit, which is how a board came to look nothing like the `if` ladder the
+    /// same logic was written as elsewhere. This pins what the schematic has to agree with.
+    #[test]
+    fn a_case_takes_the_arm_whose_label_matches_the_case_expression() {
+        let src = "module main(input [1:0] sel, input a, b, c, d, output reg y); \
+                   always @(*) case (sel) 2'b00: y = a; 2'b01: y = b; 2'b10: y = c; \
+                   2'b11: y = d; endcase endmodule";
+        let read = |s: &Sim, name: &str| -> String {
+            let id = s.scopes[s.top].signals[name];
+            s.read(&Loc {
+                sig: id,
+                path: vec![],
+                lo: 0,
+                w: s.sigs[id].w,
+            })
+            .bits
+            .iter()
+            .rev()
+            .map(|b| b.as_char())
+            .collect()
+        };
+        let mut s = sim_for(src);
+        for (want, arm) in [("00", "a"), ("01", "b"), ("10", "c"), ("11", "d")] {
+            for inp in ["a", "b", "c", "d"] {
+                s.force_input(sig_id(&s, inp), inp == arm);
+            }
+            let sel = sig_id(&s, "sel");
+            let sw = s.sigs[sel].w;
+            for (k, bit) in want.chars().enumerate() {
+                let loc = Loc {
+                    sig: sel,
+                    path: vec![],
+                    lo: sw - 1 - k,
+                    w: 1,
+                };
+                let v = Val::from_i128(if bit == '1' { 1 } else { 0 }, 1);
+                s.set_val(&loc, v);
+            }
+            s.settle();
+            assert_eq!(
+                read(&s, "y"),
+                "1",
+                "sel={want} should take the arm that reads {arm}"
+            );
+        }
+    }
+
     /// A counter with an asynchronous, low-asserted reset says three things at once, and
     /// each is what a real simulator would say. `count` is born unknown; a reset line
     /// nobody is driving reads unknown, so `!nrst` matches neither branch and the

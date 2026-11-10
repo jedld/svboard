@@ -921,6 +921,57 @@ impl Builder<'_> {
     /// The engine treats every bit of a multi-bit condition as significant
     /// (true when any bit is set), so a wide condition is drawn with the same
     /// reduction it simulates instead of as if it were a 1-bit select.
+    /// One arm of a `case`, and everything after it, merged under that arm's condition --
+    /// the shape a `case` has when it is read: try this arm, otherwise try the next.
+    fn case_chain(
+        &mut self,
+        base: &mut Env0,
+        sel_expr: usize,
+        arms: &[(&Vec<Expr>, &Stmt)],
+        default: Option<&Stmt>,
+    ) {
+        let Some((labels, body)) = arms.first() else {
+            if let Some(d) = default {
+                self.stmt(d, base);
+            }
+            return;
+        };
+        let mut taken = base.clone();
+        self.stmt(body, &mut taken);
+        let mut next = base.clone();
+        self.case_chain(&mut next, sel_expr, &arms[1..], default);
+        let sel = self.arm_matches(sel_expr, labels, base);
+        let mut label = labels
+            .first()
+            .map(|e| short(&expr_str(e), 6))
+            .unwrap_or_else(|| "-".into());
+        if labels.len() > 1 {
+            label.push('…');
+        }
+        self.merge(base, vec![("0".into(), next), (label, taken)], sel);
+    }
+
+    /// The condition under which an arm fires: the case expression equal to one of the
+    /// arm's labels. An arm written `2'b00, 2'b10:` is the OR of those two comparisons.
+    fn arm_matches(&mut self, sel_expr: usize, labels: &[Expr], env: &Env0) -> usize {
+        let mut acc: Option<usize> = None;
+        for lab in labels {
+            let rhs = self.expr(lab, env);
+            let eq = self.add(Node::new(Kind::Block, "==", vec![sel_expr, rhs]), None);
+            acc = Some(match acc {
+                None => eq,
+                Some(prev) => {
+                    let mut or = Node::new(Kind::Or, "|", vec![prev, eq]);
+                    or.bits = 1;
+                    self.add(or, None)
+                }
+            });
+        }
+        // an arm with no label to test can never be chosen: give it a constant false so it
+        // stays in the drawing rather than silently claiming everything
+        acc.unwrap_or_else(|| self.constant("1'b0", &Expr::Num("0".into())))
+    }
+
     fn pred(&mut self, sel: usize) -> usize {
         if self.nodes[sel].bits > 1 {
             let mut n = Node::new(Kind::Or, "|", vec![sel]);
@@ -988,27 +1039,19 @@ impl Builder<'_> {
                 items,
                 default,
             } => {
-                let e0 = self.expr(expr, env);
-                let sel = self.pred(e0);
-                let mut branches = Vec::new();
-                for (labels, body) in items {
-                    let mut be = env.clone();
-                    self.stmt(body, &mut be);
-                    let mut l = labels
-                        .first()
-                        .map(|e| short(&expr_str(e), 6))
-                        .unwrap_or_default();
-                    if labels.len() > 1 {
-                        l.push('…');
-                    }
-                    branches.push((l, be));
-                }
-                let mut de = env.clone();
-                if let Some(d) = default {
-                    self.stmt(d, &mut de);
-                }
-                branches.push(("def".into(), de));
-                self.merge(env, branches, sel);
+                // A `case` drawn the way it reads: the arm that fires is the arm whose
+                // labels equal the case expression, tried in order, so every arm gets its
+                // own `==` against the case expression and the arms chain into muxes the
+                // same way an `if` ladder of the same logic does. The old drawing handed the
+                // case *expression* to `pred` -- an OR of its bits when the select is wider
+                // than one -- and merged all the arms under that single bit, so `case (sel)`
+                // on a 2-bit `sel` became "is sel nonzero": one comparator-free branch, four
+                // arms nobody could tell apart, and no trace of the labels that chose them.
+                // (Wildcards are not kept: `casez`/`casex` reach here as a plain `case`, and
+                // a `4'b1z01` label is drawn as an ordinary equality.)
+                let sel_expr = self.expr(expr, env);
+                let arms: Vec<(&Vec<Expr>, &Stmt)> = items.iter().map(|(l, b)| (l, b)).collect();
+                self.case_chain(env, sel_expr, &arms, default.as_deref());
             }
             Stmt::For {
                 var,
@@ -2420,14 +2463,90 @@ mod tests {
         assert_eq!(mux.pin_labels.last().map(String::as_str), Some("S"));
     }
 
+    /// How many `==` symbols the drawing has.
+    fn compares(n: &Net) -> usize {
+        n.nodes
+            .iter()
+            .filter(|x| x.kind == Kind::Block && x.label == "==")
+            .count()
+    }
+
+    /// A `case` on a select wider than one bit is a set of comparisons against the arm
+    /// labels. It used to be drawn as one wide mux under the case *expression* reduced to
+    /// a bit -- an OR of `sel`'s bits -- which threw the labels away and made the arms
+    /// indistinguishable.
     #[test]
-    fn case_statement_becomes_one_wide_mux() {
+    fn case_arms_are_compared_against_the_case_expression() {
         let n = net("module m(input [1:0] s, input a, input b, output logic y);
                always_comb case (s) 2'd0: y = a; 2'd1: y = b; default: y = 1'b0; endcase
              endmodule");
-        assert_eq!(count(&n, Kind::Mux), 1);
-        let mux = n.nodes.iter().find(|x| x.kind == Kind::Mux).unwrap();
-        assert_eq!(mux.ins.len(), 4); // 2 items + default + select
+        assert_eq!(
+            compares(&n),
+            2,
+            "one comparison per arm, against the labels"
+        );
+        assert_eq!(
+            count(&n, Kind::Or),
+            0,
+            "the select is never folded into `is it nonzero`: that bit cannot choose four arms"
+        );
+        assert_eq!(count(&n, Kind::Mux), 2, "the arms chain, tried in order");
+        for x in n.nodes.iter().filter(|x| x.kind == Kind::Mux) {
+            assert_eq!(
+                x.ins.len(),
+                3,
+                "a two-way pick plus its select: {:?}",
+                x.ins.len()
+            );
+            assert_eq!(x.pin_labels.last().map(String::as_str), Some("S"));
+        }
+        // `2'd0`, `2'd1` and the `1'b0` the default arm assigns
+        assert_eq!(count(&n, Kind::Const), 3, "the labels stay on the drawing");
+    }
+
+    #[test]
+    fn a_four_arm_case_keeps_its_four_labels() {
+        let n = net(
+            "module mux_case(input [1:0] sel, input a, b, c, d, output reg y); \
+             always @(*) case (sel) 2'b00: y = a; 2'b01: y = b; 2'b10: y = c; \
+             2'b11: y = d; endcase endmodule",
+        );
+        assert_eq!(compares(&n), 4);
+        assert_eq!(count(&n, Kind::Const), 4);
+        // four arms, and no default: the last arm is picked against the old value of `y`,
+        // which is what a `case` that may match nothing means
+        assert_eq!(count(&n, Kind::Mux), 4, "every arm gets its own pick");
+        assert_eq!(count(&n, Kind::Or), 0);
+    }
+
+    /// The two ways this is written ought to draw the same logic: an exhaustive `case` with
+    /// a `default`, and the `if` ladder it is equivalent to. They no longer differ.
+    #[test]
+    fn a_case_and_the_equivalent_if_ladder_draw_the_same_logic() {
+        let c = net(
+            "module m(input [1:0] sel, input a, b, c, d, output reg y); \
+             always @(*) case (sel) 2'b00: y = a; 2'b01: y = b; 2'b10: y = c; \
+             default: y = d; endcase endmodule",
+        );
+        let i = net(
+            "module m(input [1:0] sel, input a, b, c, d, output reg y); \
+             always @(*) if (sel == 2'b00) y = a; else if (sel == 2'b01) y = b; \
+             else if (sel == 2'b10) y = c; else y = d; endmodule",
+        );
+        for k in [
+            Kind::Block,
+            Kind::Mux,
+            Kind::Const,
+            Kind::Input,
+            Kind::Output,
+        ] {
+            assert_eq!(
+                count(&c, k),
+                count(&i, k),
+                "a `case` and its `if` ladder disagree about {k:?}"
+            );
+        }
+        assert_eq!(compares(&c), 3, "the case is compared, like the if ladder");
     }
 
     #[test]

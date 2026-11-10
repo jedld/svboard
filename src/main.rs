@@ -17207,50 +17207,6 @@ mod gate_detail_tests {
     /// The copper rule at the same level: a label may lie along its own stub, because that
     /// is what the text is written along, but not along anybody else's.
     #[test]
-    fn dbg_edge() {
-        let (mut a, dir) = labelled_leaf_project("dbgedge");
-        let ctx = Context::default();
-        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
-        eprintln!("DBG ports={} wires={} boxes={} gates={}", a.lay.ports.len(), a.lay.wires.len(), a.lay.boxes.len(), a.lay.gates.len());
-        for p in &a.lay.ports { eprintln!("DBG port {} scope={} {:?} pos=({},{}) loc.w={}", p.name, p.scope, p.dir, p.pos.x, p.pos.y, p.loc.w); }
-        for b in &a.lay.boxes { eprintln!("DBG box scope={} {} rect={:?} depth={}", b.scope, b.label, b.rect, b.depth); }
-        for w in &a.lay.wires { eprintln!("DBG wire {} pts={:?}", w.label, w.pts.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>()); }
-        let pills = frame_pills(&mut a, &ctx, view);
-        for pl in &pills { eprintln!("DBG pill port={} rect={:?}", pl.port, pl.rect); }
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    #[ignore = "timing probe, not a check"]
-    fn dbg_timing_pills() {
-        let dir = tree_project("pilltime");
-        let files = [
-            "tests/capstone/harness/cpu_top.v",
-        ];
-        let mut a = App::blank();
-        a.set_root(dir.clone());
-        let paths: Vec<String> = files
-            .iter()
-            .map(|f| std::path::Path::new(f).to_string_lossy().to_string())
-            .collect();
-        assert!(a.load_files(&paths, &paths[0]), "{}", a.status);
-        a.zoom = 1.0;
-        let ctx = Context::default();
-        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0));
-        eprintln!("DBG ports={} wires={} boxes={} gates={} nodes={}",
-            a.lay.ports.len(), a.lay.wires.len(), a.lay.boxes.len(), a.lay.gates.len(),
-            a.lay.gates.values().map(|n| n.nodes.len()).sum::<usize>());
-        let t = std::time::Instant::now();
-        let mut n = 0;
-        for _ in 0..20 {
-            let got = frame_pills(&mut a, &ctx, view);
-            n = got.len();
-        }
-        eprintln!("DBG {} pills per frame, {:.2} ms per frame", n, t.elapsed().as_secs_f64() * 1000.0 / 20.0);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
     fn an_edge_label_lies_along_its_own_stub_and_nobody_elses() {
         let (mut a, dir) = labelled_leaf_project("edgestub");
         let ctx = Context::default();

@@ -13,6 +13,23 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Fixed
 
+- **A `case` on a wide select stopped being drawn as "is the select nonzero".** The schematic
+  fed the case *expression* through `pred` — an OR of its bits when the select is wider than
+  one — and merged every arm under that single bit. So `case (sel)` on a 2-bit `sel` drew one
+  wide mux, no comparator anywhere, none of the arm labels, and four arms nobody could tell
+  apart, while the `if (sel == 2'b00) … else if …` version of the same multiplexer drew three
+  comparators, three constants and a chain of picks. Same logic, two different boards, and the
+  `case` one was the lie: the simulator had always compared the case expression against each
+  arm's labels, in order, and taken the default when none matched. Each arm now gets its own
+  `==` against the case expression (an arm written `2'b00, 2'b10:` gets the OR of two
+  comparisons), and the arms chain into picks exactly as the `if` ladder does — so the two
+  spellings draw the same thing. A `case` whose arms cover nothing extra still ends against the
+  old value of the signal, because that is what an incomplete combinational `case` means.
+  `wildcards` remain unwritten: `casez`/`casex` reach the schematic as a plain `case`, so a
+  `4'b1z01` label is drawn as an ordinary equality.
+
+### Fixed
+
 - **An unclosed block says which block, and stops inventing tasks.** A `//` comment that
   runs past the end of a line — what happens when a file is pasted out of a document — can
   swallow the statement and the `end` that closes a `begin`. The report on such a file said

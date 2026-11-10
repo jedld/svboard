@@ -727,6 +727,14 @@ to read it is answered: hover the pill and the tooltip says the whole value, gro
 fours so it can be read and so the tooltip can break its line. The board never claims a bus
 is shorter than it is.
 
+A `case` is drawn the way it reads: **one comparison per arm, against that arm's labels**,
+with the arms chained into picks tried in order — the same shape as the `if` ladder the same
+logic can be written as, so the two ways of writing a multiplexer draw the same board. A `case`
+whose arms do not cover every value ends with a pick against the old value of the signal, which
+is what an incomplete combinational `case` means in hardware. The labels themselves
+(`2'b00`, `2'b01`, …) stay on the drawing, and a `case` on a select wider than one bit never
+collapses into a single "is the select nonzero" bit.
+
 Where that pill **sits** is worked out, not fixed. It used to be pinned a set distance from
 its pin, which is where the stub is: the name and number lay along their own copper, over the
 symbols of the schematic drawn inside the chip, and on top of the label of the port above. A
