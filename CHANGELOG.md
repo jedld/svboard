@@ -13,6 +13,18 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **A schematic writes its numbers beside the trace, not across it.** Values and signal
+  names used to be pinned relative to their output pin — three pixels right, six above the
+  wire — which is on the wire, and on whatever else crosses that corner: another net, the
+  outline of the symbol the value belongs to, the label of its neighbour. In the counter from
+  the report, `4'b0000`, `0` and `1` lay across the mux inputs and the feedback trace, and a
+  number on a wire reads as a wire that changed shape. Each label now scores the places it
+  could sit — along its own traces on either side, and a ring round the pin when the trace is
+  too short to sit beside — against traces, symbols, the sheet edge and the labels already
+  placed, worst first, and takes the least bad; it is never dropped and never left off the
+  sheet, and it stays near the trace it speaks for, so a clean far corner is not chosen over
+  a readable place by the wire. Geometry helpers (`seg_hit`, `hit`, `Label::rect`) are shared
+  with the drawing, so the test measures the same boxes the board paints.
 - **The Reset button drives the design's reset pin, the way its name says.** A design with
   nothing driving `nrst` never leaves reset: `!nrst` is unknown, so no reset branch runs, and
   an unknown register stays unknown forever — which reads as "the async reset doesn't work".

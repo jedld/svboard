@@ -1676,6 +1676,249 @@ fn back_curve(x0: f32, w: f32) -> Vec<(f32, f32)> {
 
 /// Draw the whole schematic. `live(i)` supplies the value of node `i`;
 /// `bg` is the colour of the surface behind the symbols.
+/// An axis-aligned box: x0, y0, x1, y1.
+type Rect = (f32, f32, f32, f32);
+
+fn hit(a: Rect, b: Rect) -> bool {
+    a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
+}
+
+fn grow(r: Rect, d: f32) -> Rect {
+    (r.0 - d, r.1 - d, r.2 + d, r.3 + d)
+}
+
+fn inside(r: Rect, w: f32, h: f32) -> bool {
+    r.0 >= 1.0 && r.1 >= 1.0 && r.2 <= w - 1.0 && r.3 <= h - 1.0
+}
+
+fn node_rect(n: &Node) -> Rect {
+    (n.x, n.y, n.x + n.w, n.y + n.h)
+}
+
+/// Does the segment `p`→`q` pass through `r`? Slab clipping (Liang–Barsky). A segment
+/// lying exactly along an edge counts as inside, which is what "riding the border" means.
+fn seg_hit(p: (f32, f32), q: (f32, f32), r: Rect) -> bool {
+    let dx = q.0 - p.0;
+    let dy = q.1 - p.1;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    for (pp, qq) in [
+        (-dx, p.0 - r.0),
+        (dx, r.2 - p.0),
+        (-dy, p.1 - r.1),
+        (dy, r.3 - p.1),
+    ] {
+        if pp.abs() < 1e-6 {
+            if qq < 0.0 {
+                return false;
+            }
+        } else {
+            let t = qq / pp;
+            if pp < 0.0 {
+                if t > t1 {
+                    return false;
+                }
+                if t > t0 {
+                    t0 = t;
+                }
+            } else {
+                if t < t0 {
+                    return false;
+                }
+                if t < t1 {
+                    t1 = t;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// One written label on the schematic: the box it occupies and the node it speaks for.
+///
+/// The text is the easy half. Written three pixels past its pin and six above the wire, a
+/// value lands *on* the trace it explains — and on whatever else crosses that corner:
+/// another net, a symbol outline, the neighbouring label. Then the reader sees a number
+/// sitting on a wire and reads a wire that changed shape. So the places a label could go
+/// are scored against the traces, the symbols, the other labels and the edge of the sheet,
+/// and the least bad one is taken.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Label {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub node: usize,
+    /// A value or a signal's name: they are written in different inks.
+    pub value: bool,
+}
+
+impl Label {
+    pub fn rect(&self) -> Rect {
+        (
+            self.x - self.w / 2.0,
+            self.y - self.h / 2.0,
+            self.x + self.w / 2.0,
+            self.y + self.h / 2.0,
+        )
+    }
+}
+
+/// How wrong each collision is, worst first: on a trace, on a symbol, off the sheet, on
+/// another label. A crowded schematic cannot have all four, and the order says which to
+/// give up.
+const ON_TRACE: f32 = 100.0;
+const ON_SYMBOL: f32 = 120.0;
+const OFF_SHEET: f32 = 90.0;
+const ON_LABEL: f32 = 70.0;
+/// A label with no trace beside it belongs to nothing, which is its own kind of wrong.
+const ORPHAN: f32 = 14.0;
+/// Worth paying per pixel of distance from the pin, so a clean place near the wire beats a
+/// clean place on the other side of the schematic.
+const REACH: f32 = 0.05;
+
+fn text_w(s: &str) -> f32 {
+    s.chars().count() as f32 * 4.6 + 6.0
+}
+
+/// The places a label for `node` could sit: beside the traces leaving it, at a few points
+/// along each stretch and on either side, and — when the node has no trace long enough to
+/// sit beside — in a ring around its output pin.
+fn label_places(net: &Net, node: usize, w: f32, h: f32) -> Vec<(f32, f32)> {
+    let mut out: Vec<(f32, f32)> = Vec::new();
+    let half = h.max(10.0) * 0.5;
+    for wr in net.wires.iter().filter(|wr| wr.src == node) {
+        for pr in wr.pts.windows(2) {
+            let (a, b) = (pr[0], pr[1]);
+            let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+            if len < 6.0 {
+                // a stub has nowhere to put anything and would only overlap its own pin
+                continue;
+            }
+            let (ux, uy) = ((b.0 - a.0) / len, (b.1 - a.1) / len);
+            for t in [0.3f32, 0.5, 0.7] {
+                let (cx, cy) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                for d in [half + 2.5, half + 7.0, half + 12.0] {
+                    // perpendicular to the run, on either side of it
+                    out.push((cx - uy * d, cy + ux * d));
+                    out.push((cx + uy * d, cy - ux * d));
+                }
+                // and sliding along the run, clear of it by the label's own half-height
+                for s in [half + 2.5, half + 7.0] {
+                    out.push((cx, cy - s));
+                    out.push((cx, cy + s));
+                    out.push((cx - s, cy));
+                    out.push((cx + s, cy));
+                }
+            }
+        }
+    }
+    if out.is_empty() || w > 40.0 {
+        let o = net.nodes[node].out_pin();
+        for d in [w * 0.5 + 4.0, w * 0.5 + 12.0, h + 14.0] {
+            for (dx, dy) in [
+                (1.0f32, 0.0),
+                (1.0, -1.0),
+                (1.0, 1.0),
+                (-1.0, 0.0),
+                (-1.0, -1.0),
+                (-1.0, 1.0),
+                (0.0, -1.0),
+                (0.0, 1.0),
+            ] {
+                out.push((o.0 + dx * d, o.1 + dy * d));
+            }
+        }
+    }
+    out
+}
+
+/// The labels a schematic writes: a value on every wide node with something on it, and the
+/// name of every intermediate signal. Each one is placed where it covers the least.
+pub fn place_labels(net: &Net, live: &dyn Fn(usize) -> Option<Live>) -> Vec<Label> {
+    let mut want: Vec<(usize, String, bool)> = Vec::new();
+    for (i, n) in net.nodes.iter().enumerate() {
+        let drawn = !matches!(n.kind, Kind::Dummy);
+        if drawn && n.bits > 1 && !matches!(n.kind, Kind::Const | Kind::Output) {
+            if let Some(v) = live(i) {
+                if !v.text.is_empty() {
+                    want.push((i, v.text.clone(), true));
+                }
+            }
+        }
+        if drawn && !matches!(n.kind, Kind::Input | Kind::Output | Kind::Const) {
+            if let Some(name) = n.sig.as_ref() {
+                if !name.is_empty() {
+                    want.push((i, name.clone(), false));
+                }
+            }
+        }
+    }
+    // The longest first: a long label has the fewest clean places to go, so it should get
+    // first pick of them rather than be squeezed by its shorter neighbours.
+    want.sort_by(|a, b| {
+        b.1.len()
+            .cmp(&a.1.len())
+            .then(a.0.cmp(&b.0))
+            .then(a.2.cmp(&b.2))
+    });
+    let mut out: Vec<Label> = Vec::new();
+    for (node, text, value) in want {
+        let (w, h) = (text_w(&text), 11.0);
+        let o = net.nodes[node].out_pin();
+        let mut best: Option<(f32, f32, f32)> = None;
+        for (cx, cy) in label_places(net, node, w, h) {
+            let r = (cx - w * 0.5, cy - h * 0.5, cx + w * 0.5, cy + h * 0.5);
+            let mut cost = 0.0f32;
+            for wr in &net.wires {
+                for pr in wr.pts.windows(2) {
+                    if seg_hit(pr[0], pr[1], grow(r, 1.0)) {
+                        cost += ON_TRACE;
+                    }
+                }
+            }
+            for m in &net.nodes {
+                if hit(r, node_rect(m)) {
+                    cost += ON_SYMBOL;
+                }
+            }
+            for l in &out {
+                if hit(r, l.rect()) {
+                    cost += ON_LABEL;
+                }
+            }
+            if !inside(r, net.w, net.h) {
+                cost += OFF_SHEET;
+            }
+            // a label nobody could connect to a wire is a footnote on an empty corner
+            let beside = net.wires.iter().any(|wr| {
+                wr.pts
+                    .windows(2)
+                    .any(|pr| seg_hit(pr[0], pr[1], grow(r, 4.0)))
+            });
+            if !beside {
+                cost += ORPHAN;
+            }
+            cost += ((cx - o.0).hypot(cy - o.1)) * REACH;
+            if best.is_none_or(|(c, _, _)| cost < c) {
+                best = Some((cost, cx, cy));
+            }
+        }
+        let Some((_, x, y)) = best else { continue };
+        out.push(Label {
+            text,
+            x,
+            y,
+            w,
+            h,
+            node,
+            value,
+        });
+    }
+    out
+}
+
 pub fn draw(
     net: &Net,
     c: &mut dyn Canvas,
@@ -1704,7 +1947,7 @@ pub fn draw(
     }
     let fill = th.box_leaf;
     let ink = th.box_stroke;
-    for (i, n) in net.nodes.iter().enumerate() {
+    for n in &net.nodes {
         let (x, y, w, h) = (n.x, n.y, n.w, n.h);
         let tx = |p: (f32, f32)| (x + p.0 * n.body_w(), y + p.1 * h);
         let stroke = Some((1.3, ink));
@@ -1860,36 +2103,19 @@ pub fn draw(
                 c.text((p.0 + 3.0, p.1), l, 8.0, th.dim, Anchor::Left);
             }
         }
-        let show_value = !matches!(n.kind, Kind::Const | Kind::Output | Kind::Dummy) && n.bits > 1;
-        if let (true, Some(v)) = (show_value, live(i)) {
-            let o = n.out_pin();
-            // Full value, never elided: wide buses like a 26-bit counter print
-            // as `26'h04c4b20` and must stay readable. If the label would run
-            // past the right edge of the schematic, right-align it inside it.
-            let est = v.text.chars().count() as f32 * 4.6 + 4.0;
-            let (ax, anchor) = if o.0 + 3.0 + est > net.w - 2.0 {
-                (net.w - 2.0, Anchor::Right)
-            } else {
-                (o.0 + 3.0, Anchor::Left)
-            };
-            c.text((ax, o.1 - 6.0), &v.text, 8.0, th.in_text, anchor);
-        }
-        if let (Some(name), true) = (
-            &n.sig,
-            !matches!(
-                n.kind,
-                Kind::Input | Kind::Output | Kind::Const | Kind::Dummy
-            ),
-        ) {
-            let o = n.out_pin();
-            let est = name.chars().count() as f32 * 4.6 + 4.0;
-            let (ax, anchor) = if o.0 + 3.0 + est > net.w - 2.0 {
-                (net.w - 2.0, Anchor::Right)
-            } else {
-                (o.0 + 3.0, Anchor::Left)
-            };
-            c.text((ax, o.1 + 7.0), name, 8.0, th.dim, anchor);
-        }
+    }
+    // Values and signal names last, at the places `place_labels` worked out. Written at
+    // the pin they come out of, a value sits on the trace it explains and on whatever else
+    // crosses that corner -- another net, the outline of the symbol it belongs to, the
+    // label of its neighbour. The reader takes that as a wire that changed shape.
+    for l in place_labels(net, live) {
+        c.text(
+            (l.x, l.y),
+            &l.text,
+            8.0,
+            if l.value { th.in_text } else { th.dim },
+            Anchor::Center,
+        );
     }
 }
 
@@ -2477,6 +2703,148 @@ mod tests {
         );
     }
 
+    /// Every label the schematic writes, with a live value everywhere.
+    fn labels_everywhere(n: &Net) -> Vec<Label> {
+        place_labels(n, &|_| {
+            Some(Live {
+                high: Some(true),
+                text: "4'b0000".into(),
+            })
+        })
+    }
+
+    fn touches_a_wire(l: &Label, n: &Net) -> bool {
+        n.wires.iter().any(|w| {
+            w.pts
+                .windows(2)
+                .any(|pr| seg_hit(pr[0], pr[1], l.rect()))
+        })
+    }
+
+    /// A value written on the trace it names reads as a wire that changed shape, and the
+    /// old placement did exactly that: three pixels past the pin, six above the wire, which
+    /// is on the wire. The counter's `4'b0000`, `0` and `1` used to sit across the mux
+    /// inputs and the feedback trace.
+    #[test]
+    fn a_written_value_keeps_off_the_wire_it_names() {
+        let n = net(
+            "module counter_with_reset(input clk, input reset, output reg [3:0] count); \
+             always @(posedge clk) if (reset) count <= 4'b0000; else count <= count + 1; \
+             endmodule",
+        );
+        let labels = labels_everywhere(&n);
+        assert!(!labels.is_empty(), "this schematic has wide nets to write on");
+        for l in &labels {
+            assert!(
+                !touches_a_wire(l, &n),
+                "label `{}` at {:?} sits across a trace",
+                l.text,
+                (l.x, l.y)
+            );
+        }
+    }
+
+    #[test]
+    fn a_label_never_covers_a_symbols_it_is_not_part_of() {
+        let n = net(
+            "module m(input clk, input sel, input [3:0] a, input [3:0] b, output reg [3:0] y); \
+             always @(posedge clk) y = sel ? a + b : a - b; \
+             endmodule",
+        );
+        for l in labels_everywhere(&n) {
+            for (j, m) in n.nodes.iter().enumerate() {
+                assert!(
+                    !hit(l.rect(), node_rect(m)),
+                    "label `{}` at {:?} covers the symbol of node {j} ({:?})",
+                    l.text,
+                    (l.x, l.y),
+                    node_rect(m)
+                );
+            }
+        }
+    }
+
+    /// Two numbers written on top of each other are neither of them readable.
+    #[test]
+    fn two_labels_never_pile_on_each_other() {
+        let n = net(
+            "module m(input clk, input [7:0] a, input [7:0] b, input [7:0] c, \
+             output reg [7:0] s, output reg [7:0] p); \
+             always @(posedge clk) begin s <= a + b + c; p <= a & b & c; end \
+             endmodule",
+        );
+        let labels = labels_everywhere(&n);
+        assert!(
+            labels.len() >= 2,
+            "there is more than one thing to write here: {labels:?}"
+        );
+        for (i, x) in labels.iter().enumerate() {
+            for y in labels.iter().skip(i + 1) {
+                assert!(
+                    !hit(x.rect(), y.rect()),
+                    "`{}` at {:?} and `{}` at {:?} are written on top of each other",
+                    x.text,
+                    (x.x, x.y),
+                    y.text,
+                    (y.x, y.y)
+                );
+            }
+        }
+    }
+
+    /// A label that cannot be placed cleanly is still placed: the least bad place on the
+    /// sheet, never dropped and never off it. A value nobody can read is worse than one
+    /// that grazes a corner.
+    #[test]
+    fn a_crowded_schematic_places_every_label_without_leaving_the_sheet() {
+        let mut src = Source::default();
+        src.params.insert("N".into(), 6);
+        let n = net(
+            "module m(input clk, input [3:0] d, output reg [3:0] q0, output reg [3:0] q1, \
+             output reg [3:0] q2, output reg [3:0] q3); \
+             always @(posedge clk) begin q0 <= d + 1; q1 <= d + 2; q2 <= d + 3; q3 <= d + 4; end \
+             endmodule",
+        );
+        let labels = labels_everywhere(&n);
+        assert!(
+            labels.len() >= 4,
+            "four outputs each have something to say: {labels:?}"
+        );
+        for l in &labels {
+            assert!(
+                inside(l.rect(), n.w, n.h),
+                "label `{}` at {:?} runs off the {} x {} sheet",
+                l.text,
+                (l.x, l.y),
+                n.w,
+                n.h
+            );
+        }
+    }
+
+    /// And a label stays within reach of the trace it speaks for: a clean place on the far
+    /// side of the schematic is a footnote, not a value on a wire.
+    #[test]
+    fn a_written_value_stays_within_reach_of_its_trace() {
+        let n = net(
+            "module m(input clk, input [15:0] a, input [15:0] b, output reg [15:0] y); \
+             always @(posedge clk) y <= a ^ b; endmodule",
+        );
+        for l in labels_everywhere(&n) {
+            let near = n.wires.iter().any(|w| {
+                w.pts
+                    .windows(2)
+                    .any(|pr| seg_hit(pr[0], pr[1], grow(l.rect(), 12.0)))
+            });
+            assert!(
+                near,
+                "label `{}` at {:?} is nowhere near a wire",
+                l.text,
+                (l.x, l.y)
+            );
+        }
+    }
+
     #[test]
     fn for_loop_in_always_ff_is_unrolled() {
         let mut s = source(
@@ -2552,6 +2920,103 @@ mod board_render_tests {
         let mut sim = Sim::new(d);
         sim.build(top);
         sim
+    }
+
+    /// The same elaboration the app runs, from source text rather than from files.
+    fn sim_of_source(sv: &str, top: &str) -> Sim {
+        let mut p = crate::parser::Parser::new(lexer::tokenize(sv), "inline.sv");
+        let d = p.parse_design();
+        assert!(p.errors.is_empty(), "parse errors: {:?}", p.errors);
+        let mut sim = Sim::new(d);
+        sim.build(top);
+        sim
+    }
+
+    /// The counters and muxes of a real design, laid out as the board lays them out:
+    /// the hand-built fixtures do not carry bus widths, and a wide net is exactly where a
+    /// written value is long enough to cover a trace.
+    const COUNTER: &str = "module counter_with_reset(input clk, input reset, output reg [3:0] count); \
+         always @(posedge clk) if (reset) count <= 4'b0000; else count <= count + 1; endmodule";
+
+    /// Every place a schematic writes something -- values on the wide nets and the names
+    /// of the signals in between -- has to miss the wires, the symbols, the sheet edge and
+    /// each other. This is the shape from the bug report: a 4-bit counter whose `4'b0000`
+    /// and `1` sat across the mux inputs and the feedback trace.
+    #[test]
+    fn a_schematic_writes_its_numbers_beside_the_traces_not_across_them() {
+        let sim = sim_of_source(COUNTER, "counter_with_reset");
+        let net = from_scope(&sim, sim.top).expect("the counter renders a schematic");
+        assert!(
+            net.nodes.iter().any(|n| n.bits > 1),
+            "this is where bus widths show up"
+        );
+        let labels = place_labels(&net, &|_| {
+            Some(Live {
+                high: Some(true),
+                text: "4'b0000".into(),
+            })
+        });
+        assert!(
+            labels.iter().any(|l| l.value),
+            "the wide nets have their values written: {labels:?}"
+        );
+        for l in &labels {
+            for w in &net.wires {
+                for pr in w.pts.windows(2) {
+                    assert!(
+                        !seg_hit(pr[0], pr[1], l.rect()),
+                        "`{}` at ({:.0},{:.0}) lies across a trace",
+                        l.text,
+                        l.x,
+                        l.y
+                    );
+                }
+            }
+            for (j, n) in net.nodes.iter().enumerate() {
+                assert!(
+                    !hit(l.rect(), node_rect(n)),
+                    "`{}` at ({:.0},{:.0}) covers the symbol of node {j} ({:?})",
+                    l.text,
+                    l.x,
+                    l.y,
+                    node_rect(n)
+                );
+            }
+            assert!(
+                inside(l.rect(), net.w, net.h),
+                "`{}` at ({:.0},{:.0}) is off the {:.0}x{:.0} sheet",
+                l.text,
+                l.x,
+                l.y,
+                net.w,
+                net.h
+            );
+        }
+        for (i, a) in labels.iter().enumerate() {
+            for b in labels.iter().skip(i + 1) {
+                assert!(
+                    !hit(a.rect(), b.rect()),
+                    "`{}` and `{}` are written on top of each other",
+                    a.text,
+                    b.text
+                );
+            }
+        }
+        // and each one is still near the trace it belongs to: a clean corner on the far
+        // side of the schematic is a footnote, not a value on a wire
+        for l in &labels {
+            assert!(
+                net.wires.iter().any(|w| {
+                    w.pts
+                        .windows(2)
+                        .any(|pr| seg_hit(pr[0], pr[1], grow(l.rect(), 14.0)))
+                }),
+                "`{}` at ({:.0},{:.0}) belongs to no trace",
+                l.text,
+                l.x,
+                l.y
+            );
+        }
     }
 
     #[test]

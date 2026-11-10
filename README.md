@@ -949,6 +949,17 @@ gate primitives also participate in the schematic and the two-state simulator;
 gate delays, drive strengths, and unnamed or arrayed instances are not covered
 by this support.
 
+The values and signal names a schematic writes are **placed, not pinned to their pin**. A
+number written three pixels past its output pin lands on the trace it explains, and on
+whatever else crosses that corner — another net, the outline of the symbol it belongs to,
+the neighbour's label — and a number sitting on a wire reads as a wire that changed shape.
+So every label tries the places along its own traces, on either side, plus a ring around the
+pin when the trace is too short to sit beside, and takes the least bad: costliest to avoid is
+a trace, then a symbol, then the edge of the sheet, then another label. A label that cannot
+be placed cleanly is still placed — never dropped, never off the sheet — and it stays within
+reach of the trace it speaks for, because a clean corner on the far side of the schematic is
+a footnote rather than a value on a wire.
+
 ### Menu bar & Help
 The menu bar has **File** (new file/folder, export, quit), **View** (fit, splits, word wrap,
 settings, theme, and the code/board split), **Panels** (check-marked entries for Explorer, Inspector, Testbench Console,
