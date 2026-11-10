@@ -18911,11 +18911,6 @@ mod gate_detail_tests {
 
     // --- The base a value is shown and typed in ----------------------------
 
-    /// A design to poke values at, with its settings file moved into the temp
-    /// folder: choosing a base writes the setting where it is chosen, and
-    /// `Config::set` persists on the spot — a test that let that through would
-    /// edit the developer's own settings. Pinning the base also keeps the test
-    /// from being moved by whatever the developer happens to have set.
     // ---------- saving and restoring the state of the design ----------
 
     #[test]
@@ -19188,6 +19183,11 @@ b11111111 \"
         let _ = file;
     }
 
+    /// A design to poke values at, with its settings file moved into the temp
+    /// folder: choosing a base writes the setting where it is chosen, and
+    /// `Config::set` persists on the spot — a test that let that through would
+    /// edit the developer's own settings. Pinning the base also keeps the test
+    /// from being moved by whatever the developer happens to have set.
     fn design_for_values(tag: &str) -> (App, std::path::PathBuf) {
         let (mut a, dir) = design_in_a_folder(tag);
         a.cfg.user_path = dir.join("settings.json");
