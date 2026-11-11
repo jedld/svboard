@@ -670,6 +670,26 @@ no gutter. Markers refresh when you reopen a tab or save the file.
   name is taken rather than replacing what is there; a move reopens the file under its new path,
   keeping an unsaved buffer, its tab and its diff baseline. These keys belong to the tree only while
   nothing else has the keyboard, so the editor keeps Ctrl+C in a text box.
+- **Several rows at once.** **Ctrl+Click** adds a row to the selection, or takes it out
+  again; **Shift+Click** takes that row and every row between it and the one you first
+  clicked — in the order the tree shows them, so a collapsed folder counts as its own row and
+  not as what hides inside it; **Ctrl+A** takes every row on screen. A menu opened over a row
+  that is part of the group acts on the group (*Cut*, *Copy*, *Delete All*; *Rename…* is
+  greyed out, because a name is typed into one row), and the keyboard — **Ctrl+X / Ctrl+C /
+  Ctrl+V / Delete** — works on the group too, so a careful selection is not thrown away by the
+  key that was supposed to use it. Right-clicking a row *outside* the group collapses the
+  group onto it, which is what keeps the menu, the keys and the status bar talking about the
+  same thing.
+- **Drag rows onto a folder to move them.** Grab a row that is part of the group and the whole
+  group travels; grab one that is not and only that row does. Hold **Ctrl** as you let go and
+  it copies instead of moving; drop onto a file row and the rows land beside that file; drop in
+  the empty space below the tree and they land in the folder the tree is looking at. The rules
+  are the Paste rules — a taken name steps aside instead of overwriting, a folder is never
+  moved inside itself (the status bar says why), a row dropped where it already is says *already
+  in* rather than making a `name (2)` beside it, and moving a file that is open in an editor
+  takes the tab, its unsaved buffer and its diff baseline along. A dragged row dims the rows
+  that are in the air and rings the folder it would land in.
+
 - The **↑** button at the top of the tree goes up one level, and the tree follows: standing above the
   project folder shows the folders it sits among, with the project itself as one of the rows. Nothing
   about the project changes — the status bar says *above the project folder*, and **Project** jumps
@@ -696,7 +716,11 @@ no gutter. Markers refresh when you reopen a tab or save the file.
 | Tab / Shift+Tab | indent / outdent (multi-line aware) |
 | Ctrl+D | duplicate line |
 | Alt+↑ / Alt+↓ | move line up / down (editor); Explorer up one level / back to the project, when nothing has the keyboard |
-| Ctrl+X / Ctrl+C / Ctrl+V | cut / copy / paste the selected Explorer row (when nothing has the keyboard) |
+| Ctrl+X / Ctrl+C / Ctrl+V | cut / copy / paste the selected Explorer rows (when nothing has the keyboard) |
+| Ctrl+Click / Shift+Click a tree row | add that row to the selection / take it and every row between it and the first click |
+| Ctrl+A (nothing focused) | select every row the Explorer is showing |
+| Delete (nothing focused) | delete the selected rows — the tree asks first |
+| Drag tree rows onto a folder | move them there (hold Ctrl while dropping to copy instead) |
 | Drag an editor tab | reorder it in the strip, or drop it into the other pane |
 | Ctrl+= / Ctrl+- / Ctrl+0 | editor font size |
 | Ctrl+\ | split the focused pane **right** (side by side) |

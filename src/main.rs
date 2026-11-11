@@ -45,7 +45,7 @@ use sim::{Loc, Sim, Val};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use theme::{
-    Icon, Theme, activity_button, header, icon_button, list_row_flag, list_row_scroll,
+    Icon, Theme, activity_button, header, icon_button, list_row_draggable, list_row_scroll,
 };
 
 /// Inline Explorer prompt: what the typed name will be used for.
@@ -748,9 +748,24 @@ struct App {
     /// *holding* — what Ctrl+X / Ctrl+C acts on, and what the status bar names
     /// when a paste has nothing to say for itself.
     tree_sel: Option<std::path::PathBuf>,
+    /// The other rows the person has selected alongside `tree_sel`, by Ctrl+click,
+    /// Shift+click or Ctrl+A. `tree_sel` stays the anchor — the row the range of a
+    /// Shift+click is measured from — so the single-selection code keeps working.
+    tree_more: Vec<std::path::PathBuf>,
+    /// Every row the tree painted last frame, top to bottom, which is the order a
+    /// Shift+click has to range over. The click is handled while the rows are being
+    /// drawn, so a range is measured against the previous complete frame rather than
+    /// a half-filled list.
+    tree_rows: Vec<std::path::PathBuf>,
+    tree_rows_now: Vec<std::path::PathBuf>,
     /// What the Explorer's Cut / Copy put down for a Paste: svboard's own
     /// clipboard rather than the system's (see `files::Clip`).
     file_clip: Option<files::Clip>,
+    /// The tree is painted from `read_dir` at the top of a frame, and a move or a copy
+    /// happens later in that same frame — so the rows it just moved are still on screen
+    /// until another frame runs. A pointer that has stopped moving asks for none, which is
+    /// why a drop asks for one.
+    needs_repaint: bool,
     tree_filter: String,
     /// Which view the left dock is showing: the tree, or the search panel.
     side_view: SideView,
@@ -795,7 +810,7 @@ struct App {
     /// folder that was right-clicked, or the one being browsed. Travels with
     /// `entry`.
     entry_dir: Option<std::path::PathBuf>,
-    pending_delete: Option<std::path::PathBuf>,
+    pending_delete: Vec<std::path::PathBuf>,
     center: Center,
     /// Which view each open file was last left in. The middle area shows one thing at a
     /// time, but what it shows belongs to the file in front of you: switching files in the
@@ -988,7 +1003,11 @@ impl App {
             browser_path: String::new(),
             expanded: Default::default(),
             tree_sel: None,
+            tree_more: Vec::new(),
+            tree_rows: Vec::new(),
+            tree_rows_now: Vec::new(),
             file_clip: None,
+            needs_repaint: false,
             tree_filter: String::new(),
             side_view: SideView::Files,
             search_query: search::Query::default(),
@@ -1014,7 +1033,7 @@ impl App {
             entry_name: String::new(),
             entry_focus: false,
             entry_dir: None,
-            pending_delete: None,
+            pending_delete: Vec::new(),
             center: Center::Board,
             view_modes: std::collections::HashMap::new(),
             view_tab: None,
@@ -5217,6 +5236,121 @@ impl App {
         self.status = format!("project folder: {}", short_name(&r.to_string_lossy()));
     }
 
+    /// Is this row one of the ones the Explorer is holding?
+    fn row_selected(&self, p: &std::path::Path) -> bool {
+        self.tree_sel.as_deref() == Some(p)
+            || self.tree_more.iter().any(|q| q.as_path() == p)
+    }
+
+    /// Everything the Explorer is holding, in the order the tree shows it rather than
+    /// the order the rows were clicked in. A folder above its own contents sorts first,
+    /// which is what makes a move of the pair succeed instead of the child being moved
+    /// into a folder that has just been carried away.
+    fn sel_rows(&self) -> Vec<std::path::PathBuf> {
+        let mut all: Vec<std::path::PathBuf> = Vec::new();
+        for p in self.tree_sel.iter().chain(self.tree_more.iter()) {
+            if !all.iter().any(|q| q == p) {
+                all.push(p.clone());
+            }
+        }
+        if all
+            .iter()
+            .all(|p| self.tree_rows.iter().any(|r| r.as_path() == p))
+        {
+            all.sort_by_key(|p| {
+                self.tree_rows
+                    .iter()
+                    .position(|r| r.as_path() == p)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        all
+    }
+
+    /// Let go of every selected row.
+    fn clear_sel(&mut self) {
+        self.tree_sel = None;
+        self.tree_more.clear();
+    }
+
+    /// A row was clicked. Plain, Ctrl and Shift do different things to the selection,
+    /// and the difference is worth spelling out because it is what a person expects
+    /// from every other file list they have used:
+    ///
+    /// - plain: this row, alone, becomes the selection and the anchor
+    /// - Ctrl: this row joins the group, or leaves it; it also becomes the anchor, so a
+    ///   Shift+click afterwards ranges from here
+    /// - Shift: the anchor holds its place and every row between it and this one — in
+    ///   the order the tree showed them, folders and their contents included — joins
+    fn pick_row(&mut self, path: &std::path::Path, ctrl: bool, shift: bool) {
+        let here = path.to_path_buf();
+        if shift {
+            let Some(anchor) = self.tree_sel.clone() else {
+                self.tree_sel = Some(here);
+                return;
+            };
+            // The range is measured over the rows on screen, so it covers what a
+            // collapsed folder hides or a filter removes exactly once: never.
+            let rows = [&self.tree_rows, &self.tree_rows_now]
+                .into_iter()
+                .find(|rs| {
+                    rs.iter().any(|r| r.as_path() == anchor.as_path())
+                        && rs.iter().any(|r| r.as_path() == here.as_path())
+                });
+            let Some(rows) = rows else {
+                // Nothing on screen both started and ended the range — the tree changed
+                // under the pointer between frames. Take this row rather than select a
+                // range the person cannot see.
+                self.tree_more.clear();
+                self.tree_sel = Some(here);
+                return;
+            };
+            let ai = rows.iter().position(|r| r.as_path() == anchor.as_path()).unwrap();
+            let bi = rows.iter().position(|r| r.as_path() == here.as_path()).unwrap();
+            let (lo, hi) = if ai <= bi { (ai, bi) } else { (bi, ai) };
+            self.tree_more = rows[lo..=hi]
+                .iter()
+                .filter(|p| p.as_path() != anchor.as_path())
+                .cloned()
+                .collect();
+            return;
+        }
+        if ctrl {
+            if self.tree_sel.as_deref() == Some(here.as_path()) {
+                // the anchor is being dropped: hand the anchor role to another row
+                // that is still held, or let go of the selection entirely
+                match self.tree_more.pop() {
+                    Some(next) => self.tree_sel = Some(next),
+                    None => self.tree_sel = None,
+                }
+                return;
+            }
+            if self.tree_more.iter().any(|p| p.as_path() == here.as_path()) {
+                self.tree_more.retain(|p| p.as_path() != here.as_path());
+                return;
+            }
+            if let Some(old) = self.tree_sel.replace(here.clone()) {
+                self.tree_more.push(old);
+            }
+            self.tree_more.retain(|p| p.as_path() != here.as_path());
+            return;
+        }
+        self.tree_more.clear();
+        self.tree_sel = Some(here);
+    }
+
+    /// What a menu opened on this row acts on: the whole group if the row is part of a
+    /// group, the row alone otherwise. Right-clicking a row that is not in the group
+    /// collapses the group to it first, which is what makes the menu, the keyboard and
+    /// the status bar all talk about the same thing.
+    fn menu_group(&self, path: &std::path::Path) -> Vec<std::path::PathBuf> {
+        if self.row_selected(path) {
+            self.sel_rows()
+        } else {
+            vec![path.to_path_buf()]
+        }
+    }
+
     /// Put files or folders on the Explorer's clipboard, cut or copied.
     fn set_clip(&mut self, paths: Vec<std::path::PathBuf>, cut: bool) {
         if paths.is_empty() {
@@ -5259,13 +5393,64 @@ impl App {
             // a cut that landed is spent; one that did not is still in hand
             self.file_clip = None;
         }
-        let verb = if clip.cut { "moved" } else { "copied" };
+        self.said_paste(if clip.cut { "moved" } else { "copied" }, &dest, &rep);
+    }
+
+    /// Carry rows to a folder by dragging them there — the same operation as Cut and
+    /// Paste, with the same collision rules (a taken name steps aside rather than
+    /// overwriting), the same cross-device fallback and the same rewriting of every
+    /// path the app remembers; reached by dragging instead of by two keystrokes. It
+    /// deliberately does not touch the clipboard: a drag that has landed should not
+    /// leave those rows still sitting cut, so a later Ctrl+V moves something else.
+    ///
+    /// Ctrl held on the drop means copy, the way every file manager reads it: the same
+    /// gesture, with a modifier asking for the other one of the two answers.
+    fn move_rows(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        dest: &std::path::Path,
+        copy: bool,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        if paths.iter().all(|p| p.as_path() == dest) {
+            self.status = "dropping a folder onto itself moves nothing".into();
+            return;
+        }
+        let clip = files::Clip {
+            paths: paths.to_vec(),
+            cut: !copy,
+        };
+        let rep = files::paste(&clip, dest);
+        if clip.cut {
+            for (from, to) in &rep.done {
+                self.retarget(&from.to_string_lossy(), &to.to_string_lossy());
+            }
+            if !rep.done.is_empty() {
+                // what was carried is not here any more: the rows it was made from are
+                // gone, and a selection left pointing at them is a selection of ghosts
+                self.clear_sel();
+            }
+        }
+        self.said_paste(if copy { "copied" } else { "moved" }, dest, &rep);
+    }
+    /// What a move or a copy that has been asked for says back: how many landed, where
+    /// they went, and which were refused and why. Refusals are not swallowed — moving a
+    /// folder into itself, or onto the folder it is already in, is the kind of thing a
+    /// person wants named rather than watching a list quietly unchanged.
+    ///
+    /// It also asks for another frame: the rows were painted *before* the move ran, in the
+    /// same frame as the drop, so a list that is not redrawn goes on showing files that are
+    /// no longer there — and a pointer that has stopped moving asks for no frame of its own.
+    fn said_paste(&mut self, verb: &str, dest: &std::path::Path, rep: &files::Paste) {
+        self.needs_repaint = true;
         let into = match &self.project_root {
-            Some(r) => short_path(&dest, r),
+            Some(r) => short_path(dest, r),
             None => dest.display().to_string(),
         };
         let head = match rep.done.len() {
-            0 => "nothing pasted".to_string(),
+            0 => format!("nothing {verb}"),
             1 => format!(
                 "{verb} {} into {}",
                 short_name(&rep.done[0].1.to_string_lossy()),
@@ -5363,10 +5548,20 @@ impl App {
         {
             self.tree_sel = Some(std::path::PathBuf::from(to));
         }
-        if let Some(d) = self.pending_delete.clone()
-            && let Some(to) = files::moved_to(&d.to_string_lossy(), old, new)
-        {
-            self.pending_delete = Some(std::path::PathBuf::from(to));
+        for p in self.tree_more.iter_mut() {
+            if let Some(to) = files::moved_to(&p.to_string_lossy(), old, new) {
+                *p = std::path::PathBuf::from(to);
+            }
+        }
+        for p in self.tree_rows.iter_mut().chain(self.tree_rows_now.iter_mut()) {
+            if let Some(to) = files::moved_to(&p.to_string_lossy(), old, new) {
+                *p = std::path::PathBuf::from(to);
+            }
+        }
+        for p in self.pending_delete.iter_mut() {
+            if let Some(to) = files::moved_to(&p.to_string_lossy(), old, new) {
+                *p = std::path::PathBuf::from(to);
+            }
         }
         if let Some(to) = files::moved_to(&self.browser_path, old, new) {
             self.browser_path = to;
@@ -5503,7 +5698,7 @@ impl App {
         }
     }
 
-    fn delete_path(&mut self, path: &std::path::Path) {
+    fn delete_path(&mut self, path: &std::path::Path) -> bool {
         let ps = path.to_string_lossy().to_string();
         match files::delete(path) {
             Ok(()) => {
@@ -5521,13 +5716,33 @@ impl App {
                     self.ext.close(&f);
                 }
                 self.status = format!("deleted {}", short_name(&ps));
+                true
             }
-            Err(e) => self.status = format!("cannot delete: {e}"),
+            Err(e) => {
+                self.status = format!("cannot delete: {e}");
+                false
+            }
         }
     }
 
     fn row_menu(&mut self, r: &egui::Response, path: &std::path::Path, name: &str) {
+        // Right-clicking a row that is not in the group collapses the group onto it. The
+        // menu, the keyboard and a drag all act on the selection, so a menu opened over
+        // one row must not be about a different set of rows to the one under the pointer.
+        if r.secondary_clicked() && !self.row_selected(path) {
+            self.pick_row(path, false, false);
+        }
+        let group = self.menu_group(path);
+        let many = group.len();
         r.context_menu(|ui| {
+            if many > 1 {
+                // the menu is about all of them: say so, before the first button
+                ui.label(
+                    egui::RichText::new(format!("{many} rows selected"))
+                        .small()
+                        .weak(),
+                );
+            }
             // A folder is a place to put things, so this is where "make
             // something here" belongs for anything but the root. The prompt is
             // aimed at this folder, not at whatever the tree is browsing.
@@ -5544,20 +5759,26 @@ impl App {
             }
             if ui
                 .button("Cut")
-                .on_hover_text(
-                    "pick this up; Paste puts it somewhere else and it is gone from here",
-                )
+                .on_hover_text(if many > 1 {
+                    "pick up these rows; Paste puts them somewhere else and they are gone from here"
+                } else {
+                    "pick this up; Paste puts it somewhere else and it is gone from here"
+                })
                 .clicked()
             {
-                self.set_clip(vec![path.to_path_buf()], true);
+                self.set_clip(group.clone(), true);
                 ui.close();
             }
             if ui
                 .button("Copy")
-                .on_hover_text("duplicate this; Paste puts another copy somewhere else")
+                .on_hover_text(if many > 1 {
+                    "duplicate these rows; Paste puts another copy somewhere else"
+                } else {
+                    "duplicate this; Paste puts another copy somewhere else"
+                })
                 .clicked()
             {
-                self.set_clip(vec![path.to_path_buf()], false);
+                self.set_clip(group.clone(), false);
                 ui.close();
             }
             if path.is_dir()
@@ -5612,12 +5833,27 @@ impl App {
                 ui.close();
             }
             ui.separator();
-            if ui.button("Rename…").clicked() {
+            let ren = ui
+                .add_enabled(many == 1, egui::Button::new("Rename…"))
+                .on_hover_text(if many > 1 {
+                    "one row at a time: a name is typed into the row itself"
+                } else {
+                    "the row is edited where it stands, in the tree itself"
+                });
+            if ren.clicked() {
                 self.start_entry(Entry::Rename(path.to_path_buf()), name, None);
                 ui.close();
             }
-            if ui.button("Delete").clicked() {
-                self.pending_delete = Some(path.to_path_buf());
+            if ui
+                .button(if many > 1 { "Delete All" } else { "Delete" })
+                .on_hover_text(if many > 1 {
+                    "every selected row, and everything inside the selected folders"
+                } else {
+                    "this row, and everything inside it if it is a folder"
+                })
+                .clicked()
+            {
+                self.pending_delete = group.clone();
                 ui.close();
             }
         });
@@ -5868,21 +6104,37 @@ impl App {
                     self.set_root(cur.clone());
                 }
             });
-            if let Some(p) = self.pending_delete.clone() {
+            if !self.pending_delete.is_empty() {
+                let going = self.pending_delete.clone();
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        egui::RichText::new(format!(
-                            "Delete {}?",
-                            short_name(&p.to_string_lossy())
-                        ))
+                        egui::RichText::new(match going.len() {
+                            1 => format!("Delete {}?", short_name(&going[0].to_string_lossy())),
+                            n => format!(
+                                "Delete {n} rows, and what is inside the folders among them?"
+                            ),
+                        })
                         .color(th.bad),
                     );
                     if ui.small_button("Delete").clicked() {
-                        self.delete_path(&p);
-                        self.pending_delete = None;
+                        let mut gone = 0;
+                        for p in &going {
+                            if self.delete_path(p) {
+                                gone += 1;
+                            }
+                        }
+                        if going.len() > 1 {
+                            self.status = if gone == going.len() {
+                                format!("deleted {gone} rows")
+                            } else {
+                                format!("deleted {gone} of {} rows", going.len())
+                            };
+                        }
+                        self.pending_delete.clear();
+                        self.clear_sel();
                     }
                     if ui.small_button("Cancel").clicked() {
-                        self.pending_delete = None;
+                        self.pending_delete.clear();
                     }
                 });
             }
@@ -5967,19 +6219,38 @@ impl App {
             // stealing them from an editor with the caret in it would be worse
             // than a tree with no clipboard.
             if self.tree_sel.is_some() && ctx.memory(|m| m.focused().is_none()) {
-                let (cut, copy, paste) = ctx.input_mut(|i| {
+                let (cut, copy, paste, all, del) = ctx.input_mut(|i| {
                     (
                         i.consume_key(egui::Modifiers::COMMAND, egui::Key::X),
                         i.consume_key(egui::Modifiers::COMMAND, egui::Key::C),
                         i.consume_key(egui::Modifiers::COMMAND, egui::Key::V),
+                        i.consume_key(egui::Modifiers::COMMAND, egui::Key::A),
+                        i.key_pressed(egui::Key::Delete),
                     )
                 });
-                if cut || copy {
-                    if let Some(p) = self.tree_sel.clone() {
-                        self.set_clip(vec![p], cut);
+                if all {
+                    // Ctrl+A takes every row the tree is showing — collapsed folders
+                    // included, because what you cannot see you did not ask for.
+                    let rows = self.tree_rows.clone();
+                    if !rows.is_empty() {
+                        self.tree_sel = Some(rows[0].clone());
+                        self.tree_more = rows[1..].to_vec();
+                        self.status = format!(
+                            "{} rows selected — Ctrl+X picks them up, Delete asks before removing them",
+                            rows.len()
+                        );
+                    }
+                } else if cut || copy {
+                    let rows = self.sel_rows();
+                    if !rows.is_empty() {
+                        self.set_clip(rows, cut);
                     }
                 } else if paste {
                     self.paste_files(None);
+                } else if del {
+                    // Nothing is deleted here: this arms the confirmation line, which is
+                    // the same line a single row's Delete goes through.
+                    self.pending_delete = self.sel_rows();
                 }
             }
             let q = self.tree_filter.trim().to_lowercase();
@@ -5998,6 +6269,10 @@ impl App {
             // panel, but a name longer than that keeps its length, so it can be
             // scrolled to and read in full instead of being cut with an ellipsis.
             let view_w = ui.available_width();
+            // A Shift+click ranges over the rows on screen, and it is handled while they
+            // are being drawn — so the list of rows it measures against is the previous
+            // frame's complete one, not the half-filled list of this one.
+            self.tree_rows = std::mem::take(&mut self.tree_rows_now);
             egui::ScrollArea::both()
                 .id_salt("explorer-tree")
                 .auto_shrink([false, false])
@@ -6014,6 +6289,9 @@ impl App {
                     ));
                 });
             if let Some(blank) = blank {
+                // Dropping rows in the empty space below the tree means "here", the folder
+                // the tree is browsing — the same answer the blank context menu gives.
+                self.take_drop(&blank, &cur, ui.painter(), ctx, Some(th.accent));
                 blank.context_menu(|ui| {
                     ui.label(egui::RichText::new(format!("in {here}")).small().weak());
                     if ui.button("Find in This Folder…").clicked() {
@@ -6119,6 +6397,84 @@ impl App {
         flag
     }
 
+    /// What the pointer is holding, modifier-wise, when a row is clicked. `command`
+    /// counts as Ctrl, because on a Mac that is the key a Cmd+click arrives with.
+    fn mod_keys(ctx: &Context) -> (bool, bool) {
+        ctx.input(|i| (
+            i.modifiers.ctrl || i.modifiers.command,
+            i.modifiers.shift,
+        ))
+    }
+
+    /// The rows currently in the air, dragged out of the tree, if any.
+    fn carried_rows(ctx: &Context) -> Vec<std::path::PathBuf> {
+        egui::DragAndDrop::payload::<TreeDrag>(ctx)
+            .map(|d| d.paths.clone())
+            .unwrap_or_default()
+    }
+
+    /// A row being dragged: what goes into the air, and what is painted under the pointer
+    /// while it is there. The group rule is the same one the context menu uses — a row
+    /// that is part of a selection carries the selection, a row that is not carries only
+    /// itself, so dragging one row out of a group of six does not quietly move six.
+    fn carry_row(&mut self, r: &egui::Response, path: &std::path::Path, ctx: &Context) {
+        if !r.dragged() {
+            return;
+        }
+        let group = self.menu_group(path);
+        let n = group.len();
+        egui::DragAndDrop::set_payload(ctx, TreeDrag { paths: group });
+        let Some(pp) = ctx.input(|i| i.pointer.hover_pos()) else {
+            return;
+        };
+        let label = if n == 1 {
+            short_name(&path.to_string_lossy())
+        } else {
+            format!("{n} rows")
+        };
+        let col = Color32::from_gray(235);
+        let at = pp + egui::vec2(12.0, 14.0);
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, r.id));
+        let gal = p.layout_no_wrap(label, egui::FontId::proportional(12.0), col);
+        let rect = egui::Rect::from_min_size(at, gal.size() + egui::vec2(10.0, 6.0));
+        p.rect_filled(rect, 3.0, Color32::from_black_alpha(210));
+        p.galley(at + egui::vec2(5.0, 3.0), gal, col);
+    }
+
+    /// A place rows can be dropped: outline it while something is over it, and on release
+    /// put them there. Ctrl held at the moment of the drop asks for a copy instead of a
+    /// move, which is how every file manager reads the same gesture.
+    fn take_drop(
+        &mut self,
+        r: &egui::Response,
+        dir: &std::path::Path,
+        painter: &egui::Painter,
+        ctx: &Context,
+        ring: Option<Color32>,
+    ) {
+        if !egui::DragAndDrop::has_payload_of_type::<TreeDrag>(ctx) {
+            return;
+        }
+        if r.contains_pointer() {
+            painter.rect_stroke(
+                r.rect,
+                2.0,
+                egui::Stroke::new(1.5, ring.unwrap_or(self.th.accent)),
+                egui::StrokeKind::Middle,
+            );
+        }
+        if let Some(d) = r.dnd_release_payload::<TreeDrag>() {
+            let copy = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+            self.move_rows(&d.paths, dir, copy);
+        }
+    }
+
+    /// Is this row one of the ones being carried? Those rows are painted dimmed, the way a
+    /// file manager marks what is in the air.
+    fn row_in_the_air(&self, p: &std::path::Path, air: &[std::path::PathBuf]) -> bool {
+        !air.is_empty() && air.iter().any(|q| q.as_path() == p)
+    }
+
     fn tree_dir(
         &mut self,
         ui: &mut egui::Ui,
@@ -6183,24 +6539,49 @@ impl App {
                     continue;
                 }
                 shown = true;
+                self.tree_rows_now.push(path.clone());
                 let ic = if open { Icon::FolderOpen } else { Icon::Folder };
+                let air = Self::carried_rows(ui.ctx());
                 let sel = self.browser_path == path.to_string_lossy()
-                    || self.tree_sel.as_deref() == Some(path.as_path());
-                let r = list_row_scroll(ui, &th, ic, Some(th.warn), &name, fill, sel)
-                    .on_hover_text(
-                        "click: expand/collapse · right-click: new file / cut / copy / rename / delete",
-                    );
+                    || self.row_selected(&path);
+                let carrying = self.row_in_the_air(&path, &air);
+                let r = list_row_draggable(
+                    ui,
+                    &th,
+                    &theme::RowSpec {
+                        icon: ic,
+                        icon_col: Some(th.warn),
+                        label: &name,
+                        min_w: fill,
+                        selected: sel,
+                        tint: None,
+                    },
+                    carrying,
+                )
+                .on_hover_text(
+                    "click: expand/collapse · ctrl+click: add to the selection · shift+click: this row and the rows between it · drag: move these into a folder · right-click: new file / cut / copy / rename / delete",
+                );
                 if r.clicked() {
-                    self.tree_sel = Some(path.clone());
-                    self.browser_path = path.to_string_lossy().to_string();
-                    if hosting {
-                        self.expanded.insert(path.clone());
-                    } else if self.expanded.contains(&path) {
-                        self.expanded.remove(&path);
-                    } else {
-                        self.expanded.insert(path.clone());
+                    let (ctrl, shift) = Self::mod_keys(ui.ctx());
+                    self.pick_row(&path, ctrl, shift);
+                    // Only a plain click changes which folder is being browsed and folds
+                    // this one away: a Ctrl or Shift click is about the selection, and the
+                    // rows being selected have to stay on screen to be seen being selected.
+                    if !ctrl && !shift {
+                        self.browser_path = path.to_string_lossy().to_string();
+                        if hosting {
+                            self.expanded.insert(path.clone());
+                        } else if self.expanded.contains(&path) {
+                            self.expanded.remove(&path);
+                        } else {
+                            self.expanded.insert(path.clone());
+                        }
                     }
                 }
+                self.carry_row(&r, &path, ui.ctx());
+                // A folder row takes what is being dragged: drop `rtl` onto `doc` and that
+                // is where it lands.
+                self.take_drop(&r, &path, ui.painter(), ui.ctx(), Some(th.warn));
                 self.row_menu(&r, &path, &name);
                 if open && depth < 32 {
                     ui.indent(("tree", &path), |ui| {
@@ -6212,8 +6593,9 @@ impl App {
                     continue;
                 }
                 shown = true;
+                self.tree_rows_now.push(path.clone());
                 let selected = self.active_tab.as_deref() == Some(path.to_string_lossy().as_ref())
-                    || self.tree_sel.as_deref() == Some(path.as_path());
+                    || self.row_selected(&path);
                 let (ic, icol) = self
                     .ext
                     .reg
@@ -6224,28 +6606,46 @@ impl App {
                 // to be visible is the list you are still looking through, not only the
                 // editor it opens into.
                 let flag = self.file_flag(&path);
-                let r = list_row_flag(
+                let air = Self::carried_rows(ui.ctx());
+                let carrying = self.row_in_the_air(&path, &air);
+                let r = list_row_draggable(
                     ui,
                     &th,
-                    ic,
-                    icol,
-                    &name,
-                    fill,
-                    selected,
-                    theme::flag_tint(&th, flag),
+                    &theme::RowSpec {
+                        icon: ic,
+                        icon_col: icol,
+                        label: &name,
+                        min_w: fill,
+                        selected,
+                        tint: theme::flag_tint(&th, flag),
+                    },
+                    carrying,
                 )
-                .on_hover_text("click: open in editor · double-click: load as design (.sv/.f) · right-click: cut / copy / rename / delete");
+                .on_hover_text("click: open in editor · ctrl+click: add to the selection · shift+click: this row and the rows between it · drag: move into a folder · double-click: load as design (.sv/.f) · right-click: cut / copy / rename / delete");
                 let design = [".sv", ".v", ".vh", ".svh", ".f"]
                     .iter()
                     .any(|e| name.ends_with(e));
                 if r.double_clicked() && design {
                     self.open_design_path(&path);
                 } else if r.clicked() {
-                    self.tree_sel = Some(path.clone());
-                    if let Some(p) = path.parent() {
-                        self.browser_path = p.to_string_lossy().to_string();
+                    let (ctrl, shift) = Self::mod_keys(ui.ctx());
+                    self.pick_row(&path, ctrl, shift);
+                    // Ctrl and Shift are about the group, not about what is on screen: a
+                    // file being added to a selection is not opened in an editor.
+                    if !ctrl && !shift {
+                        if let Some(p) = path.parent() {
+                            self.browser_path = p.to_string_lossy().to_string();
+                        }
+                        self.open_file_tab(&path.to_string_lossy());
                     }
-                    self.open_file_tab(&path.to_string_lossy());
+                }
+                self.carry_row(&r, &path, ui.ctx());
+                // A file row is not a folder, but the folder it stands in is: dropping onto
+                // a sibling puts the carried rows beside it, which is what someone aiming
+                // at the folder, a few pixels off, means.
+                if let Some(par) = path.parent() {
+                    let par = par.to_path_buf();
+                    self.take_drop(&r, &par, ui.painter(), ui.ctx(), Some(th.accent));
                 }
                 self.row_menu(&r, &path, &name);
             }
@@ -7275,6 +7675,14 @@ fn build_value_hints(
 struct TabDrag {
     pane: u32,
     path: String,
+}
+
+/// What rows dragged out of the Explorer tree carry. A list rather than one path
+/// because dragging a row that is part of a selection carries the whole selection,
+/// which is what makes "pick up six files and drop them on a folder" one gesture.
+#[derive(Clone, Debug, PartialEq)]
+struct TreeDrag {
+    paths: Vec<std::path::PathBuf>,
 }
 
 enum TabOp {
@@ -9329,6 +9737,11 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         // Reset per-frame focus flag until the terminal panel repaints it.
         self.term_focused = false;
+        if self.needs_repaint {
+            // something moved on disk this frame: the list has to be looked at again
+            self.needs_repaint = false;
+            ctx.request_repaint();
+        }
         if self.pump_script() {
             ctx.request_repaint();
         }
@@ -15222,6 +15635,14 @@ mod gate_detail_tests {
         }
 
         fn run(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            // Every frame starts with the keys let go, because egui holds the modifier
+            // state across frames and a test that pressed Ctrl two frames ago is still
+            // "holding" it. A frame that wants a modifier announces its own.
+            let mut events = events;
+            events.insert(
+                0,
+                egui::Event::ModifiersChanged(egui::Modifiers::default()),
+            );
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 520.0))),
                 events,
@@ -15331,6 +15752,93 @@ mod gate_detail_tests {
 
     fn left_click(p: Pos2) -> Vec<egui::Event> {
         click_with(p, egui::PointerButton::Primary)
+    }
+
+    /// A click with modifiers, which is how a multi-selection is made: Ctrl adds a row to
+    /// the group, Shift takes the rows between.
+    ///
+    /// The modifiers are announced with their own event rather than only written into the
+    /// pointer events, because that is how a backend reports them: egui keeps the modifier
+    /// state, and the widget asks the input state what is held rather than reading it off
+    /// the click.
+    fn click_mods(
+        p: Pos2,
+        button: egui::PointerButton,
+        mods: egui::Modifiers,
+    ) -> Vec<egui::Event> {
+        vec![
+            egui::Event::ModifiersChanged(mods),
+            egui::Event::PointerMoved(p),
+            egui::Event::PointerButton {
+                pos: p,
+                button,
+                pressed: true,
+                modifiers: mods,
+            },
+            egui::Event::PointerButton {
+                pos: p,
+                button,
+                pressed: false,
+                modifiers: mods,
+            },
+        ]
+    }
+
+    fn shift_click(p: Pos2) -> Vec<egui::Event> {
+        click_mods(
+            p,
+            egui::PointerButton::Primary,
+            egui::Modifiers { shift: true, ..Default::default() },
+        )
+    }
+
+    fn ctrl_click(p: Pos2) -> Vec<egui::Event> {
+        click_mods(
+            p,
+            egui::PointerButton::Primary,
+            egui::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Press on `from`, carry the pointer to `to`, and let go there — as separate frames,
+    /// which is not fussiness but how a drag actually happens: egui only calls the row
+    /// `dragged` once the pointer has moved off the point it was pressed at, and the folder
+    /// being dropped on only sees the payload on a frame after the payload was set. One
+    /// frame per step, so a test that feeds these back gets a real drag and not a press and
+    /// release that happen to be far apart.
+    fn drag_frames(
+        from: Pos2,
+        to: Pos2,
+        mods: egui::Modifiers,
+    ) -> Vec<Vec<egui::Event>> {
+        let mut frames = vec![vec![
+            egui::Event::ModifiersChanged(mods),
+            egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: mods,
+            },
+        ]];
+        for k in 1..=4 {
+            let p = from + (to - from) * (k as f32 / 4.0);
+            frames.push(vec![egui::Event::PointerMoved(p)]);
+        }
+        frames.push(vec![
+            // announced again, because each frame starts with the keys let go and the
+            // folder being dropped on asks what is held at the moment of the release
+            egui::Event::ModifiersChanged(mods),
+            egui::Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: mods,
+            },
+        ]);
+        frames
     }
 
     /// Press and release one key, for the box that holds the caret.
@@ -16992,6 +17500,557 @@ mod gate_detail_tests {
             ex.app.file_clip.is_none(),
             "a caret elsewhere wins these keys from a tree row"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Shift+click is the reason a file list has a Shift key: click one row, click
+    /// another, and every row between them — in the order the tree shows them, contents
+    /// of an open folder included — comes along. The first click stays the anchor, so a
+    /// second Shift+click extends from where the group started rather than from wherever
+    /// the last click landed.
+    #[test]
+    fn a_shift_click_takes_the_rows_between_the_two_you_clicked() {
+        let dir = tree_project("shiftsel");
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        std::fs::create_dir_all(dir.join("rtl")).unwrap();
+        for n in ["a.v", "b.v", "c.v"] {
+            std::fs::write(dir.join(n), "module m; endmodule\n").unwrap();
+        }
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        a.expanded.insert(dir.join("rtl"));
+        std::fs::write(dir.join("rtl/d.v"), "module d; endmodule\n").unwrap();
+        let mut ex = Explorer::new(&mut a);
+
+        // the rows on screen, in the order a range is measured over them:
+        // out, rtl, d.v, a.v, b.v, c.v
+        let first = ex.run(vec![]);
+        let a_row = spot(&first, "a.v").expect("the tree lists a.v");
+        ex.run(left_click(a_row));
+        let again = ex.run(vec![]);
+        let c_row = spot(&again, "c.v").expect("the tree lists c.v");
+        ex.run(shift_click(c_row));
+
+        let got: Vec<String> = ex
+            .app
+            .sel_rows()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            got, ["a.v", "b.v", "c.v"],
+            "the row between the two clicked comes with them"
+        );
+        assert_eq!(
+            ex.app.tree_sel.as_deref(),
+            Some(dir.join("a.v").as_path()),
+            "the first click stays the anchor a range is measured from"
+        );
+        assert_eq!(
+            ex.app.active_tab.as_deref(),
+            Some(dir.join("a.v").to_string_lossy().as_ref()),
+            "the row clicked open is the one in the editor; the Shift+click only joined it"
+        );
+
+        // and one plain click takes the group back to the row under the pointer
+        let again = ex.run(vec![]);
+        let b_row = spot(&again, "b.v").expect("the tree lists b.v");
+        ex.run(left_click(b_row));
+        assert_eq!(ex.app.sel_rows().len(), 1, "a plain click starts over");
+        assert!(ex.app.tree_more.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Ctrl+click adds a row to the group or takes it out again, and becomes the anchor for
+    /// a following Shift+click.
+    #[test]
+    fn a_ctrl_click_adds_a_row_to_the_group_or_takes_it_away_again() {
+        let dir = tree_project("ctrlsel");
+        for n in ["a.v", "b.v", "c.v"] {
+            std::fs::write(dir.join(n), "module m; endmodule\n").unwrap();
+        }
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        let mut ex = Explorer::new(&mut a);
+
+        let first = ex.run(vec![]);
+        ex.run(left_click(spot(&first, "a.v").unwrap()));
+        let again = ex.run(vec![]);
+        ex.run(ctrl_click(spot(&again, "c.v").unwrap()));
+        let got: Vec<String> = ex
+            .app
+            .sel_rows()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(got, ["a.v", "c.v"], "both rows are held, b.v is not");
+
+        // Ctrl+click again on a held row lets just that one go
+        let again = ex.run(vec![]);
+        ex.run(ctrl_click(spot(&again, "c.v").unwrap()));
+        let got: Vec<String> = ex
+            .app
+            .sel_rows()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(got, ["a.v"], "letting go of one row leaves the other held");
+
+        // and letting go of the last one leaves nothing selected at all
+        let again = ex.run(vec![]);
+        ex.run(ctrl_click(spot(&again, "a.v").unwrap()));
+        assert!(ex.app.sel_rows().is_empty(), "no rows left in the group");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The range is measured over the rows on screen, which is what makes it mean what it
+    /// looks like: a folder that has just been collapsed contributes its own row and not
+    /// the files it hides, and a range never selects something the person cannot see.
+    #[test]
+    fn a_range_covers_the_rows_on_screen_and_not_the_ones_hidden_inside() {
+        let dir = tree_project("rangesel");
+        std::fs::create_dir_all(dir.join("rtl")).unwrap();
+        std::fs::write(dir.join("rtl/hidden.v"), "module h; endmodule\n").unwrap();
+        std::fs::write(dir.join("rtl/deeper.v"), "module d; endmodule\n").unwrap();
+        for n in ["a.v", "b.v"] {
+            std::fs::write(dir.join(n), "module m; endmodule\n").unwrap();
+        }
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        // open to start with, so the click on its row is the click that closes it
+        a.expanded.insert(dir.join("rtl"));
+        let mut ex = Explorer::new(&mut a);
+        let first = ex.run(vec![]);
+        assert!(
+            spot(&first, "hidden.v").is_some(),
+            "rtl starts open: {:?}",
+            ex.app.tree_rows
+        );
+        ex.run(left_click(spot(&first, "rtl").unwrap()));
+        let again = ex.run(vec![]);
+        assert!(
+            spot(&again, "hidden.v").is_none(),
+            "a click on its row closed the folder"
+        );
+        ex.run(shift_click(spot(&again, "b.v").unwrap()));
+        let got: Vec<String> = ex
+            .app
+            .sel_rows()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            got, ["rtl", "a.v", "b.v"],
+            "the closed folder is one row, not everything inside it"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Ctrl+A takes the whole list, which is the shortcut that makes picking a large group
+    /// a single key rather than a hundred clicks.
+    #[test]
+    fn ctrl_a_takes_every_row_the_tree_is_showing() {
+        let dir = tree_project("selectall");
+        std::fs::create_dir_all(dir.join("rtl")).unwrap();
+        for n in ["a.v", "b.v", "c.v"] {
+            std::fs::write(dir.join(n), "module m; endmodule\n").unwrap();
+        }
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        let mut ex = Explorer::new(&mut a);
+        let first = ex.run(vec![]);
+        ex.run(left_click(spot(&first, "a.v").unwrap()));
+        ex.run(key_with(egui::Key::A, egui::Modifiers::COMMAND));
+        let got: Vec<String> = ex
+            .app
+            .sel_rows()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(got, ["rtl", "a.v", "b.v", "c.v"]); 
+        assert!(ex.app.status.contains("4 rows selected"), "{}", ex.app.status);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The row menu is about the group when the row clicked is part of a group — and about
+    /// that one row when it is not, because right-clicking outside the group collapses it.
+    #[test]
+    fn the_row_menu_acts_on_the_whole_group_it_was_opened_over() {
+        let dir = tree_project("menugroup");
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        for n in ["a.v", "b.v", "c.v"] {
+            std::fs::write(dir.join(n), "module m; endmodule\n").unwrap();
+        }
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        let mut ex = Explorer::new(&mut a);
+
+        let first = ex.run(vec![]);
+        ex.run(left_click(spot(&first, "a.v").unwrap()));
+        let again = ex.run(vec![]);
+        ex.run(shift_click(spot(&again, "c.v").unwrap()));
+        assert_eq!(ex.app.sel_rows().len(), 3);
+
+        // right-click a row that is inside the group
+        let again = ex.run(vec![]);
+        ex.run(right_click(spot(&again, "b.v").unwrap()));
+        let txt = words(&ex.run(vec![]));
+        assert!(
+            txt.iter().any(|w| w == "3 rows selected"),
+            "the menu says what it is about: {txt:?}"
+        );
+        let again = ex.run(vec![]);
+        let cut = spot(&again, "Cut").expect("Cut in the row menu");
+        ex.run(left_click(cut));
+        assert!(
+            ex.app
+                .file_clip
+                .as_ref()
+                .is_some_and(|c| c.cut && c.paths.len() == 3),
+            "Cut picks up all three: {:?}",
+            ex.app.file_clip
+        );
+        for n in ["a.v", "b.v", "c.v"] {
+            assert!(dir.join(n).exists(), "cut does not delete on its own: {n}");
+        }
+        assert!(ex.app.status.contains("cut 3 items"), "{}", ex.app.status);
+
+        // right-click a row outside the group: the group collapses onto it
+        ex.app.file_clip = None;
+        let again = ex.run(vec![]);
+        ex.run(right_click(spot(&again, "out").unwrap()));
+        let again = ex.run(vec![]);
+        ex.run(left_click(spot(&again, "Cut").unwrap()));
+        assert!(
+            ex.app
+                .file_clip
+                .as_ref()
+                .is_some_and(|c| c.paths == vec![dir.join("out")]),
+            "a row outside the group is the group now: {:?}",
+            ex.app.file_clip
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A group is not renamed one row at a time: the name box belongs to a single row, so
+    /// the entry is offered greyed out while several rows are held.
+    #[test]
+    fn a_group_of_rows_is_not_renamed_one_row_at_a_time() {
+        let dir = tree_project("grouprename");
+        for n in ["a.v", "b.v"] {
+            std::fs::write(dir.join(n), "module m; endmodule\n").unwrap();
+        }
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        let mut ex = Explorer::new(&mut a);
+        let first = ex.run(vec![]);
+        ex.run(left_click(spot(&first, "a.v").unwrap()));
+        let again = ex.run(vec![]);
+        ex.run(shift_click(spot(&again, "b.v").unwrap()));
+        let again = ex.run(vec![]);
+        ex.run(right_click(spot(&again, "b.v").unwrap()));
+        let again = ex.run(vec![]);
+        let ren = spot(&again, "Rename…").expect("Rename… is in the menu");
+        ex.run(left_click(ren));
+        assert!(
+            ex.app.entry.is_none(),
+            "no name box opened for a group"
+        );
+        assert!(dir.join("a.v").exists() && dir.join("b.v").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Deleting a group asks once, and then removes every row it named — including what is
+    /// inside a selected folder. Nothing at all goes until the confirmation is answered.
+    #[test]
+    fn deleting_a_group_asks_once_then_removes_every_row_it_named() {
+        let dir = tree_project("groupdelete");
+        std::fs::create_dir_all(dir.join("rtl")).unwrap();
+        std::fs::write(dir.join("rtl/d.v"), "module d; endmodule\n").unwrap();
+        for n in ["a.v", "b.v", "c.v"] {
+            std::fs::write(dir.join(n), "module m; endmodule\n").unwrap();
+        }
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        a.expanded.insert(dir.join("rtl"));
+        let mut ex = Explorer::new(&mut a);
+
+        let first = ex.run(vec![]);
+        ex.run(left_click(spot(&first, "rtl").unwrap()));
+        let again = ex.run(vec![]);
+        ex.run(shift_click(spot(&again, "b.v").unwrap()));
+        // `rtl` was open, the click on its row closed it, so its own row is what the range
+        // takes — and deleting a folder takes what is inside it with it
+        let got: Vec<String> = ex
+            .app
+            .sel_rows()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(got, ["rtl", "a.v", "b.v"]);
+
+        let again = ex.run(vec![]);
+        ex.run(right_click(spot(&again, "a.v").unwrap()));
+        let again = ex.run(vec![]);
+        let del = spot(&again, "Delete All").expect("a group's menu deletes them all");
+        ex.run(left_click(del));
+
+        let asked = ex.run(vec![]);
+        let txt = words(&asked);
+        assert!(
+            txt.iter().any(|w| w.starts_with("Delete 3 rows")),
+            "one question for the whole group, not one per row: {txt:?}"
+        );
+        for n in ["a.v", "b.v", "rtl"] {
+            assert!(dir.join(n).exists(), "nothing is removed before the answer");
+        }
+        let again = ex.run(vec![]);
+        let yes = spot(&again, "Delete").expect("the confirmation's Delete");
+        ex.run(left_click(yes));
+        for n in ["rtl", "a.v", "b.v"] {
+            assert!(!dir.join(n).exists(), "{n} should be gone");
+        }
+        assert!(
+            !dir.join("rtl/d.v").exists(),
+            "the file inside a deleted folder went with it"
+        );
+        assert!(dir.join("c.v").exists(), "a row left out stays put");
+        assert!(ex.app.status.contains("deleted 3"), "{}", ex.app.status);
+        assert!(ex.app.sel_rows().is_empty(), "rows that are gone are not selected");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Ctrl+C / Ctrl+X belong to the group, not only to the row the anchor happens to
+    /// stand on — otherwise a careful selection is thrown away by the key that was
+    /// supposed to use it.
+    #[test]
+    fn the_tree_keys_pick_up_the_whole_group_not_just_the_anchor() {
+        let dir = tree_project("keygroup");
+        for n in ["a.v", "b.v", "c.v"] {
+            std::fs::write(dir.join(n), "module m; endmodule\n").unwrap();
+        }
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        let mut ex = Explorer::new(&mut a);
+        let first = ex.run(vec![]);
+        ex.run(left_click(spot(&first, "a.v").unwrap()));
+        let again = ex.run(vec![]);
+        ex.run(shift_click(spot(&again, "c.v").unwrap()));
+        ex.run(key_with(egui::Key::C, egui::Modifiers::COMMAND));
+        assert!(
+            ex.app
+                .file_clip
+                .as_ref()
+                .is_some_and(|c| !c.cut && c.paths.len() == 3),
+            "Ctrl+C copies the group: {:?}",
+            ex.app.file_clip
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Dragging rows out of the tree is the same move as Cut-and-Paste — same collision
+    /// rules, same cross-device fallback, and everything that knew the old path follows the
+    /// file — but for a whole selection at once. The rows are not touched until the drop,
+    /// and the app's own clipboard is left alone, so a drag does not leave rows still
+    /// sitting cut for a later Ctrl+V to move a second time.
+    #[test]
+    fn dragging_the_selection_into_a_folder_moves_every_row_of_it() {
+        let dir = tree_project("draggroup");
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        for n in ["a.v", "b.v", "c.v"] {
+            std::fs::write(dir.join(n), "module dut; endmodule\n").unwrap();
+        }
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        let duts = dir.join("b.v").to_string_lossy().to_string();
+        hold_a_tab(&mut a, &duts);
+        let mut ex = Explorer::new(&mut a);
+
+        let first = ex.run(vec![]);
+        ex.run(left_click(spot(&first, "a.v").unwrap()));
+        let again = ex.run(vec![]);
+        ex.run(shift_click(spot(&again, "c.v").unwrap()));
+        assert_eq!(ex.app.sel_rows().len(), 3);
+
+        let again = ex.run(vec![]);
+        let from = spot(&again, "b.v").expect("the row being picked up from");
+        let to = spot(&again, "out").expect("the folder being dropped on");
+        ex.run(vec![]);
+        for frame in drag_frames(from, to, egui::Modifiers::default()) {
+            ex.run(frame);
+        }
+
+        for n in ["a.v", "b.v", "c.v"] {
+            assert!(!dir.join(n).exists(), "{n} left the folder it was picked up from");
+            assert!(dir.join("out").join(n).exists(), "{n} is where it was dropped");
+        }
+        assert!(
+            ex.app
+                .open_files
+                .iter()
+                .any(|f| f == &dir.join("out/b.v").to_string_lossy().to_string()),
+            "the open tab went with its file: {:?}",
+            ex.app.open_files
+        );
+        assert!(
+            ex.app.file_clip.is_none(),
+            "a drag does not leave the rows sitting on the clipboard"
+        );
+        assert!(
+            ex.app.needs_repaint,
+            "the rows were painted before they moved, so the list has to be looked at again"
+        );
+        assert!(
+            ex.app.status.contains("moved 3 items into out"),
+            "{}",
+            ex.app.status
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// What a drag carries is the group *if the row grabbed is part of the group*, and only
+    /// that row if it is not. Grabbing one row out of a group of three and dropping it
+    /// somewhere must not move three behind the person's back.
+    #[test]
+    fn grabbing_one_row_outside_the_group_carries_one_row() {
+        let dir = tree_project("dragone");
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        for n in ["a.v", "b.v", "c.v", "d.v"] {
+            std::fs::write(dir.join(n), "module m; endmodule\n").unwrap();
+        }
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        let mut ex = Explorer::new(&mut a);
+        let first = ex.run(vec![]);
+        ex.run(left_click(spot(&first, "a.v").unwrap()));
+        let again = ex.run(vec![]);
+        ex.run(shift_click(spot(&again, "c.v").unwrap()));
+        assert_eq!(ex.app.sel_rows().len(), 3);
+
+        let again = ex.run(vec![]);
+        let from = spot(&again, "d.v").expect("d.v is not in the group");
+        let to = spot(&again, "out").expect("the out folder");
+        ex.run(vec![]);
+        for frame in drag_frames(from, to, egui::Modifiers::default()) {
+            ex.run(frame);
+        }
+
+        assert!(dir.join("out/d.v").exists(), "the grabbed row moved");
+        for n in ["a.v", "b.v", "c.v"] {
+            assert!(dir.join(n).exists(), "{n} was never grabbed and stays");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Ctrl at the moment of the drop is the other answer to the same gesture: copy, not
+    /// move. The originals stay exactly where they were.
+    #[test]
+    fn ctrl_held_at_the_drop_copies_the_rows_instead_of_moving_them() {
+        let dir = tree_project("dragcopy");
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        for n in ["a.v", "b.v"] {
+            std::fs::write(dir.join(n), "module m; endmodule\n").unwrap();
+        }
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        let mut ex = Explorer::new(&mut a);
+        let first = ex.run(vec![]);
+        ex.run(left_click(spot(&first, "a.v").unwrap()));
+        let again = ex.run(vec![]);
+        ex.run(shift_click(spot(&again, "b.v").unwrap()));
+
+        let again = ex.run(vec![]);
+        let from = spot(&again, "a.v").unwrap();
+        let to = spot(&again, "out").unwrap();
+        ex.run(vec![]);
+        let held = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        for frame in drag_frames(from, to, held) {
+            ex.run(frame);
+        }
+        for n in ["a.v", "b.v"] {
+            assert!(dir.join(n).exists(), "{n} was copied, not moved");
+            assert!(dir.join("out").join(n).exists(), "{n} has a copy below");
+        }
+        assert!(ex.app.status.contains("copied 2 items"), "{}", ex.app.status);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A folder dropped inside its own contents is refused, and the refusal is said out
+    /// loud: it is the one drop that would quietly eat the tree.
+    #[test]
+    fn a_folder_is_never_moved_inside_itself() {
+        let dir = tree_project("draginside");
+        std::fs::create_dir_all(dir.join("rtl/inner")).unwrap();
+        std::fs::write(dir.join("rtl/d.v"), "module d; endmodule\n").unwrap();
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        a.expanded.insert(dir.join("rtl"));
+        a.expanded.insert(dir.join("rtl/inner"));
+        let mut ex = Explorer::new(&mut a);
+
+        let first = ex.run(vec![]);
+        let from = spot(&first, "rtl").expect("the rtl folder");
+        let to = spot(&first, "inner").expect("a folder inside it");
+        ex.run(vec![]);
+        for frame in drag_frames(from, to, egui::Modifiers::default()) {
+            ex.run(frame);
+        }
+
+        assert!(dir.join("rtl/d.v").exists(), "rtl did not go anywhere");
+        assert!(
+            !dir.join("rtl/rtl").exists(),
+            "and no copy of it was made inside itself"
+        );
+        assert!(
+            ex.app.status.contains("cannot be moved inside itself"),
+            "and the refusal is what the status says: {}",
+            ex.app.status
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Dropping on a file row puts the rows beside that file — the folder it stands in.
+    /// Aiming at a folder and landing a few pixels off should not be a different
+    /// operation, and dropping a row onto the folder it is already in says so rather than
+    /// making a `name (2)` beside it.
+    #[test]
+    fn a_drop_lands_beside_the_row_it_was_pointed_at() {
+        let dir = tree_project("dragsibling");
+        std::fs::create_dir_all(dir.join("rtl")).unwrap();
+        std::fs::write(dir.join("rtl/d.v"), "module d; endmodule\n").unwrap();
+        std::fs::write(dir.join("a.v"), "module m; endmodule\n").unwrap();
+        std::fs::write(dir.join("top.f"), "a.v\n").unwrap();
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        a.expanded.insert(dir.join("rtl"));
+        let mut ex = Explorer::new(&mut a);
+
+        let first = ex.run(vec![]);
+        let from = spot(&first, "a.v").unwrap();
+        let to = spot(&first, "d.v").expect("the file row aimed at");
+        ex.run(vec![]);
+        for frame in drag_frames(from, to, egui::Modifiers::default()) {
+            ex.run(frame);
+        }
+        assert!(dir.join("rtl/a.v").exists(), "it landed beside d.v");
+
+        // now the same row, dropped on the folder it is already in
+        let again = ex.run(vec![]);
+        let from = spot(&again, "a.v").expect("a.v, now inside rtl");
+        let to = spot(&again, "rtl").expect("the folder holding it");
+        ex.run(vec![]);
+        for frame in drag_frames(from, to, egui::Modifiers::default()) {
+            ex.run(frame);
+        }
+        assert!(dir.join("rtl/a.v").exists());
+        assert!(
+            !dir.join("rtl/a (2).v").exists(),
+            "no second copy made out of a no-op"
+        );
+        assert!(ex.app.status.contains("already in"), "{}", ex.app.status);
         std::fs::remove_dir_all(&dir).ok();
     }
 

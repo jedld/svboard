@@ -13,6 +13,22 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **Several rows in the Explorer, and a drag that moves them.** Ctrl+Click adds a row to the
+  selection or drops it, Shift+Click takes that row and every row between it and the one clicked
+  first — in tree order, so a collapsed folder counts as its own row — and Ctrl+A takes what is
+  on screen. Cut, Copy, the row menu, Ctrl+X/C/V and Delete all act on the group rather than on
+  the anchor row, and a menu opened over a row outside the group collapses the group to it
+  (Rename stays single-row: a name is typed into one row). Dragging a selected row carries the
+  whole selection to the folder it is dropped on; grabbing an unselected row carries only it;
+  Ctrl held at the drop copies instead of moving; dropping on a file row or on the empty space
+  below the tree lands the rows in that folder. Everything the Paste path already guaranteed still
+  holds — taken names step aside, a folder is never moved inside itself, a row dropped where it
+  already is says so, and moving an open file takes its tab and unsaved buffer with it. The tree
+  asks for one more frame after a move: the rows it moved were painted earlier in the same frame
+  as the drop, and a pointer that has stopped moving asks for no frame of its own.
+
+### Added
+
 - **The view is the file's, not the last button's.** Put `top.sv` on the circuit board and
   `tb_top.sv` in the code, and switching between them — by clicking a tab, a file in the
   Explorer, or a jump from a search hit — puts back the view each was last left in. Before

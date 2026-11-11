@@ -911,6 +911,21 @@ pub fn flag_tint(th: &Theme, flag: crate::diag::Flag) -> Option<Color32> {
 /// the text — a reddened row for a file with a syntax error, an ambered one for a file
 /// svboard had to approximate — because a file that cannot be read should be findable
 /// while still browsing, without opening it.
+/// What one row of a list is made of, so that the row widgets — plain, flagged, and the
+/// draggable one the Explorer tree uses — share one implementation instead of three
+/// nine-argument functions.
+pub struct RowSpec<'a> {
+    pub icon: Icon,
+    pub icon_col: Option<Color32>,
+    pub label: &'a str,
+    /// The row spans the visible list, so a hover or a selection reaches the panel edge;
+    /// callers pass the width left after subtracting the row's own indentation.
+    pub min_w: f32,
+    pub selected: bool,
+    /// A tint under the text and over the selection — a flagged file, for instance.
+    pub tint: Option<Color32>,
+}
+
 pub fn list_row_flag(
     ui: &mut Ui,
     th: &Theme,
@@ -921,20 +936,48 @@ pub fn list_row_flag(
     selected: bool,
     tint: Option<Color32>,
 ) -> Response {
+    let spec = RowSpec {
+        icon,
+        icon_col,
+        label,
+        min_w,
+        selected,
+        tint,
+    };
+    list_row(ui, th, &spec, Sense::click(), false)
+}
+
+/// The same row, but one that can also be picked up and dragged. Only the file tree asks
+/// for this: a row that senses drags swallows the drag that would otherwise scroll the list
+/// it sits in, so every other list keeps the plain row. The click still answers, and so does
+/// the right-click menu — what makes a draggable row work is that the rectangle is
+/// allocated once, with both senses, before anything is painted into it.
+pub fn list_row_draggable(
+    ui: &mut Ui,
+    th: &Theme,
+    spec: &RowSpec<'_>,
+    // `carrying`: rows being dragged out of the list are dimmed, so the list says what
+    // is in the air
+    carrying: bool,
+) -> Response {
+    list_row(ui, th, spec, Sense::click_and_drag(), carrying)
+}
+
+fn list_row(ui: &mut Ui, th: &Theme, spec: &RowSpec<'_>, sense: Sense, carrying: bool) -> Response {
     const MAX_CHARS: usize = 20_000;
-    let text: String = label.chars().take(MAX_CHARS).collect();
+    let text: String = spec.label.chars().take(MAX_CHARS).collect();
     let col = th.text;
     let galley = ui
         .painter()
         .layout_no_wrap(text, FontId::proportional(13.0), col);
-    let w = (galley.size().x + 32.0).max(min_w);
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
-    if selected {
+    let w = (galley.size().x + 32.0).max(spec.min_w);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), sense);
+    if spec.selected {
         ui.painter().rect_filled(r, 2.0, th.select);
     } else if resp.hovered() {
         ui.painter().rect_filled(r, 2.0, th.hover);
     }
-    if let Some(c) = tint {
+    if let Some(c) = spec.tint {
         // over the selection, under the text: a row can be both the one you picked and
         // the one that will not parse
         ui.painter().rect_filled(r, 2.0, c);
@@ -942,8 +985,8 @@ pub fn list_row_flag(
     paint_icon(
         ui.painter(),
         Rect::from_center_size(Pos2::new(r.min.x + 12.0, r.center().y), Vec2::splat(14.0)),
-        icon,
-        icon_col.unwrap_or(th.dim),
+        spec.icon,
+        spec.icon_col.unwrap_or(th.dim),
         th.sidebar,
     );
     ui.painter().galley(
@@ -951,6 +994,10 @@ pub fn list_row_flag(
         galley,
         col,
     );
+    if carrying {
+        ui.painter()
+            .rect_filled(r, 2.0, th.sidebar.linear_multiply(0.55));
+    }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
