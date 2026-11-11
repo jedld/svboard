@@ -162,8 +162,8 @@ comparison is not a guess.
 | Workspace state (tabs, panels, watch list, view per file) | ✗ | ✓ sessions |
 | Scripting the run | PLI/VPI C modules, or `initial` blocks | ✓ Python against the engine directly |
 | FPGA project niceties (pin maps, `apio.ini`, XDC, Build/Deploy) | ✗ | ✓ |
-| `#delay` processes, event regions, `always @(posedge clk) #1`, absolute time | ✓ | ✗ — the engine settles combinational logic, then takes an edge; delays are warned about, not scheduled |
-| Four-state resolution: a floating bus reads `z`, two drivers fighting read `x` | ✓ | ✗ — two-state engine; unknowns propagate where the front end can carry them, but bus resolution is a known gap |
+| `#delay` processes, event regions, `always @(posedge clk) #1`, absolute time | ✓ | partly — a `#` in a clocked process of a module with a `timescale` suspends that process and the clock advances around it, and time is exact integer femtoseconds; what is missing is the *region* structure (no observable delta between active and nonblocking) and the delays that are not scheduled at all: in a level-sensitive process, inside a loop, or in a module with no time unit |
+| Four-state resolution: a floating bus reads `z`, two drivers fighting read `x` | ✓ | ✓ for a resolved bus — a floated bus reads `z`, one strong driver wins, two disagreeing drivers read `x`, and the differential fixtures for all three pass; what is missing is driver *strength* (`wired_or`, weak drivers) and `specify` delays |
 | Verilog/SystemVerilog breadth | large, with its own SV gaps | a smaller synthesizable subset; what is not modelled is **reported**, not quietly approximated |
 | Speed on a large design | compiled to bytecode | an interpreter; sized for the designs you are trying to understand, not for an overnight regression farm |
 
@@ -195,11 +195,14 @@ Where the gaps are known they stay in the test suite instead of being deleted fr
   exists. The second layer is there because agreement is not correctness: a fault injected into the
   co-processor left `rtl-parity=PASS` on both engines and was caught only by the self-check.
 - **Bundled-example comparisons** are a separate, deliberately harder suite: plain Verilog-2001 written to be
-  awkward (see [the bundled examples](#the-bundled-verilog-nobody-wrote-for-svboard)). Currently 18 of the 25
-  comparisons agree; the seven that do not are the timing and four-state cases — a delayed combinational
-  process, a floating bus reported as `0` instead of `z`, contended drivers producing a Boolean instead of `x` —
-  and they stay in the suite as a written-down record of exactly where the engine differs.
-- **`cargo test`** is 649 unit and GUI tests (25 of them the Icarus comparisons, which need `iverilog` and are
+  awkward (see [the bundled examples](#the-bundled-verilog-nobody-wrote-for-svboard)). Currently **24 of the
+  25** agree. The cases that used to fail on four-state resolution — a floated bus read as `0` instead of `z`,
+  contended drivers producing a Boolean instead of `x`, a chain four scopes deep with no clock — now pass, as
+  do the timed ones (a fractional `#(10.5)` read between the active and nonblocking regions, a `#10` process
+  that crosses a clock edge, a `100 ns` trace sampled every 10 ns). The one that does not is `tlfsm.v`, whose
+  40-cycle trace depends on *when a level-sensitive process is re-entered*; it stays in the suite as a
+  written-down record of that gap, with what it needs named in `SIMULATION_PARITY_PLAN.md`.
+- **`cargo test`** is 687 unit and GUI tests (25 of them the Icarus comparisons, which need `iverilog` and are
   skipped unless a suite asks for them). The GUI tests drive the real widgets — menus, tabs, drag, the tree —
   through egui, which is why the label-placement and layout rules above are enforced by assertions rather than
   by someone looking at pictures.
@@ -338,9 +341,10 @@ missing original.
 
 The optional Icarus differential checks for the examples require `iverilog` and
 `vvp` on PATH and run with `cargo test example_parity -- --ignored --nocapture`.
-The traffic-light comparison currently fails because its delayed combinational
-process executes differently from the cycle-oriented simulator. The clock
-divider comparison uses the replacement above and a reduced period.
+The traffic-light comparison currently fails because its trace depends on when a
+level-sensitive process is re-entered, which is the half of the event work that
+needs sensitivity lists. The clock divider comparison uses the replacement above
+and a reduced period.
 The resolved-bus fixtures that used to fail now pass: an undriven bus reads `z`,
 and two disagreeing strong drivers read `x` rather than a Boolean or a level.
 Passing cases compare specified initialized observations, not every possible
@@ -735,9 +739,11 @@ Synthesizable-ish subset (typical RTL designs **and** the bundled public example
   `for`/`while`; `always @*` and `always @(...)`. An **lvalue concatenation**
   (`{a[7:4], a[2:0], a[3]} = …`) scatters one value across bit ranges, MSB
   first, for both assignment operators. Supported procedural
-  statement and intra-assignment `#delay` controls are retained in the AST;
-  most are ignored during simulation with a warning, except for the limited
-  delayed nonblocking assignments described above.
+  statement and intra-assignment `#delay` controls are retained in the AST and
+  scheduled — the process waits, and the engine advances the clock around it —
+  for a clocked process in a module that declares a `timescale`. Where they
+  cannot be scheduled, the statement runs in sequence and the line says which
+  case it is: level-sensitive process, loop body, or no declared time unit.
 - Expressions: arithmetic, bitwise, logical, comparisons, shifts, reduction,
   ternary, concat `{}`, replication `{N{}}`, part-select `x[a:b]`, indexed
   partial `x[i +: w]`, struct field access, `$signed`/`$unsigned`/`$clog2`.
@@ -799,9 +805,10 @@ with warnings for a detected two-pass oscillation — naming the signals still
 flipping, so a `always #5 clk = ~clk;` clock, which cycle-based simulation cannot
 hold still, identifies itself — or after 1,024 passes. This
 is not an event scheduler and does not model intermediate glitches.
-Elaboration warnings flag procedural delays, X/Z literals and inout ports
-encountered by the parser, but do not cover every unsupported timing or
-four-state construct.
+Elaboration warnings flag the delays that are not scheduled (a level-sensitive
+process, a loop body, a module with no time unit), X/Z literals where they are
+not modelled, and inout ports the parser encounters; they do not cover every
+unsupported timing or four-state construct.
 Manual, automatic, background, and Python clock steps use the selected clock
 rate for the same simulation time: each half-step advances by half a period.
 The cycle counter increments on rising edges, including when paused at the high
@@ -828,16 +835,21 @@ The internal Rust `advance_to` operation also processes due updates up to an
 absolute time without toggling the clock. It does not expose time advancement in
 the GUI or Python API, and the next clock step advances half a period from the
 new time rather than preserving an independently scheduled clock edge.
-For edge-triggered processes with an explicit timescale, statement delays and
-blocking intra-assignment delays to a simple signal suspend the process; the
-blocking assignment samples its RHS before the delay, and edges while suspended
-do not restart the process. A zero delay resumes after active processes and
-before pending nonblocking updates. Reset cancels suspended processes. Delays
-inside procedural loops and blocking delayed assignments to indexed or other
-complex targets warn and stop the process. Delays in combinational processes,
-and in edge-triggered processes without a timescale, still execute immediately
-with a warning. Real-valued expressions and full event-region semantics remain
-unsupported. Time is an **integer count of femtoseconds** owned by the engine —
+A `#` in a clocked process of a module that declares a `timescale` is a real
+wait: statement delays and blocking intra-assignment delays to a simple signal
+suspend the process; the blocking assignment samples its RHS before the delay,
+and edges while suspended do not restart the process. A zero delay resumes after
+active processes and before pending nonblocking updates. Reset cancels suspended
+processes. Three kinds of `#` are not waits, and each is now named where it is
+written, rather than being covered by one blanket note: a delay in a
+**level-sensitive** process (the settle loop re-runs that process instead of
+suspending it), a delay **inside a loop** (the loop body runs in sequence), and a
+delay in a module that declares **no time unit** (there is nothing to measure it
+in — Icarus's own default for such a module is 1 s, which svboard's 10 ns cycle
+clock for unscaled modules would disagree with, so the choice is made once for
+both rather than invented here). Blocking delayed assignments to indexed or other
+complex targets warn and stop the process. Real-valued expressions and full
+event-region semantics remain unsupported. Time is an **integer count of femtoseconds** owned by the engine —
 the same number schedules a process, stamps a waveform and answers `$time` —
 though SystemVerilog's regions inside one timestep (active, inactive,
 nonblocking) are still not modelled; timing warnings remain in effect. Intermediate updates are not separately sampled in waveforms.
@@ -1603,7 +1615,7 @@ make ci                  # the whole required sequence, exactly as CI runs it
 `main`; a `v*` tag runs `.github/workflows/release.yml` instead, which builds the
 downloadable artifacts from that tag and checks them before publishing (see
 [Prebuilt binaries](#prebuilt-binaries)).
-Current counts: 649 unit tests (`cargo test`; 25 of them the Icarus comparisons, skipped
+Current counts: 687 unit tests (`cargo test`; 25 of them the Icarus comparisons, skipped
 without `iverilog`), 7 fast + 15 extended differential fixtures, twenty-four
 capstone fixtures (an RV32I baseline, bus wait states, reset during execution, a
 276-word program, RV32M twice, RV32M with an idle external co-processor attached, two

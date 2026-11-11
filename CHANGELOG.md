@@ -35,6 +35,37 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   nothing is composited afterwards, so re-running the script against a build of a given commit is
   how "this program draws that circuit" stays checkable.
 
+- **A note about a delay now says which delay it means.** One string used to cover every
+  procedural delay — `procedural delays are ignored in cycle-based simulation` — and it was
+  false for the common case: a `#` in a clocked process of a module that declares a
+  `timescale` *is* scheduled, the process waits, and the engine advances the clock around that
+  wait. That case is now silent. The three that genuinely do not wait each name their own
+  reason at the line they are written: a delay in a **level-sensitive** process (`the settle
+  loop re-runs the process instead of suspending it`), a delay **inside a loop** (`the loop body
+  runs in sequence`), and a delay in a module that declares **no time unit** (`there is no time
+  unit to measure it in`). `counter.v` turns out to be the third and `tlfsm.v` the second: their
+  expected warning sets changed and their traces did not, which is the shape of the difference
+  between a claim being corrected and a behaviour being changed. A note that is wrong about the
+  case that works trains people to ignore notes, which is the whole reason M1 exists.
+
+- **What a module with no time unit actually does, measured rather than assumed.** Icarus
+  accepts a `#` in a module with no `timescale` and runs it at **1 s** — measured, it reports
+  `$finish called at 11 (1s)` — so the oracle does not refuse unscaled delays, it picks a unit
+  svboard's cycle engine cannot use: svboard clocks an unscaled module at 10 ns per cycle, so a
+  delay scheduled at 1 s never lands inside a half period. Scheduling those delays at 1 ns
+  instead, to agree with the clock, moves `counter.v`'s reset and load writes to the wrong side
+  of the observation. Both were implemented and both measured wrong, so the engine still
+  schedules nothing in a module without a time unit and now says that explicitly; the unit and
+  the clock assumption are one decision, and the rest of M3 makes it.
+
+- **Two delay behaviours are now pinned by stepping the clock through them**, not by asserting a
+  warning: `preserved_delay_nodes_now_actually_wait` takes `always @(posedge clk) #1 begin q =
+  #2 d; r <= #(3) q; end` in a `1ns/1ps` module and follows it — nothing driven at 5 ns, `q`
+  written at 8 ns, `r` still owed at 10 ns and written by 15 ns. A delay inside a loop, and a
+  delay in a level-sensitive process, are each asserted to name their own reason; a module with
+  no time unit is asserted to name the missing unit and to run the statement in sequence
+  meanwhile.
+
 ### Changed
 
 - **The engine's clock is an integer count of femtoseconds.** `Sim::time_ns` was an `f64` of

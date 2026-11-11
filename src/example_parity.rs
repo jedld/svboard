@@ -532,13 +532,19 @@ fn timescale_source_order_matches_icarus() {
 }
 
 fn expected_warnings(top: &str) -> Vec<String> {
-    // X/Z literals and bidirectional nets are now represented in the engine,
-    // so they no longer warn. Procedural delays remain a documented
-    // cycle-based-engine limitation and still warn.
-    let delay = "procedural delays are ignored in cycle-based simulation";
+    // X/Z literals and bidirectional nets are represented in the engine, so they say nothing.
+    // A `#` in a clocked process is scheduled — the process waits — so `counter`, whose delays are
+    // all in clocked processes, says nothing either. A `#` in a level-sensitive process is still
+    // not a wait, and `tlfsm` is where that is said.
+    let level = "a delay in a level-sensitive process is not scheduled: the settle loop re-runs \
+                 the process instead of suspending it";
+    let unit = "a delay in a module with no timescale is not scheduled: there is no time unit to \
+                measure it in";
     let entries: Vec<(&str, &str)> = match top {
-        "counter" => vec![(top, delay)],
-        "tlfsm" => vec![(top, delay)],
+        // `counter.v` keeps its delays in clocked processes, and `tlfsm.v` keeps its in `always @*`.
+        // Neither file declares a time unit, which is the reason each note gives.
+        "counter" => vec![(top, unit)],
+        "tlfsm" => vec![(top, unit), (top, level)],
         _ => vec![],
     };
     let mut warnings: Vec<_> = entries.into_iter()

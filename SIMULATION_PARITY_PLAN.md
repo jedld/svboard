@@ -430,8 +430,7 @@ defect this pins: at 3 MHz — a period of 333333333⅓ fs — the second half-s
 an odd count of fs now alternates which half carries the extra one, so two halves are exactly
 the period. The 2^53 fs ceiling and the "delay shorter than one ulp of now" refusal are gone
 (a 1 fs delay scheduled 119 days in lands, with a test saying so). What M2 did *not* change is
-the region structure: the three remaining comparisons are M3's, and they are the reason 3a
-exists.
+the region structure: one bundled comparison is left, and it is M3's — see the M3 write-up below.
 
 Replace `f64` ns with
 `s64` femtoseconds carried by the scheduler; every delay, every timestamp, every
@@ -441,6 +440,37 @@ all of it (the delay-expression evaluator already rounds to the declaring
 module's precision — generalise it, including real-valued delays).
 *Unlocks:* `timed_fractional_nba`, `timed_integer_delay_expressions`, and the
 format-verb work in M1 becomes testable against reference time.
+
+**M3 attempt 1 — suspend the level-sensitive processes. Built, measured, wrong, useful.**
+
+The last failing comparison is a `#1` on blocking assignments inside `always @*`, so the step
+looked small: run a level-sensitive body through the continuation machinery an edge-triggered
+process already uses, hold it in a `comb_suspended` queue while it waits, do not start it again
+while it is in flight, wake it when the settle loop reaches its due. Every unit test still passed,
+which says the wiring was right and the *model* was wrong. Measured on `tlfsm.v`: `o_state`
+stayed `111` for all 40 cycles while the wakes advanced time 1 ns at a time. The cause is
+svboard's level-sensitive model rather than the delay code — the settle loop re-runs every
+level-sensitive process on every pass, so a process that finishes is started from the top,
+reaches its `#1` again, and delays again. Nothing converges, because each restart costs a
+nanosecond. Reverted; the comparison is where it was.
+
+**That names the prerequisite, and it was already worth building.** A level-sensitive process
+needs a read set computed at elaboration, run only when a sensed bit moved and — the half that
+makes a delay safe — remembering whether anything moved while it was blocked, so that finishing a
+delayed body re-triggers it exactly once. That is the starred-event rule the LRM describes and
+the one Icarus implements. It also stops the settle loop from being brute force (fewer passes per
+step, and the oscillation warning becoming an empty-queue condition rather than a snapshot
+comparison), so it is worth doing for its own sake, before delays in level-sensitive code are
+attempted a second time.
+
+**A measured fact about modules with no time unit, which constrains M3.** Icarus accepts a `#` in
+a module with no `timescale` and runs it at **1 s** (measured: `$finish called at 11 (1s)`). It
+does not refuse them; it defaults. svboard's cycle engine clocks such a module at 10 ns per
+cycle, so the two disagree about whether `#1` lands inside a half period. Scheduling those delays
+at 1 ns, to agree with the clock, put `counter.v`'s reset and load writes on the wrong side of the
+observation; scheduling them at 1 s, to agree with the oracle, left `io_value` unknown from cycle
+0. Both implemented, both measured, neither kept. So an unscaled module's delay stays unscheduled
+and is named as such, and the time unit and the clock assumption have to be chosen in one change.
 
 **M3 — the event kernel (the long one; staged).**
 **Four of those six were the harness, and one was a real defect; one comparison is left.**

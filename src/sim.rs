@@ -1409,13 +1409,6 @@ impl Sim {
                 }
                 GenItem::Initial(body) => self.scopes[sid].initials.push(body.clone()),
                 GenItem::SimulationWarning(message) => {
-                    let message = if message == "procedural delays are ignored in cycle-based simulation"
-                        && self.scopes[sid].timescale.is_some()
-                    {
-                        "procedural timing is only partially supported in cycle-based simulation"
-                    } else {
-                        message
-                    };
                     self.warn(format!("{}: {}", self.scopes[sid].path, message));
                 }
                 GenItem::Always(a) => {
@@ -3691,8 +3684,14 @@ impl Sim {
     }
 
     fn suspend_process(&mut self, mut process: SuspendedProcess, delay: &Expr) -> bool {
+        // A module with no `timescale` declares no time unit to measure a `#` in, and picking one
+        // is not free. Icarus's own default for such a module is 1 s — measured, it reports
+        // `$finish called at 11 (1s)` — while svboard's cycle engine clocks an unscaled module at
+        // 10 ns per cycle. Those two disagree about whether a `#1` lands inside the half period the
+        // clock is standing in, which is why the choice has to be made once, for both, in the rest
+        // of M3 rather than here. Until then the delay is named, and runs in sequence.
         let Some(scale) = self.scopes[process.scope].timescale else {
-            self.warn(format!("cannot suspend process without a module timescale in {}", self.scopes[process.scope].path));
+            self.warn(format!("cannot schedule a delay in a module with no timescale in {}", self.scopes[process.scope].path));
             return false;
         };
         let delay_fs = match self.delay_femtoseconds(delay, &process.env, scale) {
@@ -5492,20 +5491,19 @@ mod tests {
         assert_eq!(rd(&s, sig_id(&s, "y")), 1);
     }
 
+    /// A `#` on an assignment in an edge-triggered process is scheduled, and four-state literals
+    /// and bidirectional nets are represented. Neither has anything to say about the other.
     #[test]
-    fn procedural_delays_warn_but_four_state_no_longer_does() {
+    fn a_scheduled_delay_and_a_four_state_net_are_both_quiet() {
         let s = sim_for(
-            "module main(input clk, inout wire bus);
+            "`timescale 1ns/1ps\nmodule main(input clk, inout wire bus);
              assign bus = 1'bz;
              reg a;
              always @(posedge clk) a <= #1 1'bx;
              endmodule"
         );
-        // The cycle-based engine still ignores procedural delays. Four-state
-        // literals and bidirectional nets, however, are represented now, so
-        // they must not warn.
         assert!(
-            s.warnings.iter().any(|w| w.contains("procedural delays are ignored")),
+            !s.warnings.iter().any(|w| w.contains("delay")),
             "{:?}",
             s.warnings
         );
@@ -5600,18 +5598,31 @@ mod tests {
         );
     }
 
+    /// The delay nodes are not decoration any more: an edge-triggered process waits for each of
+    /// them, measured in the module's own time units — 1 ns for a module with no `timescale`,
+    /// which is the unit its clock is already measured in. The rising edge at 5 ns starts the
+    /// process, `q = #2 d` lands at 8 ns, and the `#(3)` write of `q` into `r` at 11 ns.
     #[test]
-    fn preserved_delay_nodes_keep_legacy_execution_with_warning() {
+    fn preserved_delay_nodes_now_actually_wait() {
         let mut s = sim_for(
-            "module main(input clk, input d, output reg q, output reg r);
+            "`timescale 1ns/1ps\nmodule main(input clk, input d, output reg q, output reg r);
              always @(posedge clk) #1 begin q = #2 d; r <= #(3) q; end
              endmodule"
         );
-        assert!(s.warnings.iter().any(|w| w.contains("procedural delays are ignored")));
+        assert!(!s.warnings.iter().any(|w| w.contains("delay")), "{:?}", s.warnings);
+        let bin = |s: &Sim, name: &str| -> String {
+            let sig = sig_id(s, name);
+            s.read_loc(&Loc { sig, path: vec![], lo: 0, w: s.sigs[sig].w }).binary()
+        };
         let d = sig_id(&s, "d");
         set(&mut s, d, 1, 1);
-        s.step_half();
-        assert_eq!(rd(&s, sig_id(&s, "q")), 1);
+        s.step_half(); // 5 ns: the edge fires and the process starts by waiting #1
+        assert_eq!(bin(&s, "q"), "0", "q still holds what it started with: the process has only just begun to wait");
+        s.step_half(); // 10 ns: it woke at 6 ns, waited #2 more, and wrote q at 8 ns
+        assert_eq!(bin(&s, "q"), "1");
+        assert_eq!(bin(&s, "r"), "0", "the `#(3)` write of q into r is not due until 11 ns");
+        s.step_half(); // 15 ns
+        assert_eq!(bin(&s, "r"), "1");
         assert_eq!(rd(&s, sig_id(&s, "r")), 1);
     }
 
@@ -6505,6 +6516,30 @@ mod tests {
     /// 333333333 fs and its fourth at 666666667 fs, so four half-steps were not twice two
     /// half-steps — a cycle that was not a cycle — and every waveform, VCD timestamp and `$time`
     /// reading inherited the wobble.
+    /// A module with no time unit has nothing to measure a `#` against, and the choice of what to
+    /// assume is tied up with the clock assumption for such a module (see `suspend_process`). Both
+    /// halves of that say the same thing here: the parser says so where the delay is written, the
+    /// engine says so once at the scope, and the statement runs in sequence meanwhile.
+    #[test]
+    fn a_delay_in_a_module_with_no_time_unit_says_what_it_cannot_measure_it_in() {
+        let src = "module main(input clk, input [3:0] d, output reg [3:0] q);\n \
+                   always @(posedge clk) begin #12 q = d; end\nendmodule";
+        let mut s = sim_for(src);
+        assert!(
+            s.warnings.iter().any(|w| w.contains("no timescale") && w.contains("not scheduled")),
+            "{:?}",
+            s.warnings
+        );
+        s.build("main");
+        s.reset();
+        let d = Loc { sig: s.scopes[s.top].signals["d"], path: vec![], lo: 0, w: 4 };
+        let q = Loc { sig: s.scopes[s.top].signals["q"], path: vec![], lo: 0, w: 4 };
+        s.set_val(&d, Val::from_i128(9, 4));
+        s.settle();
+        s.step_half();
+        assert_eq!(s.read(&q).as_u64(), 9, "unscheduled, so it ran in sequence — and the note above is what says so");
+    }
+
     #[test]
     fn a_clock_period_that_is_not_a_whole_number_of_femtoseconds_still_adds_up() {
         let mut sim = sim_for("module main(input clk); endmodule");

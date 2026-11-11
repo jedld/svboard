@@ -30,6 +30,14 @@ pub struct Parser<'a> {
     /// one that is short. The Explorer tints a file amber for these.
     pub simulation_warnings: Vec<String>,
     timescale: Option<Result<TimeScale, String>>,
+    /// Whether the delay being parsed sits in a process the engine can suspend. An edge-triggered
+    /// process waits for its `#`; a level-sensitive one is re-run by the settle loop, and a `#` in
+    /// it is not a wait. `note_delay` says which — a blanket "delays are ignored" is wrong for the
+    /// case that works, and a note that is wrong teaches people to ignore the notes.
+    proc_level: bool,
+    /// How many loops deep the delay being parsed sits. A loop body runs in sequence, so a delay
+    /// inside one is not scheduled either.
+    loop_depth: usize,
     _f: &'a str,
 }
 
@@ -305,7 +313,18 @@ impl<'a> Parser<'a> {
     }
 
     fn note_delay(&mut self) {
-        let warning = "procedural delays are ignored in cycle-based simulation";
+        // Which kind of delay this is decides whether it is a note at all.
+        let warning = if self.loop_depth > 0 {
+            "a delay inside a loop is not scheduled: the loop body runs in sequence"
+        } else if self.proc_level {
+            "a delay in a level-sensitive process is not scheduled: the settle loop re-runs \
+               the process instead of suspending it"
+        } else if self.timescale.is_none() {
+            "a delay in a module with no timescale is not scheduled: there is no time unit to \
+             measure it in"
+        } else {
+            return; // a scaled, edge-triggered process waits for this delay: nothing to say
+        };
         if !self.simulation_warnings.iter().any(|w| w == warning) {
             self.simulation_warnings.push(warning.into());
         }
@@ -323,6 +342,8 @@ impl<'a> Parser<'a> {
             open_blocks: 0,
             simulation_warnings: Vec::new(),
             timescale: None,
+            proc_level: false,
+            loop_depth: 0,
             _f: f,
         }
     }
@@ -341,6 +362,8 @@ impl<'a> Parser<'a> {
             open_blocks: 0,
             simulation_warnings: Vec::new(),
             timescale: None,
+            proc_level: false,
+            loop_depth: 0,
             _f: f,
         }
     }
@@ -1684,7 +1707,17 @@ impl<'a> Parser<'a> {
         } else {
             kind
         };
+        // Whether a `#` in this body is a wait. Anything with an edge in its sensitivity is a
+        // process the engine fires on that edge and can suspend; `always_comb`, `always_latch` and
+        // `always @*` are re-evaluated whenever anything moves, which leaves nothing to suspend.
+        let level = kind == "comb"
+            || kind == "latch"
+            || !events
+                .iter()
+                .any(|e| e.starts_with("posedge") || e.starts_with("negedge") || e.starts_with("edge"));
+        let outer_level = std::mem::replace(&mut self.proc_level, level);
         let body = self.parse_stmt();
+        self.proc_level = outer_level;
         Some(Always {
             kind,
             events,
@@ -1894,7 +1927,10 @@ impl<'a> Parser<'a> {
                 step = self.parse_expr();
             }
             self.expect_p(")");
+            let outer_loops = self.loop_depth;
+            self.loop_depth += 1;
             let body = self.parse_stmt();
+            self.loop_depth = outer_loops;
             return Stmt::For {
                 var,
                 init,
@@ -2710,7 +2746,9 @@ mod tests {
 
     #[test]
     fn procedural_delays_preserve_control_and_rhs() {
-        let src = "module m(input clk, a, b, output reg q);
+        // A scaled, edge-triggered process: every one of these delays is scheduled, so the parse
+        // keeps the nodes and says nothing about them.
+        let src = "`timescale 1ns/1ps\nmodule m(input clk, a, b, output reg q);
             parameter D = 2;
             always @(posedge clk) begin
                 #D q = a;
@@ -2736,8 +2774,40 @@ mod tests {
                 if matches!(body.as_ref(), Stmt::DelayedAssign(_, Expr::Bin("^", _, _), true, Expr::Num(n)) if n == "2")));
         assert!(matches!(&stmts[2],
             Stmt::DelayedAssign(_, Expr::Id(a), false, Expr::Bin("+", _, _)) if a == "a"));
-        assert!(m.items.iter().any(|item| matches!(item,
-            GenItem::SimulationWarning(w) if w.contains("procedural delays are ignored"))));
+        // An edge-triggered process is suspended for each of these, so none of them is a note.
+        assert!(
+            !m.items.iter().any(|item| matches!(item,
+                GenItem::SimulationWarning(w) if w.contains("delay"))),
+            "{:?}",
+            m.items
+        );
+    }
+
+    /// A level-sensitive process is not suspended: the settle loop re-runs it whenever anything
+    /// moves, which leaves nothing to wait on. The note stays, and says which process it means.
+    #[test]
+    fn a_delay_in_a_level_sensitive_process_names_the_process_as_the_part_that_does_not_wait() {
+        let src = "module m(input a, output reg y);\n always @* begin #1 y = a; end\nendmodule";
+        let mut p = Parser::new(tokenize(src), "level.sv");
+        let design = p.parse_design();
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        assert!(design.modules[0].items.iter().any(|item| matches!(item,
+            GenItem::SimulationWarning(w) if w.contains("level-sensitive process"))),
+            "{:?}", design.modules[0].items);
+    }
+
+    /// A loop body runs in sequence, so a `#` inside one is not a wait either — and the note says
+    /// that rather than blaming delays in general.
+    #[test]
+    fn a_delay_inside_a_loop_names_the_loop_as_the_part_that_does_not_wait() {
+        let src = "module m(input clk, input [1:0] v, output reg [1:0] q);\n \
+                   always @(posedge clk) for (int i = 0; i < 2; i = i + 1) #1 q = v;\nendmodule";
+        let mut p = Parser::new(tokenize(src), "loop.sv");
+        let design = p.parse_design();
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        assert!(design.modules[0].items.iter().any(|item| matches!(item,
+            GenItem::SimulationWarning(w) if w.contains("inside a loop"))),
+            "{:?}", design.modules[0].items);
     }
 
     #[test]
