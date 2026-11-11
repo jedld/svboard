@@ -277,11 +277,20 @@ class Export:
     light: bool = True
 
 
-def project(name: str, files: list[str], session: dict) -> pathlib.Path:
+def project(name: str, files: list[str], session: dict, scratch: pathlib.Path) -> pathlib.Path:
     """Copy real example sources into a throwaway project folder and seed its session. The
     session is svboard's own restore mechanism, so staging a scene uses the same state the
-    program would have written itself — not a private protocol invented for the camera."""
-    root = pathlib.Path(tempfile.mkdtemp(prefix=f"svboard-shot-{name}-"))
+    program would have written itself — not a private protocol invented for the camera.
+
+    The folder name is part of the picture: the Explorer shows the project path in its
+    breadcrumb, so a random `mkdtemp` suffix would make every run a different image and put
+    noise in the frame. Scenes live in `<scratch>/<name>`, which is also the path a reader
+    can make themselves.
+    """
+    root = scratch / name
+    if root.exists():
+        shutil.rmtree(root)
+    root.mkdir(parents=True)
     for f in files:
         shutil.copy2(ROOT / f, root / pathlib.Path(f).name)
     # A session names things the way the program left them: absolute paths, and the whole
@@ -303,7 +312,7 @@ def project(name: str, files: list[str], session: dict) -> pathlib.Path:
     return root
 
 
-def scenes() -> dict[str, object]:
+def scenes(scratch: pathlib.Path) -> dict[str, object]:
     """Name -> what to stage. The name is also the output file name, so `waves` in the
     command line means `assets/screenshots/waves.png`."""
     hier = [
@@ -322,7 +331,7 @@ def scenes() -> dict[str, object]:
     }
 
     def staged(extra: dict) -> pathlib.Path:
-        return project("hier", hier, dict(hier_session, **extra))
+        return project("hier", hier, dict(hier_session, **extra), scratch)
 
     return {
         # The whole board: three chips at their real places, the bus ticks and counts, the
@@ -336,6 +345,7 @@ def scenes() -> dict[str, object]:
                     hier_session,
                     viewModes={"16by1_hier.v": "board"},
                 ),
+                scratch,
             ),
             at=(0.02, 0.98),
         ),
@@ -350,6 +360,7 @@ def scenes() -> dict[str, object]:
                     viewModes={"16by1_hier.v": "both"},
                     boardRight=True,
                 ),
+                scratch,
             ),
             # zoom the board half out: in the split the board pane is narrower than the
             # canvas the design was fitted to, so the fit that happened on opening is now
@@ -374,6 +385,7 @@ def scenes() -> dict[str, object]:
                     ],
                     "terminals": [],
                 },
+                scratch,
             ),
             # reset low, low (an undriven pin starts unknown: the first press drives it high,
             # the second brings it to 0), one cycle to clear, released, then four cycles.
@@ -399,6 +411,7 @@ def scenes() -> dict[str, object]:
                     ],
                     "terminals": [],
                 },
+                scratch,
             ),
             keys=("2", "2", "Right", "2", "3", "Right", "Right", "Right"),
             at=(0.02, 0.98),
@@ -448,7 +461,9 @@ def main():
             "    make build            # or: cargo build --release"
         )
 
-    all_scenes = scenes()
+    scratch = pathlib.Path(tempfile.gettempdir()) / "svboard-shots"
+    scratch.mkdir(parents=True, exist_ok=True)
+    all_scenes = scenes(scratch)
     chosen = a.names or list(all_scenes)
     for name in chosen:
         if name not in all_scenes:
