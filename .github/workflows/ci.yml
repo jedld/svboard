@@ -44,6 +44,14 @@ jobs:
       - name: Rust unit and harness tests
         run: make test
 
+      # Cheap, and it fails on a one-character drift: the notices file is the licence
+      # notice that travels with the binary, so it has to match the dependency graph of
+      # the commit it was built from — including svboard's own version row, which a
+      # release bump changes. `make ci` has always run this; CI had quietly stopped
+      # running it, and the 0.3.0 bump drifted as a result.
+      - name: Third-party notices match the dependency graph
+        run: make notices-check
+
       - name: Differential parity — fast tier (required)
         run: make parity
 

@@ -789,7 +789,11 @@ can identify later.
 3. `THIRD_PARTY_NOTICES.md` is generated (`make notices`); `make notices-check` says when
    it no longer matches the crate graph, which is what a dependency change has to clear.
    A distributed binary must carry it — the OFL/UFL font licences require the text to
-   accompany the fonts compiled into the binary.
+   accompany the fonts compiled into the binary. That table's first row is **svboard's own
+   version**, so `make notices` belongs in the same commit as the `Cargo.toml` bump: 0.3.0
+   shipped with a notices file still naming 0.2.0, because nothing was running the check —
+   `.github/workflows/ci.yml` had steps for the suites but not for `notices-check`, even
+   though `make ci` has always included it.
 4. A release archive carries everything in this repository: each tracked file is either
    svboard's own or third-party material whose terms permit redistribution with a notice
    that travels with it (`tests/capstone/picorv32` and its `COPYING`). `.gitattributes`
