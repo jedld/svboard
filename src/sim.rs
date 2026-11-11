@@ -575,6 +575,152 @@ fn expr_is_static(e: &Expr) -> bool {
 
 const NO_PARENT: usize = usize::MAX;
 
+/// What a dotted name (`u.q`, `u.inner.z`, `u.WIDTH`) landed on after walking the instance
+/// tree. Kept separate from `Loc` because a parameter has no storage to point at.
+enum Scanned {
+    Sig(Loc),
+    Const(i128),
+}
+
+/// The dotted path behind a `.`-chain, when the whole expression is such a chain: `u.q`,
+/// `u.inner.z`. A `.` after a name is a field select in the grammar, which is right for
+/// `pkt.valid` and wrong for a reference into a child instance — the two are told apart by
+/// what the root names, which only the elaborated design knows.
+fn dotted_chain(e: &Expr) -> Option<Vec<String>> {
+    let mut segs: Vec<String> = Vec::new();
+    let mut cur = e;
+    loop {
+        match cur {
+            Expr::Field(inner, f) => {
+                segs.push(f.clone());
+                cur = inner;
+            }
+            Expr::Id(n) => {
+                segs.push(n.clone());
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if segs.len() < 2 {
+        return None;
+    }
+    segs.reverse();
+    Some(segs)
+}
+
+/// Every dotted name inside an expression, in the order they appear.
+fn collect_scoped(e: &Expr, out: &mut Vec<Vec<String>>) {
+    if let Some(chain) = dotted_chain(e) {
+        out.push(chain);
+        return;
+    }
+    match e {
+        Expr::Scoped(p) => out.push(p.clone()),
+        Expr::Field(a, _) | Expr::Unary(_, a) | Expr::PostOp(_, a) => collect_scoped(a, out),
+        Expr::Index(a, b)
+        | Expr::Bin(_, a, b)
+        | Expr::Part(a, b, _)
+        | Expr::Cast(a, b)
+        | Expr::Repeat(a, b) => {
+            collect_scoped(a, out);
+            collect_scoped(b, out);
+        }
+        Expr::Range(a, b, c) | Expr::Ternary(a, b, c) => {
+            collect_scoped(a, out);
+            collect_scoped(b, out);
+            collect_scoped(c, out);
+        }
+        Expr::Concat(v) => {
+            for a in v {
+                collect_scoped(a, out);
+            }
+        }
+        Expr::Call(_, args) => {
+            for a in args {
+                collect_scoped(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The same through the statements of a process: every construct svboard elaborates is
+/// walked, which is also exactly the set whose names can be judged.
+fn collect_scoped_stmt(st: &Stmt, out: &mut Vec<Vec<String>>) {
+    match st {
+        Stmt::Seq(v) | Stmt::Block(_, v) => {
+            for s in v {
+                collect_scoped_stmt(s, out);
+            }
+        }
+        Stmt::Assign(l, r, _) => {
+            collect_scoped(l, out);
+            collect_scoped(r, out);
+        }
+        Stmt::DelayedAssign(l, r, _, d) => {
+            collect_scoped(l, out);
+            collect_scoped(r, out);
+            collect_scoped(d, out);
+        }
+        Stmt::Delay(d, body) => {
+            collect_scoped(d, out);
+            collect_scoped_stmt(body, out);
+        }
+        Stmt::If(c, t, e) => {
+            collect_scoped(c, out);
+            collect_scoped_stmt(t, out);
+            if let Some(e) = e {
+                collect_scoped_stmt(e, out);
+            }
+        }
+        Stmt::Case {
+            expr,
+            items,
+            default,
+            ..
+        } => {
+            collect_scoped(expr, out);
+            for (labels, body) in items {
+                for l in labels {
+                    collect_scoped(l, out);
+                }
+                collect_scoped_stmt(body, out);
+            }
+            if let Some(d) = default {
+                collect_scoped_stmt(d, out);
+            }
+        }
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            if let Some(i) = init {
+                collect_scoped(i, out);
+            }
+            collect_scoped(cond, out);
+            collect_scoped(step, out);
+            collect_scoped_stmt(body, out);
+        }
+        Stmt::Decl { vars } => {
+            for (_, init) in vars {
+                if let Some(i) = init {
+                    collect_scoped(i, out);
+                }
+            }
+        }
+        Stmt::Call(_, args) => {
+            for a in args {
+                collect_scoped(a, out);
+            }
+        }
+        Stmt::Empty => {}
+    }
+}
+
 // ---------------- four-state helpers ----------------
 /// A single-bit result value (logical/reduction operations return width 1).
 fn bit_to_val(b: Bit) -> Val {
@@ -1067,8 +1213,42 @@ impl Sim {
         // evaluated in this module's own param scope so earlier entries are
         // visible (previously defaults evaluated in the parent env, silently
         // turning `OUT_PORTS = ROWS` into 0).
-        for p in def.params.clone() {
-            let v = if let Some((_, e)) = overrides.iter().find(|(n, _)| n == &p.name) {
+        // Positional overrides — `wide #(4) u(...)` — fill the parameter list in the module's
+        // declaration order, which is the only thing that can decide which one they mean. A
+        // named override that names no parameter of the module, and a positional list longer
+        // than the parameter list, are said out loud: both used to leave the default in place
+        // with nothing to read back.
+        let positional: Vec<&Expr> = overrides
+            .iter()
+            .filter(|(n, _)| n.is_empty())
+            .map(|(_, e)| e)
+            .collect();
+        if parent != NO_PARENT {
+            for (n, _) in overrides.iter().filter(|(n, _)| !n.is_empty()) {
+                if !def.params.iter().any(|p| &p.name == n) {
+                    self.warn(format!(
+                        "'{n}' is not a parameter of {} (instance '{}'): its default stands",
+                        def.name, name
+                    ));
+                }
+            }
+            if positional.len() > def.params.len() {
+                self.warn(format!(
+                    "{} has {} parameter(s); instance '{}' gives {} by position: the extras mean nothing",
+                    def.name,
+                    def.params.len(),
+                    name,
+                    positional.len()
+                ));
+            }
+        }
+        for (i, p) in def.params.clone().iter().enumerate() {
+            let v = if let Some((_, e)) = overrides
+                .iter()
+                .find(|(n, _)| !n.is_empty() && n == &p.name)
+            {
+                self.eval_expr_in(e, penv)
+            } else if let Some(e) = positional.get(i) {
                 self.eval_expr_in(e, penv)
             } else if let Some(i) = &p.init {
                 let env = Env {
@@ -1097,7 +1277,50 @@ impl Sim {
             locals: HashMap::new(),
         };
         self.add_items(&def.items, sid, &mut env);
+        self.note_broken_hier(sid);
         sid
+    }
+
+    /// A hierarchical name that walks off the end of the instance tree reads unknown at run
+    /// time; this is the note that keeps nobody mistaking that for a zero. Only names whose
+    /// first segment is an instance of this scope are judged, so `pkg::CONST` is not mistaken
+    /// for a reference into a child.
+    fn note_broken_hier(&mut self, sid: usize) {
+        let mut names: Vec<Vec<String>> = Vec::new();
+        for (l, r) in self.scopes[sid].assigns.clone() {
+            collect_scoped(&l, &mut names);
+            collect_scoped(&r, &mut names);
+        }
+        for a in self.scopes[sid].ffs.clone().into_iter().chain(self.scopes[sid].combs.clone()) {
+            collect_scoped_stmt(&a.body, &mut names);
+        }
+        for st in self.scopes[sid].initials.clone() {
+            collect_scoped_stmt(&st, &mut names);
+        }
+        let env = Env {
+            scope: sid,
+            locals: HashMap::new(),
+        };
+        for p in names {
+            if p.len() < 2 {
+                continue;
+            }
+            if !self.scopes[sid]
+                .children
+                .iter()
+                .any(|&c| self.scopes[c].name == p[0])
+            {
+                continue;
+            }
+            if self.follow_scoped(&env, &p).is_some() {
+                continue;
+            }
+            self.warn(format!(
+                "'{}' names nothing under '{}': the value reads unknown",
+                p.join("."),
+                p[0]
+            ));
+        }
     }
 
     fn eval_expr_in(&self, e: &Expr, env: &Env) -> i128 {
@@ -1485,6 +1708,59 @@ impl Sim {
         self.pkg_consts.get(n).copied()
     }
 
+    /// Follow a dotted name through the instance tree: `u.q`, `u.inner.z`, and a parameter or
+    /// constant of the scope it lands in (`u.WIDTH`). The lexer has long kept `u.q` as one
+    /// scoped name, but resolution used to stop at the last segment and search the *current*
+    /// scope, so `assign y = u.q;` found no `q` in the parent and answered a 32-bit zero — a
+    /// number out of thin air, with nothing said about it.
+    fn follow_scoped(&self, env: &Env, p: &[String]) -> Option<Scanned> {
+        let mut scope = env.scope;
+        if scope == NO_PARENT {
+            return None;
+        }
+        for (i, seg) in p.iter().enumerate() {
+            if i + 1 == p.len() {
+                if let Some(&id) = self.scopes[scope].signals.get(seg) {
+                    return Some(Scanned::Sig(Loc {
+                        sig: id,
+                        path: vec![],
+                        lo: 0,
+                        w: self.sigs[id].w,
+                    }));
+                }
+                if let Some(&v) = self.scopes[scope]
+                    .params
+                    .get(seg)
+                    .or_else(|| self.scopes[scope].consts.get(seg))
+                {
+                    return Some(Scanned::Const(v));
+                }
+                return None;
+            }
+            scope = self.scopes[scope]
+                .children
+                .iter()
+                .copied()
+                .find(|&c| self.scopes[c].name == *seg)?;
+        }
+        None
+    }
+
+    /// The dotted path a `.`-chain refers to, when its root names one of this scope's child
+    /// instances. That test is what keeps `pkt.valid` (a field of a packed struct in this
+    /// scope) from being read as a walk into a child.
+    fn hier_path(&self, e: &Expr, env: &Env) -> Option<Vec<String>> {
+        let segs = dotted_chain(e)?;
+        if !self.scopes[env.scope]
+            .children
+            .iter()
+            .any(|&c| self.scopes[c].name == segs[0])
+        {
+            return None;
+        }
+        Some(segs)
+    }
+
     fn find_sig(&self, env: &Env, name: &str) -> Option<usize> {
         let mut s = env.scope;
         if s == NO_PARENT {
@@ -1534,6 +1810,9 @@ impl Sim {
                 })
             }
             Expr::Scoped(p) => {
+                if let Some(Scanned::Sig(l)) = self.follow_scoped(env, p) {
+                    return Some(l);
+                }
                 let last = p.last()?;
                 let id = self.find_sig(env, last)?;
                 Some(Loc {
@@ -1544,6 +1823,11 @@ impl Sim {
                 })
             }
             Expr::Field(inner, f) => {
+                if let Some(p) = self.hier_path(e, env) {
+                    if let Some(Scanned::Sig(l)) = self.follow_scoped(env, &p) {
+                        return Some(l);
+                    }
+                }
                 let mut l = self.try_resolve(inner, env)?;
                 let leaf = self.leaf_of(&l)?;
                 let (lsb, fw) = self.sigs[leaf]
@@ -1845,12 +2129,49 @@ impl Sim {
                 if let Some(v) = self.pkg_consts.get(&last) {
                     return Ok(Val::from_i128(*v, 32));
                 }
+                if let Some(sc) = self.follow_scoped(env, p) {
+                    return match sc {
+                        Scanned::Sig(l) => Ok(self.read_loc(&l)),
+                        Scanned::Const(v) => Ok(Val::from_i128(v, 32)),
+                    };
+                }
                 match self.try_resolve(e, env) {
                     Some(l) => Ok(self.read_loc(&l)),
-                    None => Ok(Val::zero(32)),
+                    None => {
+                        // A dotted name that lands nowhere reads unknown. It used to read a
+                        // `Val::zero(32)`, which is how a testbench poking at `dut.state_reg`
+                        // concluded the machine was idle and a board drew a wire carrying a
+                        // number nobody drove. `note_broken_hier` says which name it was.
+                        let w = ctx.unwrap_or(32).max(1);
+                        Ok(Val {
+                            bits: vec![Bit::X; w],
+                            signed: false,
+                        })
+                    }
                 }
             }
             Expr::Field(..) | Expr::Index(..) | Expr::Range(..) | Expr::Part(..) => {
+                // A `.`-chain whose root is a child instance is a walk into that instance, not
+                // a field of a value: `u.WIDTH` is a parameter of the child, and reading it out
+                // of the child's storage would give a bit-string nobody drove.
+                if matches!(e, Expr::Field(..)) {
+                    if let Some(p) = self.hier_path(e, env) {
+                        match self.follow_scoped(env, &p) {
+                            Some(Scanned::Sig(l)) => return Ok(self.read_loc(&l)),
+                            Some(Scanned::Const(v)) => return Ok(Val::from_i128(v, 32)),
+                            // The root is an instance, so this is a walk that went nowhere.
+                            // Falling through would evaluate the *instance name* as if it were
+                            // a signal, which is where the 32-bit zero used to come from.
+                            None => {
+                                let w = ctx.unwrap_or(32).max(1);
+                                return Ok(Val {
+                                    bits: vec![Bit::X; w],
+                                    signed: false,
+                                });
+                            }
+                        }
+                    }
+                }
                 match self.try_resolve(e, env) {
                     Some(l) => Ok(self.read_loc(&l)),
                     // The select base may be a pure value (package constant,
@@ -5710,6 +6031,111 @@ mod tests {
             "and the gap is named, not hidden: {:?}",
             sim.warnings
         );
+    }
+
+    /// A reference into a child scope names the child's signal, at the child's width: `.` after
+    /// a name parses as a field select, and a parent has no field called `q` — the elaborated
+    /// tree is what tells a walk into `u` from a slice of `pkt`.
+    #[test]
+    fn a_child_signal_read_through_its_instance_names_that_signal() {
+        let src = "module child(output wire [3:0] q);\n assign q = 4'b0101;\n endmodule\n \
+                   module main;\n wire [3:0] y;\n child u();\n assign y = u.q;\n \
+                   initial #0 $display(\"q=%b y=%b W=%0d\", u.q, y, u.OFF);\n endmodule";
+        // The child also carries a parameter, read through the same walk.
+        let src = src.replace(
+            "module child(output wire [3:0] q);",
+            "module child #(parameter OFF = 7)(output wire [3:0] q);",
+        );
+        let mut sim = sim_for(&src);
+        sim.build("main");
+        sim.reset();
+        let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
+        assert_eq!(got, vec!["q=0101 y=0101 W=7"], "the signal, the wire it drives, and the child's own parameter");
+    }
+
+    /// A testbench writing into an instance (`tb.cnt = 0`) is the same walk in the other
+    /// direction: the left-hand side resolves to the child's storage, not to a name in the
+    /// parent that happens to match.
+    #[test]
+    fn a_testbench_can_write_through_a_hierarchical_name() {
+        let src = "module child(output reg [3:0] q);\n initial q = 4'b1111;\n endmodule\n \
+                   module main;\n child u();\n initial begin\n u.q = 4'b0011;\n #0 $display(\"q=%b\", u.q);\n end\n endmodule";
+        let mut sim = sim_for(&src);
+        sim.build("main");
+        sim.reset();
+        let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
+        assert_eq!(got, vec!["q=0011"], "the write landed in the child, and the read sees it");
+    }
+
+    /// A dotted name that walks off the end of the instance tree reads unknown, and says which
+    /// name it was — the zero it used to answer is how a testbench concluded a machine was idle.
+    #[test]
+    fn a_dotted_name_that_lands_nowhere_reads_unknown_and_says_which() {
+        let mut sim = sim_for(
+            "module child(output wire [3:0] q);\n assign q = 4'b0101;\n endmodule\n \
+             module main;\n wire [3:0] y;\n child u();\n assign y = u.qty;\n \
+             initial #0 $display(\"y=%b\", y);\n endmodule",
+        );
+        sim.build("main");
+        sim.reset();
+        let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
+        assert_eq!(got, vec!["y=xxxx"], "unknown, and a width taken from the wire it is driving");
+        assert!(
+            sim.warnings
+                .iter()
+                .any(|w| w.contains("'u.qty' names nothing under 'u'")),
+            "the name that does not resolve is the thing worth reporting: {:?}",
+            sim.warnings
+        );
+    }
+
+    /// An instance parameter written by position — `wide #(4) u(...)` — fills the parameter list
+    /// in declaration order. Skipping those values used to keep every default in the child with
+    /// nothing said, and a named override that names no parameter is now reported too.
+    #[test]
+    fn an_instance_parameter_by_position_reaches_the_child() {
+        let mut sim = sim_for(
+            "module wide #(parameter V = 1)(output wire [7:0] y);\n assign y = V * 8'd8;\n endmodule\n \
+             module main;\n wire [7:0] a, b;\n wide #(4) p(.y(a));\n wide #(.V(3)) n(.y(b));\n \
+             initial #0 $display(\"pos=%h named=%h\", a, b);\n endmodule",
+        );
+        sim.build("main");
+        sim.reset();
+        let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
+        assert_eq!(got, vec!["pos=20 named=18"], "positional and named overrides both land");
+
+        let mut sim = sim_for(
+            "module wide #(parameter V = 1)(output wire [7:0] y);\n assign y = V;\n endmodule\n \
+             module main;\n wire [7:0] y;\n wide #(.L(4)) p(.y(y));\n endmodule",
+        );
+        sim.build("main");
+        assert!(
+            sim.warnings.iter().any(|w| w.contains("'L' is not a parameter of wide")),
+            "a parameter name that belongs to nothing is said, not dropped: {:?}",
+            sim.warnings
+        );
+    }
+
+    /// Two strong drivers that disagree make an `x`, not a `z` — `z` means nobody is driving,
+    /// and a testbench that sees it would conclude the net is floating when it is fighting.
+    /// The bare `initial #0 $display(...)` form asks for the delta that resolves the contention
+    /// at the head of the block, which is exactly where an earlier parser was discarding it.
+    #[test]
+    fn contending_drivers_resolve_to_x_and_a_bare_hash_zero_sees_it() {
+        let src = "module main;\n wire w;\n assign w = 1'b0;\n assign w = 1'b1;\n \
+                   initial #0 $display(\"w=%b\", w);\n endmodule";
+        let mut sim = sim_for(src);
+        sim.reset();
+        let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
+        assert_eq!(got, vec!["w=x"], "contention is x, and the flush must be kept");
+        // A net with one driver and one release keeps the driver: `x` is reserved for a real
+        // fight, not for the ordinary tri-state case.
+        let src = "module main;\n wire w;\n assign w = 1'b1;\n assign w = 1'bz;\n \
+                   initial #0 $display(\"w=%b\", w);\n endmodule";
+        let mut sim = sim_for(src);
+        sim.reset();
+        let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
+        assert_eq!(got, vec!["w=1"], "a release does not outvote a driver");
     }
 
     /// A `case` arm's don't-cares come from the keyword that opened the case, not from how the

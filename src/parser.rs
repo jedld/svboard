@@ -989,22 +989,16 @@ impl<'a> Parser<'a> {
             // at time 0 (Sim::run_initials). A delayed or event-controlled
             // initial block needs stratified event scheduling, which the
             // cycle-based engine does not have: it stays a recorded gap.
+            //
+            // `#0` at the head of the block is not that, and it used to be thrown away here:
+            // the header consumed the `#` and its number itself, so `initial #0 $display(...)`
+            // lost the request for a delta and printed whatever happened to be stored — a
+            // contending net read as `z` instead of `x`, a combinational chain a step behind.
+            // The statement is parsed normally now, and `stmt_needs_time` is what decides
+            // whether what it found moves time (refused) or only asks for one delta (kept).
             self.pos += 1;
-            let mut delayed = false;
-            if self.is_p("#") {
-                self.pos += 1;
-                // `#0 initial`... is still just initialization; anything else moves time.
-                delayed = match self.peek() {
-                    Some(Tok::Num(t)) => t != "0",
-                    Some(Tok::Word(t)) => t != "0",
-                    _ => true,
-                };
-                if self.peek().map(|t| matches!(t, Tok::Num(_) | Tok::Word(_))) == Some(true) {
-                    self.pos += 1;
-                }
-            }
             let stmt = self.parse_stmt();
-            if delayed || stmt_needs_time(&stmt) {
+            if stmt_needs_time(&stmt) {
                 self.fail(
                     "timed or event-controlled initial block is unsupported (initial blocks run at time 0)"
                 );
@@ -1136,8 +1130,16 @@ impl<'a> Parser<'a> {
                         self.expect_p(")");
                         params.push((pn, pv));
                         self.eat(",");
-                    } else {
+                    } else if self.is_p(",") {
                         self.pos += 1;
+                    } else {
+                        // A positional override: `wide #(4) u(...)`. The name is left empty to
+                        // mark it as such — which parameter it fills is decided at elaboration,
+                        // in the module's declaration order. Skipping these tokens, as this
+                        // loop used to, silently kept every default in the child.
+                        let pv = self.parse_expr();
+                        params.push((String::new(), pv));
+                        self.eat(",");
                     }
                 }
                 self.expect_p(")");
@@ -2546,6 +2548,21 @@ mod tests {
             p.errors,
             vec!["timed or event-controlled initial block is unsupported (initial blocks run at time 0)".to_string()],
             "a delay that moves time stays a named gap"
+        );
+        // The same thing written without the block: here the `#0` sits at the head of the
+        // initial, where an older version of this parser swallowed it and left the print with
+        // no flush to wait for.
+        let mut p = Parser::new(tokenize("module m; initial #0 $display(\"x\"); endmodule"), "t.sv");
+        let d = p.parse_design();
+        assert!(p.errors.is_empty(), "a flush is not a trip through time: {:?}", p.errors);
+        let m = d.modules.first().expect("one module");
+        assert!(
+            m.items.iter().any(|i| matches!(
+                i,
+                GenItem::Initial(st) if matches!(st, Stmt::Delay(Expr::Num(t), _) if t == "0")
+            )),
+            "the request for one delta has to reach the engine, not be parsed away: {:?}",
+            m.items
         );
     }
 
