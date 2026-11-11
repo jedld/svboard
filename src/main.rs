@@ -1128,16 +1128,6 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut a = App::blank();
         a.recents = session::recent();
-        a.files = std::env::args()
-            .skip(2)
-            .filter(|f| !f.ends_with(".py"))
-            .map(|f| canon(&f))
-            .collect();
-        let scripts: Vec<String> = std::env::args()
-            .skip(1)
-            .filter(|f| f.ends_with(".py"))
-            .map(|f| canon(&f))
-            .collect();
         a.status = "open a design (.f filelist or .sv), or a folder, to begin".into();
         a.show_browser = true;
         a.need_fit = true;
@@ -1147,35 +1137,8 @@ impl App {
         a.board_reg = board::Registry::load(a.project_root.as_deref());
         a.resync_board();
         a.th.apply(&cc.egui_ctx);
-        // If launched with a file argument, open it (and auto-load designs).
-        if let Some(f) = std::env::args()
-            .nth(1)
-            .filter(|f| !f.ends_with(".py"))
-            .map(|f| canon(&f))
-        {
-            if std::path::Path::new(&f).exists() {
-                a.open_file_tab(&f);
-                if f.ends_with(".sv") || f.ends_with(".v") || f.ends_with(".f") {
-                    let ff = f.clone();
-                    a.load_file(&ff);
-                    if let Some(r) = std::path::Path::new(&f).parent().map(|p| p.to_path_buf()) {
-                        a.set_root(r);
-                    }
-                }
-            }
-        }
-        for sc in &scripts {
-            a.open_file_tab(sc);
-            a.center = Center::Source;
-            if a.project_root.is_none() {
-                if let Some(d) = std::path::Path::new(sc).parent() {
-                    a.set_root(d.to_path_buf());
-                }
-            }
-        }
-        for f in a.files.clone() {
-            a.load_file(&f);
-        }
+        let argv: Vec<String> = std::env::args().collect();
+        a.open_cli_args(&argv);
         // Nothing opened leaves the window empty on purpose, and the middle then
         // shows the welcome card (`welcome_card`). It used to reach for
         // `examples/python/counter.sv` when the working directory happened to be the
@@ -4679,16 +4642,121 @@ impl App {
         });
     }
 
+    /// Open what the command line named, in the order it named it.
+    ///
+    /// The first non-script path is the thing a person meant to work in: a design, in which
+    /// case its folder becomes the project, or a folder, in which case that project's session
+    /// is restored. `.py` arguments open as testbench scripts, and any *further* files named
+    /// are loaded as designs.
+    ///
+    /// The list of further files is taken before anything is opened, which is not a detail:
+    /// loading a design writes its source list into `self.files`, and looping over that meant a
+    /// folder opened from the shell had its design re-elaborated a frame after it appeared —
+    /// throwing away the waveform rows the session had just restored, since their addresses
+    /// belong to the design that was just replaced. A restored session's panel came up empty
+    /// for no reason a person could see.
+    fn open_cli_args(&mut self, argv: &[String]) {
+        self.files = argv
+            .iter()
+            .skip(2)
+            .filter(|f| !f.ends_with(".py"))
+            .map(|f| canon(f))
+            .collect();
+        let extra = self.files.clone();
+        if let Some(f) = argv.get(1).filter(|f| !f.ends_with(".py")) {
+            let f = canon(f);
+            self.open_startup_arg(&f);
+        }
+        for sc in argv.iter().skip(1).filter(|f| f.ends_with(".py")) {
+            let sc = canon(sc);
+            self.open_file_tab(&sc);
+            self.center = Center::Source;
+            if self.project_root.is_none() {
+                if let Some(d) = PathBuf::from(&sc).parent() {
+                    self.set_root(d.to_path_buf());
+                }
+            }
+        }
+        if !extra.is_empty() {
+            for f in extra {
+                self.load_file(&f);
+            }
+        }
+    }
+
+    /// What a path given on the command line means, as something to open.
+    ///
+    /// A folder becomes the workspace — the way `code some/dir` opens a folder — which means
+    /// its saved session comes back with it: the design it had loaded, the tabs that were
+    /// open, the view each file was left in, the waveform rows, the panels. Until now a
+    /// folder argument did nothing at all, and restoring a session meant reaching for the
+    /// Open Folder dialog even though the shell already knew which folder was meant.
+    ///
+    /// A source or filelist is one design: open and load it, take its folder as the project
+    /// root, and adopt from that project's session the *view* this file was last left in —
+    /// someone who typed `svboard top.sv` after working on the board should get the board,
+    /// not have to press Alt+B again every time they start.
+    fn open_startup_arg(&mut self, arg: &str) {
+        let p = PathBuf::from(arg);
+        if p.is_dir() {
+            self.open_workspace(&p, true);
+            return;
+        }
+        if !p.is_file() {
+            return;
+        }
+        self.open_file_tab(arg);
+        if arg.ends_with(".sv") || arg.ends_with(".v") || arg.ends_with(".f") {
+            self.load_file(arg);
+            if let Some(r) = p.parent() {
+                self.set_root(r.to_path_buf());
+            }
+            self.restore_file_view(arg);
+        }
+    }
+
+    /// One file's remembered middle view, for a design opened straight from the command
+    /// line rather than through the workspace. Only the view is taken from the session —
+    /// someone who asked for one file did not ask for the six other tabs they had open.
+    fn restore_file_view(&mut self, file: &str) {
+        let Some(root) = self.project_root.clone() else {
+            return;
+        };
+        let Some(s) = session::Session::load(&root) else {
+            return;
+        };
+        self.view_modes = s
+            .view_modes
+            .iter()
+            .filter_map(|(k, v)| Center::from_name(v).map(|c| (k.clone(), c)))
+            .collect();
+        self.view_tab = None;
+        let want = self.view_modes.get(file).copied();
+        if let Some(c) = want {
+            self.set_center(c);
+        }
+    }
+
     /// Open a project folder as the workspace root and restore its saved
     /// session (tabs, design, board, waveforms, panels, terminals). Used by
     /// Open Folder / Open Recent / drag-drop, so reopening a project feels
     /// like VS Code restoring the last session.
     fn open_folder(&mut self, p: std::path::PathBuf) {
+        self.open_workspace(&p, true);
+    }
+
+    /// Make `p` the workspace and put its session back. `remember` adds the folder to Open
+    /// Recent — a gesture a person made from the interface should be remembered, and one a
+    /// test made should not be written into someone's recent list. The session restore is the
+    /// same either way, which is the point of splitting it here.
+    fn open_workspace(&mut self, p: &Path, remember: bool) {
         self.save_session(); // snapshot outgoing project first
-        self.set_root(p.clone());
-        session::push_recent(&p, &self.files.clone());
-        self.refresh_recents();
-        self.restore_session(&p);
+        self.set_root(p.to_path_buf());
+        if remember {
+            session::push_recent(p, &self.files.clone());
+            self.refresh_recents();
+        }
+        self.restore_session(p);
     }
 
     /// Re-read the remembered folders after the list changed on disk.
@@ -21203,6 +21271,155 @@ b11111111 \"
             "and the file that had focus came back showing what it was showing"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `svboard dir/top.sv` opened the file and started in whatever the default middle view
+    /// is, no matter how that file was left the last time it was on screen. The project's
+    /// session knows — the same document Open Folder uses — so it is asked.
+    #[test]
+    fn a_design_named_on_the_command_line_returns_in_the_view_it_was_left_in() {
+        let (mut a, dir) = labelled_leaf_project("startupview");
+        let top = dir.join("top.sv").to_string_lossy().to_string();
+        a.open_file_tab(&top);
+        a.center = Center::Board;
+        a.save_session();
+
+        let mut b = App::blank();
+        b.open_startup_arg(&top);
+        assert!(
+            b.loaded,
+            "the design named on the command line loaded: {}",
+            b.status
+        );
+        assert_eq!(b.project_root.as_deref(), Some(dir.as_path()));
+        assert_eq!(
+            b.center,
+            Center::Board,
+            "the board it was left on comes back; nobody should have to press Alt+B twice a day"
+        );
+
+        // and the other half of the promise: a file left in the code stays in the code
+        let (mut c, dir2) = labelled_leaf_project("startupcode");
+        let t2 = dir2.join("top.sv").to_string_lossy().to_string();
+        c.open_file_tab(&t2);
+        c.center = Center::Source;
+        c.save_session();
+        let mut d = App::blank();
+        d.open_startup_arg(&t2);
+        assert_eq!(d.center, Center::Source, "not the board it was never on");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&dir2).ok();
+    }
+
+    /// The rows a session restored are still in the panel once startup has finished. They
+    /// were not: the command-line handling looped over `self.files` to load any further files,
+    /// and opening a folder had just written the design's own source list into `self.files`, so
+    /// the design was elaborated a second time and every engine-backed row went with the
+    /// design it belonged to — a waveform panel that came up empty for no reason anyone could
+    /// see, on a project that demonstrably had rows when it was closed.
+    #[test]
+    fn opening_a_folder_from_the_shell_keeps_the_rows_the_session_restored() {
+        let dir = tree_project("cliwave");
+        std::fs::create_dir_all(dir.join(".svboard")).unwrap();
+        std::fs::copy("examples/python/counter.sv", dir.join("counter.sv")).unwrap();
+        let f = dir.join("counter.sv").to_string_lossy().to_string();
+        std::fs::write(
+            dir.join(".svboard/session.json"),
+            format!(
+                r#"{{"design":["{f}"],"openFiles":["{f}"],"activeFile":"{f}","viewModes":{{"{f}":"board"}},"waveforms":[{{"name":"clk"}},{{"name":"q","base":"hex"}}]}}"#
+            ),
+        )
+        .unwrap();
+        let mut a = App::blank();
+        a.open_cli_args(&["svboard".to_string(), dir.to_string_lossy().to_string()]);
+        assert!(a.loaded, "the folder's design came up: {}", a.status);
+        assert_eq!(
+            a.watches
+                .iter()
+                .map(|w| w.name.clone())
+                .collect::<Vec<_>>(),
+            vec!["clk", "q"],
+            "and the panel still holds the rows the session put in it"
+        );
+        assert_eq!(
+            a.center,
+            Center::Board,
+            "in the view that file was left in, not the one the default would pick"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A folder argument becomes the workspace, session and all: design, tabs, per-file
+    /// views. The session restore is the same one the Open Folder dialog runs, so there is
+    /// one behaviour, not a command-line approximation of it.
+    #[test]
+    fn a_folder_named_on_the_command_line_adopts_the_workspace_and_its_session() {
+        let (mut a, dir) = labelled_leaf_project("startupfolder");
+        let top = dir.join("top.sv").to_string_lossy().to_string();
+        a.open_file_tab(&top);
+        a.load_file(&top);
+        a.center = Center::Both;
+        a.save_session();
+
+        // Opening a folder also records it in Open Recent, which is a list belonging to the
+        // person using svboard — so for the duration of this test the config directory that
+        // holds it points at a temp folder of the test's own.
+        let _guard = TempConfigDir::new();
+
+        let mut b = App::blank();
+        b.open_startup_arg(&dir.to_string_lossy());
+        assert_eq!(b.project_root.as_deref(), Some(dir.as_path()));
+        assert!(
+            b.loaded,
+            "the design the session remembered came back: {}",
+            b.status
+        );
+        assert!(
+            b.open_files.iter().any(|f| f == &top),
+            "the tabs came back too: {:?}",
+            b.open_files
+        );
+        assert_eq!(b.center, Center::Both, "and the split it was left in");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Points `$XDG_CONFIG_HOME` at a throwaway directory until the test ends, so a test can
+    /// take the path that records a folder in Open Recent without editing the list of folders
+    /// a person actually works in.
+    struct TempConfigDir {
+        dir: PathBuf,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl TempConfigDir {
+        fn new() -> Self {
+            let prev = std::env::var_os("XDG_CONFIG_HOME");
+            let dir = std::env::temp_dir().join(format!(
+                "svboard-cfg-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).ok();
+            // SAFETY: svboard's own tests never read the real config directory — `App::blank`
+            // does not touch it — so the only things reading this variable while the guard is
+            // alive are the assertions of the test that opened it.
+            unsafe { std::env::set_var("XDG_CONFIG_HOME", &dir) };
+            TempConfigDir { dir, prev }
+        }
+    }
+
+    impl Drop for TempConfigDir {
+        fn drop(&mut self) {
+            match &self.prev {
+                // SAFETY: as above — restoring what was there before this test began.
+                Some(v) => unsafe { std::env::set_var("XDG_CONFIG_HOME", v) },
+                None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
+            }
+            std::fs::remove_dir_all(&self.dir).ok();
+        }
     }
 
     /// The claim, checked where it is made: open a file from the tree while the circuit
