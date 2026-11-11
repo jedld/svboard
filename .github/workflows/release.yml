@@ -82,7 +82,11 @@ jobs:
 
   macos:
     name: macOS — app bundle, tarball and disk image
-    runs-on: macos-14
+    # `macos-latest`, not a pinned image name: GitHub retires macOS images on a schedule and a
+    # retired name does not fail loudly, it cancels the job with no runner attached. The
+    # macOS floor the bundle asks for is stated in Info.plist (LSMinimumSystemVersion), which
+    # is the part that should be pinned deliberately.
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:

@@ -7,6 +7,11 @@ name: CI
 
 on:
   push:
+    # Branches only. A `v*` tag push also triggers this workflow otherwise, which spends a
+    # twenty-minute parity/capstone run on a commit that was already gated when it landed on
+    # main; the tag is what the Release workflow is for.
+    branches:
+      - main
   pull_request:
 
 jobs:
