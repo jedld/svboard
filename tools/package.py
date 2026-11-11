@@ -120,9 +120,16 @@ def strip_binary(dst: Path, binary: Path) -> Path:
     out = dst / "svboard"
     shutil.copy2(binary, out)
     os.chmod(out, 0o755)
-    for tool in ("strip", "llvm-strip"):
+    # `--strip-unneeded` is GNU syntax; Apple's strip wants `-x`. Neither is fatal if the
+    # tool is missing — a bigger download is worse than a failed one, but a failed build is
+    # worse than either, so an unknown strip is simply left alone.
+    args_by_tool = {
+        "strip": (["-x"] if platform.system() == "Darwin" else ["--strip-unneeded"]),
+        "llvm-strip": ["--strip-unneeded"],
+    }
+    for tool, args in args_by_tool.items():
         if shutil.which(tool):
-            run([tool, "--strip-unneeded", str(out)], check=False)
+            run([tool, *args, str(out)], check=False)
             break
     return out
 
@@ -338,6 +345,9 @@ fi
 # --- macOS ----------------------------------------------------------------------------
 
 APP_SIZES = [
+    # The names .iconset requires. Only sizes the artwork can actually back are listed: the
+    # logo is 256x256 (assets/icon.rgba), so 512-class entries would be an upscale — an icon
+    # that claims to be sharper than the drawing is a soft lie in a file nobody inspects.
     ("icon_16x16.png", 16),
     ("icon_16x16@2x.png", 32),
     ("icon_32x32.png", 32),
@@ -345,8 +355,6 @@ APP_SIZES = [
     ("icon_128x128.png", 128),
     ("icon_128x128@2x.png", 256),
     ("icon_256x256.png", 256),
-    ("icon_256x256@2x.png", 512),
-    ("icon_512x512.png", 512),
 ]
 
 
@@ -372,11 +380,11 @@ def mac_app(version: str, arch: str, binary: Path, out: Path):
     run([sys.executable, str(ROOT / "assets" / "make-icons.py"), str(pngs)])
     iconset = stage / "AppIcon.iconset"
     iconset.mkdir()
-    picks = {16: pngs / "16x16/apps/svboard.png", 32: pngs / "32x32/apps/svboard.png",
-             48: pngs / "48x48/apps/svboard.png", 64: pngs / "64x64/apps/svboard.png",
-             128: pngs / "128x128/apps/svboard.png", 256: pngs / "256x256/apps/svboard.png"}
     for name, px in APP_SIZES:
-        src = picks.get(px if px in picks else 256)
+        # the same rasters the Linux packaging installs, in hicolor's layout
+        src = pngs / f"{px}x{px}" / "apps" / "svboard.png"
+        if not src.is_file():
+            sys.exit(f"assets/make-icons.py did not produce {src}")
         shutil.copy2(src, iconset / name)
     run(["iconutil", "-c", "icns", "-o", str(res / "AppIcon.icns"), str(iconset)])
     (app / "Contents" / "Info.plist").write_bytes(
@@ -492,11 +500,18 @@ def main():
     machine_name = machine.get(platform.machine(), platform.machine().lower())
     arch = a.arch or machine_name
 
-    tar_wanted = a.tar or a.all
-    deb_wanted = a.deb or a.all
-    mac_wanted = a.mac or (a.all and host == "Darwin")
-    if host != "Linux" and (tar_wanted or deb_wanted):
+    linux = host == "Linux"
+    # `--all` means "whatever this host can produce", not "everything". A .deb built on
+    # macOS and a .dmg built on Linux are both fictions — a Linux binary needs Linux headers
+    # and an icns needs Apple's tools — so asking for the other platform's artifact is an
+    # error, while `--all` on either host quietly does its own half.
+    tar_wanted = a.tar or (a.all and linux)
+    deb_wanted = a.deb or (a.all and linux)
+    mac_wanted = a.mac or (a.all and not linux)
+    if (a.tar or a.deb) and not linux:
         sys.exit("--tar/--deb build Linux artifacts; run them on Linux (or in CI)")
+    if a.mac and linux:
+        print("--mac needs a macOS host (iconutil/codesign/hdiutil): skipping the mac artifacts")
 
     made = []
     print(f"packaging svboard {version} ({describe()}) for {host} {arch}")
