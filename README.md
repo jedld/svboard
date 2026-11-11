@@ -102,7 +102,9 @@ sheet edge, and gives up in the honest direction when there is nowhere clean to 
 <sub>The waveform panel records as you step or run: rows for as many bits or buses as you like, each with its own
 base (binary, hex, signed, ASCII), optional inversion, alias and colour; a cursor that reads the value at the
 pointer; markers, edge jumps, and search that lands on the edge where a signal first changed. Rows are addressed
-by <em>signal name</em>, which is why they survive a re-elaboration, a session reload and a saved-state restore.
+by <em>signal name</em>, which is what lets a project reopen, a session reload and a saved-state
+restore put the rows back. A design that is re-elaborated is a different design, and the live rows
+go with it — that is honest, not a loss — so the panel keeps them by name for the way back.
 The panel also reads VCD — including one written by Icarus — so an existing dump is a waveform you can inspect
 without a second program.</sub>
 
@@ -163,7 +165,7 @@ comparison is not a guess.
 | `#delay` processes, event regions, `always @(posedge clk) #1`, absolute time | ✓ | ✗ — the engine settles combinational logic, then takes an edge; delays are warned about, not scheduled |
 | Four-state resolution: a floating bus reads `z`, two drivers fighting read `x` | ✓ | ✗ — two-state engine; unknowns propagate where the front end can carry them, but bus resolution is a known gap |
 | Verilog/SystemVerilog breadth | large, with its own SV gaps | a smaller synthesizable subset; what is not modelled is **reported**, not quietly approximated |
-| Speed on a large design | compiled to bytecode | an interpreter; sized for designs you are trying to understand, not for regressions over night |
+| Speed on a large design | compiled to bytecode | an interpreter; sized for the designs you are trying to understand, not for an overnight regression farm |
 
 Where the gaps are known they stay in the test suite instead of being deleted from it:
 
