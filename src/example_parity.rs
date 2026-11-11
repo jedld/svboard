@@ -222,6 +222,9 @@ fn timed_fractional_nba_matches_icarus() {
     };
     let d = loc(&sim, "d", 1);
     let q = loc(&sim, "q", 6);
+    // The reference testbench does `dut.q = 0;` at time 0, so a bit whose nonblocking
+    // assignment has not come due reads 0 rather than the x an untouched reg starts at.
+    sim.set_val(&q, Val::from_i128(0, 6));
     sim.set_val(&d, Val::from_i128(1, 1));
     sim.step_half();
     sim.set_val(&d, Val::from_i128(0, 1));
@@ -268,6 +271,9 @@ fn timed_integer_delay_expressions_match_icarus() {
     };
     let d = loc(&sim, "d", 1);
     let q = loc(&sim, "q", 5);
+    // The reference testbench does `dut.q = 0;` at time 0, so a bit whose nonblocking
+    // assignment has not come due reads 0 rather than the x an untouched reg starts at.
+    sim.set_val(&q, Val::from_i128(0, 5));
     sim.set_val(&d, Val::from_i128(1, 1));
     sim.step_half();
     sim.set_val(&d, Val::from_i128(0, 1));
@@ -408,6 +414,13 @@ fn timed_trace_clock_phases_match_icarus() {
     sim.reset();
     sim.set_clock_rate_mhz(50.0).unwrap();
     let count = sim.scopes[sim.top].signals["count"];
+    // The reference testbench declares `reg [1:0] count = 0;`. svboard's design in this test is
+    // written without that initialiser, so the counter starts unknown and the first "before"
+    // snapshot disagrees with the oracle for a reason that has nothing to do with phase ordering.
+    sim.set_val(
+        &Loc { sig: count, path: vec![], lo: 0, w: 2 },
+        Val::from_i128(0, 2),
+    );
     let mut actual = Vec::new();
     for _ in 0..6 {
         let next_fs = (sim.time_ns + sim.clk_period / 2.0) * 1_000_000.0;
