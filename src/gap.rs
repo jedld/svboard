@@ -694,14 +694,35 @@ pub fn cli(args: &[String]) -> i32 {
             || !crashed.is_empty()
             || !cascaded.is_empty()
             || !missing.is_empty()
-            || !unjudged.is_empty())
-    
+            || !unjudged.is_empty()
+            // A claim that understates the engine is drift in the other direction: the matrix
+            // is only worth reading if it says what the engine does, and leaving `modelled`
+            // written as `quietly-accepted` is how a fixed defect keeps being reported as one.
+            || !improved.is_empty())
     {
-        // Informational by default (M0): the matrix exists to be looked at. Required once
-        // the quietly-accepted cells are gone, which is what M1 is for.
+        if required {
+            // The gate M0 promised: once nothing is answered in silence, a run that lets a
+            // cell go quiet again — or a claim that no longer matches the engine — is a
+            // failure rather than a table a person is expected to read carefully.
+            eprintln!(
+                "gap: required, and the matrix is not clean: {} regressed, {} answered quietly, \
+                 {} crashed, {} refused in cascades, {} manifest/probe mismatch(es), {} probe(s) \
+                 with no claim, {} claim(s) understating what the engine now does \
+                 (`make gap-bless` rewrites them from a measurement)",
+                regressed.len(),
+                quiet.len(),
+                crashed.len(),
+                cascaded.len(),
+                missing.len(),
+                unjudged.len(),
+                improved.len()
+            );
+            return 1;
+        }
         println!(
-            "\nnot required yet: SVBOARD_GAP_REQUIRED turns this into a failure once the \
-             quietly-accepted cells are gone."
+            "\nnot required by this run: `make gap-check` (SVBOARD_GAP_REQUIRED=1) turns the \
+             regressions, quietly-accepted cells, crashes, cascading refusals and manifest drift \
+             above into a failure."
         );
     }
     0

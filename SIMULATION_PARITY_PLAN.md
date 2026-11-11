@@ -325,6 +325,35 @@ What is left quiet is one group, not four defects: net resolution and elaboratio
 port read through its parent, an `inout` driven from inside the child, contending drivers
 resolving `z` where Icarus says `x`, and a parameter-override digit. Section 2 is the fix.
 
+**M1's quiet-cell list is closed, and the scoreboard is a gate.** The four remaining quiet cells
+turned out to have one cause each, and three of the four were not what they looked like:
+
+```
+modelled 24   modelled+note 1   refused 9   approximated 6   no oracle 4   ACCEPTED QUIETLY 0
+```
+
+- Contention read `z` and the `inout` read `x` because **`initial #0 $display(...)` was losing
+  its `#0`**: the block header consumed the `#` and its number itself, so the print ran before
+  any settle. The delay node is kept now, and both cells agree with Icarus.
+- A child signal read as `u.q` was resolved by searching the *parent* for a signal called `q`,
+  failing, and answering a 32-bit zero. `.`-chains rooted at an instance name now walk the
+  instance tree (`u.q`, `u.inner.z`, `u.WIDTH`), in both directions — a testbench writing
+  `u.count = 0` writes the child's storage — and a chain that walks off the end reads unknown
+  with a note naming it.
+- A parameter given by position, `wide #(4) u(...)`, was skipped token by token in the
+  instantiation parser, so the child kept its default with nothing said. Positional overrides
+  fill the declaration order; a named override naming no parameter of the module is reported.
+- `package_scope` went from *modelled* to *quiet* when the `#0` fix landed — and the regression
+  was the probe's fault, not the engine's: with `always @(*)` and a constant on the right,
+  Icarus warns "found no sensitivities" and answers `xx`. The probe now drives with a continuous
+  assignment. Three probes were rewritten for that reason (this one, `param_override`,
+  `hierarchical_ref`), each with a comment saying what the old version measured instead.
+
+`make gap-check` (`SVBOARD_GAP_REQUIRED=1`) is now the CI step, and the flag was wired into the
+exit code that whole time without ever returning non-zero for the conditions it claimed to
+check — a gate that cannot fail is worse than no gate, so it was tested by lowering one claim
+and watching the run go red.
+
 The four no-oracle cells are honest rather than tidy: `interface`/`modport`,
 `case … inside`, associative arrays and DPI — Icarus 12.0 cannot compile them either, so the
 reference tool is not a superset in those rows, which is worth knowing before writing the

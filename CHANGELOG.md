@@ -59,6 +59,20 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **A testbench can reach into an instance.** `u.q`, `u.inner.z` and `u.WIDTH` now walk the
+  instance tree, in both directions: a parent reading a child's signal sees the child's signal at
+  the child's width, and a testbench writing `u.count = 0` writes the child's storage. A `.` after
+  a name parses as a field select in the grammar, which is right for `pkt.valid` and wrong for a
+  reference into `u`; what tells them apart is the elaborated tree — the root either names an
+  instance or it does not. A chain that walks off the end of the tree reads unknown and is named
+  in a note, because the alternative was a 32-bit zero, which is how a testbench poking at
+  `dut.state_reg` concluded the machine was idle.
+
+- **A parameter override written by position.** `wide #(4) u(...)` fills the module's parameter
+  list in declaration order, next to the named form `#(.V(4))`. A named override that names no
+  parameter of the module, and a positional list longer than the parameter list, are reported:
+  both used to leave the default in place with nothing to read back.
+
 - **A `case` answers to the keyword it was written with.** `casez` treats a `z` or `?` in an
   arm's label as a don't-care, `casex` treats `x`, `z` and `?` that way, and `case … inside`
   matches like `casex`. The case expression's own unknowns are never excused — only the label's
@@ -95,6 +109,27 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   required gate once the quiet cells are gone.
 
 ### Fixed
+
+- **`initial #0 $display(...)` lost its `#0`.** The block header consumed the `#` and its number
+  before parsing the statement, so the request for one delta disappeared and the print read
+  whatever happened to be stored: two contending drivers reported `z` instead of `x`, an `inout`
+  driven inside a child reported `x`, a package constant driving a combinational assignment
+  reported `x`. The delay node is kept now, and `stmt_needs_time` — which already knows that a
+  literal zero does not move time — is what decides whether the block is still initialisation.
+
+- **The gap scoreboard's gate could not fail.** `make gap-check` set `SVBOARD_GAP_REQUIRED=1`,
+  and the flag was checked for a missing `iverilog` and then never consulted again: regressions,
+  quietly-accepted cells, crashes, cascading refusals and manifest drift printed their table and
+  exited 0. It fails now, which was confirmed by lowering one probe's claim and watching the run
+  go red — an understated claim counts, because a matrix that says less than the engine does is
+  how a fixed defect keeps being reported as one.
+
+- **Three probes were measuring Icarus, not svboard.** `package_scope`, `param_override` and
+  `hierarchical_ref` drove their outputs with `always @(*)` on a constant right-hand side, which
+  Icarus refuses to trigger ("found no sensitivities so it will never trigger") and answers `xx`.
+  They drive with continuous assignments now, each carrying a comment about what the old form
+  actually measured. The one that mattered: `package_scope` looked like a regression the moment
+  `#0` started flushing, and was not.
 
 - **A `?` digit in a based literal was quietly a zero.** The parser knew `4'b1?0?` was one
   token, and the value path only looked for `x` and `z` when deciding whether a literal needed

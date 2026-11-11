@@ -45,8 +45,9 @@ reason it exists:
 - **A construct is never accepted in silence.** If svboard parses something and answers
   differently from the oracle without saying anything, that cell is `quietly-accepted`, and
   fixing the behaviour *or* refusing the construct where it is written are both acceptable —
-  leaving it is not. Eight cells were in that state when the scoreboard was introduced, and four
-  remain — which is a fact about the project, not a passing grade.
+  leaving it is not. Eight cells were in that state when the scoreboard was introduced; none are
+  left, which is why `make gap-check` is a required CI step and `make gap` is what to run before
+  touching the front end or the engine.
 - **The manifest is a ratchet, and it changes in the same commit as the behaviour.** Fixing a
   construct moves its claim (`make gap --bless` measures the move); a claim that no longer
   matches what the engine does — in either direction — is reported. Do not lower a claim to

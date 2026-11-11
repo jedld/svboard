@@ -108,9 +108,9 @@
     {
       "file": "hierarchical_ref.sv",
       "construct": "hierarchical ref",
-      "claim": "quietly-accepted",
+      "claim": "modelled",
       "max_errors": 0,
-      "note": "reading a child's port from its parent is unresolved and answers zero/z with nothing said, where Icarus answers x. An unresolved name should read x and say so."
+      "note": "`u.q` walks the instance tree to the child's signal, at the child's width, and `u.PARAM` reads the child's parameter. A `.` chain rooted at something that is not an instance stays a field select, so `pkt.valid` is untouched; a chain that walks off the end reads unknown and is named in a note."
     },
     {
       "file": "indexed_part.sv",
@@ -129,9 +129,9 @@
     {
       "file": "inout_port.sv",
       "construct": "inout port",
-      "claim": "quietly-accepted",
+      "claim": "modelled",
       "max_errors": 0,
-      "note": "a child driving a net through an inout port leaves the net x here: net resolution across inout ports is section 2 of the parity plan, and this probe is one of the two fixtures it has to turn green."
+      "note": "A child's `assign` on its `inout` reaches the parent net and the parent's read sees it. The wrong answer here had the same cause as the contention probe: the flush at the head of the `initial` was discarded, so the display read a net mid-settle."
     },
     {
       "file": "interface_modport.sv",
@@ -143,9 +143,9 @@
     {
       "file": "multi_driver.sv",
       "construct": "multi driver",
-      "claim": "quietly-accepted",
+      "claim": "modelled",
       "max_errors": 0,
-      "note": "two strong drivers of opposite value should resolve to x; svboard resolves z. Section 2 of the parity plan, and a case the existing parity fixtures do not cover."
+      "note": "Two disagreeing strong drivers resolve to `x`; a driver with a release keeps its value. This read `z` for a reason that was not about drivers at all: `initial #0 $display(...)` had its `#0` parsed away at the block header, so the print ran before any settle."
     },
     {
       "file": "named_block_decl.sv",
@@ -166,14 +166,14 @@
       "construct": "package scope",
       "claim": "modelled",
       "max_errors": 0,
-      "note": "measured against Icarus; modelled as of this run"
+      "note": "The scope operator resolves through the package. Written with `always @(*)` and a constant on the right, Icarus warned \"found no sensitivities\" and answered `xx` \u2014 the probe was measuring Icarus's sensitivity list, so the driver is a continuous assignment."
     },
     {
       "file": "param_override.sv",
       "construct": "param override",
-      "claim": "quietly-accepted",
+      "claim": "modelled",
       "max_errors": 0,
-      "note": "both engines answer unknown; the digits disagree (`zz` against Icarus `xx`). Worth a look: an undriven port should read x, and z where nothing drives it means a port that was never connected."
+      "note": "Positional overrides (`wide #(4) u(...)`) fill the module's parameter list in declaration order; named overrides match by name, and a name that is not a parameter of the module is reported rather than dropped. The probe used `always @(*)` with a constant right-hand side, which Icarus refuses to trigger \u2014 the driver is a continuous assignment now so the oracle says something."
     },
     {
       "file": "plain_initial.sv",
