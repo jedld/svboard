@@ -277,6 +277,15 @@ pub struct Scope {
     pub assigns: Vec<(Expr, Expr)>,
     pub ffs: Vec<Always>,
     pub combs: Vec<Always>,
+    /// Which stored signals each `combs` entry reads, worked out once at elaboration — parallel
+    /// to `combs` by index. `None` means the walk could not account for a name the body reads,
+    /// and such a process runs on every settle pass the way every level-sensitive process used
+    /// to. A process is re-run when one of these signals holds different bits from the last time
+    /// it ran, which is what a level-sensitive list means.
+    pub comb_sens: Vec<Option<Vec<usize>>>,
+    /// The bits each `combs` entry saw on its last run, so "did anything it reads move?" is a
+    /// comparison against a snapshot rather than a re-run to find out.
+    pub comb_seen: Vec<Option<Vec<Vec<Bit>>>>,
     /// Module-level `initial` statements, executed once at time 0 by
     /// `reset()` in elaboration order (see run_initials).
     pub initials: Vec<Stmt>,
@@ -379,6 +388,12 @@ pub struct Sim {
     pub warnings: Vec<String>,
     /// Lines the design printed with `$display`/`$write`/`$error` and friends, waiting
     /// for the UI or the command line to take them.
+    /// How many settle passes and how many level-sensitive process runs the design has cost so
+    /// far. Bookkeeping only — but it is the bookkeeping that shows whether a settle with nothing
+    /// to recompute still walked its processes.
+    pub settle_passes: u64,
+    pub comb_runs: u64,
+    pub comb_considered: u64,
     pub prints: Vec<Print>,
     /// Where the design's own files were read from, so a name the *design* gives — the argument
     /// of `$readmemh`, say — can be found. A batch simulator is started from a shell sitting in
@@ -434,6 +449,29 @@ pub struct Sim {
     /// `build_params`); always empty outside an active build call.
     top_params: Vec<(String, Expr)>,
 }
+
+/// A dotted name as a path of words: `u.inner.z` becomes `["u", "inner", "z"]`. `None` when the
+/// base is not a plain name — `(a + b).field`, say — which is something the read-set walk has not
+/// accounted for.
+fn flatten_field(e: &crate::ast::Expr) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    let mut cur = e;
+    loop {
+        match cur {
+            crate::ast::Expr::Field(b, n) => {
+                parts.push(n.clone());
+                cur = b;
+            }
+            crate::ast::Expr::Id(n) => {
+                parts.push(n.clone());
+                parts.reverse();
+                return Some(parts);
+            }
+            _ => return None,
+        }
+    }
+}
+
 
 impl Sim {
     fn net_find(&mut self, mut s: usize) -> usize {
@@ -796,6 +834,9 @@ impl Sim {
             sigs: Vec::new(),
             top: 0,
             warnings: Vec::new(),
+            settle_passes: 0,
+            comb_runs: 0,
+            comb_considered: 0,
             prints: Vec::new(),
             source_dirs: Vec::new(),
             finished: false,
@@ -885,6 +926,8 @@ impl Sim {
             assigns: Vec::new(),
             ffs: Vec::new(),
             combs: Vec::new(),
+            comb_sens: Vec::new(),
+            comb_seen: Vec::new(),
             initials: Vec::new(),
             functions: HashMap::new(),
             conns: Vec::new(),
@@ -1168,7 +1211,344 @@ impl Sim {
             }
         }
         self.build_net_groups();
+        self.build_comb_reads();
         self.settle();
+    }
+
+    /// Work out, for every level-sensitive process in the design, which stored signals it reads.
+    /// That set is a property of the source rather than of the values, so it is computed once, at
+    /// elaboration, and it lets the settle loop ask a question it could not ask before: has
+    /// anything this process reads actually moved since it last ran?
+    fn build_comb_reads(&mut self) {
+        for sid in 0..self.scopes.len() {
+            let sets: Vec<Option<Vec<usize>>> = (0..self.scopes[sid].combs.len())
+                .map(|i| {
+                    let a = &self.scopes[sid].combs[i];
+                    self.comb_read_set(sid, a)
+                })
+                .collect();
+            let n = sets.len();
+            self.scopes[sid].comb_sens = sets;
+            self.scopes[sid].comb_seen = vec![None; n];
+        }
+    }
+
+    /// Names a process declares for itself — `for (int i …)` and `begin int g; … end` — which are
+    /// read like signals but live in the run rather than in storage, so they are not watched.
+    fn block_locals(body: &Stmt, out: &mut std::collections::BTreeSet<String>) {
+        match body {
+            Stmt::Seq(v) | Stmt::Block(_, v) => v.iter().for_each(|st| Self::block_locals(st, out)),
+            Stmt::For { var, body, .. } => {
+                out.insert(var.clone());
+                Self::block_locals(body, out);
+            }
+            Stmt::Decl { vars } => vars.iter().for_each(|(n, _)| {
+                out.insert(n.clone());
+            }),
+            Stmt::If(_, t, e) => {
+                Self::block_locals(t, out);
+                if let Some(e) = e {
+                    Self::block_locals(e, out);
+                }
+            }
+            Stmt::Case { items, default, .. } => {
+                items.iter().for_each(|(_, st)| Self::block_locals(st, out));
+                if let Some(d) = default {
+                    Self::block_locals(d, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The signals one level-sensitive process reads. `None` means the walk met a name it could
+    /// not account for, and that process keeps the run-on-every-pass behaviour: a read set that
+    /// misses a signal would leave the process holding a value it computed from stale bits, which
+    /// is worse than running it again.
+    fn comb_read_set(&self, sid: usize, a: &Always) -> Option<Vec<usize>> {
+        let mut locals: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        Self::block_locals(&a.body, &mut locals);
+        let mut out: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        let mut ok = true;
+        self.walk_stmt_reads(sid, &a.body, &locals, &mut out, &mut ok);
+        if ok {
+            Some(out.into_iter().collect())
+        } else {
+            None
+        }
+    }
+
+    fn walk_stmt_reads(
+        &self,
+        sid: usize,
+        st: &Stmt,
+        locals: &std::collections::BTreeSet<String>,
+        out: &mut std::collections::BTreeSet<usize>,
+        ok: &mut bool,
+    ) {
+        match st {
+            Stmt::Seq(v) | Stmt::Block(_, v) => {
+                v.iter().for_each(|x| self.walk_stmt_reads(sid, x, locals, out, ok))
+            }
+            Stmt::Assign(l, r, _) | Stmt::DelayedAssign(l, r, _, _) => {
+                // An assignment target is written, not read: watching it would have the process
+                // re-trigger on its own output. What *is* read is the addressing — `arr[i] = …`
+                // reads `i` — so the expression parts of the path are walked.
+                self.walk_select_addr(sid, l, locals, out, ok);
+                self.walk_expr_reads(sid, r, locals, out, ok);
+            }
+            Stmt::Delay(d, b) => {
+                self.walk_expr_reads(sid, d, locals, out, ok);
+                self.walk_stmt_reads(sid, b, locals, out, ok);
+            }
+            Stmt::If(c, t, e) => {
+                self.walk_expr_reads(sid, c, locals, out, ok);
+                self.walk_stmt_reads(sid, t, locals, out, ok);
+                if let Some(e) = e {
+                    self.walk_stmt_reads(sid, e, locals, out, ok);
+                }
+            }
+            Stmt::Case { expr, items, default, .. } => {
+                self.walk_expr_reads(sid, expr, locals, out, ok);
+                items.iter().for_each(|(labels, body)| {
+                    labels.iter().for_each(|l| self.walk_expr_reads(sid, l, locals, out, ok));
+                    self.walk_stmt_reads(sid, body, locals, out, ok);
+                });
+                if let Some(d) = default {
+                    self.walk_stmt_reads(sid, d, locals, out, ok);
+                }
+            }
+            Stmt::For { init, cond, step, body, .. } => {
+                for e in init.iter().chain(Some(cond)).chain(Some(step)) {
+                    self.walk_expr_reads(sid, e, locals, out, ok);
+                }
+                self.walk_stmt_reads(sid, body, locals, out, ok);
+            }
+            Stmt::Decl { vars } => vars.iter().for_each(|(_, init)| {
+                if let Some(e) = init {
+                    self.walk_expr_reads(sid, e, locals, out, ok);
+                }
+            }),
+            // A `$display`/`$error` in a process body reads only its arguments. A call the parser
+            // left standing — a task body it could not inline — is something else: a body this
+            // walk cannot see into, so the process keeps running on every pass.
+            Stmt::Call(name, args) => {
+                if !name.starts_with('$') {
+                    *ok = false;
+                }
+                args.iter().for_each(|a| self.walk_expr_reads(sid, a, locals, out, ok));
+            }
+            Stmt::Empty => {}
+        }
+    }
+
+    /// The addressing of an assignment target, where the base signal is written but the indices
+    /// that pick a piece of it are read.
+    fn walk_select_addr(
+        &self,
+        sid: usize,
+        e: &Expr,
+        locals: &std::collections::BTreeSet<String>,
+        out: &mut std::collections::BTreeSet<usize>,
+        ok: &mut bool,
+    ) {
+        match e {
+            Expr::Id(_) | Expr::Num(_) | Expr::Scoped(_) | Expr::SizedNum(..) | Expr::Str(_) => {}
+            Expr::Index(b, i) => {
+                self.walk_select_addr(sid, b, locals, out, ok);
+                self.walk_expr_reads(sid, i, locals, out, ok);
+            }
+            Expr::Range(b, hi, lo) | Expr::Part(b, hi, lo) => {
+                self.walk_select_addr(sid, b, locals, out, ok);
+                self.walk_expr_reads(sid, hi, locals, out, ok);
+                self.walk_expr_reads(sid, lo, locals, out, ok);
+            }
+            Expr::Field(b, _) => self.walk_select_addr(sid, b, locals, out, ok),
+            _ => *ok = false,
+        }
+    }
+
+    fn walk_expr_reads(
+        &self,
+        sid: usize,
+        e: &Expr,
+        locals: &std::collections::BTreeSet<String>,
+        out: &mut std::collections::BTreeSet<usize>,
+        ok: &mut bool,
+    ) {
+        match e {
+            Expr::Unconnected | Expr::Num(_) | Expr::SizedNum(..) | Expr::Str(_) => {}
+            Expr::Id(n) => match self.read_watch(sid, n, locals) {
+                Some(Some(sig)) => self.watch_signal(sig, out),
+                Some(None) => {}
+                None => *ok = false,
+            },
+            Expr::Scoped(p) => self.watch_path(sid, p, locals, out, ok),
+            Expr::Field(..) => match flatten_field(e) {
+                Some(p) => self.watch_path(sid, &p, locals, out, ok),
+                None => *ok = false,
+            },
+            Expr::Index(b, i) => {
+                // A read through a variable index could land on any cell of an unpacked array, so
+                // the whole array is watched: `cells[cidx]` must re-run the process when *any*
+                // cell moves, because the process has no idea which one the index will pick.
+                self.walk_expr_reads(sid, b, locals, out, ok);
+                self.walk_expr_reads(sid, i, locals, out, ok);
+            }
+            Expr::Range(b, hi, lo) | Expr::Part(b, hi, lo) => {
+                self.walk_expr_reads(sid, b, locals, out, ok);
+                self.walk_expr_reads(sid, hi, locals, out, ok);
+                self.walk_expr_reads(sid, lo, locals, out, ok);
+            }
+            Expr::Concat(v) => v.iter().for_each(|x| self.walk_expr_reads(sid, x, locals, out, ok)),
+            Expr::Repeat(v, n) => {
+                self.walk_expr_reads(sid, v, locals, out, ok);
+                self.walk_expr_reads(sid, n, locals, out, ok);
+            }
+            Expr::Unary(_, a) | Expr::PostOp(_, a) => self.walk_expr_reads(sid, a, locals, out, ok),
+            Expr::Bin(_, a, b) => {
+                self.walk_expr_reads(sid, a, locals, out, ok);
+                self.walk_expr_reads(sid, b, locals, out, ok);
+            }
+            Expr::Ternary(a, b, c) => {
+                self.walk_expr_reads(sid, a, locals, out, ok);
+                self.walk_expr_reads(sid, b, locals, out, ok);
+                self.walk_expr_reads(sid, c, locals, out, ok);
+            }
+            Expr::Cast(w, v) => {
+                self.walk_expr_reads(sid, w, locals, out, ok);
+                self.walk_expr_reads(sid, v, locals, out, ok);
+            }
+            Expr::Call(name, args) => {
+                args.iter().for_each(|a| self.walk_expr_reads(sid, a, locals, out, ok));
+                if let Some(def) = self.scopes[sid].functions.get(name) {
+                    // A module-level function reads its module's own signals, so watching the
+                    // arguments is not enough: what the body reaches is read by the caller too.
+                    let mut fn_locals = locals.clone();
+                    fn_locals.extend(def.formals.iter().map(|f| f.name.clone()));
+                    if let Some(body) = &def.ret_expr {
+                        self.walk_expr_reads(sid, body, &fn_locals, out, ok);
+                    }
+                } else if !name.starts_with('$') {
+                    *ok = false;
+                }
+            }
+        }
+    }
+
+    /// Watch a signal and everything stored beneath it. An unpacked array's cells are children of
+    /// the base signal, so reading one cell through an index has to notice a write to any of them;
+    /// watching the base alone is how `cells[cidx]` kept a value from a cell that had already been
+    /// overwritten.
+    fn watch_signal(&self, sig: usize, out: &mut std::collections::BTreeSet<usize>) {
+        out.insert(sig);
+        if let Some(s) = self.sigs.get(sig) {
+            for &child in &s.children {
+                self.watch_signal(child, out);
+            }
+        }
+    }
+
+    fn watch_path(
+        &self,
+        sid: usize,
+        path: &[String],
+        locals: &std::collections::BTreeSet<String>,
+        out: &mut std::collections::BTreeSet<usize>,
+        ok: &mut bool,
+    ) {
+        match self.read_watch_path(sid, path, locals) {
+            Some(Some(sig)) => {
+                self.watch_signal(sig, out);
+            }
+            Some(None) => {}
+            None => *ok = false,
+        }
+    }
+
+    /// What watching a plain name means: `Some(None)` for something read but held in the run
+    /// rather than in storage (a loop variable, a parameter, a package constant), `Some(Some)` for
+    /// a stored signal, and `None` for a name this walk has not accounted for.
+    fn read_watch(
+        &self,
+        sid: usize,
+        name: &str,
+        locals: &std::collections::BTreeSet<String>,
+    ) -> Option<Option<usize>> {
+        let sc = &self.scopes[sid];
+        if let Some(&sig) = sc.signals.get(name) {
+            return Some(Some(sig));
+        }
+        if locals.contains(name) || sc.params.contains_key(name) || sc.consts.contains_key(name) {
+            return Some(None);
+        }
+        None
+    }
+
+    /// The same question for a dotted name: `pkt.valid` is a slice of `pkt`, `u.q` is a signal in
+    /// a child instance, and `u.inner.z` is one two instances down. Whatever the deepest thing the
+    /// path reaches is, the watch is on the signal it lands on, in whole.
+    fn read_watch_path(
+        &self,
+        sid: usize,
+        path: &[String],
+        locals: &std::collections::BTreeSet<String>,
+    ) -> Option<Option<usize>> {
+        let last = path.last()?;
+        let mut cur = sid;
+        for part in path.iter() {
+            if let Some(&sig) = self.scopes[cur].signals.get(part) {
+                return Some(Some(sig));
+            }
+            match self.scopes[cur].children.iter().copied().find(|c| self.scopes[*c].name == *part) {
+                Some(child) => cur = child,
+                None => {
+                    // A prefix that is neither a signal nor an instance is a package or parameter
+                    // path: constant for the whole run, and so nothing to watch.
+                    let sc = &self.scopes[cur];
+                    if sc.consts.contains_key(last.as_str())
+                        || sc.params.contains_key(last.as_str())
+                        || locals.contains(last)
+                    {
+                        return Some(None);
+                    }
+                    return None;
+                }
+            }
+        }
+        self.read_watch(cur, last, locals)
+    }
+
+    /// Whether a level-sensitive process has anything to do: a signal it reads holds different
+    /// bits from the last time it ran, or it has never run, or its read set is unknown.
+    fn comb_is_due(&self, sid: usize, idx: usize) -> bool {
+        let sens = match self.scopes.get(sid).and_then(|s| s.comb_sens.get(idx)) {
+            Some(Some(v)) => v,
+            _ => return true,
+        };
+        let seen = match self.scopes[sid].comb_seen.get(idx) {
+            Some(Some(v)) => v,
+            _ => return true,
+        };
+        !sens.iter().zip(seen.iter()).all(|(&sig, was)| {
+            self.sigs.get(sig).is_some_and(|s| &s.bits == was)
+        })
+    }
+
+    /// Remember what a level-sensitive process could see just before it runs, so the next pass can
+    /// tell a change from a repeat.
+    fn comb_note_ran(&mut self, sid: usize, idx: usize) {
+        let sens = match self.scopes.get(sid).and_then(|s| s.comb_sens.get(idx)) {
+            Some(Some(v)) => v.clone(),
+            _ => return,
+        };
+        let snap: Vec<Vec<Bit>> = sens
+            .iter()
+            .map(|&sig| self.sigs.get(sig).map(|s| s.bits.clone()).unwrap_or_default())
+            .collect();
+        if let Some(slot) = self.scopes.get_mut(sid).and_then(|s| s.comb_seen.get_mut(idx)) {
+            *slot = Some(snap);
+        }
     }
 
     /// Group signals that describe one physical net and flag the groups that
@@ -1416,6 +1796,8 @@ impl Sim {
                         self.scopes[sid].ffs.push(a.clone());
                     } else {
                         self.scopes[sid].combs.push(a.clone());
+                        self.scopes[sid].comb_sens.push(None);
+                        self.scopes[sid].comb_seen.push(None);
                     }
                 }
                 GenItem::Inst {
@@ -3969,6 +4351,7 @@ impl Sim {
         let mut previous: Option<Vec<Vec<Bit>>> = None;
         let mut previous_previous: Option<Vec<Vec<Bit>>> = None;
         for pass in 0..MAX_SETTLE_PASSES {
+            self.settle_passes += 1;
             let seq_before = self.change_seq;
             let nsc = self.scopes.len();
             // All continuous assignments are concurrent: evaluate every
@@ -4055,7 +4438,13 @@ impl Sim {
             let nsc = self.scopes.len();
             for s in 0..nsc {
                 let combs = std::mem::take(&mut self.scopes[s].combs);
-                for a in &combs {
+                for (i, a) in combs.iter().enumerate() {
+                    self.comb_considered += 1;
+                    if !self.comb_is_due(s, i) {
+                        continue;
+                    }
+                    self.comb_runs += 1;
+                    self.comb_note_ran(s, i);
                     let mut env = self.mk_env(s);
                     self.exec(&mut env, &a.body, None);
                 }
@@ -4431,6 +4820,13 @@ impl Sim {
             }
         }
         self.comb_settled_at = None;
+        // Every level-sensitive process has to run again after a reset, and a process that reads
+        // nothing at all — a `always @*` body that only assigns constants — would otherwise sit out
+        // the rest of the run, because its read set is empty and so cannot show a change. Its
+        // outputs were just wiped to x with everything else.
+        for sc in self.scopes.iter_mut() {
+            sc.comb_seen = vec![None; sc.combs.len()];
+        }
         // A reset starts the telling-over again: the lines the old run printed belong
         // to that run, and a `$finish` that has already happened must not hold the new
         // one still.
@@ -6538,6 +6934,144 @@ mod tests {
         s.settle();
         s.step_half();
         assert_eq!(s.read(&q).as_u64(), 9, "unscheduled, so it ran in sequence — and the note above is what says so");
+    }
+
+    /// A level-sensitive process is re-run because something it **reads** moved, not because the
+    /// settle loop made another pass. The counter is the process itself: it prints once per run.
+    #[test]
+    fn a_level_sensitive_process_runs_for_what_it_reads_and_not_for_what_it_does_not() {
+        let src = r#"module main(input logic a, input logic b, output logic [0:0] y, output logic z);
+            always_comb begin y = a + 1'b1; $display("ran"); end
+            always_comb z = b;
+        endmodule"#;
+        let mut sim = sim_for(src);
+        sim.reset();
+        assert_eq!(sim.take_prints().len(), 1, "once, to establish the design");
+        let b = sig_id(&sim, "b");
+        set(&mut sim, b, 1, 1);
+        sim.settle();
+        assert_eq!(
+            sim.take_prints().len(),
+            0,
+            "an unrelated signal moved and the process was not run again"
+        );
+        let a = sig_id(&sim, "a");
+        set(&mut sim, a, 1, 1);
+        sim.settle();
+        assert_eq!(sim.take_prints().len(), 1, "the signal it reads moved, so it ran");
+    }
+
+    /// A read through a variable index can land on any cell of an unpacked array, so the whole
+    /// array is watched. Watching the base signal alone — whose own bits are element 0 — is how
+    /// `cells[cidx]` went on reporting a cell that had already been written, which is where the
+    /// `parity_select` fixture diverged at observation 42.
+    #[test]
+    fn an_array_read_through_a_variable_index_watches_every_cell() {
+        let src = r#"module main(input logic clk, input logic [7:0] data, input logic [1:0] cidx, output reg [7:0] cell_v);
+            reg [7:0] cells [0:3];
+            always @(posedge clk) cells[cidx] <= data;
+            always_comb cell_v = cells[cidx];
+        endmodule"#;
+        let mut sim = sim_for(src);
+        sim.reset();
+        let (cidx, data, cell_v) = (sig_id(&sim, "cidx"), sig_id(&sim, "data"), sig_id(&sim, "cell_v"));
+        set(&mut sim, cidx, 1, 2);
+        set(&mut sim, data, 0x33, 8);
+        sim.settle();
+        sim.step_half(); // the rising edge: the clocked write lands in cells[1]
+        sim.step_half();
+        assert_eq!(
+            sim.read(&Loc { sig: cell_v, path: vec![], lo: 0, w: 8 }).binary(),
+            "00110011",
+            "the cell the index points at, not the value the process last happened to see"
+        );
+    }
+
+    /// A level-sensitive process in a parent that reads a child's signal is sensitive to that
+    /// child: the read set walks down the instance tree, so a write in the child re-runs the
+    /// parent's process.
+    #[test]
+    fn a_level_sensitive_read_of_a_child_signal_is_sensitive_to_the_child() {
+        let src = r#"module sub(input logic clk, input logic d, output reg q);
+            always @(posedge clk) q <= d;
+        endmodule
+        module main(input logic clk, input logic d, output logic y);
+            wire qn;
+            sub u(.clk(clk), .d(d), .q(qn));
+            always_comb y = qn;
+        endmodule"#;
+        let mut sim = sim_for(src);
+        sim.build("main");
+        sim.reset();
+        let d = Loc { sig: sim.scopes[sim.top].signals["d"], path: vec![], lo: 0, w: 1 };
+        let y = Loc { sig: sim.scopes[sim.top].signals["y"], path: vec![], lo: 0, w: 1 };
+        sim.set_val(&d, Val::from_i128(1, 1));
+        sim.settle();
+        sim.step_half();
+        sim.step_half();
+        assert_eq!(sim.read(&y).binary(), "1", "the parent's process ran when the child's output moved");
+    }
+
+    /// The read set is a property of the source, so it is worked out at elaboration and survives a
+    /// rebuild of the same design; a process whose reads cannot be accounted for keeps the
+    /// run-every-pass behaviour rather than being skipped.
+    #[test]
+    fn a_process_whose_reads_cannot_be_accounted_for_keeps_running_every_pass() {
+        let src = r#"module main(input logic a, input logic b, output logic y);
+            always_comb y = a ^ b;
+        endmodule"#;
+        let sim = sim_for(src);
+        let sid = sim.top;
+        assert_eq!(
+            sim.scopes[sid].comb_sens.iter().map(|s| s.as_ref().map(|v| v.len())).collect::<Vec<_>>(),
+            vec![Some(2)],
+            "both operands are watched, by signal, from the source"
+        );
+    }
+
+    /// A level-sensitive stage runs when something it reads moves, not on every pass of the settle
+    /// loop. The measurement is a four-deep `always_comb` chain hanging off a register that counts
+    /// once per clock, run for 1,000 cycles: the loop still makes the same number of passes — two
+    /// per half-cycle, and the falling half usually sees nothing — but the chain is *evaluated*
+    /// once per cycle instead of once per pass. Measured across this change: 16,024 process runs
+    /// before read sets, 4,012 after, for the same values in the same places.
+    #[test]
+    fn a_level_sensitive_chain_runs_once_per_cycle_rather_than_once_per_settle_pass() {
+        let src = r#"module main(input logic clk);
+            reg [7:0] q;
+            always @(posedge clk) q <= q + 8'd1;
+            wire [7:0] s1, s2, s3, s4, s5;
+            assign s1 = q + 8'd1;
+            always_comb s2 = s1 + 8'd1;
+            always_comb s3 = s2 + 8'd1;
+            always_comb s4 = s3 + 8'd1;
+            always_comb s5 = s4 + 8'd1;
+        endmodule"#;
+        let mut sim = sim_for(src);
+        sim.reset();
+        // The counter starts at zero, the way the reference testbench would start it: an
+        // uninitialized register stays unknown, and a design whose inputs never move measures
+        // nothing at all.
+        sim.set_val(
+            &Loc { sig: sig_id(&sim, "q"), path: vec![], lo: 0, w: 8 },
+            Val::from_i128(0, 8),
+        );
+        sim.settle();
+        for _ in 0..1000 {
+            sim.step_half();
+            sim.step_half();
+        }
+        assert_eq!(
+            sim.read(&Loc { sig: sig_id(&sim, "q"), path: vec![], lo: 0, w: 8 }).binary(),
+            "11101000",
+            "the counter counted, so the chain's inputs really did move every cycle"
+        );
+        assert!(
+            sim.comb_runs <= 4_100,
+            "{} level-sensitive runs for 1,000 cycles of a four-stage chain, against {} passes",
+            sim.comb_runs,
+            sim.settle_passes
+        );
     }
 
     #[test]

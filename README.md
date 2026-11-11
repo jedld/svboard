@@ -359,9 +359,13 @@ are negedges, `0 -> x` and `0 -> z` are posedges, and `x -> z` is no edge — so
 an async reset driven low from an unknown start is a falling edge and resets
 the design. The simulator still has no timed event scheduler, so this is not an
 absolute-time comparison. Of the bundled-example comparisons, one does not
-match: the traffic light's `#1` inside an `always @*`, because a
-level-sensitive process runs inside the settle loop and cannot be suspended.
-That is the remaining item in `SIMULATION_PARITY_PLAN.md`. The regular
+match: the traffic light's `#1` inside an `always @*`. A level-sensitive process
+now has a real sensitivity list — it is re-evaluated when something it reads
+moves, not on every pass of the settle loop — but it is still re-evaluated
+*from its inputs* rather than resumed mid-body, so a `#` inside one cannot wait.
+The missing half is remembering which of its inputs moved while it was blocked,
+which is the starred-event rule the LRM states. That is the remaining item in
+`SIMULATION_PARITY_PLAN.md`. The regular
 `cargo test` does not require Icarus and reports these checks as ignored;
 `cargo test example_parity -- --ignored` runs them, and currently measures
 24 passed / 1 failed.
@@ -798,9 +802,16 @@ the statement runs in sequence rather than on an edge. The argument cells are th
 caller's two-state integers of at most 127 bits, and a procedural local is a
 32-bit integer, so a `string` or `real` argument or local loses what it was; a
 module-level `string` is a 64-character field, which is enough for the label a
-failing testbench prints. This remains a two-state, cycle-oriented simulator
-without general procedural timing or four-state net resolution.
-Combinational logic iterates until the end-of-pass signal values stabilize,
+failing testbench prints. This remains a cycle-oriented simulator: resolved
+nets are four-state, procedural timing is partial, and there are no event regions.
+Combinational logic iterates until the end-of-pass signal values stabilize.
+A level-sensitive process is re-run when the signals it reads hold different bits
+from the last time it ran — that read set is worked out at elaboration, watching
+reads through indexes and part-selects, every cell of an array read through a
+variable index, a child instance's signal when a parent reads through the instance,
+and a module function's own reads when the body calls one; a process whose reads
+cannot be accounted for keeps running on every pass. So a pass does not re-evaluate
+stages whose inputs did not move. Iteration continues until the values stop changing,
 with warnings for a detected two-pass oscillation — naming the signals still
 flipping, so a `always #5 clk = ~clk;` clock, which cycle-based simulation cannot
 hold still, identifies itself — or after 1,024 passes. This
@@ -842,8 +853,9 @@ and edges while suspended do not restart the process. A zero delay resumes after
 active processes and before pending nonblocking updates. Reset cancels suspended
 processes. Three kinds of `#` are not waits, and each is now named where it is
 written, rather than being covered by one blanket note: a delay in a
-**level-sensitive** process (the settle loop re-runs that process instead of
-suspending it), a delay **inside a loop** (the loop body runs in sequence), and a
+**level-sensitive** process (it is re-evaluated from its inputs when they move,
+and there is nothing that holds it in the middle of its body), a delay **inside
+a loop** (the loop body runs in sequence), and a
 delay in a module that declares **no time unit** (there is nothing to measure it
 in — Icarus's own default for such a module is 1 s, which svboard's 10 ns cycle
 clock for unscaled modules would disagree with, so the choice is made once for
@@ -1788,6 +1800,33 @@ round had to establish - and it is pinned directly by
 `a_settled_network_recomputes_only_after_a_bit_really_moves`, which asserts both
 that a redundant settle is idempotent and that a real change still walks a
 three-deep assign chain in a single settle.
+
+#### The next round of the same measurement: who gets run inside a pass
+
+The same counters were put back over a design with `always_comb` stages, and this
+time the number that moved was not the pass count.  Per clock cycle the loop still
+made the same passes; what it was doing inside them was re-running **every**
+level-sensitive process, every pass, whether or not anything that process reads had
+moved.  1,000 cycles of a four-deep `always_comb` chain hanging off a register that
+counts once per clock: **16,024 process runs**, for a chain that has to be evaluated
+4,000 times.
+
+The engine now works out, at elaboration, which stored signals each level-sensitive
+process reads — watching signal reads through indexes and part-selects, the whole
+array when the index is a variable, the child instance's signal when the parent reads
+through an instance, and the module's own functions when the body calls one — and
+re-runs the process only when those bits differ from what it saw on its last run.
+The same 1,000 cycles measure **4,012 process runs**, with the same values in the
+same places, and `a_level_sensitive_chain_runs_once_per_cycle_rather_than_once_per_settle_pass`
+asserts the bound rather than trusting the timing.
+
+Two defects came out of building it, both found by the regular parity tiers rather
+than by the new test.  A read of `cells[cidx]` watched the *base* signal of an
+unpacked array, whose own bits are element 0, so writes to other cells left the
+process holding a stale cell — that was the `parity_select` divergence at observation
+42.  And a level-sensitive body that reads nothing at all, only assigning constants,
+has an empty read set and so can never see a change: after `reset()` wiped its
+outputs along with everything else it would never have run again.
 
 Measured on the pinned design, output-for-output identical everywhere:
 

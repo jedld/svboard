@@ -463,6 +463,33 @@ step, and the oscillation warning becoming an empty-queue condition rather than 
 comparison), so it is worth doing for its own sake, before delays in level-sensitive code are
 attempted a second time.
 
+**M3a — sensitivity lists — is done, and it changed the shape of the remaining step.**
+Level-sensitive processes now have a read set computed at elaboration and are re-run when those
+bits differ from what they saw on their last run; a process whose reads cannot be accounted for
+keeps running on every pass. Over 1,000 cycles of a four-deep `always_comb` chain that is
+16,024 process runs becoming 4,012, with the same values. Two defects fell out: watching the
+*base* of an unpacked array when the read was `cells[cidx]` (the base's own bits are element 0, so
+other cells never re-triggered it — the `parity_select` divergence at observation 42), and a
+level-sensitive body that reads nothing at all, whose empty read set can never show a change and
+which therefore had to be re-run explicitly after `reset()`.
+
+That removes the restart storm that killed attempt 1 — the settle loop no longer re-runs a
+level-sensitive process that has nothing to do — but it does not by itself make a `#` inside
+`always @*` a wait. What is still missing is the starred-event half: while such a process is
+blocked on a delay, a change among its sensed inputs has to be *remembered* so the process
+re-triggers exactly once when it resumes. The read set is the thing to remember it on, so the step
+is now small enough to attempt: suspend the process, watch the same set while it sleeps, and mark
+it pending-on-resume if any of those bits moved.
+
+**And the traffic light has a second dependency, measured rather than assumed.** Not one of the
+bundled Verilog examples declares a `timescale` — `grep -c timescale examples/verilog/*.v` is 0 for
+every file, `tlfsm.v` included. So every `#` in that suite sits in a module with no declared time
+unit, which the engine declines to schedule (and says so). Retrying level-sensitive suspension
+without first settling what a time unit means for an unscaled module cannot turn that fixture
+green: it would suspend a process whose delay still has no unit to be measured in. The order is
+therefore: decide the unit and the clock assumption together (above), then suspend
+level-sensitive processes with starred-event memory, then the traffic light is the test.
+
 **A measured fact about modules with no time unit, which constrains M3.** Icarus accepts a `#` in
 a module with no `timescale` and runs it at **1 s** (measured: `$finish called at 11 (1s)`). It
 does not refuse them; it defaults. svboard's cycle engine clocks such a module at 10 ns per

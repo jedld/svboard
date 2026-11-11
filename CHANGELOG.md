@@ -66,6 +66,28 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   no time unit is asserted to name the missing unit and to run the statement in sequence
   meanwhile.
 
+- **Level-sensitive processes have sensitivity lists.** The settle loop used to re-run every
+  `always_comb`, `always @*` and `always_latch` process on every pass, whether or not anything
+  that process reads had moved. The signals each one reads are now worked out at elaboration and
+  watched: a read through an index or part-select watches the signal it lands on, an array read
+  through a *variable* index watches every cell (the process cannot know which one the index will
+  pick), a parent that reads through an instance watches the child's signal, and a body that calls
+  a module function inherits that function's reads. A process whose reads the walk cannot account
+  for — a task body the parser could not inline, say — keeps the run-every-pass behaviour, because
+  a read set that misses a signal would leave the process holding a value computed from stale bits,
+  which is worse than running it again. Measured over 1,000 clock cycles of a four-deep
+  `always_comb` chain driven by a counting register: **16,024 process runs before, 4,012 after**,
+  same values in the same places, asserted by a bound rather than by timing.
+- Two defects came out of that work, and the regular parity tiers caught both before the new test
+  did. **An unpacked array read through a variable index was watching the base signal**, whose own
+  bits are element 0, so `cells[cidx]` went on reporting a cell that had already been written — the
+  `parity_select` divergence at observation 42. **And a level-sensitive body that reads nothing at
+  all** (a process that only assigns constants) has an empty read set, so it can never observe a
+  change: after `reset()` wiped its outputs with everything else, it would never have run again.
+- A process that prints counts its runs: `a_level_sensitive_process_runs_for_what_it_reads_and_not_for_what_it_does_not`
+  uses the process's own `$display` as the counter, and `Sim` now carries `settle_passes`,
+  `comb_runs` and `comb_considered` so the cost of a design can be read rather than inferred.
+
 ### Changed
 
 - **The engine's clock is an integer count of femtoseconds.** `Sim::time_ns` was an `f64` of
