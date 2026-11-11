@@ -10,9 +10,26 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
+## [0.3.0] - 2026-11-11
+Thirty-one changes in the two days since 0.2.0, most of them about what the picture
+claims: which block a syntax error points at, where a written value is allowed to sit,
+what a `case` draws as, which pin the reset button drives, and what the file tree can
+tell you before you open anything. And downloads, so that reading this list no longer
+requires a Rust toolchain.
 
 ### Added
 
+- **Releases you can download instead of build.** Pushing a `v*` tag now builds the artifacts
+  and attaches them to the release: a portable Linux archive (`bin/svboard` with the bundled
+  examples exactly where the binary looks for them, and a README naming the glibc floor
+  measured off the finished binary), an Ubuntu/Debian `.deb` whose dependencies are read off
+  the packaged binary with `dpkg-shlibdeps` — XCB/X11, EGL/GL, ALSA and DBus are loaded when a
+  window opens rather than linked in, so they are stated as Recommends instead of Depends —
+  and an `svboard.app` for Apple silicon as `.tar.gz` and `.dmg`, signed ad-hoc because there
+  is no Apple Developer ID here, which is why its first launch is right-click → Open.
+  `make package` runs the same packaging locally, `SHA256SUMS.txt` travels with the files, and
+  the release page shows this file's section for the version rather than a box typed at
+  publish time. `README.md` gains a *Prebuilt binaries* table, and AGENTS.md the release steps.
 - **Several rows in the Explorer, and a drag that moves them.** Ctrl+Click adds a row to the
   selection or drops it, Shift+Click takes that row and every row between it and the one clicked
   first — in tree order, so a collapsed folder counts as its own row — and Ctrl+A takes what is
@@ -26,9 +43,6 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   already is says so, and moving an open file takes its tab and unsaved buffer with it. The tree
   asks for one more frame after a move: the rows it moved were painted earlier in the same frame
   as the drop, and a pointer that has stopped moving asks for no frame of its own.
-
-### Added
-
 - **The view is the file's, not the last button's.** Put `top.sv` on the circuit board and
   `tb_top.sv` in the code, and switching between them — by clicking a tab, a file in the
   Explorer, or a jump from a search hit — puts back the view each was last left in. Before
@@ -39,9 +53,6 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   not a change of scenery. The per-file views are written into the project session
   (`viewModes`), and a session written by an older svboard — with no such entry — still
   loads.
-
-### Added
-
 - **Half a clock cycle, when you want to see an edge.** **Shift+→** (and a second toolbar
   button, and *Simulate → Step Half Cycle*) advances to the next clock edge — rising or
   falling — and samples there. A whole cycle steps high and low and samples at both halves,
@@ -49,9 +60,6 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   exactly where one full step lands, and everything in between becomes visible. The waveform
   panel's own half-step keys (`,`, `.`) already worked this way; the toolbar now agrees with
   them.
-
-### Added
-
 - **A `case` is drawn as the one multiplexer it is.** `sample.sv` is four lines of `case`
   and a reader should not have to reassemble a comparator, a constant and a two-way pick per
   arm into the single four-input pick that is actually there. Each arm's value now sits on the
@@ -65,9 +73,6 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   an input number, and two arms out of sixteen numbers is a decoder and a mux. **Fold Case
   Multiplexers** (`layout.foldCaseMuxes`, default on) gives the arms-back version whenever you
   want the drawing to read like the source.
-
-### Added
-
 - **Room inside a chip is now yours to set.** Two Layout settings — `layout.innerMargin`
   (default 110) and `layout.innerPad` (default 12) — control the band a chip keeps between
   its own border and whatever is drawn in there: a leaf's schematic, or its children. That
@@ -79,43 +84,6 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   than a ceiling — a port label wider than the band claims more room instead of landing on a
   child, which is the one case the old fixed constant used to lose. Both live in the
   Settings panel under Layout and both take effect without a restart.
-
-### Fixed
-
-- **A `case` on a wide select stopped being drawn as "is the select nonzero".** The schematic
-  fed the case *expression* through `pred` — an OR of its bits when the select is wider than
-  one — and merged every arm under that single bit. So `case (sel)` on a 2-bit `sel` drew one
-  wide mux, no comparator anywhere, none of the arm labels, and four arms nobody could tell
-  apart, while the `if (sel == 2'b00) … else if …` version of the same multiplexer drew three
-  comparators, three constants and a chain of picks. Same logic, two different boards, and the
-  `case` one was the lie: the simulator had always compared the case expression against each
-  arm's labels, in order, and taken the default when none matched. Each arm now gets its own
-  `==` against the case expression (an arm written `2'b00, 2'b10:` gets the OR of two
-  comparisons), and the arms chain into picks exactly as the `if` ladder does — so the two
-  spellings draw the same thing. A `case` whose arms cover nothing extra still ends against the
-  old value of the signal, because that is what an incomplete combinational `case` means.
-  `wildcards` remain unwritten: `casez`/`casex` reach the schematic as a plain `case`, so a
-  `4'b1z01` label is drawn as an ordinary equality.
-
-### Fixed
-
-- **An unclosed block says which block, and stops inventing tasks.** A `//` comment that
-  runs past the end of a line — what happens when a file is pasted out of a document — can
-  swallow the statement and the `end` that closes a `begin`. The report on such a file said
-  `expected 'endmodule' to close module 'mux_case'` on **line 1**, `expected ':' near end of
-  file`, and `unsupported task call 'endcase'`: it blamed the header and the end of the file
-  for a mistake made in the middle, and read a keyword as a call to a task named after it.
-  A `begin` or `case` that runs to the end of the file is now reported at **its own** `begin`
-  / `case` — which is where the missing `end` has to be written — with a note that a same-line
-  `//` can hide the `end` that was meant to close it; a closer with nothing to close (`endcase`,
-  `endfunction`, `endtask`, `join*`, …) is reported as the syntax problem it is instead of
-  becoming an identifier; and a module whose body lost its own closer is not also reported as a
-  missing `endmodule`, which is the same mistake counted again. Verified against Icarus on the
-  reported file: both reject it, both for the same reason, and the corrected file is clean in
-  both.
-
-### Added
-
 - **A chip's port labels keep off its own copper, its children and its schematic.** The
   written name and value used to be pinned a fixed stand-off from the pin, which is exactly
   where the stub is: the text lay along its own trace, over the symbols of the gate schematic
@@ -200,7 +168,6 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   them, hovering an elided pill says the whole value, a value click selects the port without
   changing it, a hidden Inspector is not forced open, and a value that belongs to an instance
   switches the Inspector's list to the scope that owns it.
-
 - **Tasks take arguments, and functions come back.** `task automatic run_case(input string
   name, output [7:0] got)` used to be reported as `task 'run_case' with arguments is
   unsupported`, and a call to it as `unsupported task call 'run_case'`, because svboard had no
@@ -227,7 +194,6 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   whose readings differ between the two identical snapshots, with their scope paths, which is
   how `always #(CLK_PRD/2) clk = ~clk;` — a clock svboard's cycle engine cannot hold still —
   identifies itself as `tb_output_stage.clk, tb_output_stage.uut.clk`.
-
 - **The editor's right-click menu, and the word you are looking at.** Right-clicking the text
   offers **Cut, Copy, Paste** (greyed when there is nothing to act on), **Select All**,
   **Find / Replace**, **Toggle Comment** and **Go to Definition**, each labelled with the
@@ -238,7 +204,6 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   right-click's Cut/Copy/Paste keys; this is the same behaviour for a hand on the mouse, and
   `arboard` becomes a direct dependency for the one thing egui cannot do from a menu item — read
   the system clipboard, which has no event waiting for it the way Ctrl+V does.
-
 - **The testbench console and the terminal are tabs of one panel.** Along the bottom of the
   window sits a single dock with a tab for the console and a tab for every shell, the way the
   Explorer and the search share the left dock — one header, one drag handle, one height, and
@@ -247,7 +212,6 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   toggles the terminal, **Ctrl+Shift+\`** opens another shell, and opening a view from the
   activity bar, the Panels menu, a session restore or a testbench run also brings its tab
   forward.
-
 - **The design can say what it saw.** String literals are single tokens with their escapes
   resolved at lexing, which they were not: `$error("accel_top: K = %0d exceeds the buffers", …)`
   used to lex as a `%`, a word `0d`, the word `exceeds` and a `:` — an unsupported task call,
@@ -260,43 +224,10 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   text into a register, and `$finish`/`$stop`/`$fatal` end the run instead of clocking on
   past the point where the design said it was done. Unknown digits stay unknown through a
   format: `%d` of `4'b1x00` is `x`.
-
 - **The shell cursor blinks.** A focused terminal pulses a block about once a second, and the
   character under it is re-drawn so the block does not swallow the letter it sits on; an
   unfocused shell holds a steady hollow box. A blue box that never moved read as a selection
   rather than as "your keys land here".
-
-### Changed
-
-- **Running a testbench leaves the middle of the window alone.** Run / **Ctrl+R** used to switch
-  the centre view to the circuit board — "watch the circuit while the script runs" — which reads
-  as the editor being taken away mid-edit. The console that receives the script's output comes up
-  instead, on its tab, and the board stays wherever it was; **Alt+B** puts it beside the code when
-  watching it is what you want.
-
-- **The borrowed Verilog is gone; `examples/verilog/` replaces it.** The eleven sources under
-  `examples/upstream/` had been copied out of public GitHub repositories during development,
-  mostly without recording where they came from, three of them carrying another person's name
-  and course number and none of them carrying a licence. `examples/verilog/` now holds eleven
-  files written from the module interfaces instead of from someone's source — same module, port
-  and parameter names, same awkward coverage: non-ANSI port lists, gate primitives with named
-  wire intermediates, a `case` whose default drives `x`, part-select writes into a vector
-  output, two unrelated modules named `mux4` joined by a sliced select and positional
-  connections, parameters used in port widths with tasks called from a `case` and `#1` on the
-  assignments, `inout` buses released to `z`, a `not` primitive driving a second output, one
-  sensitivity list carrying two different edges, an `` `include `` that pulls a second candidate
-  definition of a module another file instantiates, and the traffic-light controller with
-  `` `define ``, `casez`, `always @*` and `#1` inside it. They are svboard's own, so
-  `examples/verilog/README.md` explains what each file is there to exercise and
-  `LICENSE_AUDIT.md` keeps the record — with hashes — of what was removed and why.
-  `cargo test example_parity -- --ignored`, which runs these sources through Icarus Verilog and
-  compares values, passes and fails identically before and after the swap (18 passed, the same
-  seven accepted timing failures), so the front end is still being judged on the same things.
-  The `export-ignore` rule in `.gitattributes`, the `examples/upstream` exclusion in
-  `make install`, and the packaging warning in `LICENSE_AUDIT.md` all went with it.
-
-### Added
-
 - **Search — files, folders and the board at once.** **Ctrl+Shift+F** opens a search dock
   in the left panel, which is now one panel with two views (Explorer and Search) the way an
   editor's side bar is shared. Whatever is selected in the editor goes into the box as the
@@ -314,9 +245,6 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   clicked. Costs are capped (3 000 files, 1 MiB each, 2 000 matches, 200 per file), typing is
   debounced, and the walk runs on a worker that is dropped the moment the query changes.
   `regex` 1.13 joins the dependencies for this; `THIRD_PARTY_NOTICES.md` was regenerated.
-
-### Added
-
 - **The editor shows the invisible part of a line,** which is what a port list, a pin map
   and a register table are aligned by: spaces as faint dots, tabs as dashes with an arrow,
   a faint rule at every level of indentation, and a margin rule at each column of
@@ -339,8 +267,64 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   says *connected*; where two nets merely cross, nothing is drawn, which by the same
   convention says they are not connected.
 
+### Changed
+
+- **Running a testbench leaves the middle of the window alone.** Run / **Ctrl+R** used to switch
+  the centre view to the circuit board — "watch the circuit while the script runs" — which reads
+  as the editor being taken away mid-edit. The console that receives the script's output comes up
+  instead, on its tab, and the board stays wherever it was; **Alt+B** puts it beside the code when
+  watching it is what you want.
+- **The borrowed Verilog is gone; `examples/verilog/` replaces it.** The eleven sources under
+  `examples/upstream/` had been copied out of public GitHub repositories during development,
+  mostly without recording where they came from, three of them carrying another person's name
+  and course number and none of them carrying a licence. `examples/verilog/` now holds eleven
+  files written from the module interfaces instead of from someone's source — same module, port
+  and parameter names, same awkward coverage: non-ANSI port lists, gate primitives with named
+  wire intermediates, a `case` whose default drives `x`, part-select writes into a vector
+  output, two unrelated modules named `mux4` joined by a sliced select and positional
+  connections, parameters used in port widths with tasks called from a `case` and `#1` on the
+  assignments, `inout` buses released to `z`, a `not` primitive driving a second output, one
+  sensitivity list carrying two different edges, an `` `include `` that pulls a second candidate
+  definition of a module another file instantiates, and the traffic-light controller with
+  `` `define ``, `casez`, `always @*` and `#1` inside it. They are svboard's own, so
+  `examples/verilog/README.md` explains what each file is there to exercise and
+  `LICENSE_AUDIT.md` keeps the record — with hashes — of what was removed and why.
+  `cargo test example_parity -- --ignored`, which runs these sources through Icarus Verilog and
+  compares values, passes and fails identically before and after the swap (18 passed, the same
+  seven accepted timing failures), so the front end is still being judged on the same things.
+  The `export-ignore` rule in `.gitattributes`, the `examples/upstream` exclusion in
+  `make install`, and the packaging warning in `LICENSE_AUDIT.md` all went with it.
+
 ### Fixed
 
+- **A `case` on a wide select stopped being drawn as "is the select nonzero".** The schematic
+  fed the case *expression* through `pred` — an OR of its bits when the select is wider than
+  one — and merged every arm under that single bit. So `case (sel)` on a 2-bit `sel` drew one
+  wide mux, no comparator anywhere, none of the arm labels, and four arms nobody could tell
+  apart, while the `if (sel == 2'b00) … else if …` version of the same multiplexer drew three
+  comparators, three constants and a chain of picks. Same logic, two different boards, and the
+  `case` one was the lie: the simulator had always compared the case expression against each
+  arm's labels, in order, and taken the default when none matched. Each arm now gets its own
+  `==` against the case expression (an arm written `2'b00, 2'b10:` gets the OR of two
+  comparisons), and the arms chain into picks exactly as the `if` ladder does — so the two
+  spellings draw the same thing. A `case` whose arms cover nothing extra still ends against the
+  old value of the signal, because that is what an incomplete combinational `case` means.
+  `wildcards` remain unwritten: `casez`/`casex` reach the schematic as a plain `case`, so a
+  `4'b1z01` label is drawn as an ordinary equality.
+- **An unclosed block says which block, and stops inventing tasks.** A `//` comment that
+  runs past the end of a line — what happens when a file is pasted out of a document — can
+  swallow the statement and the `end` that closes a `begin`. The report on such a file said
+  `expected 'endmodule' to close module 'mux_case'` on **line 1**, `expected ':' near end of
+  file`, and `unsupported task call 'endcase'`: it blamed the header and the end of the file
+  for a mistake made in the middle, and read a keyword as a call to a task named after it.
+  A `begin` or `case` that runs to the end of the file is now reported at **its own** `begin`
+  / `case` — which is where the missing `end` has to be written — with a note that a same-line
+  `//` can hide the `end` that was meant to close it; a closer with nothing to close (`endcase`,
+  `endfunction`, `endtask`, `join*`, …) is reported as the syntax problem it is instead of
+  becoming an identifier; and a module whose body lost its own closer is not also reported as a
+  missing `endmodule`, which is the same mistake counted again. Verified against Icarus on the
+  reported file: both reject it, both for the same reason, and the corrected file is clean in
+  both.
 - **The welcome card keeps its margins.** An empty window's "Open folder…", "New design…"
   and the rest sat flush against the edge of the middle panel, and at wide sizes their rows
   ran the full width of the window. The card now keeps padding at every width and its text
