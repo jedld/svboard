@@ -48,8 +48,23 @@ and the entry's `StartupWMClass` matches the app id. Log out and back in if the
 icon does not change by itself.
 
 Other Makefile targets: `build` (release), `debug`, `check` (headless
-elaboration self-test on the bundled examples), `clean`. Extra GUI args go through `ARGS`
+elaboration self-test on the bundled examples), `package` (the downloadable artifacts
+for this host), `clean`. Extra GUI args go through `ARGS`
 (`make ARGS=examples/verilog/tlfsm.v run`).
+
+## Prebuilt binaries
+
+[Releases](https://github.com/jedld/svboard/releases) carry three shapes, built from the
+same tag the binary reports:
+
+| file | what it is |
+|---|---|
+| `svboard-<ver>-linux-x86_64.tar.gz` | portable Linux build: unpack, run `bin/svboard`. The `README.md` inside names the glibc floor, measured off the finished binary. `./install-desktop.sh` adds a menu entry pointing at wherever you unpacked it. |
+| `svboard_<ver>_amd64.deb` | Ubuntu/Debian: `sudo apt install ./svboard_<ver>_amd64.deb`. The dependencies are read off the binary (`dpkg-shlibdeps`); the windowing/audio libraries load when a window opens, so they are Recommends rather than Depends. |
+| `svboard-<ver>-macos-aarch64.dmg` / `.tar.gz` | `svboard.app` for Apple silicon, signed ad-hoc. The first launch needs **right-click → Open**: there is no Apple Developer ID on this build, which is what Gatekeeper is objecting to. |
+
+`SHA256SUMS.txt` sits beside them. The release notes on the page are the CHANGELOG section
+for that version — the same text, not a second copy written at publish time.
 
 ## Build
 

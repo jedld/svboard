@@ -14,7 +14,10 @@
 #   make parity-random    # seeded random differential fixtures (SEED=, N=, VECTORS=)
 #   make stats FILE=… CYCLES=…  # elaboration/simulation/schematic/memory numbers
 #   make ci           # the full required gate sequence, exactly as CI runs it
-#   make notices      # regenerate THIRD_PARTY_NOTICES.md from the crate graph#   make install    # copy the binary into ~/.local/bin (override: PREFIX=…)
+#   make notices      # regenerate THIRD_PARTY_NOTICES.md from the crate graph
+#   make package      # build the downloadable artifacts for this host (tarball/.deb, or
+#                     # .app/.dmg on macOS) — see tools/package.py and .github/workflows/release.yml
+#   make install    # copy the binary into ~/.local/bin (override: PREFIX=…)
 #   make desktop    # install an app-menu entry (GNOME/KDE) pointing at run.sh
 #   make uninstall  # remove installed binary + desktop entry
 #   make clean
@@ -29,7 +32,7 @@ ICONDIR := $(PREFIX)/share/icons/hicolor/scalable/apps
 HERE := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 BIN  := $(HERE)/target/release/svboard
 
-.PHONY: all build run debug check test parity parity-extended parity-list parity-random capstone capstone-list stats vcd ci install desktop uninstall clean
+.PHONY: all build run debug check test parity parity-extended parity-list parity-random capstone capstone-list stats vcd ci package install desktop uninstall clean
 
 all: build
 
@@ -116,6 +119,14 @@ notices-full:
 
 notices-check:
 	@python3 tools/notices.py --check
+
+# The things a person downloads instead of compiling: a portable Linux folder, an Ubuntu
+# .deb, and on macOS an .app bundle with a .dmg. Packaging is separate from compiling so
+# the same script runs here and in the release workflow, and a package can be rebuilt
+# without paying for a link again. The glibc floor and the .deb's dependencies are measured
+# off the binary, not written down by hand.
+package: build
+	@python3 tools/package.py --all
 
 install: build
 	@mkdir -p "$(BINDIR)"

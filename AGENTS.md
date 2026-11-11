@@ -764,9 +764,24 @@ can identify later.
    that travels with it (`tests/capstone/picorv32` and its `COPYING`). `.gitattributes`
    explains why there is no `export-ignore` rule, and keeps that decision visible; add one
    there the moment unsettled material ever has to ship in the tree but not in an archive.
+5. Downloads are built by `.github/workflows/release.yml`, which runs on a `v*` tag push:
+   Linux (portable tarball + `.deb`) and macOS (`.app` + `.tar.gz` + `.dmg`) jobs build from
+   the tag and a publish job attaches them to the release. Packaging lives in
+   `tools/package.py` (`make package`) so a local run and a CI run produce the same shapes:
+   the tarball's `bin/svboard` with `share/svboard/examples` beside it is the layout the
+   binary's own example lookup expects, the `.deb`'s `Depends` come from `dpkg-shlibdeps`
+   on the packaged binary, and the archive's README states the glibc floor measured off the
+   binary — "generic" without a number is a claim. `SHA256SUMS.txt` is written next to them.
+   The release page's notes are the CHANGELOG section for that version
+   (`tools/release_notes.py`), never a separately-typed box.
+   The macOS bundle is signed **ad-hoc** (Apple silicon refuses an unsigned Mach-O); a
+   Developer ID signature plus notarization is what would remove the first-launch
+   right-click → Open step, and that needs an Apple developer account, so the release notes
+   say the caveat plainly instead of letting Gatekeeper's wording stand alone.
 
 - `Makefile` targets: `build`, `run`, `debug`, `check`, `test`, `parity`,
   `parity-extended`, `capstone`, `ci`, `notices`, `notices-full`, `notices-check`,
+  `package` (the downloadable artifacts for this host),
   `install` (`~/.local/bin`, which also installs `examples/` under
   `$PREFIX/share/svboard` so an installed binary can offer them), `desktop` (XDG menu
   entry via `run.sh` + `svboard.svg`), `uninstall`, `clean`.

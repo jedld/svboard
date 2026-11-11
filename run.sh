@@ -3,7 +3,7 @@
 #
 #   ./run.sh                       # fresh window: the welcome card, nothing preloaded
 #   ./run.sh examples/examples.f   # open a filelist
-#   ./run.sh examples/upstream/16by1_hier.v # open one source
+#   ./run.sh examples/verilog/16by1_hier.v # open one source
 #   ./run.sh --check examples/examples.f # headless elaboration self-test
 #
 # Build mode: RELEASE=1 (default) or DEBUG=1 for a debug build.
