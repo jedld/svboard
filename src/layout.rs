@@ -2095,9 +2095,15 @@ fn hash_color(k: &str) -> usize {
     (h as usize) % PALETTE.len()
 }
 
+/// The name to write for a location.
+///
+/// `usize::MAX` is this codebase's "no location" sentinel, and a layout helper that indexes
+/// the signal table by it is a crash waiting for the design shape that hands one over: the
+/// first sweep of the gap scoreboard (`tests/gap/`) found exactly that, on a file the
+/// manifest listed by mistake. A label is allowed to come out empty; the window is not
+/// allowed to die over it.
 fn pname_net(sim: &Sim, l: &Loc) -> String {
-    let s = &sim.sigs[l.sig];
-    s.name.clone()
+    sim.sigs.get(l.sig).map(|s| s.name.clone()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -2323,6 +2329,22 @@ mod tests {
         assert_eq!(pill_at(&pills, Pos { x: 60.0, y: 26.0 }), Some(3));
         assert_eq!(pill_at(&pills, Pos { x: 60.0, y: 60.0 }), None);
         assert_eq!(pill_at(&pills, Pos { x: 5.0, y: 26.0 }), None);
+    }
+
+    /// A layout helper asked about "no location" answers with an empty name. The sentinel is
+    /// a normal thing to carry around in this code; indexing the signal table with it is not.
+    #[test]
+    fn a_missing_location_names_nothing_and_crashes_nothing() {
+        let (sim, _) = layout(&Params::default());
+        for sig in [usize::MAX, 999] {
+            assert_eq!(
+                pname_net(&sim, &Loc { sig, path: vec![], lo: 0, w: 1 }),
+                "",
+                "signal index {sig}"
+            );
+        }
+        let name = pname_net(&sim, &Loc { sig: 0, path: vec![], lo: 0, w: 1 });
+        assert!(!name.is_empty(), "a real location still names its signal");
     }
 
     const SV: &str = "module leaf(input logic a, input logic b, output logic y);\n  assign y = a & b;\nendmodule\n\

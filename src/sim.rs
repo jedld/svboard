@@ -2747,6 +2747,13 @@ impl Sim {
 
     // ---------------- statements ----------------
     fn exec(&mut self, env: &mut Env, st: &Stmt, mut pend: Option<&mut Vec<(Loc, Val)>>) {
+        // `$finish`, `$stop` and `$fatal` end the run. The flag was already set; what it had
+        // to mean is that nothing after the call is a statement any more — a testbench that
+        // printed "all done" and then `$finish` used to print the line below it as well,
+        // which is a lie the reference simulator does not tell.
+        if self.finished {
+            return;
+        }
         match st {
             Stmt::Empty => {}
             Stmt::Call(name, args) => {
@@ -3001,7 +3008,7 @@ impl Sim {
     fn has_suspending_delay(stmt: &Stmt) -> bool {
         match stmt {
             // A zero delay suspends nothing: it is a flush, handled where it runs.
-            Stmt::Delay(d, _) if matches!(d, Expr::Num(t) if t == "0") => false,
+            Stmt::Delay(Expr::Num(t), _) if t == "0" => false,
             Stmt::Delay(..) | Stmt::DelayedAssign(_, _, true, _) => true,
             Stmt::Seq(stmts) | Stmt::Block(_, stmts) => stmts.iter().any(Self::has_suspending_delay),
             Stmt::If(_, yes, no) => Self::has_suspending_delay(yes)
@@ -3829,6 +3836,9 @@ impl Sim {
                 continue;
             }
             for st in &blocks {
+                if self.finished {
+                    break;
+                }
                 let mut env = self.mk_env(s);
                 self.exec(&mut env, st, None);
             }
@@ -5530,6 +5540,26 @@ mod tests {
             got.iter().all(|t| t == "y=11" || t == "y=10" || t == "y=x"),
             "the design is heard from once per flush, not recursively: {got:?}"
         );
+    }
+
+    /// A run that has been ended stays ended: nothing after the `$finish` executes, in the
+    /// same block or in an `initial` that was waiting its turn behind it.
+    #[test]
+    fn a_finished_run_prints_nothing_after_the_finish() {
+        let src = r#"module main(input logic clk);
+            initial begin
+                $display("before");
+                $finish;
+                $display("after, must not be heard");
+            end
+            initial $display("second initial, must not be heard");
+        endmodule"#;
+        let mut sim = sim_for(src);
+        sim.reset();
+        sim.full_cycle();
+        let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
+        assert_eq!(got, vec!["before"], "the run ended where the design said it did");
+        assert!(sim.finished, "and it says so on the engine, not only on the print list");
     }
 
     /// The severity tasks differ from a print in who is speaking, and `$finish` differs
