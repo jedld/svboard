@@ -7,6 +7,16 @@ name: CI
 
 on:
   push:
+    # A sentence of prose costs the same twenty minutes of machine time as a change to the
+    # engine, so documentation-only pushes do not ask for the gate at all.  The list is kept
+    # narrow on purpose: fixtures, examples and anything under src/ always run it.
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'assets/**'
+      - 'LICENSE*'
+      - '.gitattributes'
+      - '.gitignore'
     # Branches only. A `v*` tag push also triggers this workflow otherwise, which spends a
     # twenty-minute parity/capstone run on a commit that was already gated when it landed on
     # main; the tag is what the Release workflow is for.
@@ -31,6 +41,23 @@ jobs:
           sudo apt-get install -y iverilog clang python3 python3-pip
           python3 -m pip install --break-system-packages capstone
           rustup show
+
+      - name: Cache the dependency and build trees
+        # A private repository is billed by the minute, and a from-scratch release build of
+        # this crate is most of a run's cost. Keyed on Cargo.lock plus the source tree, so a
+        # real change still recompiles what it touched; `save-always` keeps the cache useful
+        # even when a gate fails halfway through.
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('src/**', 'build.rs', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-
+            ${{ runner.os }}-cargo-
+          save-always: true
 
       - name: Tool versions (recorded in the log; the suites print them too)
         run: |

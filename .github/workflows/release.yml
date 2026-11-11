@@ -15,8 +15,15 @@ on:
   push:
     tags:
       - 'v*'
-  # A re-run of the same tag, or a package rebuilt without cutting a new release.
+  # A re-run of the same tag, or a package rebuilt without cutting a new release. The macOS
+  # job is asked for by name in that case: macOS minutes are billed at a multiple of the Linux
+  # rate, and a packaging experiment almost never needs one. A tag push always builds both.
   workflow_dispatch:
+    inputs:
+      build_macos:
+        description: 'Also build and check the macOS bundle (billed at the macOS rate)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -24,11 +31,14 @@ permissions:
 jobs:
   linux:
     name: Linux — portable archive and Ubuntu/Debian package
-    # The oldest image still on the runner fleet, chosen on purpose: the glibc the binary
-    # gets linked against *is* the floor of what it can run on, so an older builder is what
-    # makes "generic Linux" worth the word.  The floor is measured off the finished binary
-    # and written into the archive's README, rather than claimed.
-    runs-on: ubuntu-22.04
+    # The glibc the binary links against *is* the floor of where it can run, so the build host
+    # is what decides whether "generic Linux" is worth the word.  The floor is measured off the
+    # finished binary and written into the archive's README rather than claimed, which is what
+    # makes the host movable: `ubuntu-22.04` — the 2.35 floor that 0.3.0 shipped with — has been
+    # retired, and a job against a retired label dies in seconds with no steps, no log and no
+    # annotation.  Pinning an old floor again means building inside an old distro container, and
+    # that is the way back, written down rather than remembered as folklore about a label.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -92,6 +102,11 @@ jobs:
     # macOS floor the bundle asks for is stated in Info.plist (LSMinimumSystemVersion), which
     # is the part that should be pinned deliberately.
     runs-on: macos-latest
+    # Always built for a tag; only asked for when someone re-runs the workflow to try a
+    # packaging change, since those are the minutes that cost the most.
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.build_macos
     steps:
       - uses: actions/checkout@v4
         with:
@@ -127,7 +142,7 @@ jobs:
     # Only a tag publishes. A workflow_dispatch run is a packaging rehearsal: it builds and
     # checks the artifacts and leaves them as workflow artifacts, without touching a release.
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
