@@ -1,16 +1,216 @@
-# svboard — interactive SystemVerilog circuit-board visualizer & simulator
+<p align="center">
+  <img src="svboard.svg" width="132" alt="svboard logo: a chip with pins, in the program's own colours">
+</p>
 
-`svboard` reads a synthesizable SystemVerilog design (`.sv` files or a `.f`
-filelist), elaborates the full module hierarchy, lays the components out like a
-**printed circuit board** (nested chips + routed wires), and lets you
-**simulate it live** with clock control — run, pause, step, reset and a
-adjustable clock rate — while watching signal values and waveforms.
+<h1 align="center">svboard</h1>
 
-It is a native Rust GUI built with [egui/eframe](https://github.com/emilk/egui),
-with its own **preprocessor, lexer, parser, elaborator and cycle-based
-simulator** (no external Verilog tooling required). It also embeds an
-**IDE-style project browser** so you can open a folder, browse `.sv`/`.v`
-sources in a tabbed source viewer, and load the whole project.
+<p align="center"><strong>Interactive SystemVerilog circuit-board visualizer and simulator</strong></p>
+
+<p align="center">
+  <a href="#what-you-see-here-that-a-batch-simulator-does-not">What it shows</a> ·
+  <a href="#how-it-compares-with-icarus-verilog">Icarus, honestly</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#prebuilt-binaries">Prebuilt binaries</a> ·
+  <a href="#the-ui">The window</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="https://github.com/jedld/svboard/releases">Releases</a>
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/board.png" width="1000" alt="The svboard window: a hierarchical 16-input multiplexer drawn as a circuit board, Explorer on the left, Inspector on the right">
+</p>
+
+<p align="center"><sub><code>examples/verilog/16by1_hier.v</code> — sixteen inputs, five 4-input multiplexers,
+one output. The chips are the modules the elaborator made, the ticks on the traces are the bus widths, and the
+wires go <em>around</em> the chip in the middle instead of through it.</sub></p>
+
+`svboard` reads a synthesizable SystemVerilog design — `.sv`/`.v` files or a `.f` filelist —
+elaborates the whole module hierarchy, and lays it out like a **printed circuit board**: chips
+inside chips, pins along the edges, buses marked once with their width, traces routed around the
+modules they only pass through. The drawing is derived from the elaboration rather than annotated
+onto the source, so what you are looking at is the multiplexers, registers and gates the front end
+found — and their values change while the design runs.
+
+It is a native Rust program ([egui/eframe](https://github.com/emilk/egui)) with its **own
+preprocessor, lexer, parser, elaborator and cycle-based simulator**: no Verilog toolchain has to be
+installed for it to work. Around the engine sits an IDE-shaped window — project browser, tabs,
+search across files and across the board, an integrated terminal, waveforms, an Inspector, and
+sessions that put a workspace back exactly the way you left it.
+
+It is not a synthesis tool, not a formal tool, and not a replacement for a simulator with an event
+scheduler (see [Icarus, honestly](#how-it-compares-with-icarus-verilog)). What it gives you is the
+thing those tools don't: the circuit the code describes, on screen, live, about twenty seconds
+after you open the file — and a way to drive it without writing a testbench first.
+
+## What you see here that a batch simulator does not
+
+The figures below are screenshots and exports from the program in this repository, taken by
+[`tools/screenshots.py`](tools/screenshots.py): it starts svboard on a private X display with a
+throwaway project built from real files under `examples/`, sends real key and mouse events through
+XTEST, and grabs the window. Nothing is drawn on afterwards, and there is no screenshot mode — the
+scenes are staged with the same session file the program writes for itself, so a picture of a
+counting counter means the keys in that scene made this build count. `make screenshots` reruns it;
+the scenes are also in [AGENTS.md](AGENTS.md) as the project's documentation convention.
+
+### Source and board of the same design, at the same time
+
+<p align="center">
+  <img src="assets/screenshots/split.png" width="1000" alt="The middle panel split: 16by1_hier.v source on the left, its circuit board on the right">
+</p>
+
+<sub>**Alt+B** splits the middle panel; **Alt+Shift+B** moves the board to the other side. The view belongs to
+the file, not to the last button pressed: `16by1_hier.v` left in split view comes back in split view when you
+switch tabs, and a file you have never opened keeps whatever view is already up. **Ctrl+Click** a module name in
+the source to jump to its declaration; **Ctrl+Click** a chip on the board to open the source that declares that
+module type, beside the board you were looking at.</sub>
+
+### The circuit the code became — including what synthesis would make of a `case`
+
+<p align="center">
+  <img src="assets/screenshots/muxfold.png" width="620" alt="A decoder drawn as one large multiplexer with its select values labelled on the inputs">
+</p>
+
+<p align="center"><sub><code>examples/verilog/2by4.v</code>, exported with <code>--export --light</code>. A four-arm
+<code>case</code> with a default is drawn as the one multiplexer it is, with the select values written on the inputs
+they choose between and the constants beside them — and the <code>7</code> symbol at the right is the seven-segment
+display the example drives.</sub></p>
+
+The same drawing rule applies whether the design says `case (sel)` or `if (sel == 2'b00) … else if …`: both fold to
+one multiplexer, because that is what the circuit is. Turn **Layout → Fold case multiplexers**
+(`layout.foldCaseMuxes`) off and you get the spelled-out comparators instead, which is the other thing you
+sometimes want to see. An incomplete `case` keeps its holes: an input with no arm driving it is marked `-` and
+holds the signal's own previous value rather than inventing a zero. A `case` that isn't a multiplexer — wildcards,
+sparse labels, several lvalues per arm — refuses to fold rather than drawing one misleading giant mux.
+
+Inside a leaf chip, svboard draws the gate-level schematic the design elaborated to:
+
+<p align="center">
+  <img src="assets/screenshots/adder.png" width="700" alt="A full adder drawn from two XOR gates, two AND gates and an OR gate, with the intermediate nets named">
+</p>
+
+<p align="center"><sub><code>examples/verilog/full_adder.v</code>: primitives and continuous assignment, with the
+carries named after the nets the source names. Written values, net names and pin labels are <em>placed</em> — the
+layout solver keeps them off the trace they describe, off the symbol they belong to, off other labels and off the
+sheet edge, and gives up in the honest direction when there is nowhere clean to put one.</sub></p>
+
+### State history, in the window
+
+<p align="center">
+  <img src="assets/screenshots/waves.png" width="1000" alt="The waveform panel with clk and a 4-bit bus, the Johnson counter's gate schematic inside its chip, and the Inspector listing signal values">
+</p>
+
+<sub>The waveform panel records as you step or run: rows for as many bits or buses as you like, each with its own
+base (binary, hex, signed, ASCII), optional inversion, alias and colour; a cursor that reads the value at the
+pointer; markers, edge jumps, and search that lands on the edge where a signal first changed. Rows are addressed
+by <em>signal name</em>, which is why they survive a re-elaboration, a session reload and a saved-state restore.
+The panel also reads VCD — including one written by Icarus — so an existing dump is a waveform you can inspect
+without a second program.</sub>
+
+### Drive the design from the keyboard
+
+<p align="center">
+  <img src="assets/screenshots/run.png" width="1000" alt="The counter design running: waveform rows, the Inspector listing counter8.en, and the status bar naming the pin the last key pressed">
+</p>
+
+<sub>The bottom-left status line reads `counter8.en = 1 (en — the pins of the scope on screen are 1 to 9 in order)`:
+**1**–**9** throw the one-bit inputs of the scope currently on screen, in the order the board lists them, and the
+status line says which pin it moved. **Space** runs and pauses, **→** steps a full clock cycle, **Shift+→** steps
+half a cycle — one edge, so you can watch the falling edge of the clock too. The **Reset** button does more than
+clear state: it finds the reset pin the design's own names imply (`nrst`, `rst_n`, `por_rst_n` active low; `rst`,
+`areset` active high), drives it to its active level, holds it for as many cycles as you asked
+(**Simulation → Reset Hold Cycles**), and releases it — which is the difference between a counter that starts at
+zero and a counter stuck at `x` because nothing ever resolved its reset.</sub>
+
+### Everything else that is not a simulator
+
+- **Sessions.** A project folder keeps `.svboard/session.json`: open tabs, the design filelist, which
+  view each file was left in, panel visibility, the selected FPGA board, the waveform watch list by
+  name, terminal working directories, step rate. Reopening the folder — from **File → Open Recent**,
+  by dragging it onto the window, or by `svboard ~/proj` — brings the workspace back as it was.
+- **Save and restore the state of a running design** (`svboard-state-1`), by signal name rather than by
+  index, so a restore still means something after the source changed; and a VCD's time-step as a way *in*
+  from someone else's simulation.
+- **Search that covers both halves**: one query over files (plain or regex, case, whole word, include/exclude
+  globs, unsaved buffers included) and the same query over the board, where matches become callouts.
+- **Python testbenches**: `import svboard` and drive the same engine the window shows — set pins, step
+  cycles, read values, dump waves, assert in Python — with no C PLI and no recompilation. See
+  [Python testbenches](#python-testbenches).
+- **FPGA board support**: board definitions in JSON, pin constraint and `apio.ini`/XDC scaffolding,
+  on-board I/O widgets, and Build/Deploy buttons that shell out to `apio`.
+  See [FPGA board support](#fpga-board-support).
+- **Export the circuit as SVG or PNG**, headlessly: `svboard --export out.svg design.f`. The two
+  light-background figures above came out of that command; the SVG is the same layout the window draws.
+- **An editor you can actually read code in**: syntax errors marked where they are (and reddening the file
+  in the tree before you open it), folding, matching pairs, same-word marks, whitespace and ruler settings,
+  git change gutters, split panes, drag-reorderable tabs, an integrated PTY terminal, and VS Code-shaped
+  settings in JSON.
+
+## How it compares with Icarus Verilog
+
+Icarus is the reference this project measures itself against — CI runs the same RTL through both — so the
+comparison is not a guess.
+
+| | `iverilog` + `vvp` | `svboard` |
+|---|---|---|
+| What you get out of a run | a VCD you open in another program | the circuit, drawn, with live values, in the window |
+| See the multiplexers, registers and gates an `always` block became | ✗ | ✓ (including folding a `case` to the one mux synthesis builds) |
+| Throw an input, step a clock, hover a wire, zoom into a child module | ✗ — it is a batch tool | ✓ toolbar, keys, half-cycle steps, Ctrl+Click between source and board |
+| Waveforms | dump one, open it in GTKWave | ✓ in-window rows with history, markers, search, cursor read-outs; VCD in **and** out |
+| Resume a simulation where it was | ✗ | ✓ saved state, or a VCD position |
+| Workspace state (tabs, panels, watch list, view per file) | ✗ | ✓ sessions |
+| Scripting the run | PLI/VPI C modules, or `initial` blocks | ✓ Python against the engine directly |
+| FPGA project niceties (pin maps, `apio.ini`, XDC, Build/Deploy) | ✗ | ✓ |
+| `#delay` processes, event regions, `always @(posedge clk) #1`, absolute time | ✓ | ✗ — the engine settles combinational logic, then takes an edge; delays are warned about, not scheduled |
+| Four-state resolution: a floating bus reads `z`, two drivers fighting read `x` | ✓ | ✗ — two-state engine; unknowns propagate where the front end can carry them, but bus resolution is a known gap |
+| Verilog/SystemVerilog breadth | large, with its own SV gaps | a smaller synthesizable subset; what is not modelled is **reported**, not quietly approximated |
+| Speed on a large design | compiled to bytecode | an interpreter; sized for designs you are trying to understand, not for regressions over night |
+
+Where the gaps are known they stay in the test suite instead of being deleted from it:
+
+- **Differential parity against Icarus.** `make parity` runs authored RTL and stimulus through Icarus and
+  through svboard and compares the normalized traces sample for sample; seven fixtures in the fast tier and
+  fifteen in the extended tier (elaboration and generate, packages, composition, signed cast context, X
+  propagation, type gaps…). **A skip is a failure** — if `iverilog` is missing the run fails rather than
+  quietly passing.
+- **A CPU as the capstone.** `make capstone` runs 24 fixtures on pinned, unmodified
+  [PicoRV32](tests/capstone/README.md) RTL: an RV32I baseline, a 276-word program, RV32M twice (one with an
+  idle external co-processor attached), bus wait states, reset during execution, compressed instructions,
+  interrupts, PCPI against a co-processor that is slow and one that says nothing at all, and an unimplemented
+  instruction caught or ignored depending on one parameter. Each fixture is reported at three layers that are
+  never merged: RTL parity with Icarus, the program's own self-check, and an architectural oracle where one
+  exists. The second layer is there because agreement is not correctness: a fault injected into the
+  co-processor left `rtl-parity=PASS` on both engines and was caught only by the self-check.
+- **Bundled-example comparisons** are a separate, deliberately harder suite: plain Verilog-2001 written to be
+  awkward (see [the bundled examples](#the-bundled-verilog-nobody-wrote-for-svboard)). Currently 18 of the 25
+  comparisons agree; the seven that do not are the timing and four-state cases — a delayed combinational
+  process, a floating bus reported as `0` instead of `z`, contended drivers producing a Boolean instead of `x` —
+  and they stay in the suite as a written-down record of exactly where the engine differs.
+- **`cargo test`** is 649 unit and GUI tests (25 of them the Icarus comparisons, which need `iverilog` and are
+  skipped unless a suite asks for them). The GUI tests drive the real widgets — menus, tabs, drag, the tree —
+  through egui, which is why the label-placement and layout rules above are enforced by assertions rather than
+  by someone looking at pictures.
+
+## Contents
+
+**Getting it** — [Quick start](#quick-start) · [Prebuilt binaries](#prebuilt-binaries) ·
+[Build](#build) · [The bundled Verilog nobody wrote for svboard](#the-bundled-verilog-nobody-wrote-for-svboard) ·
+[Run, and what the command line does](#command-line)
+
+**Using it** — [The UI](#the-ui) · [A reset that is actually driven](#a-reset-that-is-actually-driven) ·
+[How the picture is derived from the Verilog](#how-the-picture-is-derived-from-the-verilog) ·
+[How wires are routed](#how-wires-are-routed) · [Waveform inspector](#waveform-inspector) ·
+[Choosing the base a value is shown and typed in](#choosing-the-base-a-value-is-shown-and-typed-in) ·
+[Saving and restoring the state of the design](#saving-and-restoring-the-state-of-the-design) ·
+[Searching](#searching--the-project-a-folder-and-the-board) ·
+[Integrated terminal](#integrated-terminal) · [Sessions and Open Recent](#opening-projects--sessions--open-recent)
+
+**Language and engine** — [Supported SystemVerilog subset](#supported-systemverilog-subset) ·
+[Simulator model](#simulator-model)
+
+**Extending it** — [Python testbenches](#python-testbenches) ·
+[FPGA board support](#fpga-board-support) · [Settings](#settings-json--vs-code-style-configuration) ·
+[Source layout](#source-layout) · [Development, parity and measurement](#development) ·
+[Licence](#licence)
 
 ## Quick start
 
@@ -73,7 +273,7 @@ cd svboard
 cargo build --release        # or: cargo run
 ```
 
-### Bundled Verilog that nobody wrote for svboard
+## The bundled Verilog nobody wrote for svboard
 
 [`examples/verilog/`](examples/verilog/) is eleven plain Verilog-2001 sources — basic
 gates → adders, muxes, a decoder; D flip-flop; Johnson & ripple counters; a clock divider;
@@ -145,86 +345,16 @@ An additional clock-only differential fixture compares femtosecond timestamps,
 signal widths and values before clock edges and after updates settle. This
 does not validate delayed processes or arbitrary timed stimulus.
 
-The simulator processes named rising/falling edge signals, including derived
-clocks and asynchronous resets, until they settle. It supports module-local
-tasks by expanding them into their callers, with the arguments copied in and the
-`output`/`inout` arguments copied back out. A `function` whose body is a single
-`return <expr>;` is evaluated where it is called, which covers the helpers a
-testbench writes. Recursive tasks, and anything that needs a call frame — a
-function with locals and statements around its returns, a function that calls
-itself — are reported at the declaration, and a call to one, or to a name the
-design never declared, reads unknown rather than the zero it used to answer, so a
-missing helper cannot pass a check. A `return` or an `@(edge)` inside a task is
-real syntax whose semantics svboard lacks: it is parsed, said out loud once, and
-the statement runs in sequence rather than on an edge. The argument cells are the
-caller's two-state integers of at most 127 bits, and a procedural local is a
-32-bit integer, so a `string` or `real` argument or local loses what it was; a
-module-level `string` is a 64-character field, which is enough for the label a
-failing testbench prints. This remains a two-state, cycle-oriented simulator
-without general procedural timing or four-state net resolution.
-Combinational logic iterates until the end-of-pass signal values stabilize,
-with warnings for a detected two-pass oscillation — naming the signals still
-flipping, so a `always #5 clk = ~clk;` clock, which cycle-based simulation cannot
-hold still, identifies itself — or after 1,024 passes. This
-is not an event scheduler and does not model intermediate glitches.
-Elaboration warnings flag procedural delays, X/Z literals and inout ports
-encountered by the parser, but do not cover every unsupported timing or
-four-state construct.
-Manual, automatic, background, and Python clock steps use the selected clock
-rate for the same simulation time: each half-step advances by half a period.
-The cycle counter increments on rising edges, including when paused at the high
-clock phase. Reset clears time and cycle count.
-For edge-triggered processes with an explicit module `` `timescale ``, supported
-nonblocking intra-assignment delays schedule sampled values for later updates;
-zero-delay updates use the current nonblocking batch. Due updates are processed
-when stepping the clock, including between edges, and reset cancels them.
-At a timestamp, newly detected edge-triggered active processes are run before
-applying the pending nonblocking batch, including edges caused by blocking
-writes. This remains a subset of SystemVerilog event-region semantics.
-Supported delay expressions are limited to known integer literals and identifiers,
-unary `+`, `-`, `~`, `!`, and binary `+` and `-`; unsupported or unresolved
-expressions that reach this evaluator produce a warning instead of scheduling a
-zero delay. A standalone decimal or scientific-notation literal, optionally
-followed by `s`, `ms`, `us`, `ns`, `ps`, or `fs`, is also supported as a delay
-and rounded to the module's declared precision; real-valued expressions remain
-unsupported. The delayed RHS uses a checked subset (integer literals and
-identifiers, common unary and binary operators, concatenations, and
-conditionals); unsupported expressions, unknown literals, unresolved names,
-and division by zero warn and do not schedule a write. It remains two-state:
-unknown values already lost from signals or parameters cannot be recovered.
-The internal Rust `advance_to` operation also processes due updates up to an
-absolute time without toggling the clock. It does not expose time advancement in
-the GUI or Python API, and the next clock step advances half a period from the
-new time rather than preserving an independently scheduled clock edge.
-For edge-triggered processes with an explicit timescale, statement delays and
-blocking intra-assignment delays to a simple signal suspend the process; the
-blocking assignment samples its RHS before the delay, and edges while suspended
-do not restart the process. A zero delay resumes after active processes and
-before pending nonblocking updates. Reset cancels suspended processes. Delays
-inside procedural loops and blocking delayed assignments to indexed or other
-complex targets warn and stop the process. Delays in combinational processes,
-and in edge-triggered processes without a timescale, still execute immediately
-with a warning. Real-valued expressions and full event-region semantics remain
-unsupported. Time uses floating-point
-nanoseconds, not an exact SystemVerilog time representation; timing warnings
-remain in effect. Intermediate updates are not separately sampled in waveforms.
-Basic `` `timescale `` directives are retained as per-module metadata, including
-active includes and file-list source order; `` `resetall `` clears the inherited
-scale. Automatically discovered sibling files are parsed as separate source
-units. Missing scales remain unspecified. Module `timeunit`/`timeprecision`
-declarations and complete preprocessor/timescale syntax are not supported.
-An independent four-state primitive library is being developed and tested
-against Icarus, but is not yet used by the simulator; it does not change
-simulation results.
-
-## Run
+## Command line
 
 ```sh
-# Open a design. With no arguments it auto-loads examples/python/counter.sv if present.
+# Open a design, or a whole project folder (a folder argument also restores that
+# project's saved session). With no arguments the window opens empty and shows a card.
 cargo run --release -- examples/examples.f
 
-# Or a single top file:
+# Or one file, or a filelist:
 cargo run --release -- examples/python/alu.sv
+cargo run --release -- ~/workspace/myproj      # the folder: tabs, design, waves, panels come back
 ```
 
 A `.f` filelist is supported: every non-comment line is treated as a source
@@ -267,6 +397,7 @@ answers "did that run do what I thought?" without opening a viewer at all. Both
 halves are pinned against Icarus: the writer is compared value-for-value with
 Icarus's dump of the same design, and the reader is tested on a file Icarus wrote.
 
+
 ## The UI
 
 | Region | What it does |
@@ -291,7 +422,7 @@ Icarus's dump of the same design, and the reader is tested on a file Icarus wrot
   the chip instantiates, scrolled to the declaration, with the board kept on screen
   (the code opens beside it). Hovering a chip with Ctrl held underlines its title and the
   hover text names the file and line it will open.
-- **Space** = run/pause, **→** = single full clock cycle, **Shift+→** = half a clock cycle (advance to the next edge, rising or falling, and sample there — a hand-stepped trace then records the watched clock's falling edges too, the way running it does), **Ctrl+S** = save, **Ctrl+S** = save, **Ctrl+R** = run the active `.py` testbench (use the ⟲ Reset button to reset the design). Running a testbench brings up the console that will show its output; it does not move whatever you were looking at in the middle of the window.
+- **Space** = run/pause, **→** = single full clock cycle, **Shift+→** = half a clock cycle (advance to the next edge, rising or falling, and sample there — a hand-stepped trace then records the watched clock's falling edges too, the way running it does), **1**–**9** = throw the switches: toggle the one-bit inputs of the scope currently on screen, in the order the board lists them (the status line names the pin that moved and what it is now; outputs and buses are not switches, and the keys do nothing while the design is running, because the clock owns those nets then), **Ctrl+S** = save, **Ctrl+R** = run the active `.py` testbench (use the ⟲ Reset button to reset the design). Running a testbench brings up the console that will show its output; it does not move whatever you were looking at in the middle of the window.
 - **Saving a Verilog/SystemVerilog source redraws the board.** The board is a
   picture of that code, so the render is re-elaborated from disk: the drill-in
   scope, the selection, the watched signals (by name), the zoom and the pan all
@@ -623,6 +754,77 @@ set.
 - Values are two-state, not resolved four-state nets; `x`/`z` literals
   read as `0`.
 
+The simulator processes named rising/falling edge signals, including derived
+clocks and asynchronous resets, until they settle. It supports module-local
+tasks by expanding them into their callers, with the arguments copied in and the
+`output`/`inout` arguments copied back out. A `function` whose body is a single
+`return <expr>;` is evaluated where it is called, which covers the helpers a
+testbench writes. Recursive tasks, and anything that needs a call frame — a
+function with locals and statements around its returns, a function that calls
+itself — are reported at the declaration, and a call to one, or to a name the
+design never declared, reads unknown rather than the zero it used to answer, so a
+missing helper cannot pass a check. A `return` or an `@(edge)` inside a task is
+real syntax whose semantics svboard lacks: it is parsed, said out loud once, and
+the statement runs in sequence rather than on an edge. The argument cells are the
+caller's two-state integers of at most 127 bits, and a procedural local is a
+32-bit integer, so a `string` or `real` argument or local loses what it was; a
+module-level `string` is a 64-character field, which is enough for the label a
+failing testbench prints. This remains a two-state, cycle-oriented simulator
+without general procedural timing or four-state net resolution.
+Combinational logic iterates until the end-of-pass signal values stabilize,
+with warnings for a detected two-pass oscillation — naming the signals still
+flipping, so a `always #5 clk = ~clk;` clock, which cycle-based simulation cannot
+hold still, identifies itself — or after 1,024 passes. This
+is not an event scheduler and does not model intermediate glitches.
+Elaboration warnings flag procedural delays, X/Z literals and inout ports
+encountered by the parser, but do not cover every unsupported timing or
+four-state construct.
+Manual, automatic, background, and Python clock steps use the selected clock
+rate for the same simulation time: each half-step advances by half a period.
+The cycle counter increments on rising edges, including when paused at the high
+clock phase. Reset clears time and cycle count.
+For edge-triggered processes with an explicit module `` `timescale ``, supported
+nonblocking intra-assignment delays schedule sampled values for later updates;
+zero-delay updates use the current nonblocking batch. Due updates are processed
+when stepping the clock, including between edges, and reset cancels them.
+At a timestamp, newly detected edge-triggered active processes are run before
+applying the pending nonblocking batch, including edges caused by blocking
+writes. This remains a subset of SystemVerilog event-region semantics.
+Supported delay expressions are limited to known integer literals and identifiers,
+unary `+`, `-`, `~`, `!`, and binary `+` and `-`; unsupported or unresolved
+expressions that reach this evaluator produce a warning instead of scheduling a
+zero delay. A standalone decimal or scientific-notation literal, optionally
+followed by `s`, `ms`, `us`, `ns`, `ps`, or `fs`, is also supported as a delay
+and rounded to the module's declared precision; real-valued expressions remain
+unsupported. The delayed RHS uses a checked subset (integer literals and
+identifiers, common unary and binary operators, concatenations, and
+conditionals); unsupported expressions, unknown literals, unresolved names,
+and division by zero warn and do not schedule a write. It remains two-state:
+unknown values already lost from signals or parameters cannot be recovered.
+The internal Rust `advance_to` operation also processes due updates up to an
+absolute time without toggling the clock. It does not expose time advancement in
+the GUI or Python API, and the next clock step advances half a period from the
+new time rather than preserving an independently scheduled clock edge.
+For edge-triggered processes with an explicit timescale, statement delays and
+blocking intra-assignment delays to a simple signal suspend the process; the
+blocking assignment samples its RHS before the delay, and edges while suspended
+do not restart the process. A zero delay resumes after active processes and
+before pending nonblocking updates. Reset cancels suspended processes. Delays
+inside procedural loops and blocking delayed assignments to indexed or other
+complex targets warn and stop the process. Delays in combinational processes,
+and in edge-triggered processes without a timescale, still execute immediately
+with a warning. Real-valued expressions and full event-region semantics remain
+unsupported. Time uses floating-point
+nanoseconds, not an exact SystemVerilog time representation; timing warnings
+remain in effect. Intermediate updates are not separately sampled in waveforms.
+Basic `` `timescale `` directives are retained as per-module metadata, including
+active includes and file-list source order; `` `resetall `` clears the inherited
+scale. Automatically discovered sibling files are parsed as separate source
+units. Missing scales remain unspecified. Module `timeunit`/`timeprecision`
+declarations and complete preprocessor/timescale syntax are not supported.
+An independent four-state primitive library is being developed and tested
+against Icarus, but is not yet used by the simulator; it does not change
+
 ### Opening projects — sessions & "Open Recent"
 File **→ Open Folder…** (or drag a folder onto the window) opens a project folder
 as the workspace: the Explorer roots there and the board / extensions scanners
@@ -639,6 +841,13 @@ visible, the selected FPGA board, the waveform watch list (by signal name), the
 working directory of each terminal tab, and the step rate. It is written on quit
 and every few seconds while you work, so the workspace comes back exactly as it
 was. (`session.json` is machine-local and git-ignored.)
+
+A folder named on the command line is the same gesture from the shell: `svboard ~/proj`
+opens that folder as the workspace, records it in **Open Recent**, and restores the design,
+the tabs, the waveform rows and which view each file was left in. A single design file
+named on the command line is deliberately lighter: it opens and elaborates that one design
+and takes from the project's session only the *view* that file was last left in — the board
+you were looking at, not the six other tabs you happened to have open.
 
 ### Integrated terminal
 Press **Ctrl+`** (or the `>_` icon in the activity bar) for a real OS shell,
@@ -1364,8 +1573,12 @@ make capstone-list       # manifest, source presence, unknown exclusions, proven
 make ci                  # the whole required sequence, exactly as CI runs it
 ```
 
-`.github/workflows/ci.yml` runs that same sequence on every push and pull
-Current counts: 321 unit tests, 7 fast + 15 extended differential fixtures, twenty-four
+`.github/workflows/ci.yml` runs that same sequence on every pull request and on pushes to
+`main`; a `v*` tag runs `.github/workflows/release.yml` instead, which builds the
+downloadable artifacts from that tag and checks them before publishing (see
+[Prebuilt binaries](#prebuilt-binaries)).
+Current counts: 649 unit tests (`cargo test`; 25 of them the Icarus comparisons, skipped
+without `iverilog`), 7 fast + 15 extended differential fixtures, twenty-four
 capstone fixtures (an RV32I baseline, bus wait states, reset during execution, a
 276-word program, RV32M twice, RV32M with an idle external co-processor attached, two
 counter configurations, a counter value driven onto the bus, a mostly-16-bit compressed

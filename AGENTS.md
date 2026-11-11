@@ -742,6 +742,37 @@ because the file walk is threaded those tests call `drain_search(&mut app)` to w
 The board-mark tests call `App::search_marks` and assert geometry — inside the canvas, off the part
 named, off the minimap, leader line connected — rather than pixels.
 
+## Documentation, and the pictures in it
+
+`README.md` opens as a landing page — logo, a hero shot, six captioned figures, a plain
+answer to "what does this do that `iverilog` does not", and an honest comparison table —
+and the long reference material follows under a contents list. Keep that shape when the
+file grows: a reader deciding whether to download anything should see the program in the
+first screenful, and the parity fixture inventories should stay where a contributor looks.
+
+**The figures are output of this program, not artwork.** `make screenshots`
+(`tools/screenshots.py`) starts the built binary on a private `Xvfb` display with a private
+`$HOME`, copies real sources from `examples/` into a throwaway project, stages each scene
+with the program's own session file (`<project>/.svboard/session.json` — the design, the
+open tabs, `viewModes` for which view each file was left in, the waveform rows by name),
+drives it with real XTEST key and mouse events, and photographs the window. The two light
+circuit diagrams are `svboard --export … --light` output cropped to the drawing.
+
+- Do not add a screenshot mode, a fake panel, or a hand-drawn mock-up of the UI. A scene is
+  staged the way a person would stage it, and if a scene cannot be staged that way, the
+  claim in the README is the thing that is wrong.
+- The scenes use the keyboard features (`2` for a pin, `Right` for a clock cycle), so a
+  regression in a shortcut shows up as an unchanged, idle screenshot — the script warns when
+  a scene needs keys and the window would not take focus.
+- Captions name the design and the keys. Keep them true: the reader is entitled to know that
+  the folded multiplexer came from `examples/verilog/2by4.v` and not from a render.
+- The README and CHANGELOG state measured numbers (unit-test count, fixture counts, how many
+  example comparisons agree with Icarus). When a suite changes, update those numbers in the
+  same commit rather than letting the document drift into a claim about some older build.
+- Screenshots go in `assets/screenshots/` and are committed; regenerate them with
+  `make screenshots` when a feature changes what the README shows, and look at the results
+  before committing them — an image that quietly shows an empty panel is a false statement.
+
 ## Releases / packaging bits
 
 A release is a version number, a CHANGELOG entry and a tag — all three, in that order.

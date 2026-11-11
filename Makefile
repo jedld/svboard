@@ -17,6 +17,8 @@
 #   make notices      # regenerate THIRD_PARTY_NOTICES.md from the crate graph
 #   make package      # build the downloadable artifacts for this host (tarball/.deb, or
 #                     # .app/.dmg on macOS) — see tools/package.py and .github/workflows/release.yml
+#   make screenshots  # the README's figures, taken from the running program
+#                     # (Xvfb + real key events); SCREENS="waves run" for a subset
 #   make install    # copy the binary into ~/.local/bin (override: PREFIX=…)
 #   make desktop    # install an app-menu entry (GNOME/KDE) pointing at run.sh
 #   make uninstall  # remove installed binary + desktop entry
@@ -32,7 +34,7 @@ ICONDIR := $(PREFIX)/share/icons/hicolor/scalable/apps
 HERE := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 BIN  := $(HERE)/target/release/svboard
 
-.PHONY: all build run debug check test parity parity-extended parity-list parity-random capstone capstone-list stats vcd ci package install desktop uninstall clean
+.PHONY: all build run debug check test parity parity-extended parity-list parity-random capstone capstone-list stats vcd ci package screenshots install desktop uninstall clean
 
 all: build
 
@@ -85,6 +87,15 @@ ci: build
 	$(MAKE) parity-extended
 	$(MAKE) capstone
 	$(MAKE) capstone-list
+
+# The README's figures.  Nothing is drawn on afterwards: this starts the program on a
+# private X display with a throwaway project built from examples/, sends it real key and
+# mouse events through XTEST, and photographs the window — so a screenshot is a claim
+# about *this* build that anyone can re-check.  Circuit diagrams come out of --export.
+#   make screenshots                     # all scenes, into assets/screenshots/
+#   make screenshots SCREENS="waves run" # a subset
+screenshots: build
+	@python3 tools/screenshots.py $(SCREENS)
 
 # Model, elaboration, simulation, schematic and memory measurements for one
 # design: make stats FILE=tests/capstone/cpu_top.f CYCLES=200

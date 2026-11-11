@@ -10,6 +10,54 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
+
+### Added
+
+- **The number keys throw the switches.** `1`–`9` toggle the one-bit inputs of the scope
+  currently on screen, in the order the board lists them — the pins you can see, counted the way
+  you see them. Outputs and buses are not switches, the keys do nothing while the design is
+  running because the clock owns those nets, and the status line says which pin moved and what it
+  is now (`counter8.en = 1`), so a walkthrough of a design is a matter of typing `2`, `3`, `→`,
+  `→` rather than hunting a two-pixel pin dot with the pointer each time. The layout code had
+  advertised this shortcut since the beginning; the mouse was the only way that ever worked.
+- **A folder on the command line is a workspace.** `svboard ~/proj` does what Open Folder does:
+  the folder becomes the project, it is recorded in Open Recent, and its session comes back —
+  design, tabs, waveform rows, panels and which view each file was left in. A single design file
+  on the command line stays lighter: it opens and elaborates that one design and takes from the
+  project's session only the *view* that file was last left in, so the board you were looking at
+  comes back without dragging along the six tabs you had open beside it.
+- **The README's figures are taken from the running program.** `tools/screenshots.py`
+  (`make screenshots`) starts svboard on a private `Xvfb` display in a private `$HOME`, with a
+  throwaway project copied out of `examples/`, stages each scene with the program's own session
+  file, sends real key and mouse events through XTEST — number keys for the pins, the arrow key
+  for the clock — and photographs the window with `import`. The circuit diagrams in the README
+  are `svboard --export --light` output, cropped to the drawing. There is no screenshot mode and
+  nothing is composited afterwards, so re-running the script against a build of a given commit is
+  how "this program draws that circuit" stays checkable.
+
+### Changed
+
+- **README.md leads with the program instead of with itself.** The front of the file is now a
+  landing page: the logo, a hero shot of a hierarchical multiplexer, six figures with captions
+  saying what design and which keys produced them, a section on what is there that a batch
+  simulator does not do, and a straight comparison with Icarus Verilog — including the rows where
+  Icarus is the better tool (`#delay` processes, event regions, four-state bus resolution) and the
+  numbers this repository actually runs today: 649 unit tests, seven fast and fifteen extended
+  differential fixtures, twenty-four PicoRV32 capstone fixtures, and eighteen of the twenty-five
+  bundled-example comparisons agreeing, with the seven that do not named. The long reference
+  material is still there underneath, now with a contents list, and the simulator detail that had
+  drifted under the examples heading went back to *Simulator model*.
+
+### Fixed
+
+- **Opening a project from the shell lost its waveform rows.** The design, tabs and view came
+  back, and then a frame later the waveform panel was empty with nothing on screen to explain it.
+  Startup loaded "any further files named on the command line" by looping over `self.files` — and
+  installing a design writes that design's source list into `self.files`, so the folder argument
+  elaborated its design a second time, and rows are addressed by signals of the design they were
+  elaborated with, so all of them were discarded. The command line's own extra files are now
+  captured before anything is opened, which also stops a restored session being re-elaborated for
+  no reason a person can see.
 ## [0.3.0] - 2026-11-11
 Thirty-one changes in the two days since 0.2.0, most of them about what the picture
 claims: which block a syntax error points at, where a written value is allowed to sit,
