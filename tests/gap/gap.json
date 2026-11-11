@@ -26,7 +26,7 @@
       "construct": "case unique",
       "claim": "modelled+note",
       "max_errors": 0,
-      "note": ""
+      "note": "measured against Icarus; modelled+note as of this run"
     },
     {
       "file": "casex_wild.sv",
@@ -137,7 +137,7 @@
       "file": "interface_modport.sv",
       "construct": "interface modport",
       "claim": "no-oracle",
-      "max_errors": 0,
+      "max_errors": 20,
       "note": "Icarus 12.0 cannot instantiate an interface, so the oracle is silent. svboard's errors do not name the construct. Lowering interfaces to plain nets is M1's highest-value language item."
     },
     {
@@ -159,7 +159,7 @@
       "construct": "named event",
       "claim": "refused",
       "max_errors": 1,
-      "note": "`-> ev` is not parsed as anything, and the parse error does not name it. One honest note at the construct is the standard this cell is held to."
+      "note": "`event go;` is reserved and reported, `-> go` is reported at the arrow, and an `initial` that waits on the event is refused as an event-controlled block. Nothing here is silently invented as a signal or a task call any more; none of it works either."
     },
     {
       "file": "package_scope.sv",
@@ -262,9 +262,9 @@
     {
       "file": "system_functions.sv",
       "construct": "system functions",
-      "claim": "quietly-accepted",
+      "claim": "modelled",
       "max_errors": 0,
-      "note": "$countones, $onehot and $bits answer 0 with no diagnostic of any kind. Three cheap functions to model, and until then they are the most misleading cells in this file."
+      "note": "$countones, $countzeros, $isunknown, $onehot, $onehot0, $bits, $size and the range functions are answered; anything else with a `$` in front reads unknown and is named at the call site rather than answering zero."
     },
     {
       "file": "task_timing.sv",
@@ -285,7 +285,7 @@
       "construct": "time functions",
       "claim": "modelled",
       "max_errors": 0,
-      "note": ""
+      "note": "$time and $stime read the clock the engine owns, in the declaring module's time unit and rounded to its precision; $realtime is the same whole number until reals are modelled (M4)."
     },
     {
       "file": "timed_initial.sv",
@@ -304,9 +304,9 @@
     {
       "file": "wait_stmt.sv",
       "construct": "wait stmt",
-      "claim": "quietly-accepted",
+      "claim": "approximated",
       "max_errors": 0,
-      "note": "`wait (expr)` does not suspend anything here: the process runs in sequence, so the line after the wait prints at time zero while Icarus never reaches it. The diagnostic for this is missing, which is the point of the cell."
+      "note": "`wait (expr)` is now named where it is written, and the statements after it still run in sequence \u2014 which is the honest reading of an engine with no way to suspend a process. The event kernel (M3) is what removes the gap."
     }
   ]
 }

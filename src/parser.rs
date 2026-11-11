@@ -139,6 +139,7 @@ const KEYWORDS: &[&str] = &[
     "continue",
     "disable",
     "wait",
+    "event",
     "repeat",
     "posedge",
 ];
@@ -202,6 +203,64 @@ fn parse_timescale(directive: &str) -> Result<TimeScale, String> {
 /// A delay written as a plain zero. `#0` is the idiom a testbench uses to look at settled
 /// values — one delta cycle, no time passing — so it is not a request for scheduling. Any
 /// other delay expression, including one whose value is not knowable here, is.
+/// The system functions `Sim::eval_typed` answers at expression depth. Kept next to the
+/// parser's note so the two cannot drift apart without a test noticing: the sim test
+/// `an_unmodelled_system_function_reads_unknown_rather_than_zero` fails if the note stops
+/// being emitted, and the gap probe `system_functions.sv` fails if a name here does not work.
+const MODELLED_SYSTEM_FNS: &[&str] = &[
+    "$signed",
+    "$unsigned",
+    "$clog2",
+    "$sformatf",
+    "$psprintf",
+    "$countones",
+    "$countzeros",
+    "$isunknown",
+    "$onehot",
+    "$onehot0",
+    "$bits",
+    "$size",
+    "$high",
+    "$low",
+    "$left",
+    "$right",
+    "$time",
+    "$stime",
+    "$realtime",
+];
+
+/// Tasks that mean something at statement depth (`$display`, `$finish`, `$error`, the dump
+/// family, the memory loaders). Those are reported where statements are parsed, so a call in
+/// a process body is not noted twice under the wrong name.
+const STATEMENT_SYSTEM_TASKS: &[&str] = &[
+    "$display",
+    "$displayb",
+    "$displayo",
+    "$displayh",
+    "$write",
+    "$writeb",
+    "$writeo",
+    "$writeh",
+    "$strobe",
+    "$monitor",
+    "$monitoron",
+    "$monitoroff",
+    "$error",
+    "$warning",
+    "$info",
+    "$fatal",
+    "$finish",
+    "$stop",
+    "$dumpvars",
+    "$dumpall",
+    "$dumplimit",
+    "$dumpport",
+    "$readmemh",
+    "$readmemb",
+    "$writememh",
+    "$writememb",
+];
+
 fn is_zero_delay(e: &Expr) -> bool {
     matches!(e, Expr::Num(t) if t == "0")
 }
@@ -230,6 +289,18 @@ impl<'a> Parser<'a> {
         if !self.simulation_warnings.iter().any(|w| w == warning) {
             self.simulation_warnings.push(warning.to_string());
         }
+    }
+
+    /// A `$`-led call at expression depth, checked against the functions the engine answers.
+    /// An unmodelled one reads unknown, which is true but invisible from outside unless it is
+    /// named where it is written — the same reason a refused construct has to say so.
+    fn note_unmodelled_system_fn(&mut self, name: &str) {
+        if MODELLED_SYSTEM_FNS.contains(&name) || STATEMENT_SYSTEM_TASKS.contains(&name) {
+            return;
+        }
+        self.note_unmodelled(&format!(
+            "system function '{name}' is not modelled: the call reads unknown"
+        ));
     }
 
     fn note_delay(&mut self) {
@@ -784,7 +855,40 @@ impl<'a> Parser<'a> {
         items
     }
 
+    /// A named-event declaration: `event go;`, `event a, b;`. svboard reserves the word and
+    /// says what it cannot do, rather than reading `event` as a type name and inventing a
+    /// signal — which is what used to happen, and which then turned `-> go;` into an invented
+    /// task call for a signal that was never declared as an event.
+    fn skip_named_event_decl(&mut self) -> bool {
+        if !self.is_kw("event") {
+            return false;
+        }
+        self.pos += 1;
+        let mut names: Vec<String> = Vec::new();
+        while self.peek().is_some() && !self.is_p(";") {
+            if let Some(w) = self.word_string() {
+                names.push(w);
+            }
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.eat(";");
+        let which = if names.is_empty() {
+            String::from(" a named event")
+        } else {
+            format!("named event '{}'", names.join("', '"))
+        };
+        self.note_unmodelled(&format!(
+            "{which} is not modelled: nothing waits for it and nothing is raised"
+        ));
+        true
+    }
+
     fn parse_item(&mut self) -> Option<GenItem> {
+        if self.skip_named_event_decl() {
+            return None;
+        }
         if self.is_kw("parameter") || self.is_kw("localparam") {
             let p = self.parse_param_decl();
             self.eat(";");
@@ -1779,9 +1883,37 @@ impl<'a> Parser<'a> {
                 body: Box::new(body),
             };
         }
+        if self.skip_named_event_decl() {
+            return Stmt::Empty;
+        }
         if self.is_kw("wait") || self.is_kw("disable") {
+            let what = if self.is_kw("wait") { "wait" } else { "disable" };
             self.pos += 1;
             self.skip_to_semi();
+            // Saying so matters more than emulating it here: a process that appears to wait
+            // but does not is a testbench that thinks it has synchronised when it has not.
+            // The statements after it run in sequence, which is what the engine does, and the
+            // note is where a person learns that this engine cannot do otherwise.
+            self.note_unmodelled(&format!(
+                "'{what} …' is not modelled: a process is never suspended here, so what follows runs in sequence"
+            ));
+            return Stmt::Empty;
+        }
+        // Raising a named event (`-> ev`). The declaration and the `@ev` that waits on it are
+        // reported where they are read; this is the third piece, and without a rule of its own
+        // it came back as a parse error that named nothing.
+        if self.is_p("->") {
+            self.pos += 1;
+            if self.is_kw("new") {
+                // `a = new(...)` reaching statement depth: not a named event.
+                self.pos += 1;
+            } else {
+                self.word_string();
+            }
+            self.eat(";");
+            self.note_unmodelled(
+                "`-> ev` raises a named event, which is not modelled: nothing is raised, and nothing is waiting",
+            );
             return Stmt::Empty;
         }
         if self.is_kw("break") || self.is_kw("continue") {
@@ -2214,6 +2346,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 if w.starts_with('$') {
                     let args = self.parse_call_args();
+                    self.note_unmodelled_system_fn(&w);
                     return Expr::Call(w, args);
                 }
                 let mut path = vec![w];
@@ -2317,6 +2450,35 @@ mod tests {
         let mut p = Parser::new(tokenize(src), "t.sv");
         let d = p.parse_design();
         d.modules.into_iter().next().expect("one module")
+    }
+
+    /// `wait (expr)` and a named-event raise are legal syntax with no behaviour behind them
+    /// here. They are stated at the construct rather than executed in sequence in silence, and
+    /// neither is allowed to come back as a syntax error that names nothing.
+    #[test]
+    fn a_wait_and_a_named_event_say_what_they_do_not_do() {
+        let mut p = Parser::new(
+            tokenize("module m; reg a; event go; initial begin wait (a); $display(\"x\"); -> go; end endmodule"),
+            "t.sv",
+        );
+        let d = p.parse_design();
+        assert!(p.errors.is_empty(), "neither is a syntax error: {:?}", p.errors);
+        let m = d.modules.first().expect("one module");
+        let says = |what: &str| {
+            m.items.iter().any(|item| {
+                matches!(item, GenItem::SimulationWarning(w) if w.contains(what))
+            })
+        };
+        assert!(
+            says("'wait") && says("not modelled"),
+            "a process that looks like it is waiting is the most expensive thing to get wrong: {:?}",
+            m.items
+        );
+        assert!(
+            says("named event"),
+            "and the event a testbench raises has to be named too: {:?}",
+            m.items
+        );
     }
 
     /// A delay written as zero does not make a block "timed": it asks for one delta, which

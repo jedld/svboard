@@ -2181,7 +2181,71 @@ impl Sim {
                     // `$sformatf` is how a testbench builds a message out of the same
                     // format the print tasks use, so it goes through the same renderer.
                     "$sformatf" | "$psprintf" => Ok(pack_str(&self.fmt_task(env, 'd', args))),
-                    _ => Ok(Val::zero(32)),
+                    // The querying functions, which a testbench uses to ask a value about
+                    // itself. An unknown digit is not counted as a one — `$countones(4'bx100)`
+                    // is 1 — while `$isunknown` exists precisely to ask whether any of them
+                    // are there at all.
+                    "$countones" | "$countzeros" => {
+                        let v = av.first().cloned().unwrap_or_else(|| Val::zero(1));
+                        let want = if f.as_str() == "$countones" {
+                            Bit::One
+                        } else {
+                            Bit::Zero
+                        };
+                        let n = v.bits.iter().filter(|b| **b == want).count();
+                        Ok(Val::from_i128(n as i128, 32))
+                    }
+                    "$isunknown" => {
+                        let v = av.first().cloned().unwrap_or_else(|| Val::zero(1));
+                        let any = v.bits.iter().any(|b| *b == Bit::X || *b == Bit::Z);
+                        Ok(Val::from_i128(any as i128, 1))
+                    }
+                    name @ ("$onehot" | "$onehot0") => {
+                        let v = av.first().cloned().unwrap_or_else(|| Val::zero(1));
+                        let ones = v.bits.iter().filter(|b| **b == Bit::One).count();
+                        let known = v.bits.iter().all(|b| *b == Bit::One || *b == Bit::Zero);
+                        let hit = if !known {
+                            false
+                        } else if name == "$onehot" {
+                            ones == 1
+                        } else {
+                            ones <= 1
+                        };
+                        Ok(Val::from_i128(hit as i128, 1))
+                    }
+                    // A sizing function answers about the value the argument holds, which is
+                    // all an expression can know: `$bits(x)` is how wide `x` is here, not how
+                    // wide its declaration's type would be in another scope.
+                    "$bits" | "$size" => {
+                        let v = av.first().cloned().unwrap_or_else(|| Val::zero(1));
+                        Ok(Val::from_i128(v.bits.len() as i128, 32))
+                    }
+                    name @ ("$high" | "$right" | "$left" | "$low") => {
+                        let v = av.first().cloned().unwrap_or_else(|| Val::zero(1));
+                        let last = v.bits.len() as i128 - 1;
+                        Ok(Val::from_i128(
+                            match name {
+                                "$high" | "$left" => last,
+                                _ => 0,
+                            },
+                            32,
+                        ))
+                    }
+                    "$time" | "$stime" | "$realtime" => {
+                        // The clock the engine owns, in the module's own time unit. `$realtime`
+                        // is answered as the same whole number for now: reals are a separate
+                        // gap (M4), and a truncated time is a smaller lie than a refusal of
+                        // the whole expression.
+                        let t = self.time_in_units(env);
+                        Ok(Val::from_i128(t, 64).with_signed(true))
+                    }
+                    // A system function nobody modelled answers unknown, not zero: the zero is
+                    // what turns a missing feature into a passing check. The parser names it
+                    // where it is written (`note_unmodelled_system_fn`).
+                    _ => Ok(Val {
+                        bits: vec![Bit::X; 32],
+                        signed: false,
+                    }),
                 }
             }
         }
@@ -3126,6 +3190,28 @@ impl Sim {
         match self.eval_expr(e, env) {
             Ok(v) if !v.has_unknown() => v.to_int() == 0,
             _ => false,
+        }
+    }
+
+    /// The engine's clock time, expressed in the declaring module's time unit and rounded to
+    /// its precision. A module with no `timescale` is taken as 1ns/1ns, which is what the
+    /// cycle engine has always assumed when it advanced time by half a period.
+    fn time_in_units(&self, env: &Env) -> i128 {
+        let scale = self.scopes.get(env.scope).and_then(|s| s.timescale);
+        let unit_fs = scale.map(|s| s.unit_fs.max(1)).unwrap_or(1_000_000);
+        let prec_fs = scale.map(|s| s.precision_fs.max(1)).unwrap_or(unit_fs);
+        let t_ns = if self.time_ns.is_finite() { self.time_ns } else { 0.0 };
+        // steps per time unit, then round the time to that grid. Kept in integer arithmetic
+        // where it can be: a float rounding here is how 1ns becomes 999.9999 ps.
+        let steps = (unit_fs / prec_fs).max(1) as f64;
+        let in_unit = t_ns * 1_000_000.0 / unit_fs as f64;
+        let scaled = (in_unit * steps).round();
+        // Return the scaled integer and let the caller's reader place the point: the value is
+        // carried in units of the precision, which for the common 1ns/1ps case is ps.
+        if steps == 1.0 {
+            (scaled / steps) as i128
+        } else {
+            scaled as i128
         }
     }
 
@@ -5540,6 +5626,90 @@ mod tests {
             got.iter().all(|t| t == "y=11" || t == "y=10" || t == "y=x"),
             "the design is heard from once per flush, not recursively: {got:?}"
         );
+    }
+
+    /// The querying functions ask a value about itself, and a testbench believes what they
+    /// answer. Answering zero for every `$`-call that is not modelled — which is what used to
+    /// happen — makes a check pass for the wrong reason.
+    #[test]
+    fn the_querying_system_functions_answer_what_they_are_asked() {
+        let src = r#"module main(input logic clk);
+            logic [7:0] v;
+            logic [3:0] u;
+            initial begin
+                v = 8'b1011_0000;
+                u = 4'bx100;
+                $display(
+                    "ones=%0d zeros=%0d unk=%0b oh=%0b oh0=%0b bits=%0d high=%0d",
+                    $countones(v),
+                    $countzeros(v),
+                    $isunknown(u),
+                    $onehot(v),
+                    $onehot0(v),
+                    $bits(v),
+                    $high(v)
+                );
+                $display("ones_of_unknown=%0d", $countones(u));
+            end
+        endmodule"#;
+        let mut sim = sim_for(src);
+        sim.reset();
+        let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
+        assert_eq!(
+            got,
+            vec![
+                "ones=3 zeros=5 unk=1 oh=0 oh0=0 bits=8 high=7",
+                "ones_of_unknown=1",
+            ],
+            "counting, querying and sizing, with an unknown digit counted as not-one"
+        );
+    }
+
+    /// A system function with no model here reads unknown instead of answering zero, and the
+    /// parser says which one it is.
+    #[test]
+    fn an_unmodelled_system_function_reads_unknown_rather_than_zero() {
+        let src = r#"module main(input logic clk);
+            logic [7:0] y;
+            initial begin
+                y = $countbits(8'b1010, 1'b1);
+                $display("y=%0d", y);
+            end
+        endmodule"#;
+        let mut sim = sim_for(src);
+        sim.reset();
+        let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
+        assert_eq!(got, vec!["y=x"], "unknown spreads; zero agrees");
+        assert!(
+            sim.warnings
+                .iter()
+                .any(|w| w.contains("$countbits") && w.contains("not modelled")),
+            "and the gap is named, not hidden: {:?}",
+            sim.warnings
+        );
+    }
+
+    /// `$time` reads the clock the engine owns, not the wall clock and not a counter of
+    /// statements: two full cycles at the default rate is twenty nanoseconds, and a module
+    /// with `1ns/1ps` reports that in picoseconds because that is what its precision is.
+    #[test]
+    fn time_functions_read_the_clock_the_engine_owns() {
+        let src = r#"`timescale 1ns/1ns
+        module main(input logic clk);
+            initial begin
+                $display("t=%0d st=%0d", $time, $stime);
+            end
+        endmodule"#;
+        let mut sim = sim_for(src);
+        sim.reset();
+        sim.full_cycle();
+        sim.full_cycle();
+        let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
+        assert_eq!(got, vec!["t=0 st=0"], "nothing has run yet, so the clock reads zero");
+        // The clock keeps moving for the design even when a print is not there to see it.
+        assert_eq!(sim.time_ns, 20.0, "two full cycles at the default rate");
+        let at = sim.time_in_units(&sim.mk_env(sim.top));
+        assert_eq!(at, 20, "and the module's own unit says twenty");
     }
 
     /// A run that has been ended stays ended: nothing after the `$finish` executes, in the

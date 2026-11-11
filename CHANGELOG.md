@@ -59,7 +59,19 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
-- **A scoreboard for the gap with Icarus: `make gap`.** 44 small designs — one per language
+- **The system functions that ask a value about itself.** `$countones`, `$countzeros`,
+  `$isunknown`, `$onehot`, `$onehot0`, `$bits`, `$size`, `$high`, `$low`, `$left`, `$right`,
+  and `$time`/`$stime`/`$realtime` — the last of those reading the clock the engine owns, in
+  the declaring module's time unit and rounded to its precision, which is what a `$time` in a
+  testbench print has to mean. An unknown digit is not counted as a one, and `$isunknown`
+  exists precisely so a testbench can ask whether there are any.
+
+- **A `wait`, a named event and a raised event now say what they do not do.** `wait (expr)` is
+  reported rather than run in sequence in silence; `event go;` is reserved instead of being
+  read as a type name that invents a signal; `-> go` is reported at the arrow instead of
+  becoming a task call for a signal nobody declared.
+
+ 44 small designs — one per language
   construct — are handed the same file to Icarus and to svboard, and each is classified:
   modelled, modelled with a note, refused where it is written, approximated with a warning,
   accepted in silence, or no oracle. What each probe *claims* lives in `tests/gap/gap.json`,
@@ -74,7 +86,11 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Fixed
 
-- **`$finish` ended nothing.** The engine recorded that the run had finished and then executed
+- **An unmodelled `$`-function answered zero.** `$countones(v)`, `$bits(v)` and every other
+  `$`-call the engine did not know returned 0 with no diagnostic, which turns a missing
+  feature into a passing check — the same trap this project already closed for user functions.
+  Such a call reads unknown now, and the parser names it where it is written.
+ The engine recorded that the run had finished and then executed
   the next statement anyway, so a testbench printing its closing line after `$finish` printed
   it, where Icarus stops. Found by the gap scoreboard on its first sweep.
 - **A board label could crash the window.** Layout asked the signal table for the name of
