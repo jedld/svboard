@@ -359,8 +359,10 @@ With the matrix quiet-free, M1 went on to take one language item outright: `$rea
 in the low-order bits of its element, and a count of whatever did not fit or had nowhere to go.
 The name resolves against the directories the design's own sources came from before the current
 directory, which is the difference between a GUI started by clicking an icon and a simulator
-started from a shell sitting in the project folder. Of the remaining `approximated` cells, three
-are waiting on one thing: `real math`, `real format` and `int'(r)` are all M4 (reals). The M1
+started from a shell sitting in the project folder. The matrix moved to
+`modelled 25   modelled+note 1   refused 9   approximated 5   no oracle 4   ACCEPTED QUIETLY 0`.
+Of the five `approximated` cells, three are waiting on one thing: `real math`, `real format` and
+`int'(r)` are all M4 (reals). The M1
 language items still open are interface/modport lowering — the plan still calls it the
 highest-value one, and note that Icarus 12 will not score it either, because it cannot
 instantiate an interface — and the string/collection refusals.

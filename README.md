@@ -173,8 +173,8 @@ Where the gaps are known they stay in the test suite instead of being deleted fr
   designs — one per language construct — hands the same file to Icarus and to svboard, and
   classifies each: modelled, refused where it is written, approximated with a warning, or
   accepted in silence with a different answer. The last of those is the only really dangerous
-  one, and the count is in the open because the file is: today **24 modelled**, 1 modelled with a
-  note, 9 refused, 6 approximated, 4 with no oracle (Icarus 12 cannot compile them either), and
+  one, and the count is in the open because the file is: today **25 modelled**, 1 modelled with a
+  note, 9 refused, 5 approximated, 4 with no oracle (Icarus 12 cannot compile them either), and
   **none answered quietly**. The claims live in `tests/gap/gap.json`, and a claim that drifts in
   either direction fails the run — the matrix is a gate now, not a table. The eight cells that
   were silent when the scoreboard was written became eight fewer excuses for the engine: some by
