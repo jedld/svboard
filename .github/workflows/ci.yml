@@ -17,7 +17,10 @@ on:
 jobs:
   parity:
     name: unit tests + Icarus differential parity + CPU capstone
-    runs-on: ubuntu-24.04
+    # `ubuntu-latest`, not a pinned image name. Pinned names are retired on a schedule, and a
+    # run against a retired label fails in seconds with no job, no steps and no log — the only
+    # clue is that it stopped working on a day nothing in the repository changed.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
