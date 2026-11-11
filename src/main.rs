@@ -1253,6 +1253,9 @@ impl App {
         if files.len() == 1 && files[0] == path && (path.ends_with(".sv") || path.ends_with(".v")) {
             let (design, top) = source_resolve::resolve(std::path::Path::new(path))?;
             let mut sim = Sim::new(design);
+            // Names the design itself gives — a `$readmemh` file — resolve next to the design,
+            // not next to whatever directory svboard happened to be started from.
+            sim.note_source_files(files);
             sim.build(&top);
             if sim.top == usize::MAX || sim.top >= sim.scopes.len() {
                 return Err(format!("cannot elaborate top module in {}", path));
@@ -1300,6 +1303,7 @@ impl App {
         }
         let top = pick_top(&design);
         let mut sim = Sim::new(design);
+        sim.note_source_files(files);
         sim.build(&top);
         if sim.top == usize::MAX || sim.top >= sim.scopes.len() {
             return Err(format!("cannot elaborate top module in {}", path));

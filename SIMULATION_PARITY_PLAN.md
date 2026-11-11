@@ -354,6 +354,17 @@ exit code that whole time without ever returning non-zero for the conditions it 
 check — a gate that cannot fail is worse than no gate, so it was tested by lowering one claim
 and watching the run go red.
 
+With the matrix quiet-free, M1 went on to take one language item outright: `$readmemh` and
+`$readmemb` now read their file — comments, `@hex` jumps, `x`/`z`/`?` as digits, each word placed
+in the low-order bits of its element, and a count of whatever did not fit or had nowhere to go.
+The name resolves against the directories the design's own sources came from before the current
+directory, which is the difference between a GUI started by clicking an icon and a simulator
+started from a shell sitting in the project folder. Of the remaining `approximated` cells, three
+are waiting on one thing: `real math`, `real format` and `int'(r)` are all M4 (reals). The M1
+language items still open are interface/modport lowering — the plan still calls it the
+highest-value one, and note that Icarus 12 will not score it either, because it cannot
+instantiate an interface — and the string/collection refusals.
+
 The four no-oracle cells are honest rather than tidy: `interface`/`modport`,
 `case … inside`, associative arrays and DPI — Icarus 12.0 cannot compile them either, so the
 reference tool is not a superset in those rows, which is worth knowing before writing the

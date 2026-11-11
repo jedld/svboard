@@ -68,6 +68,17 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   in a note, because the alternative was a 32-bit zero, which is how a testbench poking at
   `dut.state_reg` concluded the machine was idle.
 
+- **Memories load from a file.** `$readmemh` and `$readmemb` read a hex or binary image, honour
+  `//` and `/*…*/` comments and `@1f` address jumps, treat `x`, `z` and `?` as digits rather than
+  failures, and place each word in the low-order bits of its element — which is what lets a narrow
+  file load into a wide memory. Words too wide for an element and words with nowhere to go are
+  counted and reported rather than trimmed. The name is resolved against the directories the
+  design's sources were read from before the current directory: `iverilog` runs from a shell
+  sitting in the project folder, svboard runs from an icon, and a testbench that writes
+  `$readmemh("prog.hex", ram)` means the file next to the testbench. Refusing the task by name
+  left the memory unknown and the design executing unknowns, which is a slow way to discover that
+  a file was never opened.
+
 - **A parameter override written by position.** `wide #(4) u(...)` fills the module's parameter
   list in declaration order, next to the named form `#(.V(4))`. A named override that names no
   parameter of the module, and a positional list longer than the parameter list, are reported:

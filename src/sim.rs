@@ -378,6 +378,11 @@ pub struct Sim {
     /// Lines the design printed with `$display`/`$write`/`$error` and friends, waiting
     /// for the UI or the command line to take them.
     pub prints: Vec<Print>,
+    /// Where the design's own files were read from, so a name the *design* gives — the argument
+    /// of `$readmemh`, say — can be found. A batch simulator is started from a shell sitting in
+    /// the project directory; svboard is started from an icon, in a directory that has nothing
+    /// to do with the design in front of it.
+    pub source_dirs: Vec<std::path::PathBuf>,
     /// `$finish`, `$fatal` or `$stop` has run: the design has said its last word, and a
     /// run that keeps clocking after that is just waiting to be wrong again.
     pub finished: bool,
@@ -784,6 +789,7 @@ impl Sim {
             top: 0,
             warnings: Vec::new(),
             prints: Vec::new(),
+            source_dirs: Vec::new(),
             finished: false,
             flushing: false,
             clk_sig: usize::MAX,
@@ -2945,7 +2951,161 @@ impl Sim {
     /// The `$display` family, the severity tasks, and `$finish`/`$stop`. Returns true
     /// when the call was one of them; anything else is left to the caller's
     /// "unsupported task call" warning.
+    /// A file a design named, found by searching the directories its own sources were read
+    /// from, then the current directory. An absolute name is taken as given.
+    fn open_design_file(&self, name: &str) -> Result<String, String> {
+        let p = std::path::Path::new(name);
+        if p.is_absolute() {
+            return std::fs::read_to_string(p).map_err(|e| e.to_string());
+        }
+        let mut tried: Vec<String> = Vec::new();
+        for dir in &self.source_dirs {
+            let cand = dir.join(p);
+            tried.push(cand.display().to_string());
+            if let Ok(t) = std::fs::read_to_string(&cand) {
+                return Ok(t);
+            }
+        }
+        match std::fs::read_to_string(p) {
+            Ok(t) => Ok(t),
+            Err(_) => {
+                tried.push(p.display().to_string());
+                Err(format!("no such file (tried: {})", tried.join(", ")))
+            }
+        }
+    }
+
+    /// Record where a source file came from, so names the design gives resolve against it.
+    pub fn note_source_file(&mut self, path: &std::path::Path) {
+        let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        if !self.source_dirs.contains(&dir) {
+            self.source_dirs.push(dir);
+        }
+    }
+
+    pub fn note_source_files(&mut self, paths: &[String]) {
+        for p in paths {
+            self.note_source_file(std::path::Path::new(p));
+        }
+    }
+
+    /// `$readmemh` / `$readmemb`: `file, memory[, start[, end]]`. Words land in the memory in
+    /// order from `start`; an `@hex` token says where the next one goes; `x`, `z` and `?` are
+    /// digits like any other. A word is placed in the *low* bits of its element, and a word
+    /// that does not fit or runs past the end of the memory is reported rather than quietly
+    /// trimmed — a truncated program in RAM is a hard enough bug to find without the loader
+    /// also hiding it.
+    fn read_mem(&mut self, env: &Env, name: &str, args: &[Expr]) {
+        let radix = if name == "$readmemh" { 16u32 } else { 2 };
+        let file = match args.first() {
+            Some(Expr::Str(f)) => f.clone(),
+            Some(e) => {
+                let v = self.eval_expr(e, env).unwrap_or_else(|_| Val::zero(0));
+                val_to_string(&v)
+            }
+            None => {
+                self.warn(format!("'{name}' was called with no file name: nothing was loaded"));
+                return;
+            }
+        };
+        let target = match args.get(1) {
+            Some(m) => m.clone(),
+            None => {
+                self.warn(format!("'{name}' needs a memory to load into: nothing was loaded"));
+                return;
+            }
+        };
+        let loc = match self.try_resolve(&target, env) {
+            Some(l) => l,
+            None => {
+                self.warn(format!(
+                    "'{name}' target '{}' is not a signal in this scope: nothing was loaded",
+                    crate::gates::expr_str(&target)
+                ));
+                return;
+            }
+        };
+        let children = self.sigs[loc.sig].children.clone();
+        if children.is_empty() {
+            self.warn(format!(
+                "'{name}' target '{}' is not a memory: nothing was loaded",
+                self.sigs[loc.sig].name
+            ));
+            return;
+        }
+        let text = match self.open_design_file(&file) {
+            Ok(t) => t,
+            Err(e) => {
+                self.warn(format!(
+                    "'{name}' could not read '{file}': {e}; the memory keeps what it had"
+                ));
+                return;
+            }
+        };
+        let n = children.len();
+        let mut at: usize = match args.get(2) {
+            Some(e) => self
+                .eval_expr(e, env)
+                .map(|v| v.to_int().max(0) as usize)
+                .unwrap_or(0),
+            None => 0,
+        };
+        let stop: usize = match args.get(3) {
+            Some(e) => self
+                .eval_expr(e, env)
+                .map(|v| v.to_int().max(0) as usize)
+                .unwrap_or(n.saturating_sub(1)),
+            None => n.saturating_sub(1),
+        };
+        let mut dropped = 0usize;
+        let mut trimmed = 0usize;
+        for tok in mem_tokens(&text, radix) {
+            match tok {
+                MemTok::Addr(a) => at = a,
+                MemTok::Word(bits) => {
+                    if at > stop {
+                        dropped += 1;
+                        continue;
+                    }
+                    match children.get(at) {
+                        Some(&c) => {
+                            let w = self.sigs[c].w;
+                            for k in 0..w {
+                                let b = bits.get(k).copied().unwrap_or(Bit::X);
+                                self.store_bit(c, k, b);
+                            }
+                            if bits.len() > w {
+                                trimmed += 1;
+                            }
+                        }
+                        None => dropped += 1,
+                    }
+                    at += 1;
+                }
+            }
+        }
+        if dropped > 0 {
+            self.warn(format!(
+                "'{name}' '{file}': {dropped} value(s) fell outside '{}' and were dropped",
+                self.sigs[loc.sig].name
+            ));
+        }
+        if trimmed > 0 {
+            self.warn(format!(
+                "'{name}' '{file}': {trimmed} value(s) are wider than an element of '{}' and lost their top bits",
+                self.sigs[loc.sig].name
+            ));
+        }
+    }
+
     fn system_task(&mut self, env: &Env, name: &str, args: &[Expr]) -> bool {
+        // `$readmemh` / `$readmemb`: the way a testbench puts a program into a memory. Refusing
+        // these by name left the memory at x and the CPU executing unknowns, which is a slow way
+        // to discover that the file was never read.
+        if name == "$readmemh" || name == "$readmemb" {
+            self.read_mem(env, name, args);
+            return true;
+        }
         // `$fatal(code, "…")` names its exit code before its message, so the code is
         // dropped before the arguments are read as a format string and its fills.
         let args = if name == "$fatal" && matches!(args.first(), Some(e) if !matches!(e, Expr::Str(_))) {
@@ -6060,7 +6220,7 @@ mod tests {
     fn a_testbench_can_write_through_a_hierarchical_name() {
         let src = "module child(output reg [3:0] q);\n initial q = 4'b1111;\n endmodule\n \
                    module main;\n child u();\n initial begin\n u.q = 4'b0011;\n #0 $display(\"q=%b\", u.q);\n end\n endmodule";
-        let mut sim = sim_for(&src);
+        let mut sim = sim_for(src);
         sim.build("main");
         sim.reset();
         let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
@@ -6197,6 +6357,104 @@ mod tests {
         assert_eq!(sim.time_ns, 20.0, "two full cycles at the default rate");
         let at = sim.time_in_units(&sim.mk_env(sim.top));
         assert_eq!(at, 20, "and the module's own unit says twenty");
+    }
+
+    /// `$readmemh` is how a testbench puts a program in a memory. The file is found next to the
+    /// design that names it — svboard is started from an icon, not from a shell sitting in the
+    /// project folder — comments are skipped, and `@1` says where the next word goes.
+    #[test]
+    fn a_readmemh_loads_the_program_the_testbench_wrote() {
+        let dir = std::env::temp_dir().join(format!("svboard-readmem-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(
+            dir.join("prog.hex"),
+            "// a two-instruction program\n aa\n /* skip a slot */ @3 bb\n",
+        )
+        .expect("write image");
+        let mut sim = sim_for(
+            "module main;\n reg [7:0] mem [0:3];\n initial begin\n $readmemh(\"prog.hex\", mem);\n $display(\"m=%h %h %h %h\", mem[0], mem[1], mem[2], mem[3]);\n end\nendmodule",
+        );
+        sim.note_source_file(&dir.join("main.sv"));
+        sim.reset();
+        let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
+        // Slot 1 was skipped by the address jump and slot 2 was never mentioned: a memory is a
+        // variable, so an untouched element is unknown rather than zero.
+        assert_eq!(got, vec!["m=aa xx xx bb"], "the `@3` jump left the middle of the memory alone");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A file the design names that is not there is a fact about the design, not something to
+    /// load zeros over: the memory keeps its unknowns and the warning says which name it tried.
+    #[test]
+    fn a_memory_file_that_is_not_there_names_what_it_tried() {
+        let mut sim = sim_for(
+            "module main;\n reg [7:0] mem [0:1];\n initial begin\n $readmemh(\"absent.hex\", mem);\n $display(\"m=%h %h\", mem[0], mem[1]);\n end\nendmodule",
+        );
+        sim.reset();
+        let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
+        assert_eq!(got, vec!["m=xx xx"], "no file, no values");
+        assert!(
+            sim.warnings.iter().any(|w| w.contains("'absent.hex'")),
+            "the name a person should go and create: {:?}",
+            sim.warnings
+        );
+    }
+
+    /// Words that do not fit the memory, or land past its end, are counted and said: a program
+    /// with its top byte missing executes the wrong instruction, and a memory indexed out of
+    /// its bounds is a design mistake the loader should not hide.
+    #[test]
+    fn a_memory_load_says_what_it_could_not_place() {
+        let dir = std::env::temp_dir().join(format!("svboard-readmem2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("wide.hex"), "deadbeef 01 02 03").expect("write image");
+        let mut sim = sim_for(
+            "module main;\n reg [7:0] mem [0:1];\n initial $readmemh(\"wide.hex\", mem);\nendmodule",
+        );
+        sim.note_source_file(&dir.join("main.sv"));
+        sim.reset();
+        assert!(
+            sim.warnings.iter().any(|w| w.contains("wider than an element") && w.contains("1 value(s)")),
+            "the word that lost three bytes: {:?}",
+            sim.warnings
+        );
+        assert!(
+            sim.warnings.iter().any(|w| w.contains("fell outside") && w.contains("2 value(s)")),
+            "the two words with nowhere to go: {:?}",
+            sim.warnings
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The image format on its own: comments, address jumps, unknown digits, and the rule that
+    /// the address is hexadecimal even for `$readmemb`.
+    #[test]
+    fn a_memory_image_is_read_the_way_the_loader_reads_it() {
+        let toks = mem_tokens("// c\n aa /* x */ @0001 1z? 5\n", 16);
+        match (&toks[0], &toks[1], &toks[2]) {
+            (MemTok::Word(b), MemTok::Addr(1), MemTok::Word(_)) => {
+                assert_eq!(
+                    b.iter().map(|x| x.as_char()).collect::<String>(),
+                    "01010101",
+                    "least-significant first: 0xAA has its low bit clear"
+                );
+            }
+            other => panic!("expected a word, an address jump and a word, got {other:?}"),
+        }
+        // `?` and `z` are digits; and in the binary form the address is still hex, so `@10`
+        // means slot sixteen rather than two.
+        let bin = mem_tokens("@10 10z?", 2);
+        assert!(matches!(bin[0], MemTok::Addr(16)), "the address stays hexadecimal");
+        match &bin[1] {
+            MemTok::Word(b) => assert_eq!(
+                b.iter().map(|x| x.as_char()).collect::<String>(),
+                "xz01",
+                "least-significant first: a one, a release, a zero, and `?` as an unknown"
+            ),
+            _ => panic!("expected a word"),
+        }
+        // A token that is not a number in the radix asked for is not a value at all.
+        assert_eq!(mem_tokens("9", 2).len(), 0, "`9` is not a binary word");
     }
 
     /// A run that has been ended stays ended: nothing after the `$finish` executes, in the
@@ -7037,6 +7295,104 @@ pub const STRING_BITS: usize = 64 * 8;
 
 /// Pack a string the way Verilog does: eight bits per character, first character most
 /// significant, which is what makes `"abc"` the value 24'h616263.
+/// A value's bytes back into a string, most significant byte first, with the zero padding of a
+/// wide register trimmed — the inverse of how Verilog packs a string into a vector.
+fn val_to_string(v: &Val) -> String {
+    let mut n = v.bits.len();
+    let mut bytes: Vec<u8> = Vec::new();
+    while n >= 8 {
+        let mut byte = 0u8;
+        for k in 0..8 {
+            if v.bits[n - 8 + k] == Bit::One {
+                byte |= 1 << k;
+            }
+        }
+        bytes.push(byte);
+        n -= 8;
+    }
+    let mut s = String::new();
+    for b in bytes {
+        if b != 0 {
+            s.push(b as char);
+        }
+    }
+    s
+}
+
+/// A token of a `$readmemh`/`$readmemb` image: an `@hex` address jump, or a value with its bits
+/// stored least-significant first.
+#[derive(Debug)]
+enum MemTok {
+    Addr(usize),
+    Word(Vec<Bit>),
+}
+
+/// Read a memory image. Comments (`//…` and `/*…*/`) are stripped, tokens are separated by
+/// whitespace, `@HH` says where the next value lands — the address is hexadecimal in both the
+/// `h` and the `b` form, which is a rule that surprises people who expected binary — and `x`,
+/// `z` and `?` are digits like any other, because a memory full of unknowns is a legitimate
+/// thing for a testbench to want.
+fn mem_tokens(text: &str, radix: u32) -> Vec<MemTok> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut clean = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+        } else {
+            clean.push(chars[i]);
+            i += 1;
+        }
+    }
+    let per = match radix {
+        2 => 1,
+        8 => 3,
+        _ => 4,
+    };
+    let mut out = Vec::new();
+    for tok in clean.split_whitespace() {
+        if let Some(addr) = tok.strip_prefix('@') {
+            if let Ok(a) = usize::from_str_radix(addr, 16) {
+                out.push(MemTok::Addr(a));
+            }
+            continue;
+        }
+        let mut bits: Vec<Bit> = Vec::new();
+        let mut ok = true;
+        for c in tok.chars().rev() {
+            match c {
+                'x' | 'X' | '?' => bits.extend(std::iter::repeat_n(Bit::X, per)),
+                'z' | 'Z' => bits.extend(std::iter::repeat_n(Bit::Z, per)),
+                d => match d.to_digit(radix) {
+                    Some(v) => {
+                        for k in 0..per {
+                            bits.push(if (v >> k) & 1 == 1 { Bit::One } else { Bit::Zero });
+                        }
+                    }
+                    // Not a number in the radix the task asked for: the whole token is junk,
+                    // and the caller's count of what landed where is what makes that visible.
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                },
+            }
+        }
+        if ok && !bits.is_empty() {
+            out.push(MemTok::Word(bits));
+        }
+    }
+    out
+}
+
 fn pack_str(s: &str) -> Val {
     // Storage is LSB-first, so the *last* character is the byte at the bottom: "abc"
     // becomes 24'h616263, with 'a' in the top byte.

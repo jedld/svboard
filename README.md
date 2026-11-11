@@ -750,10 +750,13 @@ Synthesizable-ish subset (typical RTL designs **and** the bundled public example
 Modelled but limited: module-level **`initial` blocks run once at time 0**
 (elaboration/reset), including `for` loops over memory; a timed or
 event-controlled `initial` is rejected at parse time rather than approximated.
-`final` blocks are ignored. Not modelled (ignored with a note): DPI/tasks
-bodies, `$readmemh` file I/O, timing delays. Scratchpad `mem` arrays are
-elaborated as plain storage so their contents can be inspected and set in the
-Inspector.
+`final` blocks are ignored. `$readmemh`/`$readmemb` load their image: `//` and
+`/*…*/` comments, `@1f` address jumps, `x`/`z`/`?` as digits, each word in the
+low-order bits of its element, and a count of anything too wide for the element
+or past the end of the memory. The file is looked for next to the design's own
+sources before the current directory. Not modelled (ignored with a note):
+DPI/task bodies, timing delays. Scratchpad `mem` arrays are elaborated as plain
+storage so their contents can be inspected and set in the Inspector.
 
 Assignment extension follows the source's signedness (IEEE 1364-2005 §10.1):
 `reg [31:0] v = $signed(w[31:20]);` sign-extends even though `v` is unsigned,

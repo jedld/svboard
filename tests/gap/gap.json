@@ -40,7 +40,7 @@
       "construct": "casez wild",
       "claim": "modelled",
       "max_errors": 0,
-      "note": "The keyword is kept: a `z` or `?` in a label is a don't-care, compared only at the bits the label actually wrote, and the arm is drawn as the mask synthesis builds \u2014 `sel|mask == label|mask`."
+      "note": "The keyword is kept: a `z` or `?` in a label is a don't-care, compared only at the bits the label actually wrote, and the arm is drawn as the mask synthesis builds — `sel|mask == label|mask`."
     },
     {
       "file": "class_object.sv",
@@ -166,14 +166,14 @@
       "construct": "package scope",
       "claim": "modelled",
       "max_errors": 0,
-      "note": "The scope operator resolves through the package. Written with `always @(*)` and a constant on the right, Icarus warned \"found no sensitivities\" and answered `xx` \u2014 the probe was measuring Icarus's sensitivity list, so the driver is a continuous assignment."
+      "note": "The scope operator resolves through the package. Written with `always @(*)` and a constant on the right, Icarus warned \"found no sensitivities\" and answered `xx` — the probe was measuring Icarus's sensitivity list, so the driver is a continuous assignment."
     },
     {
       "file": "param_override.sv",
       "construct": "param override",
       "claim": "modelled",
       "max_errors": 0,
-      "note": "Positional overrides (`wide #(4) u(...)`) fill the module's parameter list in declaration order; named overrides match by name, and a name that is not a parameter of the module is reported rather than dropped. The probe used `always @(*)` with a constant right-hand side, which Icarus refuses to trigger \u2014 the driver is a continuous assignment now so the oracle says something."
+      "note": "Positional overrides (`wide #(4) u(...)`) fill the module's parameter list in declaration order; named overrides match by name, and a name that is not a parameter of the module is reported rather than dropped. The probe used `always @(*)` with a constant right-hand side, which Icarus refuses to trigger — the driver is a continuous assignment now so the oracle says something."
     },
     {
       "file": "plain_initial.sv",
@@ -192,9 +192,9 @@
     {
       "file": "readmem_file.sv",
       "construct": "readmem file",
-      "claim": "approximated",
+      "claim": "modelled",
       "max_errors": 0,
-      "note": "$readmemh is reported as an unsupported task call, so the memory stays unknown. Loading a hex file is a small honest win, listed in M1."
+      "note": "$readmemh reads the file: comments and @hex address jumps are honoured, x/z/? are digits, a word lands in the low bits of its element, and values that do not fit or run past the end of the memory are counted and reported. The file is searched for in the directories the design's own sources were read from before the current directory, because svboard starts from an icon and Icarus starts from a shell sitting in the project folder."
     },
     {
       "file": "real_format.sv",
@@ -306,7 +306,7 @@
       "construct": "wait stmt",
       "claim": "approximated",
       "max_errors": 0,
-      "note": "`wait (expr)` is now named where it is written, and the statements after it still run in sequence \u2014 which is the honest reading of an engine with no way to suspend a process. The event kernel (M3) is what removes the gap."
+      "note": "`wait (expr)` is now named where it is written, and the statements after it still run in sequence — which is the honest reading of an engine with no way to suspend a process. The event kernel (M3) is what removes the gap."
     }
   ]
 }
