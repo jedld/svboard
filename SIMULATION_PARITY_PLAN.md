@@ -2,12 +2,16 @@
 
 ## Baseline and scope
 
-svboard currently uses a two-state, cycle-oriented simulator. It cannot
-faithfully simulate procedural delays, X/Z values, resolved multiple drivers,
-or bidirectional nets. Parser warnings identify some uses but are not a
-complete unsupported-feature check. The replacement `cntclk` in `examples/`
-has a documented, independently chosen contract; matching that replacement
-does not establish equivalence to the missing original.
+svboard's simulator is four-state and cycle-oriented. Values are `logic4::Bit`
+pairs inside a width-aware `Val`; high-impedance and contention resolve through
+net groups, and the two differential fixtures for a floating bus and for
+conflicting drivers now pass. What is still missing is *time*: procedural
+delays, event-ordered processes, and the intermediate transitions between clock
+edges. Parser warnings identify some uses but are not a complete
+unsupported-feature check — see the measured matrix in section 5. The
+replacement `cntclk` in `examples/` has a documented, independently chosen
+contract; matching that replacement does not establish equivalence to the
+missing original.
 
 The original baseline was 188 passing default tests and 13 ignored tests.
 With Icarus and `vvp` installed, run:
@@ -169,3 +173,236 @@ convert failures into successes.
   compliance. Full compliance additionally requires an edition-specific
   feature inventory, standards-oriented conformance tests, and remaining
   language and verification features.
+
+---
+
+# Part II — closing the remaining gap (measured 2026-11-11)
+
+Sections 1–4 above are the plan as written when the value model was still
+Boolean. Much of it landed. This second part re-measures where the engine
+actually is, sorts what is left by how badly it misleads, and sequences the
+work. It supersedes the bullet-level predictions above; the checkmarks stay as
+the record of what was built.
+
+## 5. Measured baseline, today
+
+```
+cargo test                      650 passed, 0 failed, 25 ignored
+make parity                     pass=7 fail=0 skip=0 (fast tier)
+make parity-extended            pass=15 fail=0 (both tiers: 7 fast + 8 extended)
+cargo test example_parity -- --ignored   19 passed, 6 failed
+cargo run --release -- --check examples/examples.f   rc 0
+```
+
+The 25 ignored tests are the Icarus comparisons. The six that fail, with the
+reason each one fails — these are the specification for Part II:
+
+| comparison | what the two engines say | class |
+|---|---|---|
+| `bundled_traffic_light` | svboard: `procedural delays are ignored in cycle-based simulation`; `o_state 011` where Icarus has `111` | no event scheduling |
+| `clock_time_and_edges` | second observation after the first edge: svboard `0`, Icarus `1` | sample/NBA phase |
+| `timed_trace_clock_phases` | `count` at t=10 ns *before* the edge: svboard `xx`, Icarus `00` | initial value / phase |
+| `sampled_clock_phase_and_both_edges` | `neg_value` before the first falling edge: svboard `x`, Icarus `0` | initial value / phase |
+| `timed_integer_delay_expressions` | `q` at t=11 ns: svboard `xx111`, Icarus `00111` | delay-expression width |
+| `timed_fractional_nba` | `q` at t=10 ns: svboard `x1xxxx`, Icarus `010000` | fractional delay rounding |
+
+Three causes, not six defects: the engine has no time-ordered event queue
+(row 1), it samples and settles in the wrong order at an edge (rows 2–4), and
+delay arithmetic loses width or precision (rows 5–6).
+
+One of the seven failures this table originally carried was not a gap. The
+board-blink fixture had been failing on an *expected parser diagnostic* —
+`ignored 'initial' block` — that the parser stopped emitting once `initial` ran
+at time 0; that assertion sits before the trace comparison, so the fixture could
+not report that it now matches. Deleting the stale allowance moved the suite to
+19/6 with the comparison untouched (`7cd6e80`). Expectations rot in both
+directions, and re-running a suite is not the same as re-measuring it: that is
+the argument for M0's scoreboard being a measurement rather than a checklist.
+
+## 6. The worse-than-failing class: accepted silently, answered wrongly
+
+A failing differential test is loud. A construct svboard parses, stays quiet
+about, and then answers with a plausible value is worse, because the board and
+the waveform panel render it as if it were understood. Probing one construct at
+a time (`--check` per file, cross-checked against `iverilog -g2012`):
+
+| construct | svboard today | diagnostic today |
+|---|---|---|
+| `casez` / `casex` | the case *kind* is dropped by the parser; a `4'b1z01` label is compared literally | none |
+| named events (`-> ev`, `@ev`) | the body runs in sequence, once, at time 0 — e.g. prints `event fired at 0` where Icarus prints it at 5 and 15 | none |
+| `wait (expr)` | runs in sequence: prints `wait fired a=x y=1` when Icarus never reaches it until `a` is 1 | none |
+| string methods (`s.len()`) | `len=%0d` printed **24930**; also `expected ')' near '('` | parse error, value still printed |
+| queues, `push_back`, `q[0]` | dropped; the read answers `x` | none |
+| associative arrays (`int m[string]`) | dropped; the read answers `x` | none |
+| `import "DPI-C"` | dropped; the call answers `x` | none |
+| `interface` / `modport` | `unexpected 'interface' outside a module or package`, cascading | hard error, wrong message |
+| `class` / `new` | `function '' is not modelled`, `expected ';' near 'begin'` | hard error, cascading |
+| `fork` / `join` | `unsupported task call 'fork'`, then two cascading errors | hard error, cascading |
+| `specify` / path delays | two cascading parse errors | hard error, cascading |
+| `$readmemh` / `$readmemb` | `unsupported task call '$readmemh'` | honest |
+| `real` and real literals | `real and explicit-unit literals have limited simulation support`; `%0f` printed as `%f` | honest, format verb missing |
+| function with local variables | `function 'twice' is not modelled: svboard inlines a body that is one return <expr>;` | honest |
+| `typedef struct packed`, `enum`, unpacked arrays, `$countones`, indexed part select `a[i+:4]`, `generate if`, hierarchical `u.q`, multi-driver nets, `inout`, `always_comb/ff/latch` | accepted and elaborated | — (semantics not yet compared; section 9 makes that comparison automatic) |
+
+Rule for everything in the top half of that table: **either model it, or refuse
+it where it is written.** A cell must never be "accepted quietly". This is the
+cheapest half of the gap and it is the half that protects trust in the picture
+on screen while the harder half is being built.
+
+## 7. Why the engine is shaped the way it is
+
+`Sim` executes: an edge-event table for `always @(edge …)` processes
+(`ff_table`), a combinational settle loop (`settle_combinational`, up to 1024
+passes with oscillation reporting), a pending nonblocking list, and
+`SuspendedProcess` records for edge-triggered processes that hit a statement
+delay. The harness — GUI, `--check`, Python — toggles the clock; time is a
+`f64` in nanoseconds; `advance_to` exists internally but is not a scheduler.
+
+That buys the product its central feature: a board whose values are the current
+settled state, always readable, stepable a cycle at a time. It also fixes the
+ceiling, because there is nothing between two edges: no delta cycles, no
+time-ordered queue, no process that is *waiting* rather than *not yet run*, no
+event that is not a clock edge. Every row of the failure table and every cell of
+the silent table is one consequence of that.
+
+## 8. Three ways to close the gap
+
+**A. Give svboard a real event kernel.** Four-state values, net groups and
+process continuations already exist; add a time-ordered queue
+(`time_fs`, delta, region), explicit active/inactive/NBA ordering, level and
+event sensitivity, named events, and integer timescale-owned time. Everything
+in-process stays: pin forcing, the Inspector, live board values, Python
+testbenches, the schematic's value provenance. Cost: the largest change in the
+project's history (the scheduling core, ~all of `settle_combinational`/`ff_table`
+plus a process object model), and the cycle-based UI has to be re-expressed as a
+view on top of it: *step a cycle* = *advance to the next edge of the named
+clock*. This is the only option that keeps the promise of the product.
+
+**B. Delegate simulation to Icarus.** Keep the board as a renderer and drive
+`vvp` with a VCD/pipe protocol. Gap closes almost for free — breadth, timing,
+event regions, DPI, SDF. But: values arrive on someone else's schedule, so live
+pin forcing, the Inspector's per-signal addressing, the Python SDK driving the
+same engine the window shows, and schematic-level "why is this wire this value"
+all become second-class. svboard stops being a simulator and becomes a viewer.
+
+**C. Status quo: own engine, Icarus as oracle only.** What exists today. Cheap,
+honest as long as the refusals are complete — which section 6 says they are not.
+
+Decision: **A**, with C's oracle discipline throughout the migration, and B
+explicitly not taken. The reason is the sentence in the README: svboard's claim
+is a design you can poke at and watch, not a faster batch runner. That claim
+needs in-process state.
+
+## 9. Milestones
+
+Each milestone is separately shippable, ends green, and moves named rows of the
+tables above. Sizes are effort, not promises.
+
+**M0 — a scoreboard for the gap (about a day).** Turn the ad-hoc probes behind
+section 6 into `tests/gap/`: one small file per construct, each with the
+behaviour expected from Icarus, and a `make gap` target printing a matrix of
+*modelled / approximated / refused / accepted-quietly*. Nothing is fixed by this
+milestone; it makes the rest of the plan measurable and stops "we support most of
+Verilog" from being an unfalsifiable claim. Also re-measures the counts quoted in
+README and CHANGELOG, which drift every release.
+
+**M1 — stop answering quietly (2–4 days).** No core change.
+- Keep the case kind (`case`/`casez`/`casex`/`case … inside`) through parser,
+  simulator and schematic; implement wildcard matching for `z`/`x` labels, and
+  keep the existing refusal to fold a non-dense case into one mux.
+- Named events and `wait (expr)`: model the small honest subset (a named event
+  that a waiting process can consume, re-checked whenever its inputs change) or
+  refuse at the construct. Never "runs in sequence".
+- String/collection method calls (`s.len()`, `q.push_back`): a parse error that
+  names the construct and its line, and **no value printed as if it worked**.
+- Queues and associative arrays: refuse with one note ("queues and associative
+  arrays are not modelled; a fixed unpacked array is") — unpacked arrays work
+  today, which gives users the way to say what they mean.
+- `interface`/`modport`: parse and lower to plain nets and ports. This is the
+  highest-value language item in the table because SV testbenches are written
+  with them, and the lowering is mechanical.
+- `class`/`fork`/`specify`: one honest note each, no cascade (the unclosed-block
+  discipline from the parser work applies).
+- DPI import: refuse at the import, naming the prototype.
+- `%f`/`%0f`/`%e`/`%g` in `$display`-family formatting, or refuse the verb.
+
+*Unlocks:* the silent half of section 6 disappears; `make gap` shows no
+accepted-quietly cells. *Doesn't* unlock any of the seven failing comparisons —
+that is deliberate; honesty first, so a half-migrated engine never lies.
+
+**M2 — time as an integer the engine owns (2–3 days).** Replace `f64` ns with
+`s64` femtoseconds carried by the scheduler; every delay, every timestamp, every
+waveform sample, every `advance_to`/step path and the Python bridge use it;
+`$time`/`$realtime`/`$stime`/`$fstrobe` read it; timescale rounding applies to
+all of it (the delay-expression evaluator already rounds to the declaring
+module's precision — generalise it, including real-valued delays).
+*Unlocks:* `timed_fractional_nba`, `timed_integer_delay_expressions`, and the
+format-verb work in M1 becomes testable against reference time.
+
+**M3 — the event kernel (the long one; staged).**
+- **3a** Process objects with continuations (generalising `SuspendedProcess`),
+  a time-ordered queue keyed `(time_fs, delta, region)`, and active → inactive →
+  NBA ordering for the subset svboard already supports. Edge processes and
+  `initial` blocks become processes, not tables. *Unlocks:* `clock_time_and_edges`,
+  `timed_trace_clock_phases`, `sampled_clock_phase_and_both_edges` — the
+  before/after phase failures are the same defect as the NBA ordering.
+- **3b** Level-sensitive and `wait`-style sensitivity in the queue; combinational
+  processes as suspended processes rather than as a settle loop; delta cycles
+  become observable, and `settle_combinational` reduces to "run until the queue
+  is empty at this time" — which is what the oscillation warning should mean.
+- **3c** Statement/intra-assignment delays everywhere, `initial` blocks that
+  take time — `forever #5 clk = ~clk` is a derived clock and today is honestly
+  refused (a plain `initial` at time 0 already runs) — named events,
+  `fork/join` without `join_none`/`disable fork`, and the traffic light.
+  *Unlocks:* `bundled_traffic_light`.
+- Throughout: the cycle/half-cycle/run UI is re-expressed as advancing to the
+  next edge of the design's clock — the toolbar, `→`, `Shift+→`, the run rate and
+  `--check` all keep their meaning, and the tests that encode that meaning stay
+  green or are re-pinned with the reason written down.
+
+**M4 — reals, real math, `$itor/$rtoi/$bitstoreal`, `$random` family (2–3 days).**
+The `real` warning becomes a modelled type; real-valued delays and comparisons
+stop being a special case of M2.
+
+**M5 — the SystemVerilog surface a testbench needs (staged, decide per item).**
+Structs/unions with member access, enums beyond constants (ranges, `next()`,
+`num()`), unpacked arrays with `$readmem*` (the task itself is M1's easy win),
+`string` operators, `$sformat`/`%p`, `$cast`, packages beyond parameters,
+`generate` for-loops with named blocks in more positions, hierarchical references
+through more forms. **Open decision:** classes. They are the entry point for
+constrained-random testbenches, which is a different product direction from a
+board you drive by hand; the plan says: decide at M5, and if yes, scope it to
+testbench-side classes (no synthesis claim, no `randomize()` until there is a
+solver).
+
+**M6 — say what is not going to be modelled, and keep saying it.** SDF
+annotation and path delays, UDPs, `fork … join_none`/`disable fork` races,
+complete LRM region set (Preponed/NBA-Inactive/Observed/Frozen/Reactive), DPI-C
+execution. Each gets a diagnostic that names it, a row in the README comparison
+table, and a fixture that stays failing rather than being deleted.
+
+## 10. Test discipline through the migration
+
+- The six failing comparisons stay in the tree, failing visibly, until the
+  behaviour is real. No fixture is weakened, re-tiered, or deleted to go green;
+  the plan above says which milestone owes which one.
+- `make gap` (M0) runs in CI: informational at first, required once the
+  accepted-quietly cells are gone — and it must stay required after that,
+  because a new construct slipping in silently is how section 6 got written.
+- During M3, both engines exist: `--engine cycle` (today's) and `--engine event`.
+  Every fixture runs on both, every commit, and any difference is reported with
+  the fixture name. The cycle engine is deleted only in its own commit, with the
+  README table updated in the same commit, once the matrix, all fixtures and all
+  675 tests agree.- Differential fixtures for new behaviour come from `make parity-random` seeds
+  minimised into `tests/parity/fixtures/`, each pinned by a unit test, as before.
+- GUI-facing behaviour (waveform timestamps, step/half-step, Inspector bases,
+  saved state, Python) gets its own tests per milestone: a kernel change that
+  only satisfies `--check` is not finished.
+
+## 11. First slice, if this is started
+
+M0 plus three M1 fixes — the case kind and wildcard matching, one honest note
+for named events and `wait`, and one honest note (not a cascade) for `specify`,
+`fork`, `class`, DPI imports and collection method calls. That is roughly a day,
+it removes the part of the gap that misleads rather than merely limits, and the
+`make gap` output tells us, every run, how much of Part II is left.

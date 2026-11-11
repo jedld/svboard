@@ -48,6 +48,15 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   material is still there underneath, now with a contents list, and the simulator detail that had
   drifted under the examples heading went back to *Simulator model*.
 
+- **One of the known Icarus gaps was not a gap.** The board-blink comparison had been
+  failing on an *expected* parser note, `ignored 'initial' block`, from the time a plain
+  `initial` was skipped outright. That block now runs at time 0 and the note no longer
+  exists in the parser, but the allowance survived — and because it is asserted before the
+  trace comparison, the fixture could not report that it now matches Icarus. The ignored
+  differential suite is 19 passed / 6 failed; the six that remain are timing and
+  event-scheduling, each recorded with its reason. `SIMULATION_PARITY_PLAN.md` has the
+  measured feature matrix and the order this gets closed in.
+
 ### Fixed
 
 - **A scratch folder with "venv" in its name could decide whether a design was buildable.**
