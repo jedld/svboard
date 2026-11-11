@@ -4737,6 +4737,41 @@ impl App {
         }
     }
 
+    /// The nine one-bit inputs of the scope currently on screen, in the order the board
+    /// lists them, are `1`–`9`. Same rule as clicking a pin: an output is never switched, a
+    /// bus is not a switch, and while the design is running the clock owns those nets.
+    ///
+    /// Returns whether anything changed, so the caller can say which pin it moved.
+    fn switch_input(&mut self, n: usize) -> bool {
+        if self.running || !self.loaded || self.sim.top == usize::MAX {
+            return false;
+        }
+        let Some(p) = self
+            .lay
+            .ports
+            .iter()
+            .filter(|p| p.dir != "output" && p.loc.w == 1)
+            .nth(n)
+            .cloned()
+        else {
+            return false;
+        };
+        let cur = self.sim.read(&p.loc);
+        let nv = Val::from_i128((cur.as_u64() ^ 1) as i128, p.loc.w.max(1));
+        let shown = nv.as_u64();
+        self.sim.set_val(&p.loc, nv);
+        self.sample_all();
+        self.selected = Some(p.loc.clone());
+        self.sel_name = format!("{}.{}", self.sim.scopes[p.scope].path, p.name);
+        self.status = format!(
+            "{} = {}  ({} — the pins of the scope on screen are 1 to 9 in order)",
+            self.sel_name,
+            shown,
+            p.name
+        );
+        true
+    }
+
     /// Open a project folder as the workspace root and restore its saved
     /// session (tabs, design, board, waveforms, panels, terminals). Used by
     /// Open Folder / Open Recent / drag-drop, so reopening a project feels
@@ -9757,6 +9792,19 @@ fn pal_rgb(i: usize) -> Color32 {
 /// Long enough to catch with the eye, short enough that it is gone before the next click.
 const INSPECTOR_JUMP_SECONDS: f64 = 1.2;
 
+/// The plain digit keys, in order: `1` is the first one-bit input of the scope on screen.
+const PIN_HOTKEYS: [egui::Key; 9] = [
+    egui::Key::Num1,
+    egui::Key::Num2,
+    egui::Key::Num3,
+    egui::Key::Num4,
+    egui::Key::Num5,
+    egui::Key::Num6,
+    egui::Key::Num7,
+    egui::Key::Num8,
+    egui::Key::Num9,
+];
+
 /// How much of a source file the Explorer will read in order to tint its row. Past this
 /// the file is treated as generated or vendored, and a row is not worth a megabyte.
 const MAX_PROBE_BYTES: u64 = 512 * 1024;
@@ -12067,6 +12115,16 @@ impl eframe::App for App {
             ctx.input(|i| {
                 if i.key_pressed(egui::Key::Space) {
                     self.running = !self.running;
+                }
+                // 1–9 throw the switches the board shows, in the order it lists them. The
+                // layout has advertised this since the beginning; until now the mouse was the
+                // only way that worked, which made walking a design through a few states a
+                // matter of hunting a two-pixel pin dot with the pointer.
+                for (n, k) in PIN_HOTKEYS.iter().enumerate() {
+                    if i.key_pressed(*k) {
+                        self.switch_input(n);
+                        break;
+                    }
                 }
                 if i.key_pressed(egui::Key::ArrowRight) {
                     // Shift takes the half step: → is a full cycle, so the
@@ -21347,6 +21405,51 @@ b11111111 \"
             "in the view that file was left in, not the one the default would pick"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `1`–`9` are the one-bit inputs of the scope on screen, in the order the board lists
+    /// them, and nothing else: a bus is not a switch, an output is not a switch, and asking
+    /// for a ninth switch when there are four must not panic.
+    ///
+    /// The test runs the workflow the two features exist for — bring the design out of reset
+    /// with the Reset button, throw the enable with a number key, clock it — which is also the
+    /// sequence `tools/screenshots.py` uses to stage a picture of a counting counter.
+    #[test]
+    fn the_number_keys_throw_the_switches_the_board_lists() {
+        let mut a = App::blank();
+        a.load_file("examples/python/counter.sv");
+        assert!(a.loaded, "{}", a.status);
+        let pin = |a: &App, name: &str| -> u64 {
+            a.lay
+                .ports
+                .iter()
+                .find(|p| p.name == name)
+                .map(|p| a.sim.read(&p.loc).as_u64())
+                .unwrap_or(u64::MAX)
+        };
+        let bus = |a: &App, name: &str| -> u64 { pin(a, name) };
+
+        // counter8 declares clk, nrst, en, load and an 8-bit load_val. The digits take the
+        // one-bit inputs in that order, so 2 is the active-low reset and 3 the enable.
+        let pins = a.sim.reset_pins();
+        assert_eq!(
+            pins.iter()
+                .map(|p| (p.name.clone(), p.active_low))
+                .collect::<Vec<_>>(),
+            vec![("nrst".to_string(), true)],
+            "the reset button and the number keys are talking about the same pin"
+        );
+        a.apply_reset(ResetAct::Pulse);
+        assert_eq!(bus(&a, "q"), 0, "the counter came out of reset at 0");
+
+        assert!(a.switch_input(2), "the third switch exists");
+        assert_eq!(pin(&a, "en"), 1, "and it is the enable the port list says it is");
+        a.step_cycle();
+        a.step_cycle();
+        assert_eq!(bus(&a, "q"), 2, "two clocks with en high: 0, 1, 2");
+        assert!(a.switch_input(3));
+        assert_eq!(pin(&a, "load"), 1);
+        assert!(!a.switch_input(8), "there is no ninth switch here");
     }
 
     /// A folder argument becomes the workspace, session and all: design, tabs, per-file
