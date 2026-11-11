@@ -590,7 +590,7 @@ impl App {
                 }
                 "time" => Ok(vec![
                     self.sim.cycles.to_string(),
-                    format!("{:.3}", self.sim.time_ns),
+                    format!("{:.3}", self.sim.time_ns()),
                 ]),
                 "reset" => {
                     self.reset_sim();

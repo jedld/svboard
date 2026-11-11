@@ -248,9 +248,9 @@ fn measure_files_scoped(
         let t = Instant::now();
         for _ in 0..cycles {
             sim.step_half();
-            crate::waves::record_all(&sim, &mut traces, sim.time_ns);
+            crate::waves::record_all(&sim, &mut traces, sim.time_ns());
             sim.step_half();
-            crate::waves::record_all(&sim, &mut traces, sim.time_ns);
+            crate::waves::record_all(&sim, &mut traces, sim.time_ns());
         }
         st.wave_ms = t.elapsed().as_millis();
         st.watch_signals = traces.len();

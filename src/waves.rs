@@ -16,9 +16,10 @@
 //!   next event (VCD semantics), so a signal that never changes costs one
 //!   entry, not one entry per cycle. History depth is now bounded by how much
 //!   the design actually moves, not by how long it ran.
-//! * Times are integer **femtoseconds** ([`t_fs`]). `Sim::time_ns` is an `f64`
-//!   and is converted exactly once, when an event is captured; every later
-//!   computation in the panel is integral, so a long run cannot smear the ruler.
+//! * Times are integer **femtoseconds**. The engine's clock is already that
+//!   count ([`Sim::time_fs_i64`](crate::sim::Sim)), so an event is captured with
+//!   the number the scheduler used to order it; every later computation in the
+//!   panel is integral, and a long run cannot smear the ruler.
 //! * Storage is capped ([`MAX_EV`] per trace), and unlike the old ring buffer
 //!   the cap is not silent: it counts what it dropped and the panel says so.
 //!
@@ -34,8 +35,9 @@ use eframe::egui;
 
 // --------------------------------------------------------------------- time
 
-/// Femtoseconds per nanosecond. `Sim::time_ns` is ns; `TimeScale::precision_fs`
-/// is fs, so fs is the unit both agree on.
+/// Femtoseconds per nanosecond. The engine keeps fs as an integer and hands out
+/// ns only for display; `TimeScale::precision_fs` is fs, so fs is the unit both
+/// agree on.
 pub const FS_PER_NS: f64 = 1_000_000.0;
 
 /// The one place simulation time becomes waveform time. Rounding, not
@@ -841,7 +843,7 @@ pub fn watch_scope(sim: &Sim, scope: usize) -> Vec<Trace> {
                 w: s.w,
             };
             let v = sim.read(&loc);
-            Trace::new(loc, format!("{path}.{}", s.name), &v, t_fs(sim.time_ns))
+            Trace::new(loc, format!("{path}.{}", s.name), &v, sim.time_fs_i64())
         })
         .collect()
 }

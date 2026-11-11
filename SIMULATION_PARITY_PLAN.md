@@ -419,7 +419,21 @@ they pass with no engine change. What M2 is for instead: `time_ns` is an `f64`, 
 computed exactly in femtoseconds and then handed back to float arithmetic —
 `delay_femtoseconds` refuses anything beyond 2^53 fs, and a delay shorter than one ulp of the
 current time is refused as "exceeds clock time precision". And it is the key type the M3 queue
-needs: `(time_fs, delta, region)` cannot be a float. Replace `f64` ns with
+needs: `(time_fs, delta, region)` cannot be a float.
+
+**M2 is done: the clock is `Sim::time_fs`, an integer count of femtoseconds.** The
+period, the dues of suspended processes and the pending-write queue are integers in the same
+unit; waveform, VCD and saved-state stamps take the engine's own integer; `advance_to` (ns) and
+`time_ns()` survive as the display/harness edge, and nothing computes with them. The measured
+defect this pins: at 3 MHz — a period of 333333333⅓ fs — the second half-step stamped
+333333333 fs and the fourth 666666667 fs, four half-steps not being twice two. A period that is
+an odd count of fs now alternates which half carries the extra one, so two halves are exactly
+the period. The 2^53 fs ceiling and the "delay shorter than one ulp of now" refusal are gone
+(a 1 fs delay scheduled 119 days in lands, with a test saying so). What M2 did *not* change is
+the region structure: the three remaining comparisons are M3's, and they are the reason 3a
+exists.
+
+Replace `f64` ns with
 `s64` femtoseconds carried by the scheduler; every delay, every timestamp, every
 waveform sample, every `advance_to`/step path and the Python bridge use it;
 `$time`/`$realtime`/`$stime`/`$fstrobe` read it; timescale rounding applies to

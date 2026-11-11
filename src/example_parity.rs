@@ -133,7 +133,7 @@ fn timed_nba_samples_and_event_boundary_match_icarus() {
     let zero = loc(&sim, "zero");
     let mut actual = Vec::new();
     let record = |sim: &Sim, signal: &str, loc: &Loc| TimedObservation {
-        time_fs: (sim.time_ns * 1_000_000.0) as u64,
+        time_fs: (sim.time_ns() * 1_000_000.0) as u64,
         phase: "settled".into(), signal: signal.into(), width: 1,
         bits: if sim.read(loc).as_u64() == 0 { "0" } else { "1" }.into(),
     };
@@ -231,7 +231,7 @@ fn timed_fractional_nba_matches_icarus() {
     let mut actual = Vec::new();
     for (time_ns, time_fs) in [(10.0, 10_000_000), (10.1, 10_100_000), (10.2, 10_200_000), (10.3, 10_300_000), (11.3, 11_300_000)] {
         sim.advance_to(time_ns).unwrap();
-        let actual_fs = (sim.time_ns * 1_000_000.0).round() as u64;
+        let actual_fs = (sim.time_ns() * 1_000_000.0).round() as u64;
         assert_eq!(actual_fs, time_fs);
         actual.push(TimedObservation {
             time_fs: actual_fs, phase: "settled".into(), signal: "q".into(), width: 6,
@@ -280,7 +280,7 @@ fn timed_integer_delay_expressions_match_icarus() {
     let mut actual = Vec::new();
     for (time_ns, time_fs) in [(11.0, 11_000_000), (139.0, 139_000_000), (266.0, 266_000_000)] {
         sim.advance_to(time_ns).unwrap();
-        let actual_fs = (sim.time_ns * 1_000_000.0).round() as u64;
+        let actual_fs = (sim.time_ns() * 1_000_000.0).round() as u64;
         assert_eq!(actual_fs, time_fs);
         actual.push(TimedObservation {
             time_fs: actual_fs, phase: "settled".into(), signal: "q".into(), width: 5,
@@ -323,7 +323,7 @@ fn timed_active_derived_edge_precedes_due_nba_in_icarus() {
     sim.step_half();
     sim.step_half();
     let actual = ["q", "captured"].iter().map(|name| TimedObservation {
-        time_fs: (sim.time_ns * 1_000_000.0).round() as u64,
+        time_fs: (sim.time_ns() * 1_000_000.0).round() as u64,
         phase: "settled".into(), signal: (*name).into(), width: 1,
         bits: if sim.read(&loc(&sim, name)).as_u64() == 0 { "0" } else { "1" }.into(),
     }).collect::<Vec<_>>();
@@ -362,7 +362,7 @@ fn timed_suspended_processes_match_icarus() {
     let record = |sim: &Sim, out: &mut Vec<TimedObservation>| {
         for name in ["sampled", "after", "delayed", "captured", "q"] {
             out.push(TimedObservation {
-                time_fs: (sim.time_ns * 1_000_000.0).round() as u64,
+                time_fs: (sim.time_ns() * 1_000_000.0).round() as u64,
                 phase: "settled".into(), signal: name.into(), width: 1,
                 bits: if sim.read(&loc(sim, name)).as_u64() == 0 { "0" } else { "1" }.into(),
             });
@@ -423,8 +423,12 @@ fn timed_trace_clock_phases_match_icarus() {
     );
     let mut actual = Vec::new();
     for _ in 0..6 {
-        let next_fs = (sim.time_ns + sim.clk_period / 2.0) * 1_000_000.0;
-        assert!(next_fs.is_finite() && next_fs.fract() == 0.0 && next_fs < u64::MAX as f64);
+        // The same alternating-half rule the engine steps by, worked out here in femtoseconds so
+        // the comparison asks the oracle about a timestamp both sides can name exactly.
+        let low_half = sim.clk_period_fs / 2;
+        let half = if sim.clk_high { sim.clk_period_fs - low_half } else { low_half };
+        let next_fs = sim.time_fs + half;
+        assert!(next_fs > sim.time_fs && next_fs < i128::from(u64::MAX));
         let time_fs = next_fs as u64;
         let snapshot = |sim: &Sim, phase: &str| [
             TimedObservation { time_fs, phase: phase.into(), signal: "clk".into(),
@@ -435,7 +439,7 @@ fn timed_trace_clock_phases_match_icarus() {
         ];
         actual.extend(snapshot(&sim, "before"));
         sim.step_half();
-        assert_eq!(sim.time_ns * 1_000_000.0, next_fs);
+        assert_eq!(sim.time_fs, next_fs, "the engine stepped to the femtosecond the harness named");
         actual.extend(snapshot(&sim, "settled"));
     }
     compare_timed_traces(&reference, &actual).unwrap();
@@ -472,7 +476,7 @@ fn clock_time_and_edges_match_icarus() {
     let mut expected = String::new();
     for _ in 0..4 {
         sim.step_half();
-        writeln!(expected, "TRACE {} {} {}", sim.time_ns as u64,
+        writeln!(expected, "TRACE {} {} {}", sim.time_ns() as u64,
             u8::from(sim.clk_high),
             u8::from(sim.sigs[q].bits[0] == Bit::One)).unwrap();
     }

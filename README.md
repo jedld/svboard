@@ -831,9 +831,10 @@ inside procedural loops and blocking delayed assignments to indexed or other
 complex targets warn and stop the process. Delays in combinational processes,
 and in edge-triggered processes without a timescale, still execute immediately
 with a warning. Real-valued expressions and full event-region semantics remain
-unsupported. Time uses floating-point
-nanoseconds, not an exact SystemVerilog time representation; timing warnings
-remain in effect. Intermediate updates are not separately sampled in waveforms.
+unsupported. Time is an **integer count of femtoseconds** owned by the engine —
+the same number schedules a process, stamps a waveform and answers `$time` —
+though SystemVerilog's regions inside one timestep (active, inactive,
+nonblocking) are still not modelled; timing warnings remain in effect. Intermediate updates are not separately sampled in waveforms.
 Basic `` `timescale `` directives are retained as per-module metadata, including
 active includes and file-list source order; `` `resetall `` clears the inherited
 scale. Automatically discovered sibling files are parsed as separate source

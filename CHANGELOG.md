@@ -37,6 +37,25 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Changed
 
+- **The engine's clock is an integer count of femtoseconds.** `Sim::time_ns` was an `f64` of
+  nanoseconds, and every timestamp the product shows was derived from it: waveform events, VCD
+  stamps, saved-state positions, the Python bridge's time, and the delay arithmetic that had
+  already been written in exact femtoseconds and then handed back to a float. It is now
+  `Sim::time_fs`, and the period, the due-times of suspended processes and the pending-write
+  queue are integers in the same unit. Measured before the change, a 3 MHz clock (a period of
+  333333333⅓ fs) stamped its second half-step at 333333333 fs and its fourth at 666666667 fs —
+  four half-steps were not twice two half-steps, so a cycle was not a cycle, and the wobble went
+  into every waveform. A period that is an odd number of femtoseconds is now split alternately,
+  which is what makes the two halves sum to the period exactly. Two ceilings that existed only
+  because a float had to hold the number are gone: `delay_femtoseconds` refused beyond 2^53 fs
+  (about nine days of simulation), and a delay shorter than one floating-point step of "now" was
+  reported as exceeding "clock time precision" and dropped rather than scheduled. `time_ns()`
+  remains as a *display* accessor, and the ns-taking `advance_to` remains for callers that speak
+  ns; nothing computes with them. This is the key type M3's event queue needs — a
+  `(time_fs, delta, region)` ordering cannot be built on a float — and the plan's claim that it
+  unlocked two differential comparisons has been corrected: those were a harness gap, not time
+  arithmetic.
+
 - **README.md leads with the program instead of with itself.** The front of the file is now a
   landing page: the logo, a hero shot of a hierarchical multiplexer, six figures with captions
   saying what design and which keys produced them, a section on what is there that a batch

@@ -357,7 +357,9 @@ enum ProcessAction {
 }
 
 struct SuspendedProcess {
-    due: f64,
+    /// When the process wakes, in femtoseconds — the same integer the clock keeps, so a process
+    /// scheduled one femtosecond ahead cannot be rounded onto the instant it was scheduled from.
+    due: i128,
     scope: usize,
     process: usize,
     env: Env,
@@ -392,8 +394,14 @@ pub struct Sim {
     pub clk_sig: usize,
     pub clk_high: bool,
     pub cycles: u64,
-    pub clk_period: f64,
-    pub time_ns: f64,
+    /// The engine's clock period in femtoseconds. Integer, like the clock itself: a 3 MHz clock
+    /// has no exact number of femtoseconds per half period, and keeping it as an `f64` gave the
+    /// two halves of one cycle different timestamps (measured before this change: 333333333 fs
+    /// after two half-steps, 666666667 fs after four — a cycle that was not twice a cycle).
+    pub clk_period_fs: i128,
+    /// Where the clock stands, in femtoseconds since time 0. This is what the scheduler, the
+    /// waveform stamps and `$time` all read; the ns accessors are for display.
+    pub time_fs: i128,
     event_levels: Vec<Vec<Vec<bool>>>,
     /// Edge events of every sequential process, classified once per design and -
     /// where the sensitivity expression is a plain signal reference - resolved to
@@ -416,7 +424,7 @@ pub struct Sim {
     /// The change clock at which the combinational network last reached its
     /// fixed point.  `None` means it has to be run again.
     comb_settled_at: Option<u64>,
-    delayed_updates: Vec<(f64, Loc, Val)>,
+    delayed_updates: Vec<(i128, Loc, Val)>,
     suspended_processes: Vec<SuspendedProcess>,
     /// Union-find over signal ids: continuous-assign and bidirectional
     /// (inout) connections that describe the same net share one storage
@@ -795,8 +803,8 @@ impl Sim {
             clk_sig: usize::MAX,
             clk_high: false,
             cycles: 0,
-            clk_period: 10.0,
-            time_ns: 0.0,
+            clk_period_fs: 10 * 1_000_000,
+            time_fs: 0,
             event_levels: Vec::new(),
             ff_events: Vec::new(),
             ff_bodies: Vec::new(),
@@ -815,6 +823,26 @@ impl Sim {
         if !self.warnings.contains(&m) {
             self.warnings.push(m);
         }
+    }
+
+    /// The clock in nanoseconds as a float — for display, and for the layers that still speak
+    /// ns. Never for arithmetic: that is what `time_fs` is for.
+    pub fn time_ns(&self) -> f64 {
+        self.time_fs as f64 / 1_000_000.0
+    }
+
+    pub fn clk_period_ns(&self) -> f64 {
+        self.clk_period_fs as f64 / 1_000_000.0
+    }
+
+    /// The clock clamped into the range the waveform and VCD layers can stamp.
+    pub fn time_fs_i64(&self) -> i64 {
+        i64::try_from(self.time_fs).unwrap_or(i64::MAX)
+    }
+
+    /// Put the clock somewhere else, as restoring a saved state does. Time never runs backwards.
+    pub fn set_time_fs(&mut self, fs: i128) {
+        self.time_fs = fs.max(0);
     }
 
     fn new_sig(&mut self, name: &str) -> usize {
@@ -3471,9 +3499,9 @@ impl Sim {
                 if delay_fs == 0 {
                     pend.as_deref_mut().unwrap().push((loc, value));
                 } else {
-                    let due = self.time_ns + delay_fs as f64 / 1_000_000.0;
-                    if !due.is_finite() || due <= self.time_ns {
-                        self.warn(format!("assignment delay exceeds clock time precision in {}", self.scopes[env.scope].path));
+                    let due = self.time_fs.saturating_add(delay_fs);
+                    if due <= self.time_fs {
+                        self.warn(format!("assignment delay does not advance the clock in {}", self.scopes[env.scope].path));
                         return;
                     }
                     self.delayed_updates.push((due, loc, value));
@@ -3674,8 +3702,8 @@ impl Sim {
                 return false;
             }
         };
-        let due = self.time_ns + delay_fs as f64 / 1_000_000.0;
-        if !due.is_finite() || (delay_fs != 0 && due <= self.time_ns) {
+        let due = self.time_fs.saturating_add(delay_fs);
+        if delay_fs != 0 && due <= self.time_fs {
             self.warn(format!("process delay exceeds clock time precision in {}", self.scopes[process.scope].path));
             return false;
         }
@@ -3704,22 +3732,13 @@ impl Sim {
         let scale = self.scopes.get(env.scope).and_then(|s| s.timescale);
         let unit_fs = scale.map(|s| s.unit_fs.max(1)).unwrap_or(1_000_000);
         let prec_fs = scale.map(|s| s.precision_fs.max(1)).unwrap_or(unit_fs);
-        let t_ns = if self.time_ns.is_finite() { self.time_ns } else { 0.0 };
-        // steps per time unit, then round the time to that grid. Kept in integer arithmetic
-        // where it can be: a float rounding here is how 1ns becomes 999.9999 ps.
-        let steps = (unit_fs / prec_fs).max(1) as f64;
-        let in_unit = t_ns * 1_000_000.0 / unit_fs as f64;
-        let scaled = (in_unit * steps).round();
-        // Return the scaled integer and let the caller's reader place the point: the value is
-        // carried in units of the precision, which for the common 1ns/1ps case is ps.
-        if steps == 1.0 {
-            (scaled / steps) as i128
-        } else {
-            scaled as i128
-        }
+        // The clock is already an integer number of femtoseconds, so putting it on the declaring
+        // module's precision grid is a division. The answer is carried in ticks of the precision,
+        // which for the common 1ns/1ps case is ps.
+        (self.time_fs + prec_fs as i128 / 2) / prec_fs as i128
     }
 
-    fn delay_femtoseconds(&self, expr: &Expr, env: &Env, scale: TimeScale) -> Result<u64, String> {
+    fn delay_femtoseconds(&self, expr: &Expr, env: &Env, scale: TimeScale) -> Result<i128, String> {
         let literal = match expr {
             Expr::Num(text) if !text.contains('\'')
                 && text.chars().any(|c| c == '.' || c.is_ascii_alphabetic()) => Some(text.as_str()),
@@ -3768,8 +3787,9 @@ impl Sim {
             u128::try_from(ticks).ok().and_then(|ticks| ticks.checked_mul(u128::from(scale.unit_fs)))
                 .ok_or_else(|| "assignment delay is negative or too large".to_string())?
         };
-        u64::try_from(fs).ok().filter(|fs| *fs <= (1u64 << 53))
-            .ok_or_else(|| "assignment delay is negative or too large".to_string())
+        // The ceiling used to be 2^53 fs, because a float could not count past it. The clock is
+        // an integer now, so the only limit left is the range of the clock itself.
+        i128::try_from(fs).map_err(|_| "assignment delay is negative or too large".to_string())
     }
 
     fn eval_delay_expr(&self, expr: &Expr, env: &Env) -> Result<Val, String> {
@@ -4244,7 +4264,7 @@ impl Sim {
             }
             self.event_levels = levels;
             if active.is_empty() {
-                if let Some(index) = self.suspended_processes.iter().position(|p| p.due <= self.time_ns) {
+                if let Some(index) = self.suspended_processes.iter().position(|p| p.due <= self.time_fs) {
                     let process = self.suspended_processes.remove(index);
                     self.run_suspending_process(process, &mut scheduled);
                 } else if scheduled.is_empty() {
@@ -4258,7 +4278,7 @@ impl Sim {
                 for (s, i, body) in active {
                     if self.scopes[s].timescale.is_some() && Self::has_suspending_delay(&body) {
                         let process = SuspendedProcess {
-                            due: self.time_ns, scope: s, process: i, env: self.mk_env(s),
+                            due: self.time_fs, scope: s, process: i, env: self.mk_env(s),
                             actions: vec![ProcessAction::Statement((*body).clone())],
                         };
                         self.run_suspending_process(process, &mut scheduled);
@@ -4278,33 +4298,45 @@ impl Sim {
         if !rate.is_finite() || rate <= 0.0 || !period.is_finite() || period <= 0.0 {
             return Err(format!("invalid clock rate: {rate} MHz"));
         }
-        self.clk_period = period;
+        // Only the rate's definition is floating-point: the period that comes out is an integer
+        // number of femtoseconds, so every edge is exactly that far from the last one.
+        self.clk_period_fs = (period * 1_000_000.0).round() as i128;
+        if self.clk_period_fs < 2 {
+            return Err(format!("clock rate {rate} MHz is faster than the engine can count"));
+        }
         Ok(())
     }
 
     /// Advance simulation time without changing the clock level.
     pub fn advance_to(&mut self, target_ns: f64) -> Result<(), String> {
-        self.advance_delayed_updates(target_ns, true)?;
-        self.time_ns = target_ns;
+        if !target_ns.is_finite() {
+            return Err(format!("invalid simulation time: {target_ns} ns"));
+        }
+        self.advance_to_fs((target_ns * 1_000_000.0).round() as i128)
+    }
+
+    pub fn advance_to_fs(&mut self, target_fs: i128) -> Result<(), String> {
+        self.advance_delayed_updates(target_fs, true)?;
+        self.time_fs = target_fs;
         Ok(())
     }
 
-    fn advance_delayed_updates(&mut self, target_ns: f64, inclusive: bool) -> Result<(), String> {
-        if !target_ns.is_finite() || target_ns < self.time_ns {
-            return Err(format!("invalid simulation time: {target_ns} ns"));
+    fn advance_delayed_updates(&mut self, target_fs: i128, inclusive: bool) -> Result<(), String> {
+        if target_fs < self.time_fs {
+            return Err(format!("invalid simulation time: {target_fs} fs"));
         }
         let mut event_times = 0usize;
         loop {
             let next = self.delayed_updates.iter().map(|(time, _, _)| *time)
                 .chain(self.suspended_processes.iter().map(|process| process.due))
-                .filter(|time| *time < target_ns || (inclusive && *time == target_ns))
-                .min_by(f64::total_cmp);
+                .filter(|time| *time < target_fs || (inclusive && *time == target_fs))
+                .min();
             let Some(time) = next else { break };
             if event_times == 100_000 {
                 return Err("delayed simulation exceeded 100000 event times".into());
             }
             event_times += 1;
-            self.time_ns = time;
+            self.time_fs = time;
             let updates = self.take_delayed_updates(time);
             self.settle_with_updates(updates);
         }
@@ -4317,16 +4349,21 @@ impl Sim {
             self.warn("no clock signal found on top module");
             return false;
         }
-        let target = self.time_ns + self.clk_period / 2.0;
-        if !target.is_finite() || target <= self.time_ns {
-            self.warn("clock step exceeds simulation time precision");
+        // Half a period, in whole femtoseconds. A period that is an odd number of them cannot be
+        // split evenly, so whichever half is being left takes the extra fs: that is what keeps a
+        // cycle exactly the period rather than a femtosecond adrift every cycle.
+        let low_half = self.clk_period_fs / 2;
+        let half = if self.clk_high { self.clk_period_fs - low_half } else { low_half };
+        let target = self.time_fs + half;
+        if half <= 0 || target <= self.time_fs {
+            self.warn("clock step is shorter than the clock can count");
             return false;
         }
         if let Err(message) = self.advance_delayed_updates(target, false) {
             self.warn(message);
             return false;
         }
-        self.time_ns = target;
+        self.time_fs = target;
         let updates = self.take_delayed_updates(target);
         if !self.clk_high {
             self.clk_high = true;
@@ -4363,7 +4400,7 @@ impl Sim {
         self.step_half();
     }
 
-    fn take_delayed_updates(&mut self, time: f64) -> Vec<(Loc, Val)> {
+    fn take_delayed_updates(&mut self, time: i128) -> Vec<(Loc, Val)> {
         let mut ready = Vec::new();
         self.delayed_updates.retain(|(due, loc, value)| {
             if *due <= time {
@@ -4396,7 +4433,7 @@ impl Sim {
         self.prints.clear();
         self.clk_high = false;
         self.cycles = 0;
-        self.time_ns = 0.0;
+        self.time_fs = 0;
         self.event_levels.clear();
         self.delayed_updates.clear();
         self.suspended_processes.clear();
@@ -4759,13 +4796,13 @@ mod tests {
         let zero = sig_id(&sim, "zero");
         set(&mut sim, d, 1, 1);
         sim.step_half();
-        assert_eq!((sim.time_ns, rd(&sim, q), rd(&sim, zero)), (10.0, 0, 1));
+        assert_eq!((sim.time_ns(), rd(&sim, q), rd(&sim, zero)), (10.0, 0, 1));
         set(&mut sim, d, 0, 1);
         sim.set_clock_rate_mhz(250.0).unwrap();
         sim.step_half();
-        assert_eq!((sim.time_ns, rd(&sim, q)), (12.0, 1));
+        assert_eq!((sim.time_ns(), rd(&sim, q)), (12.0, 1));
         sim.step_half();
-        assert_eq!(sim.time_ns, 14.0);
+        assert_eq!(sim.time_ns(), 14.0);
         sim.reset();
         assert!(sim.delayed_updates.is_empty());
         sim.step_half();
@@ -4812,9 +4849,9 @@ mod tests {
         set(&mut sim, d, 1, 1);
         sim.set_clock_rate_mhz(50.0).unwrap();
         sim.step_half();
-        assert_eq!((sim.time_ns, rd(&sim, q), rd(&sim, hit)), (10.0, 0, 0));
+        assert_eq!((sim.time_ns(), rd(&sim, q), rd(&sim, hit)), (10.0, 0, 0));
         sim.step_half();
-        assert_eq!((sim.time_ns, rd(&sim, q), rd(&sim, hit)), (20.0, 1, 1));
+        assert_eq!((sim.time_ns(), rd(&sim, q), rd(&sim, hit)), (20.0, 1, 1));
     }
 
     #[test]
@@ -4902,7 +4939,7 @@ mod tests {
                 let q = sig_id(&sim, "q");
                 set(&mut sim, q, 1, 1);
                 sim.step_half();
-                sim.advance_to(sim.time_ns + 2.0).unwrap();
+                sim.advance_to(sim.time_ns() + 2.0).unwrap();
                 assert_eq!(rd(&sim, q), 1, "#{delay} {value}");
                 assert!(sim.delayed_updates.is_empty(), "#{delay} {value}");
                 assert!(sim.warnings.iter().any(|message| message.contains("cannot evaluate delayed assignment value")), "#{delay} {value}: {:?}", sim.warnings);
@@ -4922,7 +4959,7 @@ mod tests {
         set(&mut sim, d, 1, 1);
         sim.step_half();
         set(&mut sim, d, 0, 1);
-        sim.advance_to(sim.time_ns + 1.0).unwrap();
+        sim.advance_to(sim.time_ns() + 1.0).unwrap();
         assert_eq!(rd(&sim, q), 3);
         assert!(!sim.warnings.iter().any(|message| message.contains("cannot evaluate delayed assignment value")));
     }
@@ -4942,7 +4979,7 @@ mod tests {
         sim.set_clock_rate_mhz(250.0).unwrap();
         sim.step_half();
         sim.step_half();
-        assert_eq!((sim.time_ns, rd(&sim, q), rd(&sim, sampled)), (14.0, 1, 0));
+        assert_eq!((sim.time_ns(), rd(&sim, q), rd(&sim, sampled)), (14.0, 1, 0));
     }
 
     #[test]
@@ -5014,7 +5051,7 @@ mod tests {
             let mut sim = sim_for(src);
             sim.reset();
             sim.step_half();
-            sim.advance_to(sim.time_ns + 5.0).unwrap();
+            sim.advance_to(sim.time_ns() + 5.0).unwrap();
             assert_eq!(rd(&sim, sig_id(&sim, "q")), 0, "{src}");
             assert!(sim.warnings.iter().any(|message| message.contains(warning)), "{:?}", sim.warnings);
         }
@@ -5035,15 +5072,15 @@ mod tests {
         set(&mut sim, d, 0, 1);
         for (time, value) in [(11.0, 0), (12.0, 1), (12.5, 1)] {
             sim.advance_to(time).unwrap();
-            assert_eq!((sim.time_ns, sim.clk_high, sim.cycles, rd(&sim, q)), (time, true, 1, value));
+            assert_eq!((sim.time_ns(), sim.clk_high, sim.cycles, rd(&sim, q)), (time, true, 1, value));
         }
         for time in [f64::NAN, f64::INFINITY, -1.0, 12.0] {
             assert!(sim.advance_to(time).is_err());
-            assert_eq!(sim.time_ns, 12.5);
+            assert_eq!(sim.time_ns(), 12.5);
         }
         sim.advance_to(12.5).unwrap();
         sim.step_half();
-        assert_eq!((sim.time_ns, sim.clk_high, sim.cycles), (22.5, false, 1));
+        assert_eq!((sim.time_ns(), sim.clk_high, sim.cycles), (22.5, false, 1));
     }
 
     #[test]
@@ -5052,31 +5089,31 @@ mod tests {
         sim.reset();
         sim.set_clock_rate_mhz(100.0).unwrap();
         assert!(sim.step_half());
-        assert_eq!((sim.cycles, sim.time_ns, sim.clk_high), (1, 5.0, true));
+        assert_eq!((sim.cycles, sim.time_ns(), sim.clk_high), (1, 5.0, true));
         assert!(!sim.step_half());
-        assert_eq!((sim.cycles, sim.time_ns, sim.clk_high), (1, 10.0, false));
+        assert_eq!((sim.cycles, sim.time_ns(), sim.clk_high), (1, 10.0, false));
         sim.set_clock_rate_mhz(50.0).unwrap();
         sim.full_cycle();
-        assert_eq!((sim.cycles, sim.time_ns, sim.clk_high), (2, 30.0, false));
+        assert_eq!((sim.cycles, sim.time_ns(), sim.clk_high), (2, 30.0, false));
         sim.step_half();
         sim.full_cycle();
-        assert_eq!((sim.cycles, sim.time_ns, sim.clk_high), (4, 60.0, true));
+        assert_eq!((sim.cycles, sim.time_ns(), sim.clk_high), (4, 60.0, true));
         sim.reset();
-        assert_eq!((sim.cycles, sim.time_ns, sim.clk_high), (0, 0.0, false));
+        assert_eq!((sim.cycles, sim.time_ns(), sim.clk_high), (0, 0.0, false));
         sim.step_half();
-        assert_eq!((sim.cycles, sim.time_ns), (1, 10.0));
+        assert_eq!((sim.cycles, sim.time_ns()), (1, 10.0));
     }
 
     #[test]
     fn invalid_rate_and_missing_clock_do_not_advance_time() {
         let mut sim = sim_for("module main(input data); endmodule");
-        let original_period = sim.clk_period;
+        let original_period = sim.clk_period_ns();
         for rate in [0.0, -1.0, f64::INFINITY, f64::NAN, f64::MIN_POSITIVE] {
             assert!(sim.set_clock_rate_mhz(rate).is_err());
-            assert_eq!(sim.clk_period, original_period);
+            assert_eq!(sim.clk_period_ns(), original_period);
         }
         sim.full_cycle();
-        assert_eq!((sim.cycles, sim.time_ns), (0, 0.0));
+        assert_eq!((sim.cycles, sim.time_ns()), (0, 0.0));
         assert!(sim.warnings.iter().any(|w| w.contains("no clock signal")));
     }
 
@@ -6354,7 +6391,7 @@ mod tests {
         let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
         assert_eq!(got, vec!["t=0 st=0"], "nothing has run yet, so the clock reads zero");
         // The clock keeps moving for the design even when a print is not there to see it.
-        assert_eq!(sim.time_ns, 20.0, "two full cycles at the default rate");
+        assert_eq!(sim.time_ns(), 20.0, "two full cycles at the default rate");
         let at = sim.time_in_units(&sim.mk_env(sim.top));
         assert_eq!(at, 20, "and the module's own unit says twenty");
     }
@@ -6455,6 +6492,70 @@ mod tests {
         }
         // A token that is not a number in the radix asked for is not a value at all.
         assert_eq!(mem_tokens("9", 2).len(), 0, "`9` is not a binary word");
+    }
+
+    /// A clock whose period is not a whole number of femtoseconds still has to add up. Measured
+    /// while the clock was an `f64` of nanoseconds: a 3 MHz design put its second half-step at
+    /// 333333333 fs and its fourth at 666666667 fs, so four half-steps were not twice two
+    /// half-steps — a cycle that was not a cycle — and every waveform, VCD timestamp and `$time`
+    /// reading inherited the wobble.
+    #[test]
+    fn a_clock_period_that_is_not_a_whole_number_of_femtoseconds_still_adds_up() {
+        let mut sim = sim_for("module main(input clk); endmodule");
+        sim.build("main");
+        sim.reset();
+        sim.set_clock_rate_mhz(3.0).unwrap();
+        assert_eq!(sim.clk_period_fs, 333_333_333, "3 MHz has no exact number of femtoseconds");
+        let mut stamps = Vec::new();
+        for _ in 0..6 {
+            sim.step_half();
+            stamps.push(sim.time_fs);
+        }
+        // A period that is an odd count cannot be split into two equal whole femtoseconds, so one
+        // half takes the extra one. What matters is the sum: two halves are the period, exactly.
+        assert_eq!(stamps[0], 166_666_666, "the low half of the first cycle");
+        assert_eq!(stamps[1], sim.clk_period_fs, "one cycle");
+        assert_eq!(stamps[3], 2 * sim.clk_period_fs, "two cycles");
+        assert_eq!(stamps[5], 3 * sim.clk_period_fs, "three cycles");
+        assert!(
+            !sim.warnings.iter().any(|w| w.contains("shorter than the clock")),
+            "a 3 MHz clock is not too fast to count: {:?}",
+            sim.warnings
+        );
+    }
+
+    /// A delay of one femtosecond arrives however long the clock has already run. It used to be
+    /// refused twice over: the arithmetic could not count past 2^53 femtoseconds (about nine days
+    /// of simulation), and a delay shorter than one step of the float was reported as "exceeds
+    /// clock time precision" and dropped rather than scheduled.
+    #[test]
+    fn a_one_femtosecond_delay_arrives_however_long_the_clock_has_run() {
+        let src = "`timescale 1ns/1fs\nmodule main(input clk, output reg [3:0] q);\n \
+                   always @(posedge clk) q <= #0.000000000000001 4'h7;\n endmodule";
+        let mut sim = sim_for(src);
+        sim.build("main");
+        sim.reset();
+        // Well past 2^53 fs: a hundred and nineteen days, which is a long time to leave a board
+        // running but not a licence to lose a scheduled update.
+        let far: i128 = 115 * 24 * 3_600 * 1_000_000_000_000_000;
+        sim.advance_to_fs(far).unwrap();
+        assert_eq!(sim.time_fs, far, "the clock went there");
+        let (clk, q) = (
+            sim.scopes[sim.top].signals["clk"],
+            sim.scopes[sim.top].signals["q"],
+        );
+        sim.set_val(&Loc { sig: clk, path: vec![], lo: 0, w: 1 }, Val::from_i128(1, 1));
+        sim.advance_to_fs(far + 1).unwrap();
+        assert_eq!(
+            sim.read(&Loc { sig: q, path: vec![], lo: 0, w: 4 }).binary(),
+            "0111",
+            "the femtosecond update landed"
+        );
+        assert!(
+            !sim.warnings.iter().any(|w| w.contains("does not advance the clock")),
+            "one femtosecond does advance the clock: {:?}",
+            sim.warnings
+        );
     }
 
     /// A run that has been ended stays ended: nothing after the `$finish` executes, in the

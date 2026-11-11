@@ -170,7 +170,7 @@ pub fn capture(sim: &Sim) -> Value {
     json!({
         "format": FORMAT,
         "top": sim.scopes[sim.top].module,
-        "time_fs": waves::t_fs(sim.time_ns),
+        "time_fs": sim.time_fs_i64(),
         "cycles": sim.cycles,
         "clock_high": sim.clk_high,
         "signals": entries,
@@ -216,7 +216,7 @@ pub fn apply(sim: &mut Sim, doc: &Value) -> Result<Report, String> {
     let mut rep = Report {
         applied: 0,
         skipped: Vec::new(),
-        time_fs: waves::t_fs(sim.time_ns),
+        time_fs: sim.time_fs_i64(),
         top: here.clone(),
     };
     let entries = doc.get("signals").and_then(|v| v.as_array()).cloned();
@@ -302,7 +302,7 @@ pub fn apply(sim: &mut Sim, doc: &Value) -> Result<Report, String> {
         }
     }
     if let Some(fs) = doc.get("time_fs").and_then(|v| v.as_i64()) {
-        sim.time_ns = fs as f64 / waves::FS_PER_NS;
+        sim.set_time_fs(i128::from(fs));
         rep.time_fs = fs;
     }
     if let Some(c) = doc.get("cycles").and_then(|v| v.as_u64()) {
@@ -487,7 +487,7 @@ endmodule
         let mut sim = sim_ran(COUNTER);
         put(&mut sim, "q", 200, 8);
         put(&mut sim, "mask", 0x0f, 8);
-        sim.time_ns = 1234.0;
+        sim.set_time_fs(1_234 * 1_000_000);
         sim.cycles = 617;
         sim.clk_high = true;
 
@@ -527,7 +527,7 @@ endmodule
             0x0f,
             "so did what was being driven"
         );
-        assert_eq!(fresh.time_ns, 1234.0, "the clock position came back");
+        assert_eq!(fresh.time_ns(), 1234.0, "the clock position came back");
         assert_eq!(
             rep.time_fs, 1_234_000_000,
             "times in the file are femtoseconds"
@@ -831,7 +831,7 @@ b11111111 #
         let path = dir.join("state.json");
         let mut sim = sim_ran(COUNTER);
         put(&mut sim, "q", 199, 8);
-        sim.time_ns = 250.0;
+        sim.set_time_fs(250 * 1_000_000);
         sim.clk_high = false;
         write_file(&path, &capture(&sim)).expect("the file is written");
         let text = std::fs::read_to_string(&path).unwrap();

@@ -322,7 +322,7 @@ struct SimSlot {
 
 impl SimSlot {
     fn sample(&mut self) {
-        waves::record_all(&self.sim, &mut self.watches, self.sim.time_ns);
+        waves::record_all(&self.sim, &mut self.watches, self.sim.time_ns());
     }
 
     /// Advance a background simulation by `dt` seconds of wall time.
@@ -1503,7 +1503,7 @@ impl App {
         // A fresh design gets a window sized in clock periods, not in the old
         // fixed 3 px per half-cycle sample: the same zoom now means the same
         // thing whatever the clock rate slider is doing to simulation time.
-        self.wview.px_per_fs = waves::PX_PER_CYCLE / self.sim.clk_period.max(1e-9);
+        self.wview.px_per_fs = waves::PX_PER_CYCLE / self.sim.clk_period_ns().max(1e-9);
         self.wview.t_right_fs = 0;
         self.wview.marker_fs = None;
         self.wview.ref_fs = None;
@@ -1756,7 +1756,7 @@ impl App {
         self.checkpoint = Some(doc);
         self.status = format!(
             "checkpoint of {top}: {n} storage elements at {}",
-            waves::fmt_t(waves::t_fs(self.sim.time_ns))
+            waves::fmt_t(self.sim.time_fs_i64())
         );
     }
 
@@ -1880,7 +1880,7 @@ impl App {
         let top = self.sim.scopes[self.sim.top].module.clone();
         match state::write_file(p, &doc) {
             Ok(()) => {
-                let t = waves::fmt_t(waves::t_fs(self.sim.time_ns));
+                let t = waves::fmt_t(self.sim.time_fs_i64());
                 self.status = format!("saved {n} values of {top} at {t} to {}", p.display());
                 self.console_push(pytb::Kind::Good, self.status.clone());
             }
@@ -1990,7 +1990,7 @@ impl App {
     }
 
     fn sample_all(&mut self) {
-        waves::record_all(&self.sim, &mut self.watches, self.sim.time_ns);
+        waves::record_all(&self.sim, &mut self.watches, self.sim.time_ns());
         self.detect_state_changes();
     }
 
@@ -2000,7 +2000,7 @@ impl App {
             self.status = "load a design before running it to a time".into();
             return;
         }
-        self.run_to_text = waves::fmt_t(waves::t_fs(self.sim.time_ns));
+        self.run_to_text = waves::fmt_t(self.sim.time_fs_i64());
         self.run_to_open = true;
         self.run_to_focus = true;
     }
@@ -2013,7 +2013,7 @@ impl App {
             self.status = "load a design before running it to a time".into();
             return;
         }
-        let now = waves::t_fs(self.sim.time_ns);
+        let now = self.sim.time_fs_i64();
         if fs <= now {
             self.status = format!(
                 "the design is already at {} — Reset first",
@@ -2044,20 +2044,20 @@ impl App {
             self.run_to_fs = None;
             return false;
         }
-        let from = self.sim.time_ns;
+        let from = self.sim.time_ns();
         for _ in 0..20_000 {
-            if waves::t_fs(self.sim.time_ns) >= target {
+            if self.sim.time_fs_i64() >= target {
                 break;
             }
             self.sim.step_half();
             self.sample_all();
         }
-        if self.sim.time_ns <= from {
+        if self.sim.time_ns() <= from {
             self.run_to_fs = None;
             self.status = "the clock stopped advancing".into();
             return false;
         }
-        if waves::t_fs(self.sim.time_ns) >= target {
+        if self.sim.time_fs_i64() >= target {
             self.run_to_fs = None;
             self.status = format!("ran to {}", waves::fmt_t(target));
             false
@@ -2089,7 +2089,7 @@ impl App {
             return;
         }
         let v = self.sim.read(&loc);
-        let t = waves::t_fs(self.sim.time_ns);
+        let t = self.sim.time_fs_i64();
         let tr = waves::Trace::new(loc, name, &v, t);
         let now = tr.current().map(|s| tr.show(s)).unwrap_or_default();
         self.status = format!("watching {} = {now}", tr.name);
@@ -2156,7 +2156,7 @@ impl App {
                 w,
             };
             let v = self.sim.read(&loc);
-            let t = waves::t_fs(self.sim.time_ns);
+            let t = self.sim.time_fs_i64();
             self.watches
                 .push(waves::Trace::new(loc, format!("{path}.{n}"), &v, t));
             added += 1;
@@ -4419,7 +4419,7 @@ impl App {
                                 true,
                                 self.running,
                                 self.sim.cycles,
-                                self.sim.time_ns,
+                                self.sim.time_ns(),
                                 &mut self.rate_mhz,
                                 0,
                                 &mut act,
@@ -4432,7 +4432,7 @@ impl App {
                                 false,
                                 s.running,
                                 s.sim.cycles,
-                                s.sim.time_ns,
+                                s.sim.time_ns(),
                                 &mut s.rate_mhz,
                                 i,
                                 &mut act,
@@ -10610,7 +10610,7 @@ impl eframe::App for App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.loaded {
                             ui.label(
-                                egui::RichText::new(format!("t = {:.1} ns", self.sim.time_ns))
+                                egui::RichText::new(format!("t = {:.1} ns", self.sim.time_ns()))
                                     .monospace(),
                             );
                         }
@@ -11280,7 +11280,7 @@ impl eframe::App for App {
                                 self.status = "waveforms cleared".into();
                             }
                             if let Some(m) = self.wview.marker_fs {
-                                let now = waves::t_fs(self.sim.time_ns);
+                                let now = self.sim.time_fs_i64();
                                 ui.label(
                                     egui::RichText::new(format!(
                                         "marker {} (Δ {})",
@@ -12508,7 +12508,7 @@ impl App {
         }
         let mut open = true;
         let mut go: Option<i64> = None;
-        let now = waves::fmt_t(waves::t_fs(self.sim.time_ns));
+        let now = waves::fmt_t(self.sim.time_fs_i64());
         egui::Window::new("Run to time")
             .open(&mut open)
             .collapsible(false)
@@ -14090,7 +14090,7 @@ impl App {
     /// `wave_row_controls` — which is how the remove buttons ended up off their
     /// rows in the first place.
     fn paint_waves(&mut self, resp: &egui::Response, painter: &egui::Painter) -> waves::Geo {
-        let now = waves::t_fs(self.sim.time_ns);
+        let now = self.sim.time_fs_i64();
         if self.wview.follow {
             self.wview.t_right_fs = now;
         }
@@ -14269,7 +14269,7 @@ impl App {
         self.wview.marker_fs = None;
         self.wview.ref_fs = None;
         self.wview.hits.clear();
-        let now = waves::t_fs(self.sim.time_ns);
+        let now = self.sim.time_fs_i64();
         self.wview.follow_now(now);
         self.status = format!("back to the running design: {} row(s)", self.watches.len());
     }
@@ -15337,24 +15337,24 @@ mod gate_detail_tests {
         app.cur_key = Some("clock".into());
         app.rate_mhz = 100.0;
         app.step_cycle();
-        assert_eq!((app.sim.cycles, app.sim.time_ns), (1, 10.0));
+        assert_eq!((app.sim.cycles, app.sim.time_ns()), (1, 10.0));
         app.running = true;
         app.tick_simulation(0.005);
-        assert_eq!((app.sim.cycles, app.sim.time_ns), (2, 15.0));
+        assert_eq!((app.sim.cycles, app.sim.time_ns()), (2, 15.0));
         app.running = false;
         app.tick_simulation(1.0);
-        assert_eq!(app.sim.time_ns, 15.0);
+        assert_eq!(app.sim.time_ns(), 15.0);
         app.running = true;
         let mut slot = app.take_slot().unwrap();
         slot.tick(0.005);
-        assert_eq!((slot.sim.cycles, slot.sim.time_ns), (2, 20.0));
+        assert_eq!((slot.sim.cycles, slot.sim.time_ns()), (2, 20.0));
         slot.tick(0.005);
-        assert_eq!((slot.sim.cycles, slot.sim.time_ns), (3, 25.0));
+        assert_eq!((slot.sim.cycles, slot.sim.time_ns()), (3, 25.0));
         slot.running = false;
         slot.tick(1.0);
-        assert_eq!(slot.sim.time_ns, 25.0);
+        assert_eq!(slot.sim.time_ns(), 25.0);
         slot.reset();
-        assert_eq!((slot.sim.cycles, slot.sim.time_ns, slot.acc), (0, 0.0, 0.0));
+        assert_eq!((slot.sim.cycles, slot.sim.time_ns(), slot.acc), (0, 0.0, 0.0));
         app.put_slot(slot);
         app.acc = 0.2;
         app.reset_sim();
@@ -15362,7 +15362,7 @@ mod gate_detail_tests {
         app.rate_mhz = 0.0;
         app.step_cycle();
         assert!(app.status.contains("invalid clock rate"));
-        assert_eq!(app.sim.time_ns, 0.0);
+        assert_eq!(app.sim.time_ns(), 0.0);
     }
 
     #[test]
@@ -17075,7 +17075,7 @@ mod gate_detail_tests {
         assert!(a.run_to_open, "the menu item opens a prompt");
         assert_eq!(
             a.run_to_text,
-            waves::fmt_t(waves::t_fs(a.sim.time_ns)),
+            waves::fmt_t(a.sim.time_fs_i64()),
             "the prompt starts at where the clock is"
         );
         a.run_to_time(target);
@@ -17087,10 +17087,10 @@ mod gate_detail_tests {
             frames += 1;
         }
         assert!(
-            waves::t_fs(a.sim.time_ns) >= target,
+            a.sim.time_fs_i64() >= target,
             "the clock reached {}, it was left at {}",
             waves::fmt_t(target),
-            waves::fmt_t(waves::t_fs(a.sim.time_ns))
+            waves::fmt_t(a.sim.time_fs_i64())
         );
         assert!(a.run_to_fs.is_none(), "the jump ends when it arrives");
         assert!(a.status.contains("ran to"), "{}", a.status);
@@ -20262,8 +20262,8 @@ mod gate_detail_tests {
         b.reset_sim();
         b.step_cycle();
         assert_eq!(
-            (a.sim.cycles, a.sim.time_ns),
-            (b.sim.cycles, b.sim.time_ns),
+            (a.sim.cycles, a.sim.time_ns()),
+            (b.sim.cycles, b.sim.time_ns()),
             "two half steps walk the same ground as one full step"
         );
         let q = |a: &App| {
@@ -20296,7 +20296,7 @@ mod gate_detail_tests {
             Val::from_i128(40, 8),
         );
         a.sim.cycles = 11;
-        a.sim.time_ns = 11_000.0;
+        a.sim.set_time_fs(11_000 * 1_000_000);
         a.take_checkpoint();
         assert!(a.checkpoint.is_some(), "{}", a.status);
         assert!(
@@ -20311,7 +20311,7 @@ mod gate_detail_tests {
         a.restore_checkpoint();
         assert!(a.status.contains("restored"), "{}", a.status);
         assert_eq!(a.sim.cycles, 11, "the cycle count is part of the state");
-        assert_eq!(a.sim.time_ns, 11_000.0, "and so is where the clock stood");
+        assert_eq!(a.sim.time_ns(), 11_000.0, "and so is where the clock stood");
         assert_eq!(
             a.sim
                 .read(&Loc {
@@ -20346,7 +20346,7 @@ mod gate_detail_tests {
                 lo: 0,
                 w: 8,
             }),
-            waves::t_fs(a.sim.time_ns),
+            a.sim.time_fs_i64(),
         ));
         a.sim.set_val(
             &Loc {
@@ -20378,7 +20378,7 @@ mod gate_detail_tests {
             a.watches[0]
                 .ev
                 .iter()
-                .all(|e| e.t_fs <= waves::t_fs(a.sim.time_ns)),
+                .all(|e| e.t_fs <= a.sim.time_fs_i64()),
             "nothing in the row is later than where the design now is"
         );
     }
@@ -20397,7 +20397,7 @@ mod gate_detail_tests {
             Val::from_i128(61, 8),
         );
         a.sim.cycles = 4;
-        a.sim.time_ns = 4_000.0;
+        a.sim.set_time_fs(4_000 * 1_000_000);
         // where the File menu would have suggested putting it
         assert_eq!(
             a.state_suggestion("state.json"),
@@ -22285,9 +22285,9 @@ mod wave_panel_tests {
         let mut one = app_for(RST_LOW, "top");
         one.apply_reset(ResetAct::Pulse);
         assert!(
-            (one.sim.time_ns - period).abs() < 1e-9,
+            (one.sim.time_ns() - period).abs() < 1e-9,
             "the default is one cycle: time {}",
-            one.sim.time_ns
+            one.sim.time_ns()
         );
 
         let mut many = app_for(RST_LOW, "top");
@@ -22296,9 +22296,9 @@ mod wave_panel_tests {
         many.cfg.merged.reset_hold_cycles = 3;
         many.apply_reset(ResetAct::Pulse);
         assert!(
-            (many.sim.time_ns - 3.0 * period).abs() < 1e-9,
+            (many.sim.time_ns() - 3.0 * period).abs() < 1e-9,
             "three configured cycles, three clock cycles of time: {}",
-            many.sim.time_ns
+            many.sim.time_ns()
         );
         assert_eq!(bits_of(&many, "count"), "0000");
         assert!(many.status.contains("3 clock cycles"), "{:?}", many.status);
@@ -22311,9 +22311,9 @@ mod wave_panel_tests {
         assert_eq!(bits_of(&a, "nrst"), "0", "held at the active level");
         assert_eq!(bits_of(&a, "count"), "0000");
         assert!(
-            a.sim.time_ns.abs() < 1e-9,
+            a.sim.time_ns().abs() < 1e-9,
             "holding a pin is not a clock cycle: {}",
-            a.sim.time_ns
+            a.sim.time_ns()
         );
         for _ in 0..3 {
             a.step_cycle();
@@ -22541,7 +22541,7 @@ mod wave_panel_tests {
         // watched clock shows its edges, and a change is stamped when it happens
         assert_eq!(
             app.watches[0].last_t(),
-            Some(waves::t_fs(app.sim.time_ns - app.sim.clk_period / 2.0))
+            Some(waves::t_fs(app.sim.time_ns() - app.sim.clk_period_ns() / 2.0))
         );
         assert_eq!(app.watches[0].dropped, 0);
     }

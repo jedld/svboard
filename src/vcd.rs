@@ -10,10 +10,10 @@
 //! * **Idents** are the bijective base-94 ramp over printable ASCII `!`..`~` that
 //!   iverilog, VCS and GTKWave all emit — not a decimal counter, which GTKWave
 //!   accepts but older readers have been known to reject.
-//! * **Times are integers in the declared unit.** `Sim::time_ns` is an `f64`; the
-//!   conversion happens once, into femtoseconds (see [`crate::waves`]), and the
-//!   unit divides it exactly. A file that says `10 ps` and then prints `#1000.5`
-//!   is not a VCD.
+//! * **Times are integers in the declared unit.** The engine's clock is an
+//!   integer count of femtoseconds, and that is what a dump stamps (see
+//!   [`crate::waves`]); the declared unit divides it. A file that says `10 ps`
+//!   and then prints `#1000.5` is not a VCD.
 //!
 //! Four-state values are written the way the engine holds them: `x` and `z` in the
 //! value token, not folded into `0`.
@@ -1009,9 +1009,9 @@ pub fn cli(args: &[String]) -> i32 {
         dl.sample(sim, 0, &want, dump)?;
         while sim.cycles < cycles as u64 && sim.clk_sig != usize::MAX {
             sim.step_half();
-            dl.sample(sim, crate::waves::t_fs(sim.time_ns), &want, dump)?;
+            dl.sample(sim, sim.time_fs_i64(), &want, dump)?;
             sim.step_half();
-            dl.sample(sim, crate::waves::t_fs(sim.time_ns), &want, dump)?;
+            dl.sample(sim, sim.time_fs_i64(), &want, dump)?;
         }
         Ok(())
     };
@@ -1073,9 +1073,9 @@ mod tests {
             dl.sample(sim, 0, &want, &mut d).expect("initial values");
             for _ in 0..cycles {
                 sim.step_half();
-                dl.sample(sim, crate::waves::t_fs(sim.time_ns), &want, &mut d).unwrap();
+                dl.sample(sim, sim.time_fs_i64(), &want, &mut d).unwrap();
                 sim.step_half();
-                dl.sample(sim, crate::waves::t_fs(sim.time_ns), &want, &mut d).unwrap();
+                dl.sample(sim, sim.time_fs_i64(), &want, &mut d).unwrap();
             }
             d.finish().unwrap();
         }
@@ -1462,9 +1462,9 @@ mod tests {
             dl.sample(&sim, 0, &want, &mut d).unwrap();
             for _ in 0..10 {
                 sim.step_half();
-                dl.sample(&sim, crate::waves::t_fs(sim.time_ns), &want, &mut d).unwrap();
+                dl.sample(&sim, sim.time_fs_i64(), &want, &mut d).unwrap();
                 sim.step_half();
-                dl.sample(&sim, crate::waves::t_fs(sim.time_ns), &want, &mut d).unwrap();
+                dl.sample(&sim, sim.time_fs_i64(), &want, &mut d).unwrap();
             }
             d.finish().unwrap();
         }
