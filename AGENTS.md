@@ -45,12 +45,34 @@ reason it exists:
 - **A construct is never accepted in silence.** If svboard parses something and answers
   differently from the oracle without saying anything, that cell is `quietly-accepted`, and
   fixing the behaviour *or* refusing the construct where it is written are both acceptable —
-  leaving it is not. Eight cells were in that state when the scoreboard was introduced, which
-  is a fact about the project, not a passing grade.
+  leaving it is not. Eight cells were in that state when the scoreboard was introduced, and six
+  remain — which is a fact about the project, not a passing grade.
 - **The manifest is a ratchet, and it changes in the same commit as the behaviour.** Fixing a
   construct moves its claim (`make gap --bless` measures the move); a claim that no longer
   matches what the engine does — in either direction — is reported. Do not lower a claim to
   make a run green, and do not raise one in the hope the code catches up.
+
+## The CI machine, and what its minutes cost
+
+- `svboard` is a **private** repository, so Actions time is metered against the account. A full
+  CI run is tens of Linux minutes; a macOS release run is billed at a multiple of that. Ten pushes
+  in a day — parity, capstone, three macOS packaging rehearsals — spent the allotment, and past
+  the allotment every job fails **in seconds with no steps, no log and no annotation**, which
+  looks exactly like broken YAML. Check the minutes before debugging the workflow file.
+- `runs-on` names are **retired on a schedule** and a retired name fails the same silent way: the
+  job is created, gets no runner, and the run goes red in ~2 seconds. Both workflows ask for
+  `ubuntu-latest` / `macos-latest`. For the Linux release job that has a real consequence — the
+  glibc floor of the portable archive is the build host's floor — which is why the floor is
+  *measured* off the finished binary by `tools/package.py`, printed in the packaging log and in
+  the archive's README, and never assumed. To ship a lower floor again, build inside an old distro
+  container; do not resurrect a retired label.
+- The workflows spend minutes only where they buy something: `paths-ignore` keeps documentation
+  pushes from triggering a twenty-minute gate (fixtures, examples and `src/` always run it);
+  `actions/cache` covers the cargo registry, git checkouts and `target`, keyed on `Cargo.lock`
+  plus the source tree; the macOS release job is an input on `workflow_dispatch` and always built
+  for a tag.
+- A commit that only touches CI plumbing may carry `[skip ci]`, so plumbing does not spend the
+  allotment it exists to protect.
 
 ## Source layout
 
