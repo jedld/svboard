@@ -6,7 +6,7 @@
 //! levelized left to right and routed orthogonally.  The model is independent
 //! of the GUI; drawing goes through the [`Canvas`] trait so the same code feeds
 //! both the egui board and the SVG exporter.
-use crate::ast::{Always, Expr, Stmt};
+use crate::ast::{Always, CaseKind, Expr, Stmt};
 use crate::sim::{Env, Loc, Sim};
 use crate::theme::Theme;
 use eframe::egui::Color32;
@@ -351,7 +351,7 @@ fn lit_value(e: &Expr, p: &HashMap<String, i128>) -> Option<i128> {
         'o' | 'O' => (8, &rest[1..]),
         _ => return None,
     };
-    if digits.is_empty() || digits.chars().any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z')) {
+    if digits.is_empty() || digits.chars().any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?')) {
         return None;
     }
     let mut v: i128 = 0;
@@ -567,6 +567,7 @@ fn bind_stmt(s: &Stmt, p: &HashMap<String, i128>) -> Stmt {
             expr,
             items,
             default,
+            kind,
         } => Stmt::Case {
             expr: bind_index(expr, p),
             items: items
@@ -574,6 +575,7 @@ fn bind_stmt(s: &Stmt, p: &HashMap<String, i128>) -> Stmt {
                 .map(|(l, b)| (l.clone(), bind_stmt(b, p)))
                 .collect(),
             default: default.as_ref().map(|x| bx(x)),
+            kind: *kind,
         },
         other => other.clone(),
     }
@@ -1207,6 +1209,7 @@ impl Builder<'_> {
         sel_expr: usize,
         arms: &[(&Vec<Expr>, &Stmt)],
         default: Option<&Stmt>,
+        kind: CaseKind,
     ) {
         let Some((labels, body)) = arms.first() else {
             if let Some(d) = default {
@@ -1217,8 +1220,8 @@ impl Builder<'_> {
         let mut taken = base.clone();
         self.stmt(body, &mut taken);
         let mut next = base.clone();
-        self.case_chain(&mut next, sel_expr, &arms[1..], default);
-        let sel = self.arm_matches(sel_expr, labels, base);
+        self.case_chain(&mut next, sel_expr, &arms[1..], default, kind);
+        let sel = self.arm_matches(sel_expr, labels, kind, base);
         let mut label = labels
             .first()
             .map(|e| short(&expr_str(e), 6))
@@ -1231,11 +1234,28 @@ impl Builder<'_> {
 
     /// The condition under which an arm fires: the case expression equal to one of the
     /// arm's labels. An arm written `2'b00, 2'b10:` is the OR of those two comparisons.
-    fn arm_matches(&mut self, sel_expr: usize, labels: &[Expr], env: &Env0) -> usize {
+    ///
+    /// A label with don't-cares in it is not an equality — synthesis builds a mask instead — so
+    /// it is drawn that way: the select and the label are both OR-ed with a mask that is 1 where
+    /// the design wrote `x`, `z` or `?`, which makes those bit pairs agree by construction and
+    /// leaves the rest to be compared.
+    fn arm_matches(&mut self, sel_expr: usize, labels: &[Expr], kind: CaseKind, env: &Env0) -> usize {
         let mut acc: Option<usize> = None;
         for lab in labels {
-            let rhs = self.expr(lab, env);
-            let eq = self.add(Node::new(Kind::Block, "==", vec![sel_expr, rhs]), None);
+            let eq = match Self::wild_label(lab, kind) {
+                Some((label, mask, width)) => {
+                    let mask_node = self.constant(&mask, &Expr::Num(mask.clone()));
+                    let mut covered = Node::new(Kind::Or, "|", vec![sel_expr, mask_node]);
+                    covered.bits = width;
+                    let covered = self.add(covered, None);
+                    let rhs = self.constant(&label, &Expr::Num(label.clone()));
+                    self.add(Node::new(Kind::Block, "==", vec![covered, rhs]), None)
+                }
+                None => {
+                    let rhs = self.expr(lab, env);
+                    self.add(Node::new(Kind::Block, "==", vec![sel_expr, rhs]), None)
+                }
+            };
             acc = Some(match acc {
                 None => eq,
                 Some(prev) => {
@@ -1248,6 +1268,90 @@ impl Builder<'_> {
         // an arm with no label to test can never be chosen: give it a constant false so it
         // stays in the drawing rather than silently claiming everything
         acc.unwrap_or_else(|| self.constant("1'b0", &Expr::Num("0".into())))
+    }
+
+    /// A case label written with don't-cares, turned into the two binary constants a masked
+    /// comparator needs: the label with its wildcard bits set, and a mask that is 1 exactly
+    /// where the design wrote `x`, `z` or `?`. `None` means the label has no wildcards (or is
+    /// not a based literal at all), and the ordinary equality is drawn.
+    ///
+    /// Only `casez`, `casex` and `case … inside` ask for this: a plain `case` label's `x` is a
+    /// bit to compare, not a hole to ignore.
+    fn wild_label(e: &Expr, kind: CaseKind) -> Option<(String, String, usize)> {
+        if kind == CaseKind::Plain {
+            return None;
+        }
+        let raw = match e {
+            Expr::Num(s) => s.clone(),
+            Expr::SizedNum(w, d) => format!("{w}'{d}"),
+            _ => return None,
+        };
+        let clean: String = raw
+            .chars()
+            .filter(|c| *c != '_' && !c.is_whitespace())
+            .collect();
+        let (declared, rest) = match clean.split_once('\'') {
+            Some((w, r)) => (w.parse::<usize>().ok(), r),
+            None => (None, clean.as_str()),
+        };
+        let rest = rest.trim_start_matches('s');
+        let (radix, per) = match rest.chars().next()? {
+            'b' | 'B' => (2u32, 1usize),
+            'o' | 'O' => (8, 3),
+            'h' | 'H' => (16, 4),
+            _ => return None,
+        };
+        let digits = &rest[1..];
+        if digits.is_empty() {
+            return None;
+        }
+        // Which digits of a label mean "don't care" is a property of the keyword: `?` and `z`
+        // always do, `x` only for `casex` and `inside`.
+        let cares = |c: char| -> bool {
+            matches!(c, '?' | 'z' | 'Z')
+                || (matches!(kind, CaseKind::X | CaseKind::Inside) && matches!(c, 'x' | 'X'))
+        };
+        // Bits are collected least-significant first, which is how the digits of a based
+        // literal are written.
+        let mut bits: Vec<u8> = Vec::new();
+        for c in digits.chars().rev() {
+            if cares(c) {
+                bits.extend(std::iter::repeat_n(2u8, per));
+                continue;
+            }
+            let v = c.to_digit(radix)? as usize;
+            for i in 0..per {
+                bits.push(((v >> i) & 1) as u8);
+            }
+        }
+        if !bits.iter().any(|b| *b == 2) {
+            return None;
+        }
+        let width = declared.unwrap_or(bits.len()).max(bits.len());
+        // The drawer's constants are text, and the values behind them are `i128`-shaped; a
+        // wildcard label wider than this is rarer than the drawing's ability to show one, so it
+        // falls back to the ordinary comparison rather than to a truncated mask.
+        if width > 120 || bits.len() > 120 {
+            return None;
+        }
+        let text = |mask_only: bool| -> String {
+            (0..width)
+                .rev()
+                .map(|i| match bits.get(i) {
+                    // A don't-care is a 1 in the mask, and the label is OR-ed with that same
+                    // mask, so the label side carries a 1 there too. Everywhere else the two
+                    // strings say exactly what the design wrote.
+                    Some(2) => '1',
+                    Some(1) => if mask_only { '0' } else { '1' },
+                    _ => '0',
+                })
+                .collect::<String>()
+        };
+        Some((
+            format!("{width}'b{}", text(false)),
+            format!("{width}'b{}", text(true)),
+            width,
+        ))
     }
 
     fn pred(&mut self, sel: usize) -> usize {
@@ -1326,6 +1430,7 @@ impl Builder<'_> {
                 expr,
                 items,
                 default,
+                kind,
             } => {
                 // A `case` drawn the way it reads: the arm that fires is the arm whose
                 // labels equal the case expression, tried in order, so every arm gets its
@@ -1350,7 +1455,7 @@ impl Builder<'_> {
                 }
                 let sel_expr = self.expr(expr, env);
                 let arms: Vec<(&Vec<Expr>, &Stmt)> = items.iter().map(|(l, b)| (l, b)).collect();
-                self.case_chain(env, sel_expr, &arms, default.as_deref());
+                self.case_chain(env, sel_expr, &arms, default.as_deref(), *kind);
             }
             Stmt::For {
                 var,
@@ -2953,8 +3058,8 @@ mod tests {
     /// honest drawing goes back to spelling out the comparison the source makes.
     #[test]
     fn a_case_that_is_not_a_multiplexer_keeps_its_comparators() {
-        // `casez` reaches the drawing as a plain case (the parser drops the kind) and a `z`
-        // digit is not a number: this cannot be input 9 of anything.
+        // A `z` digit is not an input number, whatever the keyword: this label cannot be
+        // input 9 of anything, and a mask is the honest drawing instead.
         let wild = net("module m(input [3:0] sel, input a, b, output reg y); \
              always @(*) casez (sel) 4'b1z01: y = a; 4'b0000: y = b; endcase endmodule");
         assert!(
@@ -2973,6 +3078,56 @@ mod tests {
         assert!(
             compares(&sparse) >= 2,
             "sparse labels are compared, not indexed"
+        );
+    }
+
+    /// A wildcard arm is drawn the way synthesis builds it: the select and the label are both
+    /// OR-ed with a mask that is 1 exactly where the design wrote `x`, `z` or `?`, and the
+    /// result is compared. A plain `case` label that merely *looks* the same gets no mask,
+    /// because none of its bits is being excused.
+    #[test]
+    fn a_wildcard_arm_is_drawn_with_a_mask_over_the_bits_it_does_not_test() {
+        let zed = net_of(
+            "module m(input [3:0] sel, input a, b, output reg y); \
+             always @(*) casez (sel) 4'b1z01: y = a; 4'b00z0: y = b; endcase endmodule",
+            "m",
+        );
+        let consts = |n: &Net| -> Vec<String> {
+            n.nodes
+                .iter()
+                .filter(|x| x.kind == Kind::Const)
+                .map(|x| x.label.clone())
+                .collect()
+        };
+        let seen = consts(&zed);
+        // `4'b1z01` has its hole at bit 2, so the mask is 0100 and the label is carried with
+        // that bit set: `sel|0100 == 1101` agrees on the hole and compares the rest.
+        assert!(
+            seen.iter().any(|c| c == "4'b0100"),
+            "the mask names the bit being excused: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|c| c == "4'b1101"),
+            "and the label is compared with that bit set: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|c| c == "4'b0010"),
+            "the second arm masks its own hole, at bit 1: {seen:?}"
+        );
+        assert!(
+            count(&zed, Kind::Or) >= 2,
+            "one mask per wildcard arm, not one for the whole case: {}",
+            count(&zed, Kind::Or)
+        );
+        let plain = net_of(
+            "module m(input [3:0] sel, input a, b, output reg y); \
+             always @(*) case (sel) 4'b1z01: y = a; 4'b00z0: y = b; endcase endmodule",
+            "m",
+        );
+        let pc = consts(&plain);
+        assert!(
+            !pc.iter().any(|c| c == "4'b0100" || c == "4'b0010"),
+            "nothing is excused in a plain `case`, so nothing is masked: {pc:?}"
         );
     }
 

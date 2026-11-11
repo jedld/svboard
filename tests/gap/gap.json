@@ -5,7 +5,7 @@
       "construct": "always comb block",
       "claim": "modelled",
       "max_errors": 0,
-      "note": ""
+      "note": "measured against Icarus; modelled as of this run"
     },
     {
       "file": "assoc_array.sv",
@@ -18,8 +18,8 @@
       "file": "case_inside.sv",
       "construct": "case inside",
       "claim": "no-oracle",
-      "max_errors": 2,
-      "note": "Icarus 12.0 rejects `case ... inside`, so nothing is known from the oracle; svboard reports two errors that do not name the construct. The wildcard-matching work in M1 is covered by unit tests instead."
+      "max_errors": 0,
+      "note": "svboard keeps the keyword and matches the labels with don't-cares; a range item (`{[3:5]}`) is separate syntax and is named as unmodelled where it is written. Icarus 12 refuses this probe too, so the row has no oracle rather than a pass."
     },
     {
       "file": "case_unique.sv",
@@ -31,16 +31,16 @@
     {
       "file": "casex_wild.sv",
       "construct": "casex wild",
-      "claim": "quietly-accepted",
+      "claim": "modelled",
       "max_errors": 0,
-      "note": "same as casez: the kind is dropped, so the `x` in the label is a digit to match rather than a wildcard."
+      "note": "As with `casez`, but `x`, `z` and `?` in a label are all don't-cares. The case expression's own unknowns are never excused: only the label's are."
     },
     {
       "file": "casez_wild.sv",
       "construct": "casez wild",
-      "claim": "quietly-accepted",
+      "claim": "modelled",
       "max_errors": 0,
-      "note": "the parser drops the case kind, so a `z` in a label is compared as a literal digit: the arm never matches and the default runs. M1 of the parity plan keeps the kind through to the comparator and the schematic."
+      "note": "The keyword is kept: a `z` or `?` in a label is a don't-care, compared only at the bits the label actually wrote, and the arm is drawn as the mask synthesis builds \u2014 `sel|mask == label|mask`."
     },
     {
       "file": "class_object.sv",
@@ -68,21 +68,21 @@
       "construct": "enum typedef",
       "claim": "modelled",
       "max_errors": 0,
-      "note": ""
+      "note": "measured against Icarus; modelled as of this run"
     },
     {
       "file": "finish_task.sv",
       "construct": "finish task",
       "claim": "modelled",
       "max_errors": 0,
-      "note": ""
+      "note": "measured against Icarus; modelled as of this run"
     },
     {
       "file": "floating_net.sv",
       "construct": "floating net",
       "claim": "modelled",
       "max_errors": 0,
-      "note": ""
+      "note": "measured against Icarus; modelled as of this run"
     },
     {
       "file": "fork_join.sv",
@@ -103,7 +103,7 @@
       "construct": "generate if",
       "claim": "modelled",
       "max_errors": 0,
-      "note": ""
+      "note": "measured against Icarus; modelled as of this run"
     },
     {
       "file": "hierarchical_ref.sv",
@@ -117,14 +117,14 @@
       "construct": "indexed part",
       "claim": "modelled",
       "max_errors": 0,
-      "note": ""
+      "note": "measured against Icarus; modelled as of this run"
     },
     {
       "file": "inferred_latch.sv",
       "construct": "inferred latch",
       "claim": "modelled",
       "max_errors": 0,
-      "note": ""
+      "note": "measured against Icarus; modelled as of this run"
     },
     {
       "file": "inout_port.sv",
@@ -152,7 +152,7 @@
       "construct": "named block decl",
       "claim": "modelled",
       "max_errors": 0,
-      "note": ""
+      "note": "measured against Icarus; modelled as of this run"
     },
     {
       "file": "named_event.sv",
@@ -166,7 +166,7 @@
       "construct": "package scope",
       "claim": "modelled",
       "max_errors": 0,
-      "note": ""
+      "note": "measured against Icarus; modelled as of this run"
     },
     {
       "file": "param_override.sv",
@@ -180,7 +180,7 @@
       "construct": "plain initial",
       "claim": "modelled",
       "max_errors": 0,
-      "note": ""
+      "note": "measured against Icarus; modelled as of this run"
     },
     {
       "file": "queue_type.sv",
@@ -215,7 +215,7 @@
       "construct": "signed multiply",
       "claim": "modelled",
       "max_errors": 0,
-      "note": ""
+      "note": "measured against Icarus; modelled as of this run"
     },
     {
       "file": "size_cast.sv",
@@ -236,7 +236,7 @@
       "construct": "string case",
       "claim": "modelled",
       "max_errors": 0,
-      "note": ""
+      "note": "measured against Icarus; modelled as of this run"
     },
     {
       "file": "string_method.sv",
@@ -250,14 +250,14 @@
       "construct": "string type",
       "claim": "modelled",
       "max_errors": 0,
-      "note": ""
+      "note": "measured against Icarus; modelled as of this run"
     },
     {
       "file": "struct_packed.sv",
       "construct": "struct packed",
       "claim": "modelled",
       "max_errors": 0,
-      "note": ""
+      "note": "measured against Icarus; modelled as of this run"
     },
     {
       "file": "system_functions.sv",
@@ -278,7 +278,7 @@
       "construct": "task with args",
       "claim": "modelled",
       "max_errors": 0,
-      "note": ""
+      "note": "measured against Icarus; modelled as of this run"
     },
     {
       "file": "time_functions.sv",
@@ -299,7 +299,7 @@
       "construct": "unpacked array",
       "claim": "modelled",
       "max_errors": 0,
-      "note": ""
+      "note": "measured against Icarus; modelled as of this run"
     },
     {
       "file": "wait_stmt.sv",

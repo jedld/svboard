@@ -103,6 +103,21 @@ pub struct Port {
     pub inline: bool,
 }
 
+/// How a `case` decides that an arm's label matches the case expression. The keyword carries
+/// the rule; the labels themselves look the same either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaseKind {
+    /// `case`: four-state equality, so an `x` in a label only matches an `x`.
+    Plain,
+    /// `casez`: a `z` (or `?`) in the label is a don't-care.
+    Z,
+    /// `casex`: an `x`, `z` or `?` in the label is a don't-care.
+    X,
+    /// `case … inside`: membership, with the same don't-cares as `casex`. Range items
+    /// (`{[3:5]}`) are a separate piece of syntax and are not modelled.
+    Inside,
+}
+
 #[derive(Clone, Debug)]
 pub enum Stmt {
     Seq(Vec<Stmt>),
@@ -114,6 +129,11 @@ pub enum Stmt {
         expr: Expr,
         items: Vec<(Vec<Expr>, Stmt)>,
         default: Option<Box<Stmt>>,
+        /// Which keyword opened the case. The spelling is not decoration: `casez` makes a `z`
+        /// in an arm's label a don't-care, `casex` makes `x`, `z` and `?` don't-cares, and
+        /// `inside` matches like `casex`. Reading all of them as `case` is how a wildcard arm
+        /// came to be compared digit-for-digit.
+        kind: CaseKind,
     },
     For {
         var: String,

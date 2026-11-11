@@ -140,6 +140,7 @@ const KEYWORDS: &[&str] = &[
     "disable",
     "wait",
     "event",
+    "inside",
     "repeat",
     "posedge",
 ];
@@ -1810,10 +1811,27 @@ impl<'a> Parser<'a> {
         }
         if self.is_kw("case") || self.is_kw("casez") || self.is_kw("casex") {
             let opened_case = self.at_span();
+            let kind = if self.is_kw("casez") {
+                crate::ast::CaseKind::Z
+            } else if self.is_kw("casex") {
+                crate::ast::CaseKind::X
+            } else {
+                crate::ast::CaseKind::Plain
+            };
             self.pos += 1;
             self.expect_p("(");
             let e = self.parse_expr();
             self.expect_p(")");
+            // `case (x) inside` — the keyword comes after the expression, and it changes the
+            // matching rule rather than the shape of the statement.
+            let kind = if self.eat_kw("inside") {
+                self.note_unmodelled(
+                    "'case … inside' is matched label by label with don't-cares: a range item (`{[3:5]}`) is not modelled",
+                );
+                crate::ast::CaseKind::Inside
+            } else {
+                kind
+            };
             let mut items = Vec::new();
             let mut default = None;
             while self.peek().is_some() && !self.is_kw("endcase") {
@@ -1841,6 +1859,7 @@ impl<'a> Parser<'a> {
                 expr: e,
                 items,
                 default,
+                kind,
             };
         }
         // A closer with nothing to close. Read as a name, `endcase` becomes a call to a
@@ -2450,6 +2469,33 @@ mod tests {
         let mut p = Parser::new(tokenize(src), "t.sv");
         let d = p.parse_design();
         d.modules.into_iter().next().expect("one module")
+    }
+
+    /// `case … inside` keeps its keyword long enough to say which half of it svboard does not
+    /// have: labels are matched with don't-cares, and a range item (`{[3:5]}`) is a separate
+    /// piece of syntax that is not modelled. Neither is allowed to arrive as a syntax error that
+    /// names nothing.
+    #[test]
+    fn a_case_inside_says_which_half_of_it_is_missing() {
+        let mut p = Parser::new(
+            tokenize("module m(input [3:0] s, output reg y); always @(*) case (s) inside 4'b0011, 4'b0101: y = 1'b1; default: y = 1'b0; endcase endmodule"),
+            "t.sv",
+        );
+        let d = p.parse_design();
+        assert!(p.errors.is_empty(), "the syntax is real: {:?}", p.errors);
+        let m = d.modules.first().expect("one module");
+        let notes: Vec<String> = m
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                GenItem::SimulationWarning(w) => Some(w.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            notes.iter().any(|w| w.contains("case … inside")),
+            "the missing half is stated once, at the case: {notes:?}"
+        );
     }
 
     /// `wait (expr)` and a named-event raise are legal syntax with no behaviour behind them

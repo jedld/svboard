@@ -59,6 +59,16 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **A `case` answers to the keyword it was written with.** `casez` treats a `z` or `?` in an
+  arm's label as a don't-care, `casex` treats `x`, `z` and `?` that way, and `case … inside`
+  matches like `casex`. The case expression's own unknowns are never excused — only the label's
+  are — and a plain `case` still compares `x` against `x`. The circuit view draws the same
+  thing synthesis would: the select and the label each OR-ed with a mask that is 1 exactly where
+  the design wrote a don't-care, then compared, one mask per arm. Under a plain `case` the same
+  label gets an ordinary comparator, because none of its bits is being excused. A `case … inside`
+  whose item is a range (`{[3:5]}`) says so where it is written: the labels are matched, the
+  ranges are not modelled.
+
 - **The system functions that ask a value about itself.** `$countones`, `$countzeros`,
   `$isunknown`, `$onehot`, `$onehot0`, `$bits`, `$size`, `$high`, `$low`, `$left`, `$right`,
   and `$time`/`$stime`/`$realtime` — the last of those reading the clock the engine owns, in
@@ -85,6 +95,12 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   required gate once the quiet cells are gone.
 
 ### Fixed
+
+- **A `?` digit in a based literal was quietly a zero.** The parser knew `4'b1?0?` was one
+  token, and the value path only looked for `x` and `z` when deciding whether a literal needed
+  the four-state route — so `?` fell into the arithmetic path, `to_digit` failed, and the digit
+  became 0. `case (x) 4'b?1?1:` then matched a selection that had nothing in common with it.
+  Such a digit is an unknown now, which is what it is in the language.
 
 - **An unmodelled `$`-function answered zero.** `$countones(v)`, `$bits(v)` and every other
   `$`-call the engine did not know returned 0 with no diagnostic, which turns a missing

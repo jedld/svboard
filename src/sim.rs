@@ -2557,6 +2557,26 @@ impl Sim {
     /// all-x or all-z, and a literal with fewer digits than the width pads on the
     /// left with its own most significant digit - which is why `4'bz` is `zzzz`
     /// and `4'hx` is `xxxx` rather than `000z` and `000x`.
+    /// Whether one arm's label selects the case expression, which is decided by the keyword
+    /// that opened the case rather than by how the label looks. `casez` treats a `z` (and the
+    /// `?` spelling) in the *label* as a don't-care; `casex` and `inside` treat `x`, `z` and
+    /// `?` that way; a plain `case` compares four-state bits, so its `x` label bit matches only
+    /// an `x`. The case expression's own unknowns are never excused: only the label's are.
+    fn case_match(kind: crate::ast::CaseKind, value: &Val, label: &Val) -> bool {
+        use crate::ast::CaseKind;
+        let width = value.width().max(label.width());
+        let v = value.resize(width, value.signed);
+        let l = label.resize(width, label.signed);
+        v.bits.iter().zip(l.bits.iter()).all(|(a, b)| {
+            let wildcard = matches!(
+                (kind, b),
+                (CaseKind::Z | CaseKind::X | CaseKind::Inside, Bit::Z)
+                    | (CaseKind::X | CaseKind::Inside, Bit::X)
+            );
+            wildcard || a == b
+        })
+    }
+
     fn four_state_val(radix: u32, digits: &str, w: usize, signed: bool) -> Val {
         let w = w.max(1);
         let has_x = digits.chars().any(|c| matches!(c, 'x' | 'X'));
@@ -2571,8 +2591,11 @@ impl Sim {
         let mut bits: Vec<Bit> = Vec::new();
         for c in digits.chars().rev() {
             match c {
-                'x' | 'X' => bits.extend(std::iter::repeat(Bit::X).take(per)),
-                'z' | 'Z' => bits.extend(std::iter::repeat(Bit::Z).take(per)),
+                'x' | 'X' => bits.extend(std::iter::repeat_n(Bit::X, per)),
+                // `?` becomes a z-shaped unknown rather than its own thing: both `casez` and
+                // `casex` treat a z-labelled bit of a label as a don't-care, which is exactly
+                // what `?` means in either, and a plain `case` has no business containing one.
+                'z' | 'Z' | '?' => bits.extend(std::iter::repeat_n(Bit::Z, per)),
                 d => {
                     let v = d.to_digit(radix).unwrap_or(0);
                     for i in 0..per {
@@ -2756,14 +2779,14 @@ impl Sim {
             };
             // An unsized unknown literal is 32 bits wide, not one (LRM 4.1:
             // "'x and 'z are unsized 32-bit unknowns").
-            if digits.chars().all(|c| matches!(c, 'x' | 'X' | 'z' | 'Z')) && !digits.is_empty()
+            if digits.chars().all(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?')) && !digits.is_empty()
             {
                 let b = if matches!(digits.chars().next(), Some('x') | Some('X')) { Bit::X } else { Bit::Z };
                 return Val { bits: vec![b; 32], signed: false };
             }
             // Any unknown digit at all goes through the four-state path below, so
             // the arithmetic path here only ever sees real digits.
-            if digits.chars().any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z')) {
+            if digits.chars().any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?')) {
                 return Self::four_state_val(radix, digits, 32, false);
             }
             let mut v: u128 = 0;
@@ -2791,7 +2814,7 @@ impl Sim {
             // arithmetic accumulator: the old path turned `4'bz` into 3'b000 plus a
             // stray z, which is how a net driven by two `assign ... = 4'bz;` ended up
             // reading 000z instead of zzzz.
-            if digits.chars().any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z')) {
+            if digits.chars().any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?')) {
                 return Self::four_state_val(radix, digits, w, sgn);
             }
             let mut v: u128 = 0;
@@ -2867,6 +2890,7 @@ impl Sim {
                 expr,
                 items,
                 default,
+                kind,
             } => {
                 let d = self.eval_expr(expr, env).unwrap_or(Val::zero(32));
                 let mut taken = false;
@@ -2880,7 +2904,7 @@ impl Sim {
                         let cw = d.width().max(vv.width());
                         let dd = d.resize(cw, d.signed);
                         let ii = vv.resize(cw, vv.signed);
-                        if ii.bits == dd.bits {
+                        if Self::case_match(*kind, &dd, &ii) {
                             self.exec(env, s, pend.as_deref_mut());
                             taken = true;
                             break;
@@ -3110,14 +3134,13 @@ impl Sim {
                         process.actions.push(ProcessAction::Statement(*no));
                     }
                 }
-                Stmt::Case { expr, items, default } => {
+                Stmt::Case { expr, items, default, kind } => {
                     let value = self.eval_expr(&expr, &process.env).unwrap_or(Val::zero(32));
                     let mut selected = None;
                     for (choices, body) in items {
                         if choices.iter().any(|choice| {
                             let choice = self.eval_expr(choice, &process.env).unwrap_or(Val::zero(32));
-                            let width = value.width().max(choice.width());
-                            value.resize(width, value.signed).bits == choice.resize(width, choice.signed).bits
+                            Self::case_match(kind, &value, &choice)
                         }) {
                             selected = Some(body);
                             break;
@@ -5686,6 +5709,44 @@ mod tests {
                 .any(|w| w.contains("$countbits") && w.contains("not modelled")),
             "and the gap is named, not hidden: {:?}",
             sim.warnings
+        );
+    }
+
+    /// A `case` arm's don't-cares come from the keyword that opened the case, not from how the
+    /// label looks: `casez` excuses `z` and `?` label bits, `casex` excuses `x`, `z` and `?`,
+    /// and a plain `case` excuses nothing — its `x` matches only an `x`, and a `?` in one is a
+    /// literal unknown, not a hole.
+    #[test]
+    fn a_case_asks_its_keyword_which_label_bits_are_don_t_cares() {
+        let src = r#"module main(input logic clk);
+            reg [3:0] s;
+            integer y;
+            initial begin
+                s = 4'b1101;
+                casez (s) 4'b1z01: y = 1; 4'b00z0: y = 2; default: y = 3; endcase
+                $display("z=%0d", y);
+                s = 4'b1001;
+                casez (s) 4'b1?01: y = 4; default: y = 3; endcase
+                $display("q=%0d", y);
+                s = 4'b11x1;
+                casex (s) 4'b1z?x: y = 5; default: y = 3; endcase
+                $display("x=%0d", y);
+                case (4'bx101) 4'bx101: y = 6; default: y = 7; endcase
+                $display("px=%0d", y);
+                case (4'b0101) 4'b?1?1: y = 8; default: y = 9; endcase
+                $display("pq=%0d", y);
+                s = 4'b1101;
+                case (s) inside 4'b1z?1: y = 10; default: y = 3; endcase
+                $display("in=%0d", y);
+            end
+        endmodule"#;
+        let mut sim = sim_for(src);
+        sim.reset();
+        let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
+        assert_eq!(
+            got,
+            vec!["z=1", "q=4", "x=5", "px=6", "pq=9", "in=10"],
+            "the keyword decides which label bits are compared"
         );
     }
 

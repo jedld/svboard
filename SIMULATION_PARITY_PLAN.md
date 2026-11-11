@@ -311,8 +311,19 @@ modelled 17   modelled+note 1   refused 9   approximated 5   no oracle 4   ACCEP
 The eight quiet cells — different from Icarus, nothing said: `casez` wildcards, `casex`
 wildcards, `wait (expr)`, a child's port read from its parent, an `inout` driven from inside
 the child, two contending drivers (svboard resolves `z`, Icarus `x`), a parameter-override
-digit disagreement, and `$countones`/`$onehot`/`$bits` answering zero. Those are M1's list,
+digit disagreement, and `$countones`/`$onehot`/`$bits` answering zero. Those were M1's list,
 and the manifest notes say what each one is doing wrong.
+
+After the first slice of M1 — the case kind kept end to end, the querying system functions,
+`$time`, `wait`/named events/`disable` named where they are written:
+
+```
+modelled 20   modelled+note 1   refused 9   approximated 6   no oracle 4   ACCEPTED QUIETLY 4
+```
+
+What is left quiet is one group, not four defects: net resolution and elaboration — a child's
+port read through its parent, an `inout` driven from inside the child, contending drivers
+resolving `z` where Icarus says `x`, and a parameter-override digit. Section 2 is the fix.
 
 The four no-oracle cells are honest rather than tidy: `interface`/`modport`,
 `case … inside`, associative arrays and DPI — Icarus 12.0 cannot compile them either, so the

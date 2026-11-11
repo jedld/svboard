@@ -173,12 +173,14 @@ Where the gaps are known they stay in the test suite instead of being deleted fr
   designs — one per language construct — hands the same file to Icarus and to svboard, and
   classifies each: modelled, refused where it is written, approximated with a warning, or
   accepted in silence with a different answer. The last of those is the only really dangerous
-  one, and the count is in the open because the file is: today 17 modelled, 1 modelled with a
-  note, 9 refused, 5 approximated, 4 with no oracle (Icarus 12 cannot compile them either), and
-  **8 answered quietly** — `casez`/`casex` wildcards, `wait`, a child's port read from its
-  parent, an `inout` driven from inside, contending drivers, `param` override digits, and
-  `$countones`/`$onehot`/`$bits`. The claims live in `tests/gap/gap.json` and a claim that
-  drifts in either direction is reported, so the list can only shrink on purpose.
+  one, and the count is in the open because the file is: today 20 modelled, 1 modelled with a
+  note, 9 refused, 6 approximated, 4 with no oracle (Icarus 12 cannot compile them either), and
+  **4 answered quietly** — a child's port read from its parent, an `inout` driven from inside the
+  child, contending drivers, and a `param` override digit. The claims live in `tests/gap/gap.json`
+  and a claim that drifts in either direction is reported, so the list can only shrink on purpose:
+  the eight that were there when the scoreboard was written became eight fewer excuses for the
+  engine, three of them closed by modelling what they do (`$countones` and friends, `#0`,
+  `casez`/`casex`) and the rest by saying out loud what happens instead.
 - **Differential parity against Icarus.** `make parity` runs authored RTL and stimulus through Icarus and
   through svboard and compares the normalized traces sample for sample; seven fixtures in the fast tier and
   fifteen in the extended tier (elaboration and generate, packages, composition, signed cast context, X
