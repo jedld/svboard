@@ -72,10 +72,11 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   `initial` was skipped outright. That block now runs at time 0 and the note no longer
   exists in the parser, but the allowance survived — and because it is asserted before the
   trace comparison, the fixture could not report that it now matches Icarus. The ignored
-  differential suite measured 19 passed / 6 failed at that point; three of those six turned
-  out to be svboard's own harness rather than the engine (see *Three comparisons were the
-  harness asking the wrong question*), and the suite now measures 22 passed / 3 failed. `SIMULATION_PARITY_PLAN.md` has the
-  measured feature matrix and the order this gets closed in.
+  differential suite measured 19 passed / 6 failed at that point. Four of those six turned out
+  to be svboard's own harness rather than the engine — an initialisation the reference
+  testbench performed and the svboard side did not — and one was a real engine defect in the
+  four-state edge rule. The suite now measures **24 passed / 1 failed**, and the one that
+  remains is named, with what it needs, in `SIMULATION_PARITY_PLAN.md`.
 
 ### Added
 
@@ -141,21 +142,38 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Fixed
 
-- **Three differential comparisons were the harness asking the wrong question.** Half of the
-  six comparisons written down as engine defects — femtosecond timestamped nonblocking
-  assignments, integer delay expressions, and the clock-phase trace — failed because the
-  svboard side did not do what the reference testbench does: Icarus's testbenches write
-  `dut.q = 0;` at time 0, or declare `reg [1:0] count = 0;`, while the svboard side reset the
-  design, drove the inputs, and never performed that initialisation. The two sides were then
-  compared at the same timestamp, and what was reported was `x` against `0` — an
-  initialisation the harness skipped, not a scheduling rule the engine gets wrong. All three
-  pass now with no change to the engine, each carrying a comment naming the line of the
-  reference testbench it mirrors. The three that remain are genuine; `clock_time_and_edges`
-  is subtler than its label, because the oracle samples `#0.0001` ns after an edge under a
-  `1 ns/1 ps` timescale, so that delay rounds to nothing and the observation lands in the
-  *same timestep*, ahead of the nonblocking region. svboard can only match that once delta
-  cycles are observable (M3b); matching it by moving the nonblocking write later would break
-  the promise that a step leaves a settled board.
+- **An edge event missed every transition that began or ended unknown.** The level an edge
+  event is tested against was a `bool`, so `x` and `z` collapsed into whichever level made the
+  comparison tidy, and `x -> 0` looked like no change at all. The rule, measured against Icarus
+  across all sixteen four-state transitions rather than guessed: a posedge is a one the
+  previous level was not, or a previous zero that is anything but a zero now; a negedge is the
+  mirror; `x -> z` and `z -> x` are no edge; and `x -> 0`, `z -> 0`, `0 -> x`, `0 -> z`,
+  `1 -> x` and `1 -> z` are all edges. The case that matters on a board: an async reset pin
+  that starts unknown and is driven low *is* a falling edge, and
+  `always @(posedge clk or negedge rst_n)` was being left out of reset by a testbench that
+  never drove the pin high first — the register kept its unknown, which reads like a stuck
+  design rather than a missed edge. Two tests pin it: the sixteen-pair table, and the reset
+  driven low from an unknown start. This is what closed
+  `sampled_clock_phase_and_both_edges_match_reference`, which had been blamed on observation
+  order.
+
+- **Four of the six differential comparisons blamed on the engine were the harness asking the
+  wrong question.** The six had been written down as timing and event-scheduling failures. Four
+  failed because the svboard side of the comparison did not do what the reference testbench
+  does: Icarus's testbenches write `dut.q = 0;` at time 0, or declare `reg [1:0] count = 0;`,
+  or start a clock from a declared `0` rather than an unknown, while the svboard side reset the
+  design, drove the inputs, and never performed that initialisation. Both sides were then
+  compared at the same instant, and what was reported was `x` against `0` — an initialisation
+  the harness skipped, not a scheduling rule the engine gets wrong. All four pass with no
+  change to the engine, each carrying a comment naming the line of the reference testbench it
+  mirrors. Getting here meant reading a failed `assert_eq!` backwards once, and the first
+  write-up of this finding repeated that mistake in print: `clock_time_and_edges` was said to
+  need observable delta cycles on the assumption that `#0.001` at a `1 ns/1 ps` timescale
+  rounds to nothing. It does not — running that fixture's own source through `iverilog` prints
+  the post-nonblocking value, which is what svboard prints as well — and what the fixture
+  needed was a starting `q = 0`, like the other three. Correcting that in writing matters more
+  than the original claim being comfortable: the parity plan's remaining work is one
+  comparison now, not three.
 
 - **`initial #0 $display(...)` lost its `#0`.** The block header consumed the `#` and its number
   before parsing the statement, so the request for one delta disappeared and the print read

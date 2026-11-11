@@ -473,6 +473,10 @@ fn clock_time_and_edges_match_icarus() {
     sim.reset();
     sim.set_clock_rate_mhz(50.0).unwrap();
     let q = sim.scopes[sim.top].signals["q"];
+    // The fourth instance of the same harness gap (see the two timed fixtures): the oracle's
+    // testbench declares `reg q = 0;`, and an uninitialized `q` here makes `q <= ~q` compute
+    // `~x`, which is x forever and for the right reason. Compare the same starting state.
+    sim.set_val(&Loc { sig: q, path: vec![], lo: 0, w: 1 }, Val::from_i128(0, 1));
     let mut expected = String::new();
     for _ in 0..4 {
         sim.step_half();

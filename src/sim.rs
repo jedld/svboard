@@ -402,7 +402,7 @@ pub struct Sim {
     /// Where the clock stands, in femtoseconds since time 0. This is what the scheduler, the
     /// waveform stamps and `$time` all read; the ns accessors are for display.
     pub time_fs: i128,
-    event_levels: Vec<Vec<Vec<bool>>>,
+    event_levels: Vec<Vec<Vec<Bit>>>,
     /// Edge events of every sequential process, classified once per design and -
     /// where the sensitivity expression is a plain signal reference - resolved to
     /// the location to sample.  The settle loop used to re-parse the event text
@@ -4175,19 +4175,32 @@ impl Sim {
         matches!(self.sigs[leaf].bits.get(base).copied(), Some(Bit::One))
     }
 
-    fn event_snapshot(&mut self) -> Vec<Vec<Vec<bool>>> {
+    /// The same addressing as `bit_at`, but keeping the four states: an event test that
+    /// collapses `x` and `z` to a level cannot tell an async reset driven low from one that was
+    /// already low, and the difference is whether the design resets.
+    fn level_at(&self, l: &Loc) -> Bit {
+        let leaf = match self.leaf_of(l) {
+            Some(s) => self.net_root(s),
+            None => return Bit::X,
+        };
+        let off = self.bit_off(leaf, &l.path);
+        self.sigs[leaf].bits.get(off + l.lo).copied().unwrap_or(Bit::X)
+    }
+
+    /// Which edge each event of each process now stands on, read from the design's storage.
+    fn event_snapshot(&mut self) -> Vec<Vec<Vec<Bit>>> {
         self.scopes.iter().enumerate().map(|(s, scope)| {
             let env = self.mk_env(s);
             scope.ffs.iter().enumerate().map(|(i, a)| {
                 a.events.iter().enumerate().map(|(j, event)| {
                     if let Some(loc) = self.ff_events[s][i][j].loc.clone() {
-                        return self.bit_at(&loc);
+                        return self.level_at(&loc);
                     }
                     let name = event.split_whitespace().nth(1).unwrap_or("");
                     self.eval_expr(&Expr::Id(name.to_string()), &env)
-                        .map_or(false, |v| {
-                            v.bits.first().copied() == Some(Bit::One)
-                        })
+                        .ok()
+                        .and_then(|v| v.bits.first().copied())
+                        .unwrap_or(Bit::X)
                 }).collect()
             }).collect()
         }).collect()
@@ -4248,14 +4261,7 @@ impl Sim {
             for (s, scope) in self.scopes.iter().enumerate() {
                 for (i, a) in scope.ffs.iter().enumerate() {
                     let fired = a.events.iter().enumerate().any(|(j, _event)| {
-                        let before = self.event_levels[s][i][j];
-                        let after = levels[s][i][j];
-                        match self.ff_events[s][i][j].kind {
-                            EdgeKind::Posedge => !before && after,
-                            EdgeKind::Negedge => before && !after,
-                            EdgeKind::Edge => before != after,
-                            EdgeKind::Other => false,
-                        }
+                        edge_fires(self.ff_events[s][i][j].kind, self.event_levels[s][i][j], levels[s][i][j])
                     });
                     if fired && !self.suspended_processes.iter().any(|p| p.scope == s && p.process == i) {
                         active.push((s, i, self.ff_bodies[s][i].clone()));
@@ -6558,6 +6564,94 @@ mod tests {
         );
     }
 
+    /// The edge rule, pinned across all sixteen four-state transitions. The table is measured
+    /// against Icarus, not guessed: `x -> 0` and `z -> 0` are negedges, `0 -> x` and `0 -> z`
+    /// are posedges, and `x -> z` and `z -> x` are no edge at all — which is not a rule a
+    /// two-state level can express, whatever it collapses the unknowns to.
+    #[test]
+    fn an_edge_asks_which_way_the_bits_moved_rather_than_whether_they_changed() {
+        // (before, after, posedge fires, negedge fires) — Icarus 12, measured.
+        let table = [
+            (Bit::Zero, Bit::Zero, false, false),
+            (Bit::Zero, Bit::One, true, false),
+            (Bit::Zero, Bit::X, true, false),
+            (Bit::Zero, Bit::Z, true, false),
+            (Bit::One, Bit::Zero, false, true),
+            (Bit::One, Bit::One, false, false),
+            (Bit::One, Bit::X, false, true),
+            (Bit::One, Bit::Z, false, true),
+            (Bit::X, Bit::Zero, false, true),
+            (Bit::X, Bit::One, true, false),
+            (Bit::X, Bit::X, false, false),
+            (Bit::X, Bit::Z, false, false),
+            (Bit::Z, Bit::Zero, false, true),
+            (Bit::Z, Bit::One, true, false),
+            (Bit::Z, Bit::X, false, false),
+            (Bit::Z, Bit::Z, false, false),
+        ];
+        for (before, after, pos, neg) in table {
+            assert_eq!(
+                edge_fires(EdgeKind::Posedge, before, after),
+                pos,
+                "posedge on {} -> {}",
+                before.as_char(),
+                after.as_char()
+            );
+            assert_eq!(
+                edge_fires(EdgeKind::Negedge, before, after),
+                neg,
+                "negedge on {} -> {}",
+                before.as_char(),
+                after.as_char()
+            );
+            assert_eq!(
+                edge_fires(EdgeKind::Edge, before, after),
+                pos || neg,
+                "any edge on {} -> {}",
+                before.as_char(),
+                after.as_char()
+            );
+        }
+    }
+
+    /// An async reset driven low from an unknown start resets the design. Collapsing the level
+    /// to two states made `x -> 0` look like no change at all, so a testbench that drove `nrst`
+    /// low without first driving it high left the design out of reset — and the register kept
+    /// whatever unknown it had, which reads like a stuck design rather than a missed edge.
+    #[test]
+    fn an_async_reset_driven_low_from_unknown_still_resets() {
+        let src = "module main(input clk, input nrst, output reg [3:0] q);\n \
+                   always @(posedge clk or negedge nrst)\n \
+                   if (!nrst) q <= 4'b0101; else q <= q + 4'b1;\nendmodule";
+        let mut sim = sim_for(src);
+        sim.build("main");
+        sim.reset();
+        let (nrst, clk, q) = (
+            sim.scopes[sim.top].signals["nrst"],
+            sim.scopes[sim.top].signals["clk"],
+            sim.scopes[sim.top].signals["q"],
+        );
+        let drive = |sim: &mut Sim, sig: usize, v: i128| {
+            sim.set_val(&Loc { sig, path: vec![], lo: 0, w: 1 }, Val::from_i128(v, 1))
+        };
+        drive(&mut sim, nrst, 0);
+        sim.settle();
+        assert_eq!(
+            sim.read(&Loc { sig: q, path: vec![], lo: 0, w: 4 }).binary(),
+            "0101",
+            "the falling edge of a reset that started unknown is still a falling edge"
+        );
+        // And the clock still counts from there: the reset did not arrive on the clock's back.
+        drive(&mut sim, nrst, 1);
+        drive(&mut sim, clk, 1);
+        sim.settle();
+        assert_eq!(
+            sim.read(&Loc { sig: q, path: vec![], lo: 0, w: 4 }).binary(),
+            "0110",
+            "one clock later the counter has moved on from the reset value"
+        );
+    }
+
     /// A run that has been ended stays ended: nothing after the `$finish` executes, in the
     /// same block or in an `initial` that was waiting its turn behind it.
     #[test]
@@ -7513,6 +7607,27 @@ fn pack_str(s: &str) -> Val {
 
 /// One value in one conversion. Unknown digits stay unknown: `%d` of `4'b1x00` is `x`,
 /// not a number invented out of the digit that is missing.
+/// Whether an edge event fires, given the level the signal was on and the level it is on now.
+///
+/// The table was measured against Icarus over all sixteen four-state transitions rather than
+/// guessed: `x -> 0` and `z -> 0` *are* negedges, `0 -> x` and `0 -> z` *are* posedges, and
+/// `x -> z` / `z -> x` are no edge at all. Read as a rule: a posedge is a one that the previous
+/// level was not, or a previous zero that is anything but a zero now; a negedge is the mirror.
+/// A collapsed two-state level would have called `x -> 0` "no change", which is how an async
+/// reset driven low from an unknown start leaves the design out of reset.
+fn edge_fires(kind: EdgeKind, before: Bit, after: Bit) -> bool {
+    let pos = (after == Bit::One && before != Bit::One)
+        || (before == Bit::Zero && after != Bit::Zero);
+    let neg = (after == Bit::Zero && before != Bit::Zero)
+        || (before == Bit::One && after != Bit::One);
+    match kind {
+        EdgeKind::Posedge => pos,
+        EdgeKind::Negedge => neg,
+        EdgeKind::Edge => pos || neg,
+        EdgeKind::Other => false,
+    }
+}
+
 fn fmt_value(v: &Val, verb: char) -> String {
     match verb {
         'b' | 'B' => v.binary(),

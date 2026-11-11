@@ -341,20 +341,26 @@ The optional Icarus differential checks for the examples require `iverilog` and
 The traffic-light comparison currently fails because its delayed combinational
 process executes differently from the cycle-oriented simulator. The clock
 divider comparison uses the replacement above and a reduced period.
-Independent resolved-bus fixtures also currently fail: a floating bus is
-reported as 0 instead of Z, and conflicting drivers produce a Boolean value
-instead of X. These tests are intentionally retained in the explicit suite.
+The resolved-bus fixtures that used to fail now pass: an undriven bus reads `z`,
+and two disagreeing strong drivers read `x` rather than a Boolean or a level.
 Passing cases compare specified initialized observations, not every possible
-input, tri-state bus, delay, or asynchronous behavior. Clocked comparisons
-sample both simulators with the clock high, after the rising edge; a fixture
-also checks the preceding falling edge. The simulator still has no timed event
-scheduler, so this is not an absolute-time comparison. The board blink test
-expects a parser diagnostic for its ignored `initial` block and relies on
-svboard's cycle-stepped model of it; because that `initial` block is ignored
-rather than executed, its counters now start unknown, reset no longer filling
-storage with zero. That check is one of the cases `cargo test` reports as
-ignored, so it is not re-validated against Icarus here. The regular `cargo test`
-does not require Icarus and reports these checks as ignored.
+input, tri-state bus, delay, or asynchronous behavior — which is why the
+harness performs the same `dut.q = 0;` initialisation the reference testbench
+does: four of the six comparisons once blamed on the engine were that the two
+sides were not comparing the same starting state. Clocked comparisons sample
+both simulators with the clock high, after the rising edge; a fixture also
+checks the preceding falling edge. Edge events follow the four-state rule
+measured against Icarus across all sixteen transitions: `x -> 0` and `z -> 0`
+are negedges, `0 -> x` and `0 -> z` are posedges, and `x -> z` is no edge — so
+an async reset driven low from an unknown start is a falling edge and resets
+the design. The simulator still has no timed event scheduler, so this is not an
+absolute-time comparison. Of the bundled-example comparisons, one does not
+match: the traffic light's `#1` inside an `always @*`, because a
+level-sensitive process runs inside the settle loop and cannot be suspended.
+That is the remaining item in `SIMULATION_PARITY_PLAN.md`. The regular
+`cargo test` does not require Icarus and reports these checks as ignored;
+`cargo test example_parity -- --ignored` runs them, and currently measures
+24 passed / 1 failed.
 An additional clock-only differential fixture compares femtosecond timestamps,
 signal widths and values before clock edges and after updates settle. This
 does not validate delayed processes or arbitrary timed stimulus.

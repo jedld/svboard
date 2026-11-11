@@ -443,17 +443,29 @@ module's precision — generalise it, including real-valued delays).
 format-verb work in M1 becomes testable against reference time.
 
 **M3 — the event kernel (the long one; staged).**
-The three that remain, measured, and what each needs:
+**Four of those six were the harness, and one was a real defect; one comparison is left.**
+The re-read is recorded here because the first reading of it was wrong in print: a failed
+`assert_eq!` was read with its sides swapped, and `clock_time_and_edges` was blamed on needing
+observable delta cycles on the assumption that the fixture's `#0.001` at a `1 ns/1 ps`
+timescale rounds to no time. It does not; the fixture's own source through `iverilog` prints
+the post-nonblocking value, which is what svboard prints. What the fixture needed was the
+`reg q = 0;` its testbench declares — the fourth instance of the same harness gap (two
+`dut.q = 0;` initialisations, one `reg [1:0] count = 0;`, one declared-zero clock).
 
-- `clock_time_and_edges`: the oracle's testbench samples `#0.0001` ns after an edge in a
-  `1 ns/1 ps` module, so the delay rounds to zero and the observation happens in the same
-  timestep, ahead of the nonblocking region — `q` still reads its pre-edge value while
-  `$time` prints `10`. svboard applies the nonblocking write inside the step and reports the
-  post-edge value at the same printed time. This needs 3a's regions and 3b's observable
-  deltas, not a clock fix.
-- `sampled_clock_phase_and_both_edges`: svboard answers `0` where Icarus answers `x` for a
-  register read at a negedge that has not happened.
-- `bundled_traffic_light`: statement delays inside a process — 3c.
+The real one was `sampled_clock_phase_and_both_edges`, and it was not observation order: the
+engine's edge test kept its previous level as a `bool`, so `x -> 0` was "no change" and an
+async reset driven low from an unknown start never fired. The rule is now the measured
+sixteen-pair table (see the CHANGELOG), and the fixture matches.
+
+What is left, measured:
+
+- `bundled_traffic_light`: `#1` blocking delays inside an `always @*`. A level-sensitive
+  process today runs inside the settle loop and cannot be suspended, so the delay is warned
+  about and the assignment lands immediately. That is 3b's "combinational processes as
+  suspended processes rather than as a settle loop" — which is also what makes delta cycles
+  observable and gives the oscillation warning a meaning beyond "1024 passes".
+
+Differential suite: **24 passed / 1 failed** (was 19 / 6 when this section was written).
 
 - **3a** Process objects with continuations (generalising `SuspendedProcess`),
   a time-ordered queue keyed `(time_fs, delta, region)`, and active → inactive →
