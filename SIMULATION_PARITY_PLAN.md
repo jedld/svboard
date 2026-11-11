@@ -411,7 +411,15 @@ thing to probe and a piped `wait()` on it is a hang wearing a timeout costume.
 accepted-quietly cells. *Doesn't* unlock any of the seven failing comparisons —
 that is deliberate; honesty first, so a half-migrated engine never lies.
 
-**M2 — time as an integer the engine owns (2–3 days).** Replace `f64` ns with
+**M2 — time as an integer the engine owns (2–3 days).** *The unlock claim was corrected
+after measurement:* this was listed as unlocking `timed_fractional_nba` and
+`timed_integer_delay_expressions`. Neither was a time-representation failure — both were
+comparing an unknown register against a zero the oracle's testbench had written at time 0, and
+they pass with no engine change. What M2 is for instead: `time_ns` is an `f64`, so a delay is
+computed exactly in femtoseconds and then handed back to float arithmetic —
+`delay_femtoseconds` refuses anything beyond 2^53 fs, and a delay shorter than one ulp of the
+current time is refused as "exceeds clock time precision". And it is the key type the M3 queue
+needs: `(time_fs, delta, region)` cannot be a float. Replace `f64` ns with
 `s64` femtoseconds carried by the scheduler; every delay, every timestamp, every
 waveform sample, every `advance_to`/step path and the Python bridge use it;
 `$time`/`$realtime`/`$stime`/`$fstrobe` read it; timescale rounding applies to
@@ -421,6 +429,18 @@ module's precision — generalise it, including real-valued delays).
 format-verb work in M1 becomes testable against reference time.
 
 **M3 — the event kernel (the long one; staged).**
+The three that remain, measured, and what each needs:
+
+- `clock_time_and_edges`: the oracle's testbench samples `#0.0001` ns after an edge in a
+  `1 ns/1 ps` module, so the delay rounds to zero and the observation happens in the same
+  timestep, ahead of the nonblocking region — `q` still reads its pre-edge value while
+  `$time` prints `10`. svboard applies the nonblocking write inside the step and reports the
+  post-edge value at the same printed time. This needs 3a's regions and 3b's observable
+  deltas, not a clock fix.
+- `sampled_clock_phase_and_both_edges`: svboard answers `0` where Icarus answers `x` for a
+  register read at a negedge that has not happened.
+- `bundled_traffic_light`: statement delays inside a process — 3c.
+
 - **3a** Process objects with continuations (generalising `SuspendedProcess`),
   a time-ordered queue keyed `(time_fs, delta, region)`, and active → inactive →
   NBA ordering for the subset svboard already supports. Edge processes and

@@ -53,8 +53,9 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   `initial` was skipped outright. That block now runs at time 0 and the note no longer
   exists in the parser, but the allowance survived — and because it is asserted before the
   trace comparison, the fixture could not report that it now matches Icarus. The ignored
-  differential suite is 19 passed / 6 failed; the six that remain are timing and
-  event-scheduling, each recorded with its reason. `SIMULATION_PARITY_PLAN.md` has the
+  differential suite measured 19 passed / 6 failed at that point; three of those six turned
+  out to be svboard's own harness rather than the engine (see *Three comparisons were the
+  harness asking the wrong question*), and the suite now measures 22 passed / 3 failed. `SIMULATION_PARITY_PLAN.md` has the
   measured feature matrix and the order this gets closed in.
 
 ### Added
@@ -120,6 +121,22 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   required gate once the quiet cells are gone.
 
 ### Fixed
+
+- **Three differential comparisons were the harness asking the wrong question.** Half of the
+  six comparisons written down as engine defects — femtosecond timestamped nonblocking
+  assignments, integer delay expressions, and the clock-phase trace — failed because the
+  svboard side did not do what the reference testbench does: Icarus's testbenches write
+  `dut.q = 0;` at time 0, or declare `reg [1:0] count = 0;`, while the svboard side reset the
+  design, drove the inputs, and never performed that initialisation. The two sides were then
+  compared at the same timestamp, and what was reported was `x` against `0` — an
+  initialisation the harness skipped, not a scheduling rule the engine gets wrong. All three
+  pass now with no change to the engine, each carrying a comment naming the line of the
+  reference testbench it mirrors. The three that remain are genuine; `clock_time_and_edges`
+  is subtler than its label, because the oracle samples `#0.0001` ns after an edge under a
+  `1 ns/1 ps` timescale, so that delay rounds to nothing and the observation lands in the
+  *same timestep*, ahead of the nonblocking region. svboard can only match that once delta
+  cycles are observable (M3b); matching it by moving the nonblocking write later would break
+  the promise that a step leaves a settled board.
 
 - **`initial #0 $display(...)` lost its `#0`.** The block header consumed the `#` and its number
   before parsing the statement, so the request for one delta disappeared and the print read
