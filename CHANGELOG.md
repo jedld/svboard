@@ -50,6 +50,11 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Fixed
 
+- **The notices file that ships with a binary named the previous release.**
+  `THIRD_PARTY_NOTICES.md` starts its table with svboard's own version, and the 0.3.0 bump
+  updated `Cargo.toml` without regenerating it. Nothing noticed because CI, unlike
+  `make ci`, had no `notices-check` step — the check exists and had simply stopped being
+  run. Regenerated, and it is now a CI step of its own.
 - **Opening a project from the shell lost its waveform rows.** The design, tabs and view came
   back, and then a frame later the waveform panel was empty with nothing on screen to explain it.
   Startup loaded "any further files named on the command line" by looping over `self.files` — and
