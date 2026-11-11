@@ -381,6 +381,9 @@ pub struct Sim {
     /// `$finish`, `$fatal` or `$stop` has run: the design has said its last word, and a
     /// run that keeps clocking after that is just waiting to be wrong again.
     pub finished: bool,
+    /// True while a `#0` is settling the design. A combinational process that reaches its
+    /// own `#0` must not ask for another settle inside the one already running.
+    flushing: bool,
     pub clk_sig: usize,
     pub clk_high: bool,
     pub cycles: u64,
@@ -636,6 +639,7 @@ impl Sim {
             warnings: Vec::new(),
             prints: Vec::new(),
             finished: false,
+            flushing: false,
             clk_sig: usize::MAX,
             clk_high: false,
             cycles: 0,
@@ -2764,7 +2768,17 @@ impl Sim {
                     }
                 }
             }
-            Stmt::Delay(_, body) => self.exec(env, body, pend),
+            Stmt::Delay(delay, body) => {
+                // `#0` asks for one delta: settle what the design owes, then carry on. This
+                // is what makes `#0 $display(...)` in a testbench print settled values
+                // instead of whatever happened to be stored when the statement was reached.
+                if !self.flushing && self.is_zero_delay(delay, env) {
+                    self.flushing = true;
+                    self.settle_combinational();
+                    self.flushing = false;
+                }
+                self.exec(env, body, pend)
+            }
             Stmt::Seq(v) | Stmt::Block(_, v) => {
                 for s in v {
                     self.exec(env, s, pend.as_deref_mut());
@@ -2986,6 +3000,8 @@ impl Sim {
 
     fn has_suspending_delay(stmt: &Stmt) -> bool {
         match stmt {
+            // A zero delay suspends nothing: it is a flush, handled where it runs.
+            Stmt::Delay(d, _) if matches!(d, Expr::Num(t) if t == "0") => false,
             Stmt::Delay(..) | Stmt::DelayedAssign(_, _, true, _) => true,
             Stmt::Seq(stmts) | Stmt::Block(_, stmts) => stmts.iter().any(Self::has_suspending_delay),
             Stmt::If(_, yes, no) => Self::has_suspending_delay(yes)
@@ -3091,6 +3107,19 @@ impl Sim {
         process.due = due;
         self.suspended_processes.push(process);
         true
+    }
+
+    /// Whether a delay written in a process asks for no time at all. A literal zero is
+    /// settled here; anything else — including an expression that reads as unknown — is left
+    /// to the delay machinery, which says what it cannot do.
+    fn is_zero_delay(&self, e: &Expr, env: &Env) -> bool {
+        if matches!(e, Expr::Num(t) if t == "0") {
+            return true;
+        }
+        match self.eval_expr(e, env) {
+            Ok(v) if !v.has_unknown() => v.to_int() == 0,
+            _ => false,
+        }
     }
 
     fn delay_femtoseconds(&self, expr: &Expr, env: &Env, scale: TimeScale) -> Result<u64, String> {
@@ -5455,6 +5484,51 @@ mod tests {
             got,
             vec!["K = 9 1001 9 hi A", "no newline", "hex by default: 9"],
             "each conversion, in the order the call lists its values"
+        );
+    }
+
+    /// `#0` is not a request for time: it is a request to see settled values. A testbench
+    /// that prints a combinational result straight after setting its input would otherwise
+    /// read whatever was stored before the design had reacted — and svboard refusing the
+    /// whole `initial` block for it made the idiom unusable, not merely inaccurate.
+    #[test]
+    fn a_zero_delay_prints_what_the_design_settled_to() {
+        let src = r#"module main(input logic clk);
+            logic [3:0] a;
+            logic [3:0] y;
+            always @(*) y = a + 4'd1;
+            initial begin
+                a = 4'd9;
+                #0 $display("y=%0d", y);
+            end
+        endmodule"#;
+        let mut sim = sim_for(src);
+        sim.reset();
+        assert_eq!(sim.warnings, Vec::<String>::new(), "a flush is not a gap");
+        let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
+        assert_eq!(got, vec!["y=10"], "the value the design settles to, not the stale one");
+    }
+
+    /// The flush is not re-entrant: a combinational process that asks for one while one is
+    /// already running must not start a second settle inside the first.
+    #[test]
+    fn a_zero_delay_inside_a_combinational_process_does_not_re_enter_the_settle() {
+        let src = r#"module main(input logic clk);
+            logic [3:0] a;
+            logic [3:0] y;
+            always @(*) begin
+                y = a + 4'd1;
+                #0 y = y + 4'd1;
+            end
+            initial #0 $display("y=%0d", y);
+        endmodule"#;
+        let mut sim = sim_for(src);
+        sim.reset();
+        sim.full_cycle();
+        let got: Vec<String> = sim.take_prints().into_iter().map(|p| p.text).collect();
+        assert!(
+            got.iter().all(|t| t == "y=11" || t == "y=10" || t == "y=x"),
+            "the design is heard from once per flush, not recursively: {got:?}"
         );
     }
 

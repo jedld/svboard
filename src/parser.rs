@@ -199,9 +199,16 @@ fn parse_timescale(directive: &str) -> Result<TimeScale, String> {
 /// True when a statement suspends or takes simulation time (`#delay`,
 /// intra-assignment delay, event control). Such statements cannot run in the
 /// time-0 initialization pass, so they are reported instead of approximated.
+/// A delay written as a plain zero. `#0` is the idiom a testbench uses to look at settled
+/// values — one delta cycle, no time passing — so it is not a request for scheduling. Any
+/// other delay expression, including one whose value is not knowable here, is.
+fn is_zero_delay(e: &Expr) -> bool {
+    matches!(e, Expr::Num(t) if t == "0")
+}
+
 fn stmt_needs_time(st: &Stmt) -> bool {
     match st {
-        Stmt::Delay(_, _) => true,
+        Stmt::Delay(d, _) => !is_zero_delay(d),
         Stmt::DelayedAssign(_, _, _, d) => !matches!(d, Expr::Num(t) if t == "0"),
         Stmt::Seq(v) | Stmt::Block(_, v) => v.iter().any(stmt_needs_time),
         Stmt::If(_, t, e) => {
@@ -881,10 +888,15 @@ impl<'a> Parser<'a> {
             let mut delayed = false;
             if self.is_p("#") {
                 self.pos += 1;
+                // `#0 initial`... is still just initialization; anything else moves time.
+                delayed = match self.peek() {
+                    Some(Tok::Num(t)) => t != "0",
+                    Some(Tok::Word(t)) => t != "0",
+                    _ => true,
+                };
                 if self.peek().map(|t| matches!(t, Tok::Num(_) | Tok::Word(_))) == Some(true) {
                     self.pos += 1;
                 }
-                delayed = true;
             }
             let stmt = self.parse_stmt();
             if delayed || stmt_needs_time(&stmt) {
@@ -1577,8 +1589,7 @@ impl<'a> Parser<'a> {
     // ---------------- statements ----------------
     fn parse_delay_control(&mut self) -> Expr {
         self.expect_p("#");
-        self.note_delay();
-        if self.eat("(") {
+        let delay = if self.eat("(") {
             let delay = self.parse_expr();
             self.expect_p(")");
             delay
@@ -1587,7 +1598,13 @@ impl<'a> Parser<'a> {
         } else {
             self.fail("expected delay value after '#'");
             Expr::Unconnected
+        };
+        // Only a delay that moves time is worth a warning. `#0` is modelled: the engine
+        // settles what it owes and carries on, which is the whole of what `#0` asks for.
+        if !is_zero_delay(&delay) {
+            self.note_delay();
         }
+        delay
     }
 
     fn parse_stmt(&mut self) -> Stmt {
@@ -2300,6 +2317,28 @@ mod tests {
         let mut p = Parser::new(tokenize(src), "t.sv");
         let d = p.parse_design();
         d.modules.into_iter().next().expect("one module")
+    }
+
+    /// A delay written as zero does not make a block "timed": it asks for one delta, which
+    /// the engine can give (`Sim` settles and carries on). Anything that moves time is still
+    /// a real gap and still says so where it is written.
+    #[test]
+    fn a_zero_delay_leaves_an_initial_block_initialization() {
+        let mut p = Parser::new(tokenize("module m; initial begin #0 $display(\"x\"); end endmodule"), "t.sv");
+        p.parse_design();
+        assert!(p.errors.is_empty(), "a flush is not a trip through time: {:?}", p.errors);
+        assert!(
+            p.simulation_warnings.is_empty(),
+            "and it is not a gap worth a note either: {:?}",
+            p.simulation_warnings
+        );
+        let mut p = Parser::new(tokenize("module m; initial begin #4 $display(\"x\"); end endmodule"), "t.sv");
+        p.parse_design();
+        assert_eq!(
+            p.errors,
+            vec!["timed or event-controlled initial block is unsupported (initial blocks run at time 0)".to_string()],
+            "a delay that moves time stays a named gap"
+        );
     }
 
     #[test]
