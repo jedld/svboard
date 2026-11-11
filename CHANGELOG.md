@@ -50,6 +50,14 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Fixed
 
+- **A scratch folder with "venv" in its name could decide whether a design was buildable.**
+  The apio search looked for a `*venv*` directory holding `bin/apio` in the project folder
+  *and in every folder above it* — which includes `/tmp`, whose children belong to nobody. A
+  temp folder elsewhere on the machine therefore made svboard claim apio was installed, picking
+  the wrong Setup/Build commands; and because the search re-read the filesystem, the answer
+  could change mid-question, which is the intermittency that had been hitting the CI board test.
+  A differently-named venv now counts only inside the project folder; `.venv` still counts in
+  ancestors, which is the workspace-hosts-the-venv case that walk exists for.
 - **The notices file that ships with a binary named the previous release.**
   `THIRD_PARTY_NOTICES.md` starts its table with svboard's own version, and the 0.3.0 bump
   updated `Cargo.toml` without regenerating it. Nothing noticed because CI, unlike

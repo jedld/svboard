@@ -239,11 +239,16 @@ pub fn apio_ready(project_dir: &Path, named_venv: Option<&str>) -> bool {
 }
 
 /// Resolve the apio launcher. Search order: a `venv` path from the board/
-/// toolchain JSON; `.venv/bin/apio` (or any `*venv*/bin/apio`) in the project
-/// folder *and its ancestors* — so a repo whose parent workspace hosts the
-/// venv (e.g. `ws/.venv` when the project is `ws/svboard`) still finds apio;
-/// then a system-wide install under `~/.local/bin` etc.; finally the bare
-/// `apio` on PATH.
+/// toolchain JSON; `.venv/bin/apio` — or, inside the project folder only, any
+/// `*venv*/bin/apio` — walking the project folder *and its ancestors*, so a repo
+/// whose parent workspace hosts the venv (e.g. `ws/.venv` when the project is
+/// `ws/svboard`) still finds apio; then a system-wide install under
+/// `~/.local/bin` etc.; finally the bare `apio` on PATH.
+///
+/// The differently-named-venv rule stops at the project folder on purpose: an
+/// ancestor's *children* are not this project's toolchains, and searching them
+/// meant a scratch folder with "venv" in its name — e.g. anything sitting in
+/// `/tmp` — decided whether a design was considered ready to build.
 pub fn apio_binary(project_dir: &Path, named_venv: Option<&str>) -> String {
     if let Some(v) = named_venv {
         let p = PathBuf::from(v).join("bin/apio");
@@ -251,10 +256,18 @@ pub fn apio_binary(project_dir: &Path, named_venv: Option<&str>) -> String {
             return p.to_string_lossy().to_string();
         }
     }
-    let scan = |dir: &Path| -> Option<String> {
+    let scan = |dir: &Path, project: bool| -> Option<String> {
         let local = dir.join(".venv/bin/apio");
         if local.exists() {
             return Some(local.to_string_lossy().to_string());
+        }
+        // A venv with some other name counts only inside the project folder itself.
+        // Repeating that sibling scan all the way up the ancestor chain put the
+        // contents of /tmp into every project's toolchain search: a folder with "venv"
+        // in its name, belonging to nothing, made a design's setup state depend on
+        // which other programs happened to be writing temp folders at the time.
+        if !project {
+            return None;
         }
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.filter_map(|e| e.ok()) {
@@ -268,10 +281,12 @@ pub fn apio_binary(project_dir: &Path, named_venv: Option<&str>) -> String {
         None
     };
     let mut dir = Some(project_dir.to_path_buf());
+    let mut project = true;
     while let Some(d) = dir {
-        if let Some(found) = scan(&d) {
+        if let Some(found) = scan(&d, project) {
             return found;
         }
+        project = false;
         dir = d.parent().map(|p| p.to_path_buf());
     }
     for cand in [".cargo/bin/apio", ".local/bin/apio"] {
@@ -884,9 +899,16 @@ mod tests {
             Board::from_json(&json!({"id": "t", "toolchain": {"name": "apio"}}), "test").unwrap();
         let dir = std::env::temp_dir().join(format!("svboard-setup-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // One resolution decides which plan is expected, and then the other question is
+        // checked against it. Asking the filesystem twice and branching on the second answer
+        // used to be the test's own flake: a sibling test writing a folder with "venv" in
+        // its name could land between the two reads.
         let steps = b.toolchain.setup_cmds(&dir);
-        if b.toolchain.needs_setup(&dir) {
-            assert_eq!(steps.len(), 3, "venv + pip install + packages install");
+        if steps.len() == 3 {
+            assert!(
+                b.toolchain.needs_setup(&dir),
+                "a bootstrap plan and `needs_setup` have to agree"
+            );
             assert_eq!(&steps[0][1..], ["-m", "venv", ".venv"]);
             assert_eq!(
                 &steps[1][1..],
@@ -894,10 +916,67 @@ mod tests {
             );
             assert_eq!(&steps[2][..], [".venv/bin/apio", "packages", "install"]);
         } else {
-            assert_eq!(steps.len(), 1);
+            assert_eq!(steps.len(), 1, "either a bootstrap plan or a package install");
             assert_eq!(&steps[0][1..], ["packages", "install"]);
+            assert!(
+                !b.toolchain.needs_setup(&dir),
+                "apio was found, so there is nothing to bootstrap"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the project folder does *not* reach: a `*venv*` directory sitting beside it.
+    /// A scratch folder in `/tmp` must not decide whether a design is considered buildable —
+    /// that is how an unrelated program's temp folder used to be able to change the answer,
+    /// and change it twice in the same call, because the search asked more than once.
+    ///
+    /// The three cases are three folders, because the project's own venv outranks an
+    /// ancestor's, and that ordering is worth having its own assertion.
+    #[test]
+    fn a_venv_beside_the_project_is_not_this_projects_toolchain() {
+        let base = std::env::temp_dir().join(format!(
+            "svboard-venv-siblings-{}",
+            std::process::id()
+        ));
+        let fresh = |name: &str| {
+            let proj = base.join(name).join("proj");
+            std::fs::create_dir_all(&proj).unwrap();
+            (base.join(name), proj)
+        };
+        let write_apio = |dir: &Path| {
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            std::fs::write(dir.join("bin/apio"), "#!/bin/sh\n").unwrap();
+        };
+
+        // 1. a differently named venv in the project's parent: somebody else's environment
+        let (root, proj) = fresh("siblings");
+        write_apio(&root.join("project_venv"));
+        assert_eq!(
+            apio_binary(&proj, None),
+            "apio",
+            "an ancestor's children are not this project's toolchains"
+        );
+
+        // 2. the same venv, inside the project folder: the project's own, named freely
+        let (_, proj) = fresh("own");
+        write_apio(&proj.join("my_venv"));
+        assert_eq!(
+            apio_binary(&proj, None),
+            proj.join("my_venv/bin/apio").to_string_lossy(),
+            "named however its owner likes, but it has to be the project's own"
+        );
+
+        // 3. the workspace one level up hosts `.venv`: the case the ancestor walk exists for
+        let (root, proj) = fresh("workspace");
+        write_apio(&root.join(".venv"));
+        assert_eq!(
+            apio_binary(&proj, None),
+            root.join(".venv/bin/apio").to_string_lossy(),
+            "ws/.venv is still found for ws/proj"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A named venv containing bin/apio counts as a ready toolchain.
