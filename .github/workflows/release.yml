@@ -144,6 +144,19 @@ jobs:
           set -euo pipefail
           python3 tools/release_notes.py "${GITHUB_REF_NAME#v}" > notes.md
 
+      # One sums file for the whole release, written here rather than in the builder jobs.
+      # Each builder used to write its own, and the two landed in the same `dist/` — so the
+      # published file listed only the platform that happened to download last, a sums file
+      # that quietly covers two of four files being worse than none: it looks authoritative.
+      - name: Checksums over every artifact
+        run: |
+          set -euo pipefail
+          cd dist
+          rm -f SHA256SUMS.txt
+          sha256sum -- * > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: Create or refresh the release and attach the artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
