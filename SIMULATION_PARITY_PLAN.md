@@ -298,13 +298,41 @@ needs in-process state.
 Each milestone is separately shippable, ends green, and moves named rows of the
 tables above. Sizes are effort, not promises.
 
-**M0 — a scoreboard for the gap (about a day).** Turn the ad-hoc probes behind
-section 6 into `tests/gap/`: one small file per construct, each with the
-behaviour expected from Icarus, and a `make gap` target printing a matrix of
-*modelled / approximated / refused / accepted-quietly*. Nothing is fixed by this
-milestone; it makes the rest of the plan measurable and stops "we support most of
-Verilog" from being an unfalsifiable claim. Also re-measures the counts quoted in
-README and CHANGELOG, which drift every release.
+**M0 — a scoreboard for the gap. Done: `src/gap.rs`, `tests/gap/`, `make gap`.**
+44 probes, one construct each, same file handed to Icarus and to svboard, classified
+*modelled / modelled+note / refused / approximated / accepted-quietly / no-oracle*, with the
+claim a probe carries written in `tests/gap/gap.json` and re-measured on every run. Measured,
+first sweep:
+
+```
+modelled 17   modelled+note 1   refused 9   approximated 5   no oracle 4   ACCEPTED QUIETLY 8
+```
+
+The eight quiet cells — different from Icarus, nothing said: `casez` wildcards, `casex`
+wildcards, `wait (expr)`, a child's port read from its parent, an `inout` driven from inside
+the child, two contending drivers (svboard resolves `z`, Icarus `x`), a parameter-override
+digit disagreement, and `$countones`/`$onehot`/`$bits` answering zero. Those are M1's list,
+and the manifest notes say what each one is doing wrong.
+
+The four no-oracle cells are honest rather than tidy: `interface`/`modport`,
+`case … inside`, associative arrays and DPI — Icarus 12.0 cannot compile them either, so the
+reference tool is not a superset in those rows, which is worth knowing before writing the
+README comparison. `interface` stays on the plan because svboard cannot parse it either and
+its errors do not name the construct.
+
+M0 also paid for itself twice before the sweep finished, which is what a scoreboard is for:
+
+- **`$finish` ended nothing.** The flag was set, and the statement after the call still ran,
+  so a testbench that printed "all done" then `$finish` printed the line below it too. Icarus
+  stops. Fixed in `Sim::exec`/`run_initials`, pinned by a test.
+- **A layout helper indexed the "no location" sentinel.** `pname_net` did `sim.sigs[l.sig]`
+  with `l.sig == usize::MAX`: `index out of bounds: the len is 7 but the index is
+  18446744073709551615`, which is a window dying over a label. It now returns an empty name
+  and there is a test for both sentinel indices.
+
+The suite also needed its own discipline: the oracle is capped at ten seconds and its output
+goes to files, because a probe with `forever #5 clk = ~clk` and no `$finish` is a legitimate
+thing to probe and a piped `wait()` on it is a hang wearing a timeout costume.
 
 **M1 — stop answering quietly (2–4 days).** No core change.
 - Keep the case kind (`case`/`casez`/`casex`/`case … inside`) through parser,

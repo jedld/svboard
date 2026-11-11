@@ -61,6 +61,15 @@ jobs:
       - name: "Pinned-CPU capstone: RTL parity + architectural oracle (required)"
         run: make capstone
 
+      # The language-gap scoreboard (tests/gap/, src/gap.rs): one small design per construct,
+      # each judged against Icarus, each with a claimed class the suite ratchets. Informational
+      # on purpose for now — it exits 0 and prints the cells svboard has not admitted — because
+      # it joined the project with eight constructs still accepted in silence. Once those are
+      # gone this becomes `make gap-check`, which fails on any of them, and it stays required
+      # from then on: a new construct slipping in quietly is how the eight got there.
+      - name: Language gap scoreboard (informational)
+        run: make gap
+
       - name: Capstone manifest and provenance audit
         run: make capstone-list
 

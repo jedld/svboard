@@ -1,6 +1,8 @@
 // a generate-time if selecting between two process bodies.
-module top(input a, output reg y);
+module top;
   parameter W = 1;
+  reg a;
+  reg y;
   generate
     if (W == 1) begin : g_direct
       always @(*) y = a;

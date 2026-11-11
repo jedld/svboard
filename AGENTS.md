@@ -37,6 +37,21 @@ Before declaring work done, at minimum run `cargo test` and
 `cargo run -- --check examples/examples.f`. Lint with
 `cargo clippy --all-targets`; format with `cargo fmt`.
 
+`make gap` is the language-gap scoreboard (`src/gap.rs`, `tests/gap/`): one small design per
+construct, handed to Icarus and to svboard, each with a *claimed* class in `tests/gap/gap.json`
+— modelled, refused, approximated, quietly-accepted. Two rules go with it, and they are the
+reason it exists:
+
+- **A construct is never accepted in silence.** If svboard parses something and answers
+  differently from the oracle without saying anything, that cell is `quietly-accepted`, and
+  fixing the behaviour *or* refusing the construct where it is written are both acceptable —
+  leaving it is not. Eight cells were in that state when the scoreboard was introduced, which
+  is a fact about the project, not a passing grade.
+- **The manifest is a ratchet, and it changes in the same commit as the behaviour.** Fixing a
+  construct moves its claim (`make gap --bless` measures the move); a claim that no longer
+  matches what the engine does — in either direction — is reported. Do not lower a claim to
+  make a run green, and do not raise one in the hope the code catches up.
+
 ## Source layout
 
 The app is a single binary crate. `src/main.rs` is the egui `App` and owns the
@@ -815,7 +830,8 @@ can identify later.
    say the caveat plainly instead of letting Gatekeeper's wording stand alone.
 
 - `Makefile` targets: `build`, `run`, `debug`, `check`, `test`, `parity`,
-  `parity-extended`, `capstone`, `ci`, `notices`, `notices-full`, `notices-check`,
+  `parity-extended`, `parity-list`, `parity-random`, `gap`, `gap-check`, `gap-bless`,
+  `capstone`, `ci`, `notices`, `notices-full`, `notices-check`,
   `package` (the downloadable artifacts for this host),
   `install` (`~/.local/bin`, which also installs `examples/` under
   `$PREFIX/share/svboard` so an installed binary can offer them), `desktop` (XDG menu

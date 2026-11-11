@@ -1,0 +1,312 @@
+{
+  "probes": [
+    {
+      "file": "always_comb_block.sv",
+      "construct": "always comb block",
+      "claim": "modelled",
+      "max_errors": 0,
+      "note": ""
+    },
+    {
+      "file": "assoc_array.sv",
+      "construct": "assoc array",
+      "claim": "no-oracle",
+      "max_errors": 0,
+      "note": "Icarus 12.0 cannot compile this either, so the cell is unknown rather than refused: svboard drops the declaration and answers x with nothing said, which is why it stays in the list."
+    },
+    {
+      "file": "case_inside.sv",
+      "construct": "case inside",
+      "claim": "no-oracle",
+      "max_errors": 2,
+      "note": "Icarus 12.0 rejects `case ... inside`, so nothing is known from the oracle; svboard reports two errors that do not name the construct. The wildcard-matching work in M1 is covered by unit tests instead."
+    },
+    {
+      "file": "case_unique.sv",
+      "construct": "case unique",
+      "claim": "modelled+note",
+      "max_errors": 0,
+      "note": ""
+    },
+    {
+      "file": "casex_wild.sv",
+      "construct": "casex wild",
+      "claim": "quietly-accepted",
+      "max_errors": 0,
+      "note": "same as casez: the kind is dropped, so the `x` in the label is a digit to match rather than a wildcard."
+    },
+    {
+      "file": "casez_wild.sv",
+      "construct": "casez wild",
+      "claim": "quietly-accepted",
+      "max_errors": 0,
+      "note": "the parser drops the case kind, so a `z` in a label is compared as a literal digit: the arm never matches and the default runs. M1 of the parity plan keeps the kind through to the comparator and the schematic."
+    },
+    {
+      "file": "class_object.sv",
+      "construct": "class object",
+      "claim": "refused",
+      "max_errors": 2,
+      "note": "classes are refused, and the two errors do not say what a person wrote wrong. Whether classes belong in the language at all is the open decision in M5."
+    },
+    {
+      "file": "delay_in_process.sv",
+      "construct": "delay in process",
+      "claim": "refused",
+      "max_errors": 1,
+      "note": "a delay that moves time inside a process: named, and the plan's M3 is what removes the gap."
+    },
+    {
+      "file": "dpi_import.sv",
+      "construct": "dpi import",
+      "claim": "no-oracle",
+      "max_errors": 0,
+      "note": "neither engine can run this without a linked C entry point, so the oracle is silent. svboard drops the import and answers x, which is the behaviour the note exists to keep visible."
+    },
+    {
+      "file": "enum_typedef.sv",
+      "construct": "enum typedef",
+      "claim": "modelled",
+      "max_errors": 0,
+      "note": ""
+    },
+    {
+      "file": "finish_task.sv",
+      "construct": "finish task",
+      "claim": "modelled",
+      "max_errors": 0,
+      "note": ""
+    },
+    {
+      "file": "floating_net.sv",
+      "construct": "floating net",
+      "claim": "modelled",
+      "max_errors": 0,
+      "note": ""
+    },
+    {
+      "file": "fork_join.sv",
+      "construct": "fork join",
+      "claim": "refused",
+      "max_errors": 1,
+      "note": "`fork` is parsed as a task call and the rest of the block cascades: one note naming fork/join is the standard."
+    },
+    {
+      "file": "function_locals.sv",
+      "construct": "function locals",
+      "claim": "refused",
+      "max_errors": 1,
+      "note": "refused honestly at the declaration: a function body that is not one `return <expr>;` is named where it is written, and the call reads x."
+    },
+    {
+      "file": "generate_if.sv",
+      "construct": "generate if",
+      "claim": "modelled",
+      "max_errors": 0,
+      "note": ""
+    },
+    {
+      "file": "hierarchical_ref.sv",
+      "construct": "hierarchical ref",
+      "claim": "quietly-accepted",
+      "max_errors": 0,
+      "note": "reading a child's port from its parent is unresolved and answers zero/z with nothing said, where Icarus answers x. An unresolved name should read x and say so."
+    },
+    {
+      "file": "indexed_part.sv",
+      "construct": "indexed part",
+      "claim": "modelled",
+      "max_errors": 0,
+      "note": ""
+    },
+    {
+      "file": "inferred_latch.sv",
+      "construct": "inferred latch",
+      "claim": "modelled",
+      "max_errors": 0,
+      "note": ""
+    },
+    {
+      "file": "inout_port.sv",
+      "construct": "inout port",
+      "claim": "quietly-accepted",
+      "max_errors": 0,
+      "note": "a child driving a net through an inout port leaves the net x here: net resolution across inout ports is section 2 of the parity plan, and this probe is one of the two fixtures it has to turn green."
+    },
+    {
+      "file": "interface_modport.sv",
+      "construct": "interface modport",
+      "claim": "no-oracle",
+      "max_errors": 0,
+      "note": "Icarus 12.0 cannot instantiate an interface, so the oracle is silent. svboard's errors do not name the construct. Lowering interfaces to plain nets is M1's highest-value language item."
+    },
+    {
+      "file": "multi_driver.sv",
+      "construct": "multi driver",
+      "claim": "quietly-accepted",
+      "max_errors": 0,
+      "note": "two strong drivers of opposite value should resolve to x; svboard resolves z. Section 2 of the parity plan, and a case the existing parity fixtures do not cover."
+    },
+    {
+      "file": "named_block_decl.sv",
+      "construct": "named block decl",
+      "claim": "modelled",
+      "max_errors": 0,
+      "note": ""
+    },
+    {
+      "file": "named_event.sv",
+      "construct": "named event",
+      "claim": "refused",
+      "max_errors": 1,
+      "note": "`-> ev` is not parsed as anything, and the parse error does not name it. One honest note at the construct is the standard this cell is held to."
+    },
+    {
+      "file": "package_scope.sv",
+      "construct": "package scope",
+      "claim": "modelled",
+      "max_errors": 0,
+      "note": ""
+    },
+    {
+      "file": "param_override.sv",
+      "construct": "param override",
+      "claim": "quietly-accepted",
+      "max_errors": 0,
+      "note": "both engines answer unknown; the digits disagree (`zz` against Icarus `xx`). Worth a look: an undriven port should read x, and z where nothing drives it means a port that was never connected."
+    },
+    {
+      "file": "plain_initial.sv",
+      "construct": "plain initial",
+      "claim": "modelled",
+      "max_errors": 0,
+      "note": ""
+    },
+    {
+      "file": "queue_type.sv",
+      "construct": "queue type",
+      "claim": "refused",
+      "max_errors": 2,
+      "note": "queues are dropped and the read answers x. The refusal is two errors and neither says the word queue; a fixed unpacked array is the honest substitute, and the note should say so."
+    },
+    {
+      "file": "readmem_file.sv",
+      "construct": "readmem file",
+      "claim": "approximated",
+      "max_errors": 0,
+      "note": "$readmemh is reported as an unsupported task call, so the memory stays unknown. Loading a hex file is a small honest win, listed in M1."
+    },
+    {
+      "file": "real_format.sv",
+      "construct": "real format",
+      "claim": "approximated",
+      "max_errors": 0,
+      "note": "%f/%0f/%e are not modelled in the print family: the verb is echoed rather than applied. Cheap, and it makes the real warning legible."
+    },
+    {
+      "file": "real_math.sv",
+      "construct": "real math",
+      "claim": "approximated",
+      "max_errors": 0,
+      "note": "reals are warned about and arithmetic on them answers x: section M4 of the parity plan."
+    },
+    {
+      "file": "signed_multiply.sv",
+      "construct": "signed multiply",
+      "claim": "modelled",
+      "max_errors": 0,
+      "note": ""
+    },
+    {
+      "file": "size_cast.sv",
+      "construct": "size cast",
+      "claim": "approximated",
+      "max_errors": 0,
+      "note": "a cast to a type's size is not modelled and answers x. `$signed` on the same line is modelled, which is why only part of this probe is wrong."
+    },
+    {
+      "file": "specify_block.sv",
+      "construct": "specify block",
+      "claim": "refused",
+      "max_errors": 1,
+      "note": "the block is refused where it is written; the path delays stay unmodelled, which is the honest answer (M6)."
+    },
+    {
+      "file": "string_case.sv",
+      "construct": "string case",
+      "claim": "modelled",
+      "max_errors": 0,
+      "note": ""
+    },
+    {
+      "file": "string_method.sv",
+      "construct": "string method",
+      "claim": "refused",
+      "max_errors": 1,
+      "note": "`s.len()` does not parse; the error says `expected ')' near '('` rather than naming a method call, and the line still prints a plausible number. Modelling it is M5; the message is M1."
+    },
+    {
+      "file": "string_type.sv",
+      "construct": "string type",
+      "claim": "modelled",
+      "max_errors": 0,
+      "note": ""
+    },
+    {
+      "file": "struct_packed.sv",
+      "construct": "struct packed",
+      "claim": "modelled",
+      "max_errors": 0,
+      "note": ""
+    },
+    {
+      "file": "system_functions.sv",
+      "construct": "system functions",
+      "claim": "quietly-accepted",
+      "max_errors": 0,
+      "note": "$countones, $onehot and $bits answer 0 with no diagnostic of any kind. Three cheap functions to model, and until then they are the most misleading cells in this file."
+    },
+    {
+      "file": "task_timing.sv",
+      "construct": "task timing",
+      "claim": "approximated",
+      "max_errors": 0,
+      "note": "a task that waits on an edge is noted and then executed in sequence, so the value it should have taken on the edge never arrives."
+    },
+    {
+      "file": "task_with_args.sv",
+      "construct": "task with args",
+      "claim": "modelled",
+      "max_errors": 0,
+      "note": ""
+    },
+    {
+      "file": "time_functions.sv",
+      "construct": "time functions",
+      "claim": "modelled",
+      "max_errors": 0,
+      "note": ""
+    },
+    {
+      "file": "timed_initial.sv",
+      "construct": "timed initial",
+      "claim": "refused",
+      "max_errors": 2,
+      "note": "an `initial` that generates its own clock: named where it is written. A plain `initial` runs at time zero; a timed one needs the event kernel."
+    },
+    {
+      "file": "unpacked_array.sv",
+      "construct": "unpacked array",
+      "claim": "modelled",
+      "max_errors": 0,
+      "note": ""
+    },
+    {
+      "file": "wait_stmt.sv",
+      "construct": "wait stmt",
+      "claim": "quietly-accepted",
+      "max_errors": 0,
+      "note": "`wait (expr)` does not suspend anything here: the process runs in sequence, so the line after the wait prints at time zero while Icarus never reaches it. The diagnostic for this is missing, which is the point of the cell."
+    }
+  ]
+}

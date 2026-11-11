@@ -10,6 +10,7 @@
 #   make parity-extended  # parity suite, extended tier (composed designs)
 #   make parity-list      # list discovered fixtures and their tiers
 #   make capstone   # pinned-CPU capstone: RTL parity + architectural oracle
+#   make gap        # the language-gap scoreboard: one construct per probe, judged vs Icarus
 #   make capstone-list    # list capstone fixtures
 #   make parity-random    # seeded random differential fixtures (SEED=, N=, VECTORS=)
 #   make stats FILE=… CYCLES=…  # elaboration/simulation/schematic/memory numbers
@@ -34,7 +35,7 @@ ICONDIR := $(PREFIX)/share/icons/hicolor/scalable/apps
 HERE := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 BIN  := $(HERE)/target/release/svboard
 
-.PHONY: all build run debug check test parity parity-extended parity-list parity-random capstone capstone-list stats vcd ci package screenshots install desktop uninstall clean
+.PHONY: all build run debug check test parity parity-extended parity-list parity-random gap gap-check gap-bless capstone capstone-list stats vcd ci package screenshots install desktop uninstall clean
 
 all: build
 
@@ -67,6 +68,18 @@ parity-extended: build
 parity-list: build
 	$(BIN) --parity --list --tier extended
 
+# The gap scoreboard: one small design per language construct, each judged against Icarus,
+# each with a claimed class in tests/gap/gap.json that the suite ratchets. Informational by
+# default; `gap-check` fails on anything the project has not admitted. See gap.rs.
+gap: build
+	$(BIN) --gap
+
+gap-check: build
+	SVBOARD_GAP_REQUIRED=1 $(BIN) --gap
+
+gap-bless: build
+	$(BIN) --gap --bless
+
 # Seeded random differential fixtures.  This is a search tool, not a coverage
 # claim: it looks for expression shapes the two engines disagree about.  The
 # generated RTL lives in target/random/ and reproduces from the seed alone
@@ -87,6 +100,8 @@ ci: build
 	$(MAKE) parity-extended
 	$(MAKE) capstone
 	$(MAKE) capstone-list
+	@echo "-- make gap is informational above: it exits 0 and reports its own cells"
+	$(MAKE) gap
 
 # The README's figures.  Nothing is drawn on afterwards: this starts the program on a
 # private X display with a throwaway project built from examples/, sends it real key and

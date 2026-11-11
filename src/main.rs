@@ -14,6 +14,7 @@ mod extensions;
 mod files;
 mod flow;
 mod fold;
+mod gap;
 mod gates;
 mod git;
 mod index;
@@ -15202,6 +15203,11 @@ fn main() -> eframe::Result {
         // headless VCD export of an engine run (see vcd.rs): the interchange the
         // built-in iverilog/vvp flow already produces and svboard could not write
         std::process::exit(vcd::cli(&args));
+    }
+    if args.len() > 1 && args[1] == "--gap" {
+        // headless gap scoreboard (see gap.rs): one construct per probe, each judged
+        // against Icarus, with the claimed class ratcheted by the suite itself.
+        std::process::exit(gap::cli(&args));
     }
     if args.len() > 1 && args[1] == "--parity" {
         // headless Icarus-differential parity suite (see parity_harness.rs);

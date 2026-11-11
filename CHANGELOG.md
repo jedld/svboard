@@ -57,8 +57,34 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   event-scheduling, each recorded with its reason. `SIMULATION_PARITY_PLAN.md` has the
   measured feature matrix and the order this gets closed in.
 
+### Added
+
+- **A scoreboard for the gap with Icarus: `make gap`.** 44 small designs — one per language
+  construct — are handed the same file to Icarus and to svboard, and each is classified:
+  modelled, modelled with a note, refused where it is written, approximated with a warning,
+  accepted in silence, or no oracle. What each probe *claims* lives in `tests/gap/gap.json`,
+  and a claim that drifts in either direction is reported, so the honest answer to "which
+  Verilog works?" is a command rather than a paragraph. First sweep: 17 modelled, 1 with a
+  note, 9 refused, 5 approximated, 4 with no oracle (Icarus 12.0 cannot compile those four
+  either), and 8 answered quietly — `casez`/`casex` wildcards, `wait`, a child's port read from
+  its parent, an `inout` driven from inside, contending drivers, one parameter override, and
+  `$countones`/`$onehot`/`$bits`. Those eight are now a list with a note each, which is the
+  only way they stop being a surprise. The suite runs in CI informationally; it becomes a
+  required gate once the quiet cells are gone.
+
 ### Fixed
 
+- **`$finish` ended nothing.** The engine recorded that the run had finished and then executed
+  the next statement anyway, so a testbench printing its closing line after `$finish` printed
+  it, where Icarus stops. Found by the gap scoreboard on its first sweep.
+- **A board label could crash the window.** Layout asked the signal table for the name of
+  "no location" (`usize::MAX`) and panicked with an index out of bounds. It answers an empty
+  name now; a label is allowed to be blank, a window is not allowed to die over one.
+- **`#0` is now a flush, not a refusal.** A testbench that sets an input and prints the
+  combinational result with `#0 $display(...)` had the whole `initial` block refused as
+  "timed", and without the flush both svboard and Icarus printed a stale `x` and appeared to
+  agree. A delay written as a literal zero now settles what the design owes and carries on;
+  any delay that moves time is still refused where it is written.
 - **A scratch folder with "venv" in its name could decide whether a design was buildable.**
   The apio search looked for a `*venv*` directory holding `bin/apio` in the project folder
   *and in every folder above it* — which includes `/tmp`, whose children belong to nobody. A
