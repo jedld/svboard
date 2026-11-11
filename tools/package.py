@@ -34,6 +34,7 @@ import hashlib
 import os
 import platform
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -135,27 +136,70 @@ def strip_binary(dst: Path, binary: Path) -> Path:
 
 
 def glibc_floor(binary: Path) -> str:
-    """Highest GLIBC_* symbol version the binary asks for = the oldest glibc it can run on.
+    """Highest GLIBC_* version the binary asks for = the oldest glibc it can run on.
 
     Measured rather than assumed: a claim of "generic" that does not name the floor is how
     a release gets a bug report from someone on a distro three years older than the runner.
-    """
-    objdump = shutil.which("objdump") or shutil.which("llvm-objdump")
-    if not objdump:
-        return "unknown (objdump not available at build time)"
-    out = run([objdump, "-T", str(binary)], check=False).stdout
-    seen = set()
-    for line in out.splitlines():
-        for token in line.split():
-            if token.startswith("GLIBC_"):
-                seen.add(token.split("_", 1)[1])
-    if not seen:
-        return "none (no glibc symbols; a static build)"
 
-    def key(v):
+    Returns `"GLIBC 2.35"`, or "" when nothing would tell us. Four ways to read the same ELF
+    field, tried in order, because one of them failed once: the Ubuntu 22.04 release build
+    measured nothing and the archive it produced shipped saying it needed no glibc at all —
+    a statement about linking that was false, since the same binary's package depends on
+    `libc6 (>= 2.35)`. The last attempt scans the file for the version strings, which sit in
+    `.gnu.version_r` whether or not any binutils tool is willing to print them. And when
+    nothing is found, the answer says so — never "static", which is a claim we would not have
+    earned.
+    """
+
+    def versions(text: str):
+        return {
+            t.split("_", 1)[1]
+            for t in text.replace("\0", " ").split()
+            if re.fullmatch(r"GLIBC_\d+(\.\d+)+", t)
+        }
+
+    def key(v: str):
         return tuple(int(p) for p in v.split(".") if p.isdigit())
 
-    return "GLIBC " + max(seen, key=key)
+    def best(seen: set[str]) -> str:
+        return f"GLIBC {max(seen, key=key)}"
+
+    for cmd in (
+        ["readelf", "-V"],  # the section that holds the answer, printed by name
+        ["objdump", "-T"],
+        ["llvm-readelf", "-V"],
+        ["llvm-objdump", "-T"],
+    ):
+        if not shutil.which(cmd[0]):
+            continue
+        seen = versions(run([*cmd, str(binary)], check=False).stdout)
+        if seen:
+            print(f"  glibc floor: {best(seen)} (measured with {cmd[0]})")
+            return best(seen)
+    # no binutils on this host, or one that would not tell us: read the ELF ourselves
+    seen = versions(binary.read_bytes().decode("latin-1"))
+    if seen:
+        print(f"  glibc floor: {best(seen)} (from the ELF version-requirement strings)")
+        return best(seen)
+    print("  glibc floor: not measured — nothing on this host found a requirement")
+    return ""
+
+
+def linux_needs(floor: str) -> str:
+    """The sentence in the archive's README that says where the archive runs."""
+    if floor:
+        return (
+            f"Needs {floor} or newer, plus the libraries a GUI on X11 or Wayland uses: XCB/X11,\n"
+            "libxkbcommon, OpenGL (GLX or EGL), ALSA, DBus. A stock Ubuntu/Fedora/Arch from\n"
+            "the last few years has all of them; the `.deb` is the package that states them\n"
+            "as dependencies."
+        )
+    return (
+        "The glibc this was built against could not be measured on the build host, so this\n"
+        "archive claims no floor rather than guessing one. The `.deb` beside it names its\n"
+        "libc dependency — the same fact from an angle that can be measured — and is the\n"
+        "safer download on an older system."
+    )
 
 
 def readme_linux(version: str, arch: str, floor: str) -> str:
@@ -168,9 +212,7 @@ A portable copy: nothing to install, run the binary.
     ./bin/svboard examples/verilog/counter.v
     ./bin/svboard --check share/svboard/examples/examples.f
 
-Needs {floor} or newer, plus the libraries a GUI on X11 or Wayland uses: XCB/X11,
-libxkbcommon, OpenGL (GLX or EGL), ALSA, DBus. A stock Ubuntu/Fedora/Arch from the last
-few years has all of them; the `.deb` is the package that states them as dependencies.
+{linux_needs(floor)}
 
 Bundled examples live in `share/svboard/examples`, and the binary finds them there on its
 own — the welcome card and *File → Examples* offer them without any path setup.
@@ -205,6 +247,8 @@ def linux_tar(version: str, arch: str, binary: Path, out: Path) -> Path:
     exe = strip_binary(root / "bin", binary)
     shared_files(share, binary)
     floor = glibc_floor(exe)
+    # printed so the release log carries the same number the archive's README states
+    print(f"  glibc floor: {floor}")
     (root / "README.md").write_text(readme_linux(version, arch, floor))
     # the desktop entry needs this archive's eventual absolute path, which only exists on
     # the machine that unpacks it — hence a script rather than a baked-in Exec line

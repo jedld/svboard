@@ -63,6 +63,11 @@ jobs:
           "$root/bin/svboard" --check "$root/share/svboard/examples/examples.f"
           # and the path the welcome card uses to find bundled examples
           test -f "$root/bin/../share/svboard/examples/python/counter.sv"
+          # The archive makes a claim about where it runs, so insist that the claim is a
+          # number. One release wrote "Needs none (no glibc symbols; a static build)" into
+          # the README of a binary whose own package depends on libc6: the measurement came
+          # back empty and the file stated something untrue with full confidence.
+          grep -E 'Needs GLIBC [0-9]+\.[0-9]+ or newer' "$root/README.md"
 
       - name: Check the package
         run: |
