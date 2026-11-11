@@ -539,11 +539,13 @@ fn compare(case: Case) {
         let source = preproc.run(&std::fs::read_to_string(&path).unwrap(), dir);
         let mut parser = parser::Parser::new(lexer::tokenize(&source), file);
         let parsed = parser.parse_design();
-        let expected_errors: &[&str] = if *file == "examples/boards/microphase-a7-lite/main.v" {
-            &["ignored 'initial' block"]
-        } else {
-            &[]
-        };
+        // No expected diagnostics. This file used to be allowed one note,
+        // "ignored 'initial' block", from when `initial` was skipped entirely. A plain
+        // `initial` now runs at time 0 (`Sim::run_initials`), the note is gone from the
+        // parser, and this design's trace matches Icarus — so the allowance had become a
+        // pinned expectation of a defect that no longer exists, and the one assertion it
+        // guarded was reached before the trace comparison ever ran.
+        let expected_errors: &[&str] = &[];
         assert_eq!(parser.errors, expected_errors, "{}: parser diagnostics in {}", case.top, file);
         for error in &parser.errors {
             eprintln!("{}: {}: {}", case.top, file, error);
