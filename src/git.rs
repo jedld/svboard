@@ -149,6 +149,144 @@ fn repo_of(file: &Path) -> Option<(PathBuf, String)> {
     Some((root, rel))
 }
 
+/// What the repository says about one file — what the Explorer row carries.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FileState {
+    /// Never had any git history at all (VS Code's "U").
+    Untracked,
+    /// New and staged: `git add`ed, not yet committed ("A").
+    Added,
+    /// Tracked, its content changed in the index or the work tree ("M").
+    Modified,
+    /// Tracked and deleted ("D"). Such a file is not in the tree — it is not
+    /// on disk — but git says it, and callers may still want to know.
+    Deleted,
+    /// Renamed (or copied) in the index ("R"/"C"); the path is the new name.
+    Renamed,
+    /// A merge conflict ("U") — more than modified, and said so as itself.
+    Unmerged,
+}
+
+impl FileState {
+    /// The single letter the Explorer paints after the name.
+    pub fn letter(self) -> char {
+        match self {
+            FileState::Untracked => 'U',
+            FileState::Added => 'A',
+            FileState::Modified => 'M',
+            FileState::Deleted => 'D',
+            FileState::Renamed => 'R',
+            FileState::Unmerged => '!',
+        }
+    }
+    /// The state in words, for the row's hover text.
+    pub fn word(self) -> &'static str {
+        match self {
+            FileState::Untracked => "untracked",
+            FileState::Added => "new, staged",
+            FileState::Modified => "modified",
+            FileState::Deleted => "deleted",
+            FileState::Renamed => "renamed",
+            FileState::Unmerged => "in conflict",
+        }
+    }
+}
+
+/// The git state of every file in the repository that `dir` is in (or is):
+/// absolute path → state. `None` when `dir` is not under a git repository —
+/// which also covers git not being installed.
+///
+/// Unlike [`baseline`], this asks about a *folder*: one `git status` answers
+/// the whole Explorer at once instead of one subprocess per row.
+pub fn status_tree(dir: &Path) -> Option<HashMap<String, FileState>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let root_raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let root = std::fs::canonicalize(&root_raw).unwrap_or_else(|_| PathBuf::from(&root_raw));
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["status", "--porcelain", "-z"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).into_owned();
+    Some(parse_porcelain(&root, &raw))
+}
+
+/// Look one file up in a [`status_tree`] map: the file's own record if git
+/// wrote one, otherwise a *folder* record — git reports a folder it has never
+/// seen as a single `newdir/` entry instead of every file inside it, and
+/// everything under such a folder is untracked exactly as the folder is.
+pub fn lookup(map: &HashMap<String, FileState>, path: &Path) -> Option<FileState> {
+    if let Some(st) = map.get(path.to_string_lossy().as_ref()) {
+        return Some(*st);
+    }
+    let mut dir = path.parent();
+    while let Some(d) = dir {
+        if let Some(st) = map.get(&format!("{}/", d.to_string_lossy())) {
+            return Some(*st);
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+/// Read `git status --porcelain -z` output into path → state.
+///
+/// `-z` keeps every path verbatim between NULs — no shell quoting to guess
+/// at. In git's default untracked mode an entirely new folder arrives as one
+/// `newdir/` record rather than one per file (cheap on big untracked trees);
+/// [`lookup`] answers the files under it. A rename or copy is two records:
+/// the new name (which carries the XY code) then the old name bare — the row
+/// in the tree shows the new name, so the old is read and dropped.
+fn parse_porcelain(root: &Path, raw: &str) -> HashMap<String, FileState> {
+    let mut map = HashMap::new();
+    let mut after_rename = false;
+    for f in raw.split('\0') {
+        if f.is_empty() {
+            continue;
+        }
+        if after_rename {
+            after_rename = false;
+            continue;
+        }
+        let b = f.as_bytes();
+        if b.len() < 4 || b[2] != b' ' {
+            continue;
+        }
+        let (x, y) = (b[0] as char, b[1] as char);
+        after_rename = matches!(x, 'R' | 'C');
+        let st = match (x, y) {
+            ('?', '?') => FileState::Untracked,
+            ('U', _) | (_, 'U') => FileState::Unmerged,
+            ('A', 'D') => FileState::Deleted,
+            ('A', _) | ('C', _) => FileState::Added,
+            ('R', _) => FileState::Renamed,
+            ('D', _) | (_, 'D') => FileState::Deleted,
+            _ => FileState::Modified,
+        };
+        let p = &f[3..];
+        // a folder record keeps its trailing slash: the key marks the whole
+        // subtree, and a lookup for a file inside it will hit it via `parent`
+        let key = match p.strip_suffix('/') {
+            Some(d) => format!("{}/", root.join(d).to_string_lossy()),
+            None => root.join(p).to_string_lossy().into_owned(),
+        };
+        map.insert(key, st);
+    }
+    map
+}
+
 /// Fetch the pristine content for `file` (index, then HEAD); `None` if it has
 /// no git-tracked baseline (untracked / not in a repo / git missing).
 pub fn baseline(file: &Path) -> Option<String> {
@@ -368,5 +506,170 @@ mod tests {
         let gs = gutter("a\nb\n", &t);
         t = revert(&t, gs.hunks.last().unwrap());
         assert_eq!(t, "a\nb\n");
+    }
+
+    // ---- what the Explorer asks: what does git think of each file? ----------
+
+    /// The shape of a real git answer, read as written: a work-tree edit,
+    /// untracked files, a folder git has never seen (one record for the whole
+    /// subtree, which [`lookup`] answers the files under), a staged addition,
+    /// a deletion, a name with spaces in it, a conflict, and a rename that
+    /// arrives as two records — only the new name may become a row.
+    #[test]
+    fn parse_reads_the_porcelain_machine_the_way_a_person_reads_it() {
+        // assembled from explicit records, because a leading space in a
+        // continued string literal is exactly the thing a line wrap hides
+        let raw = [
+            " M src/top.sv",
+            "?? notes.md",
+            "?? rtl/new.v",
+            "?? brandnew/",
+            "A  staged.sv",
+            " D gone.v",
+            "?? my notes.md",
+            "R  renamed.v",
+            "old.v",
+            "UU merge.sv",
+        ]
+        .join("\0")
+            + "\0";
+        let m = parse_porcelain(std::path::Path::new("/repo"), &raw);
+        assert_eq!(
+            m.get("/repo/src/top.sv").copied(),
+            Some(FileState::Modified)
+        );
+        assert_eq!(m.get("/repo/notes.md").copied(), Some(FileState::Untracked));
+        assert_eq!(
+            m.get("/repo/rtl/new.v").copied(),
+            Some(FileState::Untracked)
+        );
+        // a folder git has never seen arrives as one record for the subtree;
+        // `lookup` answers the files under it, at any depth
+        assert_eq!(
+            lookup(&m, std::path::Path::new("/repo/brandnew/deep/thing.sv")),
+            Some(FileState::Untracked),
+            "the new folder's record covers everything inside it"
+        );
+        assert_eq!(
+            lookup(&m, std::path::Path::new("/repo/src/untouched.sv")),
+            None,
+            "but it is no verdict for a file git saw and said nothing about"
+        );
+        assert_eq!(m.get("/repo/staged.sv").copied(), Some(FileState::Added));
+        assert_eq!(m.get("/repo/gone.v").copied(), Some(FileState::Deleted));
+        assert_eq!(
+            m.get("/repo/my notes.md").copied(),
+            Some(FileState::Untracked)
+        );
+        assert_eq!(m.get("/repo/renamed.v").copied(), Some(FileState::Renamed));
+        assert!(
+            !m.contains_key("/repo/old.v"),
+            "the pre-rename name has no row to mark"
+        );
+        assert_eq!(m.get("/repo/merge.sv").copied(), Some(FileState::Unmerged));
+    }
+
+    /// A throwaway repo in a temp folder, driven with the real git. The tests
+    /// above pin the reading; this one pins that git itself answers in the
+    /// shape being read.
+    fn temp_repo(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("svgitstat_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .arg("-c")
+            .arg("user.name=svboard tests")
+            .arg("-c")
+            .arg("user.email=tests@svboard.invalid")
+            .arg("-c")
+            .arg("commit.gpgsign=false")
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn status_tree_answers_for_a_real_repository() {
+        let dir = temp_repo("status");
+        git(&dir, &["init", "-q"]);
+        std::fs::write(dir.join("keep.sv"), "module keep; endmodule\n").unwrap();
+        std::fs::write(dir.join("change.sv"), "module change; endmodule\n").unwrap();
+        std::fs::write(dir.join("gone.sv"), "module gone; endmodule\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "start"]);
+        // every state a row can carry: an edit, a delete, a staged new file,
+        // and a new file inside a folder git has never seen
+        std::fs::write(
+            dir.join("change.sv"),
+            "module change; // edited\nendmodule\n",
+        )
+        .unwrap();
+        std::fs::remove_file(dir.join("gone.sv")).unwrap();
+        std::fs::create_dir_all(dir.join("newdir")).unwrap();
+        std::fs::write(dir.join("newdir/fresh.sv"), "module fresh; endmodule\n").unwrap();
+        std::fs::write(dir.join("staged.sv"), "module staged; endmodule\n").unwrap();
+        git(&dir, &["add", "staged.sv"]);
+
+        let m = status_tree(&dir).expect("git answers for a repository");
+        // the deleted file is not on disk to canonicalise, so compare on
+        // strings: the canonical folder plus the name git was seen under,
+        // read through `lookup` so a whole-folder record covers its files
+        let canon = std::fs::canonicalize(&dir)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let state = |name: &str| lookup(&m, std::path::Path::new(&format!("{canon}/{name}")));
+        assert!(state("keep.sv").is_none(), "an untouched file gets no mark");
+        assert_eq!(state("change.sv"), Some(FileState::Modified));
+        assert_eq!(state("gone.sv"), Some(FileState::Deleted));
+        assert_eq!(state("staged.sv"), Some(FileState::Added));
+        assert_eq!(
+            state("newdir/fresh.sv"),
+            Some(FileState::Untracked),
+            "a file inside a brand-new folder takes that folder's record"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_rename_reports_the_new_name_to_the_tree() {
+        let dir = temp_repo("rename");
+        git(&dir, &["init", "-q"]);
+        std::fs::write(dir.join("a.sv"), "module a; endmodule\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "start"]);
+        git(&dir, &["mv", "a.sv", "b.sv"]);
+        let m = status_tree(&dir).expect("git answers");
+        assert_eq!(
+            m.get(
+                &std::fs::canonicalize(dir.join("b.sv"))
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            )
+            .copied(),
+            Some(FileState::Renamed)
+        );
+        assert_eq!(m.len(), 1, "the old name of the rename answers no row");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn status_tree_is_none_outside_a_repository() {
+        let dir = temp_repo("norepo");
+        std::fs::write(dir.join("free.sv"), "module free; endmodule\n").unwrap();
+        assert_eq!(status_tree(&dir), None, "no repo — nothing to report");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

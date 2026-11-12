@@ -939,6 +939,11 @@ pub struct RowSpec<'a> {
     pub selected: bool,
     /// A tint under the text and over the selection — a flagged file, for instance.
     pub tint: Option<Color32>,
+    /// What git says about this file: the letter it carries (U/A/M/…) and the
+    /// colour it is drawn in. VS Code's habit — the *name* takes that colour and
+    /// the letter rides at the end of the name — because a file's git state has
+    /// to be readable while you are still looking at names, not after opening it.
+    pub git_mark: Option<(char, Color32)>,
 }
 
 pub fn list_row_flag(
@@ -958,6 +963,7 @@ pub fn list_row_flag(
         min_w,
         selected,
         tint,
+        git_mark: None,
     };
     list_row(ui, th, &spec, Sense::click(), false)
 }
@@ -981,11 +987,14 @@ pub fn list_row_draggable(
 fn list_row(ui: &mut Ui, th: &Theme, spec: &RowSpec<'_>, sense: Sense, carrying: bool) -> Response {
     const MAX_CHARS: usize = 20_000;
     let text: String = spec.label.chars().take(MAX_CHARS).collect();
-    let col = th.text;
+    // A file with something to say about git wears that colour in its own name.
+    let col = spec.git_mark.map_or(th.text, |(_, c)| c);
     let galley = ui
         .painter()
         .layout_no_wrap(text, FontId::proportional(13.0), col);
-    let w = (galley.size().x + 32.0).max(spec.min_w);
+    let name_w = galley.size().x;
+    let badge_w = if spec.git_mark.is_some() { 16.0 } else { 0.0 };
+    let w = (name_w + 32.0 + badge_w).max(spec.min_w);
     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), sense);
     if spec.selected {
         ui.painter().rect_filled(r, 2.0, th.select);
@@ -1009,6 +1018,18 @@ fn list_row(ui: &mut Ui, th: &Theme, spec: &RowSpec<'_>, sense: Sense, carrying:
         galley,
         col,
     );
+    if let Some((ch, c)) = spec.git_mark {
+        // the letter follows the name rather than sitting at the row's right
+        // edge: the tree scrolls sideways on long names, and an indicator that
+        // scrolls off the screen is an indicator with no screen
+        ui.painter().text(
+            Pos2::new(r.min.x + 25.0 + name_w + 6.0, r.center().y),
+            egui::Align2::LEFT_CENTER,
+            ch.to_string(),
+            FontId::proportional(11.5),
+            c,
+        );
+    }
     if carrying {
         ui.painter()
             .rect_filled(r, 2.0, th.sidebar.linear_multiply(0.55));

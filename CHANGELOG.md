@@ -13,6 +13,20 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **The Explorer says what git thinks of each file.** Every file row now
+  carries the repository's verdict on the file *on disk*: a **green name with
+  a `U`** is untracked, green with an **`A`** is new and staged, **amber with
+  an `M`** is modified (or an `R`, renamed), a **red `!`** is a merge conflict
+  — and a file git has not seen touched keeps its plain name with nothing to
+  read. The letter rides right after the name, where the tree's sideways
+  scroll cannot leave it behind, and the row's hover states the verdict in
+  words, so the letter is never a riddle. One `git status` answers the whole
+  tree at once, re-asked a couple of seconds at a time and only while the
+  Explorer is on screen — never one subprocess per row, and nothing at all
+  while the panel is hidden. A folder outside any repository simply stays
+  plain: no mark claims a verdict git never gave. Parsing git's answer, the
+  real-repo round trip, and the painted letters and colors in the tree are
+  each pinned by their own tests.
 - **Clicking a git gutter mark shows the change and can put it back.** The
   green/amber/red gutter marks are now a target the whole changed region
   carries: hovering it widens the mark and says what the change is

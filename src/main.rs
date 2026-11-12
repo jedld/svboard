@@ -623,6 +623,16 @@ struct App {
     /// a time: it lives beside the mark that opened it, and it closes when
     /// that buffer's text moves on, when it is answered, or when the tab goes.
     git_card: Option<GitCard>,
+    /// What git says about the files in the Explorer tree: the folder it was
+    /// asked about, the moment it was asked, and path → state. One `git status`
+    /// answers every row at once; it is re-asked a couple of seconds at a time
+    /// and only while the Explorer is on screen. An empty map means "no repo"
+    /// or "git has nothing to report", and rows then stay plain.
+    git_tree: Option<(
+        std::path::PathBuf,
+        f64,
+        std::collections::HashMap<String, git::FileState>,
+    )>,
     /// Syntax diagnostics per open buffer: (text hash, when computed, diags).
     /// The editor squiggles these; see `diag::check`.
     diag_cache: std::collections::HashMap<String, (u64, f64, Vec<diag::Diag>)>,
@@ -990,6 +1000,7 @@ impl App {
             gate_detail: None,
             gutter_cache: Default::default(),
             git_card: None,
+            git_tree: None,
             diag_cache: Default::default(),
             load_diags: Vec::new(),
             git_baseline: Default::default(),
@@ -6324,6 +6335,20 @@ impl App {
             // another folder this one sits among.
             let tree_from = self.explorer_root();
             let above = !cur.starts_with(&root);
+            // What git says about the files in this tree: one `git status`
+            // answers every row at once, re-asked a couple of seconds at a
+            // time and only while this panel is on screen — the whole folder,
+            // never one subprocess per row, and nothing at all while nobody is
+            // looking at the tree.
+            let now = ctx.input(|i| i.time);
+            let fresh = self
+                .git_tree
+                .as_ref()
+                .is_some_and(|(r, at, _)| *r == tree_from && now - *at < 2.0);
+            if !fresh {
+                let map = git::status_tree(&tree_from).unwrap_or_default();
+                self.git_tree = Some((tree_from.clone(), now, map));
+            }
             // path breadcrumb / up
             ui.horizontal(|ui| {
                 if cur.parent().is_some() {
@@ -6633,6 +6658,22 @@ impl App {
     /// into view and a few files per frame at most. A tree of two thousand sources must
     /// not turn a repaint into two thousand parses; the flag shows up a moment later, the
     /// same way a linter's marks do.
+    /// What git says about one Explorer path, if git knows it at all. The map
+    /// was built at the repo's own canonical root, so the lookup canonicalises
+    /// too — the same reason `git::baseline` does: a tree path may be relative
+    /// or walk through a symlink, and git's answer never is.
+    fn git_state(&self, path: &std::path::Path) -> Option<git::FileState> {
+        let (_, _, map) = self.git_tree.as_ref()?;
+        // the ordinary case: the tree path and git's answer already agree
+        if let Some(st) = git::lookup(map, path) {
+            return Some(st);
+        }
+        let abs = std::fs::canonicalize(path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+        git::lookup(map, std::path::Path::new(&abs))
+    }
+
     fn file_flag(&mut self, path: &std::path::Path) -> diag::Flag {
         let key = path.to_string_lossy().to_string();
         // No checker for this language: nothing is known, and nothing is guessed.
@@ -6838,6 +6879,9 @@ impl App {
                         min_w: fill,
                         selected: sel,
                         tint: None,
+                        // folders take no mark of their own: the state is the
+                        // file's, and the file's row says it
+                        git_mark: None,
                     },
                     carrying,
                 )
@@ -6889,6 +6933,9 @@ impl App {
                 // to be visible is the list you are still looking through, not only the
                 // editor it opens into.
                 let flag = self.file_flag(&path);
+                // git's verdict on the file as it stands on disk (an unsaved
+                // buffer is the tab's business; the tree shows the file).
+                let gstate = self.git_state(&path);
                 let air = Self::carried_rows(ui.ctx());
                 let carrying = self.row_in_the_air(&path, &air);
                 let r = list_row_draggable(
@@ -6901,10 +6948,11 @@ impl App {
                         min_w: fill,
                         selected,
                         tint: theme::flag_tint(&th, flag),
+                        git_mark: gstate.map(|st| (st.letter(), git_mark_color(st, &th))),
                     },
                     carrying,
                 )
-                .on_hover_text("click: open in editor · ctrl+click: add to the selection · shift+click: this row and the rows between it · drag: move into a folder · double-click: load as design (.sv/.f) · right-click: cut / copy / rename / delete");
+                .on_hover_text(file_row_hover(gstate));
                 let design = [".sv", ".v", ".vh", ".svh", ".f"]
                     .iter()
                     .any(|e| name.ends_with(e));
@@ -6959,6 +7007,30 @@ fn canon(p: &str) -> String {
     std::fs::canonicalize(p)
         .map(|x| x.to_string_lossy().to_string())
         .unwrap_or_else(|_| p.to_string())
+}
+
+/// Which colour git's verdict paints an Explorer row's name. VS Code's
+/// arrangement: new is green (untracked or staged), changed is amber
+/// (modified or renamed), and trouble — a conflict, or a file deleted under
+/// git — is red. `FileState::letter` already carries the character.
+fn git_mark_color(st: git::FileState, th: &Theme) -> egui::Color32 {
+    match st {
+        git::FileState::Untracked | git::FileState::Added => th.good,
+        git::FileState::Modified | git::FileState::Renamed => th.warn,
+        git::FileState::Deleted | git::FileState::Unmerged => th.bad,
+    }
+}
+
+/// The whole hover text for a file row. Git's verdict is said in words at the
+/// end, so the letter by the name is never a riddle — and it is said only for
+/// files git has something to say about: an unmarked row claims no "clean"
+/// verdict that git never actually gave (a folder outside a repo knows nothing).
+fn file_row_hover(gstate: Option<git::FileState>) -> String {
+    let base = "click: open in editor · ctrl+click: add to the selection · shift+click: this row and the rows between it · drag: move into a folder · double-click: load as design (.sv/.f) · right-click: cut / copy / rename / delete";
+    match gstate {
+        Some(st) => format!("{base} · git: {}", st.word()),
+        None => base.to_string(),
+    }
 }
 
 /// What saving a file means for the circuit board on screen.
@@ -17410,6 +17482,107 @@ mod gate_detail_tests {
             "the new file opens where it was made"
         );
         assert!(ex.app.entry.is_none(), "the prompt closed with the name");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The Explorer rows carry git's verdict: a file that is new since the last
+    /// commit is green with a **U**, one that is changed is amber with an
+    /// **M**, and one git has not seen touched keeps its plain name. A file
+    /// only svboard changed — not the disk — is said as it stands on disk,
+    /// because that is what git will find when it is looked at.
+    #[test]
+    fn the_explorer_marks_what_git_thinks_of_each_file() {
+        let dir = tree_project("gitmarks");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .arg("-c")
+                .arg("user.name=svboard tests")
+                .arg("-c")
+                .arg("user.email=tests@svboard.invalid")
+                .arg("-c")
+                .arg("commit.gpgsign=false")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} works");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("keep.sv"), "module keep; endmodule\n").unwrap();
+        std::fs::write(dir.join("change.sv"), "module change; endmodule\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "start"]);
+        // then: edit one file's disk content, and add a file git has never seen
+        std::fs::write(
+            dir.join("change.sv"),
+            "module change; // edited\nendmodule\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("new.sv"), "module new; endmodule\n").unwrap();
+
+        let mut app = App::blank();
+        app.set_root(dir.clone());
+        let th = app.th; // before the harness borrows the app
+        let mut ex = Explorer::new(&mut app);
+        let out = ex.run(vec![]);
+        let said = words(&out);
+        assert!(
+            said.iter().any(|s| s == "U"),
+            "the untracked file carries a U by its name: {said:?}"
+        );
+        assert!(
+            said.iter().any(|s| s == "M"),
+            "the modified file carries an M by its name: {said:?}"
+        );
+
+        let name_color = |want: &str| -> egui::Color32 {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == want => {
+                        t.galley.job.sections.first().map(|sec| sec.format.color)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{want} is not drawn as text"))
+        };
+        assert_eq!(name_color("new.sv"), th.good, "new is green");
+        assert_eq!(name_color("change.sv"), th.warn, "changed is amber");
+        assert_eq!(
+            name_color("keep.sv"),
+            th.text,
+            "a file git has not seen touched keeps its plain name"
+        );
+
+        // and the letter is never a riddle: the row's own hover text — built by
+        // the same call the row paints with — says the state in words, and
+        // says nothing about git for a row git has not marked (a clean file
+        // and a folder outside any repo both carry no verdict to claim)
+        assert!(
+            file_row_hover(Some(git::FileState::Untracked)).contains("git: untracked"),
+            "the hover names the state the letter stands for"
+        );
+        assert!(
+            !file_row_hover(None).contains("git:"),
+            "an unmarked row claims no verdict git did not give"
+        );
+
+        // and a folder git has never seen marks each file inside it, not the
+        // folder only: git answers one record for the new folder, and the
+        // lookup lets that record cover the files under it
+        std::fs::create_dir_all(dir.join("more")).unwrap();
+        std::fs::write(dir.join("more/one.sv"), "module one; endmodule\n").unwrap();
+        ex.app.expanded.insert(dir.join("more"));
+        ex.app.git_tree = None; // force the next frame to re-ask git
+        let out = ex.run(vec![]);
+        let out = ex.run(vec![]);
+        let said = words(&out);
+        assert!(
+            spot(&out, "one.sv").is_some()
+                && said.iter().filter(|s| s.as_str() == "U").count() >= 2,
+            "the file inside the brand-new folder carries its own U: {said:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

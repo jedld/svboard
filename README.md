@@ -144,8 +144,8 @@ zero and a counter stuck at `x` because nothing ever resolved its reset.</sub>
   light-background figures above came out of that command; the SVG is the same layout the window draws.
 - **An editor you can actually read code in**: syntax errors marked where they are (and reddening the file
   in the tree before you open it), folding, matching pairs, same-word marks, whitespace and ruler settings,
-  git change gutters, split panes, drag-reorderable tabs, an integrated PTY terminal, and VS Code-shaped
-  settings in JSON.
+  git change gutters, git verdicts on every Explorer row (untracked / changed / clean), split panes,
+  drag-reorderable tabs, an integrated PTY terminal, and VS Code-shaped settings in JSON.
 
 ## How it compares with Icarus Verilog
 
@@ -202,7 +202,7 @@ Where the gaps are known they stay in the test suite instead of being deleted fr
   that crosses a clock edge, a `100 ns` trace sampled every 10 ns). The one that does not is `tlfsm.v`, whose
   40-cycle trace depends on *when a level-sensitive process is re-entered*; it stays in the suite as a
   written-down record of that gap, with what it needs named in `SIMULATION_PARITY_PLAN.md`.
-- **`cargo test`** is 716 unit and GUI tests (25 of them the Icarus comparisons, which need `iverilog` and are
+- **`cargo test`** is 721 unit and GUI tests (25 of them the Icarus comparisons, which need `iverilog` and are
   skipped unless a suite asks for them). The GUI tests drive the real widgets — menus, tabs, drag, the tree —
   through egui, which is why the label-placement and layout rules above are enforced by assertions rather than
   by someone looking at pictures.
@@ -943,6 +943,18 @@ in green — with **Revert change** to put that one region back as git has it
 change in the file. Reverting leaves the file dirty, and a card whose buffer
 has been edited since it opened closes rather than act on stale text.
 
+### Git marks in the Explorer tree
+The same git state answers from one level up: every file row carries what the
+repository says about the file **on disk** — a **green name with a `U`** is
+untracked, green with an **`A`** is new and staged, **amber with an `M`** is
+modified (`R` renamed), a **red `!`** is a merge conflict — and a file
+git has not seen touched keeps its plain name, with no mark to read. The
+letter rides right after the name (where it cannot scroll away sideways), and
+the row's hover says the state in words, so the letter is never a riddle. One
+`git status` answers the whole tree at once, re-asked a couple of seconds at a
+time and only while the Explorer is on screen; a folder outside any git repo
+simply stays plain — no mark claims a verdict git never gave.
+
 ### Creating and editing files
 - In the Explorer, click **New file** (or **New folder**) and a name box appears **in the tree**,
   inside the folder the new file will land in — no dialog, no field somewhere else in the panel.
@@ -1651,7 +1663,7 @@ make ci                  # the whole required sequence, exactly as CI runs it
 `main`; a `v*` tag runs `.github/workflows/release.yml` instead, which builds the
 downloadable artifacts from that tag and checks them before publishing (see
 [Prebuilt binaries](#prebuilt-binaries)).
-Current counts: 716 unit tests (`cargo test`; 25 of them the Icarus comparisons, skipped
+Current counts: 721 unit tests (`cargo test`; 25 of them the Icarus comparisons, skipped
 without `iverilog`), 7 fast + 15 extended differential fixtures, twenty-four
 capstone fixtures (an RV32I baseline, bus wait states, reset during execution, a
 276-word program, RV32M twice, RV32M with an idle external co-processor attached, two
