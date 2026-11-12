@@ -8,8 +8,13 @@ every release is tagged `vX.Y.Z` in git, and a build knows which tag it came fro
 About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) under
 *Releases*. The format here follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
-
 ## [Unreleased]
+
+### Added
+
+- Nothing yet. Work that lands after 0.4.0 is recorded here until the next release.
+
+## [0.4.0] - 2026-11-12
 
 ### Added
 
@@ -88,51 +93,6 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   uses the process's own `$display` as the counter, and `Sim` now carries `settle_passes`,
   `comb_runs` and `comb_considered` so the cost of a design can be read rather than inferred.
 
-### Changed
-
-- **The engine's clock is an integer count of femtoseconds.** `Sim::time_ns` was an `f64` of
-  nanoseconds, and every timestamp the product shows was derived from it: waveform events, VCD
-  stamps, saved-state positions, the Python bridge's time, and the delay arithmetic that had
-  already been written in exact femtoseconds and then handed back to a float. It is now
-  `Sim::time_fs`, and the period, the due-times of suspended processes and the pending-write
-  queue are integers in the same unit. Measured before the change, a 3 MHz clock (a period of
-  333333333⅓ fs) stamped its second half-step at 333333333 fs and its fourth at 666666667 fs —
-  four half-steps were not twice two half-steps, so a cycle was not a cycle, and the wobble went
-  into every waveform. A period that is an odd number of femtoseconds is now split alternately,
-  which is what makes the two halves sum to the period exactly. Two ceilings that existed only
-  because a float had to hold the number are gone: `delay_femtoseconds` refused beyond 2^53 fs
-  (about nine days of simulation), and a delay shorter than one floating-point step of "now" was
-  reported as exceeding "clock time precision" and dropped rather than scheduled. `time_ns()`
-  remains as a *display* accessor, and the ns-taking `advance_to` remains for callers that speak
-  ns; nothing computes with them. This is the key type M3's event queue needs — a
-  `(time_fs, delta, region)` ordering cannot be built on a float — and the plan's claim that it
-  unlocked two differential comparisons has been corrected: those were a harness gap, not time
-  arithmetic.
-
-- **README.md leads with the program instead of with itself.** The front of the file is now a
-  landing page: the logo, a hero shot of a hierarchical multiplexer, six figures with captions
-  saying what design and which keys produced them, a section on what is there that a batch
-  simulator does not do, and a straight comparison with Icarus Verilog — including the rows where
-  Icarus is the better tool (`#delay` processes, event regions, four-state bus resolution) and the
-  numbers this repository actually runs today: 649 unit tests, seven fast and fifteen extended
-  differential fixtures, twenty-four PicoRV32 capstone fixtures, and eighteen of the twenty-five
-  bundled-example comparisons agreeing, with the seven that do not named. The long reference
-  material is still there underneath, now with a contents list, and the simulator detail that had
-  drifted under the examples heading went back to *Simulator model*.
-
-- **One of the known Icarus gaps was not a gap.** The board-blink comparison had been
-  failing on an *expected* parser note, `ignored 'initial' block`, from the time a plain
-  `initial` was skipped outright. That block now runs at time 0 and the note no longer
-  exists in the parser, but the allowance survived — and because it is asserted before the
-  trace comparison, the fixture could not report that it now matches Icarus. The ignored
-  differential suite measured 19 passed / 6 failed at that point. Four of those six turned out
-  to be svboard's own harness rather than the engine — an initialisation the reference
-  testbench performed and the svboard side did not — and one was a real engine defect in the
-  four-state edge rule. The suite now measures **24 passed / 1 failed**, and the one that
-  remains is named, with what it needs, in `SIMULATION_PARITY_PLAN.md`.
-
-### Added
-
 - **A testbench can reach into an instance.** `u.q`, `u.inner.z` and `u.WIDTH` now walk the
   instance tree, in both directions: a parent reading a child's signal sees the child's signal at
   the child's width, and a testbench writing `u.count = 0` writes the child's storage. A `.` after
@@ -192,6 +152,49 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   `$countones`/`$onehot`/`$bits`. Those eight are now a list with a note each, which is the
   only way they stop being a surprise. The suite runs in CI informationally; it becomes a
   required gate once the quiet cells are gone.
+
+### Changed
+
+- **The engine's clock is an integer count of femtoseconds.** `Sim::time_ns` was an `f64` of
+  nanoseconds, and every timestamp the product shows was derived from it: waveform events, VCD
+  stamps, saved-state positions, the Python bridge's time, and the delay arithmetic that had
+  already been written in exact femtoseconds and then handed back to a float. It is now
+  `Sim::time_fs`, and the period, the due-times of suspended processes and the pending-write
+  queue are integers in the same unit. Measured before the change, a 3 MHz clock (a period of
+  333333333⅓ fs) stamped its second half-step at 333333333 fs and its fourth at 666666667 fs —
+  four half-steps were not twice two half-steps, so a cycle was not a cycle, and the wobble went
+  into every waveform. A period that is an odd number of femtoseconds is now split alternately,
+  which is what makes the two halves sum to the period exactly. Two ceilings that existed only
+  because a float had to hold the number are gone: `delay_femtoseconds` refused beyond 2^53 fs
+  (about nine days of simulation), and a delay shorter than one floating-point step of "now" was
+  reported as exceeding "clock time precision" and dropped rather than scheduled. `time_ns()`
+  remains as a *display* accessor, and the ns-taking `advance_to` remains for callers that speak
+  ns; nothing computes with them. This is the key type M3's event queue needs — a
+  `(time_fs, delta, region)` ordering cannot be built on a float — and the plan's claim that it
+  unlocked two differential comparisons has been corrected: those were a harness gap, not time
+  arithmetic.
+
+- **README.md leads with the program instead of with itself.** The front of the file is now a
+  landing page: the logo, a hero shot of a hierarchical multiplexer, six figures with captions
+  saying what design and which keys produced them, a section on what is there that a batch
+  simulator does not do, and a straight comparison with Icarus Verilog — including the rows where
+  Icarus is the better tool (`#delay` processes, event regions, four-state bus resolution) and the
+  numbers this repository actually runs today: 649 unit tests, seven fast and fifteen extended
+  differential fixtures, twenty-four PicoRV32 capstone fixtures, and eighteen of the twenty-five
+  bundled-example comparisons agreeing, with the seven that do not named. The long reference
+  material is still there underneath, now with a contents list, and the simulator detail that had
+  drifted under the examples heading went back to *Simulator model*.
+
+- **One of the known Icarus gaps was not a gap.** The board-blink comparison had been
+  failing on an *expected* parser note, `ignored 'initial' block`, from the time a plain
+  `initial` was skipped outright. That block now runs at time 0 and the note no longer
+  exists in the parser, but the allowance survived — and because it is asserted before the
+  trace comparison, the fixture could not report that it now matches Icarus. The ignored
+  differential suite measured 19 passed / 6 failed at that point. Four of those six turned out
+  to be svboard's own harness rather than the engine — an initialisation the reference
+  testbench performed and the svboard side did not — and one was a real engine defect in the
+  four-state edge rule. The suite now measures **24 passed / 1 failed**, and the one that
+  remains is named, with what it needs, in `SIMULATION_PARITY_PLAN.md`.
 
 ### Fixed
 
