@@ -13,6 +13,18 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **Clicking a git gutter mark shows the change and can put it back.** The
+  green/amber/red gutter marks are now a target the whole changed region
+  carries: hovering it widens the mark and says what the change is
+  (*changed 1 line · click to see the diff*), and clicking it opens a card
+  beside the mark with both sides of it — what git has, in red, and what the
+  buffer has, in green — plus the answers: **Revert change** puts that one
+  region back exactly as git has it (a removed region reads **Restore removed
+  lines**), and **Revert all** discards every change in the file and shows
+  git's version again. Reverting marks the file dirty — an undo is still
+  unsaved work — and a card whose buffer has been edited since it opened
+  closes instead of answering against lines that no longer exist. The change
+  regions, the revert and the clickable claim each have their own tests.
 - **The waveform panel detaches.** A detach button in the panel's header sends the
   panel — header tools, marker readout and traces, one shared body with the dock —
   into a window of its own: a second monitor, or the board and the traces side by

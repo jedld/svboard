@@ -619,6 +619,10 @@ struct App {
     // pristine baseline is re-fetched only when the file is (re)opened or saved;
     // the line diff is recomputed only when the buffer text changes.
     gutter_cache: std::collections::HashMap<String, (u64, Option<git::Gutter>)>,
+    /// The open "changed line" card (from clicking a git gutter mark). One at
+    /// a time: it lives beside the mark that opened it, and it closes when
+    /// that buffer's text moves on, when it is answered, or when the tab goes.
+    git_card: Option<GitCard>,
     /// Syntax diagnostics per open buffer: (text hash, when computed, diags).
     /// The editor squiggles these; see `diag::check`.
     diag_cache: std::collections::HashMap<String, (u64, f64, Vec<diag::Diag>)>,
@@ -985,6 +989,7 @@ impl App {
             lay: Layout::default(),
             gate_detail: None,
             gutter_cache: Default::default(),
+            git_card: None,
             diag_cache: Default::default(),
             load_diags: Vec::new(),
             git_baseline: Default::default(),
@@ -3304,6 +3309,8 @@ impl App {
                 fold_cache,
                 diag_cache,
                 follow_cache,
+                git_card,
+                status,
                 ..
             } = self;
             for &(id, r) in &leaves {
@@ -3342,6 +3349,8 @@ impl App {
                     diag_cache,
                     follow_cache,
                     &self.editor_opts,
+                    git_card,
+                    status,
                 );
                 // click-to-focus, and keyboard focus follows the focused editor
                 if want_focus
@@ -5760,6 +5769,10 @@ impl App {
         remap_map(&mut self.dirty_since, old, new);
         remap_map(&mut self.gutter_cache, old, new);
         remap_map(&mut self.git_baseline, old, new);
+        // a card naming the old path points at a file that no longer has it
+        if self.git_card.as_ref().is_some_and(|c| c.path == old) {
+            self.git_card = None;
+        }
         remap_map(&mut self.diag_cache, old, new);
         remap_map(&mut self.fold_cache, old, new);
         remap_set(&mut self.dirty, old, new);
@@ -8053,6 +8066,19 @@ fn notice_clip_all(rows: &[NoticeRow]) -> String {
     out
 }
 
+/// The "changed line" card opened by clicking a git gutter mark: which file
+/// and which change in it, the buffer's text hash when the card opened — a
+/// card whose buffer has moved on shows a diff against text that no longer
+/// exists, so it closes rather than re-labels — and where the click landed, so
+/// the card appears beside the mark the eye is already on.
+#[derive(Clone)]
+struct GitCard {
+    path: String,
+    hunk: usize,
+    hash: u64,
+    at: egui::Pos2,
+}
+
 /// Draw one leaf pane: its tab strip and the editor for its active tab.
 /// Returns `true` when the user clicked/typed inside it (focus this pane).
 #[allow(clippy::too_many_arguments)]
@@ -8079,6 +8105,8 @@ fn draw_leaf(
     diag_cache: &mut std::collections::HashMap<String, (u64, f64, Vec<diag::Diag>)>,
     follow_cache: &mut std::collections::HashMap<String, (u64, u64, Vec<index::Follow>)>,
     editor_opts: &editor::Opts,
+    git_card: &mut Option<GitCard>,
+    status: &mut String,
 ) -> bool {
     let mut focus = false;
     if !leaf.tabs.is_empty() {
@@ -8394,6 +8422,157 @@ fn draw_leaf(
     if let Some(off) = goto_off {
         goto_requests.push((t.clone(), off));
     }
+
+    // ---- the "changed line" card, opened by clicking a git gutter mark ----
+    // The card names the change, shows both sides of it — what git has and
+    // what the buffer has — and offers to put it back, the way VS Code's
+    // gutter change menu does. A card is tied to the text it was opened
+    // against: once the buffer moves on, its diff is of lines that no longer
+    // exist, so it closes instead of answering against a stale picture.
+    if let Some((hi, at)) = leaf.editor.git_click.take() {
+        if pane_active && gptr.is_some_and(|g| hi < g.hunks.len()) {
+            *git_card = Some(GitCard {
+                path: t.clone(),
+                hunk: hi,
+                hash: h,
+                at,
+            });
+        }
+    }
+    if git_card
+        .as_ref()
+        .is_some_and(|c| c.path == t && pane_active && c.hash != h)
+    {
+        *git_card = None;
+    }
+    let card = git_card
+        .as_ref()
+        .filter(|c| c.path == t && pane_active && c.hash == h)
+        .and_then(|c| {
+            gptr?
+                .hunks
+                .get(c.hunk)
+                .cloned()
+                .map(|hk| (c.hunk, hk, c.at))
+        });
+    if let Some((_, hk, at)) = card {
+        let mut close = false;
+        let mut act_revert = false;
+        let base = git_baseline.get(&t).cloned().flatten();
+        let at_line = if hk.n_cur() > 0 {
+            hk.cur_start
+        } else {
+            hk.anchor().max(1)
+        };
+        // An Area, not a Window: the card belongs *beside the mark* that opened
+        // it (the way VS Code anchors its change menu to the line), it floats
+        // above every pane, and its buttons stay inside the window's edge.
+        egui::Area::new(egui::Id::new(("svboard-git-card", t.as_str())))
+            .fixed_pos(at + egui::Vec2::new(14.0, -12.0))
+            .order(egui::Order::Foreground)
+            .constrain(true)
+            .show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(th.sidebar)
+                    .stroke(egui::Stroke::new(1.0, th.border))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(420.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "line {at_line}: {}",
+                                    hk.summary()
+                                ))
+                                .strong()
+                                .color(th.text),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("✕").clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                if hk.n_base() > 0 {
+                                    ui.label(
+                                        egui::RichText::new("git has:")
+                                            .small()
+                                            .strong()
+                                            .color(th.dim),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(hk.base_text.clone())
+                                            .monospace()
+                                            .color(th.bad),
+                                    );
+                                }
+                                if hk.n_cur() > 0 {
+                                    ui.label(
+                                        egui::RichText::new("the buffer has:")
+                                            .small()
+                                            .strong()
+                                            .color(th.dim),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(hk.cur_text.clone())
+                                            .monospace()
+                                            .color(th.good),
+                                    );
+                                }
+                            });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            let word = if hk.n_cur() == 0 {
+                                "Restore removed lines"
+                            } else {
+                                "Revert change"
+                            };
+                            let r = ui.button(word).on_hover_text(if hk.n_cur() == 0 {
+                                "put the removed lines back, exactly as git has them"
+                            } else {
+                                "put this line back the way git has it"
+                            });
+                            if r.clicked() {
+                                act_revert = true;
+                            }
+                            if let Some(b) = &base {
+                                let r = ui.button("Revert all").on_hover_text(
+                                    "discard every change in this file and show git's version again",
+                                );
+                                if r.clicked() {
+                                    *text = b.clone();
+                                    dirty_since.insert(t.clone(), ctx.input(|i| i.time));
+                                    dirty.insert(t.clone());
+                                    *confirm_close = None;
+                                    let name = t.rsplit('/').next().unwrap_or(&t);
+                                    *status = format!(
+                                        "reverted every change in {name} — git's version is back"
+                                    );
+                                    *git_card = None;
+                                    ctx.request_repaint();
+                                }
+                            }
+                        });
+                    });
+            });
+        if act_revert {
+            *text = git::revert(text, &hk);
+            dirty_since.insert(t.clone(), ctx.input(|i| i.time));
+            dirty.insert(t.clone());
+            *confirm_close = None;
+            *status = format!("reverted the change on line {at_line} in {t}");
+            *git_card = None;
+            ctx.request_repaint();
+        } else if close {
+            *git_card = None;
+        }
+    }
+
     if changed {
         // restart the afterDelay timer on every edit (like VS Code)
         dirty_since.insert(t.clone(), ctx.input(|i| i.time));
@@ -19339,6 +19518,103 @@ mod gate_detail_tests {
             "the ✕ closed the tab it belongs to: {:?}",
             a.open_files
         );
+    }
+
+    /// The git gutter is not only decoration: clicking the column beside a
+    /// changed line opens a card that names the line, shows both sides of the
+    /// change, and offers to put it back. Clicking Revert restores git's line
+    /// into the buffer — and leaves the file dirty, because the undo is itself
+    /// an unsaved change.
+    #[test]
+    fn clicking_a_gutter_mark_opens_a_card_that_can_put_the_change_back() {
+        let mut a = App::blank();
+        a.center = Center::Source;
+        let pane = a.root.id();
+        a.open_files = vec!["m.sv".to_string()];
+        {
+            let l = a.root.find_leaf_mut(pane).unwrap();
+            l.tabs = a.open_files.clone();
+            l.active_tab = Some("m.sv".into());
+        }
+        a.src_cache.insert(
+            "m.sv".to_string(),
+            "module m;\n  assign a = 2;\nendmodule\n".to_string(),
+        );
+        // the pristine version draw_leaf consults when there is no gutter yet
+        a.git_baseline.insert(
+            "m.sv".to_string(),
+            Some("module m;\n  assign a = 1;\nendmodule\n".to_string()),
+        );
+
+        let ctx = Context::default();
+        let run = |a: &mut App, evs: Vec<egui::Event>| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 380.0))),
+                    events: evs,
+                    ..Default::default()
+                },
+                |ui| {
+                    a.render_panes(ui, &ctx);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        let warn = theme::Theme::dark().warn;
+        let first = run(&mut a, vec![]);
+        let stripe = first
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == warn && r.rect.width() < 10.0 => Some(r.rect),
+                _ => None,
+            })
+            .min_by(|x, y| x.min.x.total_cmp(&y.min.x))
+            .expect("the changed line has a git mark");
+        // the gutter column beside the stripe is the target, as hover showed
+        let aim = Pos2::new(stripe.center().x + 3.0, stripe.center().y);
+        run(&mut a, vec![egui::Event::PointerMoved(aim)]);
+        run(&mut a, left_click(aim));
+        let card = run(&mut a, vec![]);
+        let said = words(&card);
+        for want in [
+            "Revert change",
+            "git has:",
+            "the buffer has:",
+            "changed 1 line",
+        ] {
+            assert!(
+                said.iter().any(|s| s.contains(want)),
+                "the card should say {want}: {said:?}"
+            );
+        }
+        let btn = spot(&card, "Revert change").expect("the revert button is on the card");
+        run(&mut a, left_click(btn));
+        assert_eq!(
+            a.src_cache["m.sv"], "module m;\n  assign a = 1;\nendmodule\n",
+            "git's line is back in the buffer"
+        );
+        assert!(a.dirty.contains("m.sv"), "putting it back is unsaved work");
+        assert!(a.status.contains("reverted"), "and the status bar says so");
+
+        // answering the card closes it — and the marks follow the new text:
+        // the reverted line matches git again, so no stripe remains
+        let after = run(&mut a, vec![]);
+        assert!(
+            !words(&after).iter().any(|s| s == "Revert change"),
+            "an answered card is a closed card"
+        );
+        let marks: Vec<egui::Rect> = after
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == warn && r.rect.width() < 10.0 => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        assert!(marks.is_empty(), "the change is gone, so its mark is gone");
     }
 
     /// Dragging a tab into the other pane, through real pointer events: the target is

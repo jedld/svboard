@@ -1359,6 +1359,10 @@ pub struct EditorState {
     /// every repaint of a held-open menu is a request per frame, so the answer is kept
     /// for the life of that menu and dropped when it closes.
     clip_cache: Option<Option<String>>,
+    /// Set when the reader clicks a git change mark in the gutter: which change
+    /// (index into the gutter's hunks) and where the click landed, so the app
+    /// can open the diff card beside the mark. The app takes it every frame.
+    pub git_click: Option<(usize, egui::Pos2)>,
 }
 
 impl Default for EditorState {
@@ -1379,6 +1383,7 @@ impl Default for EditorState {
             focus_goto: false,
             scroll_to: None,
             clip_cache: None,
+            git_click: None,
         }
     }
 }
@@ -1950,6 +1955,9 @@ pub fn show(
     // the shown lines that need a mark on the overview rail.
     let mut diag_hits: Vec<(Rect, Vec<String>)> = Vec::new();
     let mut diag_rail: Vec<usize> = Vec::new();
+    // Hovered git change marks: (rect, what the change is), so a tip naming
+    // the change floats after the scroll area, like the syntax tips do.
+    let mut git_tips: Vec<(Rect, String)> = Vec::new();
     // Wrap on → only a vertical scrollbar (lines fit the pane width); wrap off
     // → allow horizontal scrolling for long lines.
     let scroll = if st.word_wrap {
@@ -2461,6 +2469,53 @@ pub fn show(
                             red,
                         );
                     }
+                    // 5) the clickable claim on each change. The stripe itself is
+                    // 4 px — too fine to aim at — so the click target is the
+                    // gutter column beside the whole changed region, the same
+                    // claim VS Code puts on those lines. Hover says what the
+                    // change is; click asks the app for the card that shows the
+                    // diff and can put the change back.
+                    let col_x = origin.x - gutter_w + 1.0;
+                    for (hi, hk) in g.hunks.iter().enumerate() {
+                        // the lines the region covers; a removal hangs on the
+                        // line it follows (0 at the top of the file → line 1)
+                        let (from, to) = if hk.n_cur() > 0 {
+                            (hk.cur_start, hk.cur_end)
+                        } else {
+                            let a = hk.anchor().max(1);
+                            (a, a)
+                        };
+                        let (mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY);
+                        for (ln, y, h) in &line_y {
+                            if *ln >= from && *ln <= to {
+                                y0 = y0.min(*y);
+                                y1 = y1.max(*y + *h);
+                            }
+                        }
+                        if y1 <= clip.top() || y0 >= clip.bottom() {
+                            continue;
+                        }
+                        let r =
+                            Rect::from_min_max(Pos2::new(col_x, y0), Pos2::new(col_x + 9.0, y1));
+                        let over = ppos.is_some_and(|p| r.contains(p));
+                        if !over {
+                            continue;
+                        }
+                        // widen the mark while the pointer holds it: the target
+                        // has to show its own edges, not just sit under the cursor
+                        let col = if hk.n_base() == 0 {
+                            green
+                        } else if hk.n_cur() == 0 {
+                            red
+                        } else {
+                            yellow
+                        };
+                        ui.painter().rect_filled(r, 1.0, col.linear_multiply(0.35));
+                        git_tips.push((r, hk.summary()));
+                        if pclicked && let Some(p) = ppos {
+                            st.git_click = Some((hi, p));
+                        }
+                    }
                 }
 
                 // red ticks on the overview rail: a syntax error stays findable
@@ -2532,6 +2587,34 @@ pub fn show(
                         });
                 });
         }
+    }
+
+    // A hovered change mark says what the change is, in words, and that a click
+    // opens it — the same floating Area trick as the syntax tip, so it clears the
+    // pane above it and takes no click from the text underneath.
+    if let Some(p) = ppos
+        && let Some((_, s)) = git_tips.iter().find(|(r, _)| r.contains(p))
+    {
+        egui::Area::new(egui::Id::new(("svboard-git-tip", path.to_string())))
+            .fixed_pos(p + Vec2::new(12.0, 14.0))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .constrain(true)
+            .show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(th.sidebar)
+                    .stroke(Stroke::new(1.0, th.border))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(s).strong().color(th.text));
+                        ui.label(
+                            egui::RichText::new("click to see the diff")
+                                .small()
+                                .color(th.dim),
+                        );
+                    });
+            });
     }
 
     // ---- the right-click menu. The three clipboard words lead, as they do in every text
@@ -4100,5 +4183,126 @@ mod tests {
             diag_at(&hits, Pos2::new(dot.x, mid.y + 20.0)).is_none(),
             "one row down there is nothing to say"
         );
+    }
+
+    /// The 4 px git stripe is too fine to aim at, so each changed region also
+    /// carries a wide clickable claim in the gutter column beside it. Hovering
+    /// that claim widens the mark and says what the change is; clicking it
+    /// reports which change was clicked, which is what opens the diff card.
+    #[test]
+    fn clicking_the_git_claim_names_the_change_it_wants_a_card_for() {
+        let th = Theme::dark();
+        let ctx = egui::Context::default();
+        let base = "module m;\n  assign a = 1;\nendmodule\n";
+        let src = "module m;\n  assign a = 2;\nendmodule\n";
+        let g = crate::git::gutter(base, src);
+        assert_eq!(g.hunks.len(), 1, "one changed line is one change");
+
+        let mut st = EditorState::default();
+        let mut text = src.to_string();
+        let mut run = |pointer: Option<Pos2>, click: bool, st: &mut EditorState| {
+            let mut events = Vec::new();
+            if let Some(p) = pointer {
+                events.push(egui::Event::PointerMoved(p));
+                if click {
+                    events.push(egui::Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+            }
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(520.0, 320.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut goto = None;
+                    let mut folded = std::collections::BTreeSet::new();
+                    show(
+                        ui,
+                        &th,
+                        st,
+                        "m.sv",
+                        &mut text,
+                        0,
+                        true,
+                        Some(&g),
+                        &[],
+                        &[],
+                        &[],
+                        &mut goto,
+                        &[],
+                        &mut folded,
+                        &Opts::default(),
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let rects_of = |out: &egui::FullOutput, col: Color32| -> Vec<Rect> {
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill == col => Some(r.rect),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // the plain mark first: the yellow stripe on the changed line (the
+        // overview rail mirrors it on the right, so keep the left one)
+        let out = run(None, false, &mut st);
+        let stripe = rects_of(&out, th.warn)
+            .into_iter()
+            .min_by(|a, b| a.min.x.total_cmp(&b.min.x))
+            .expect("the changed line has a mark");
+
+        // hovering the gutter column beside it widens the mark and names it.
+        // The widened box shows the same frame the pointer moves; the tip is
+        // an Area, so its words land in the next frame's output — like every
+        // tooltip egui draws.
+        let aim = Pos2::new(stripe.center().x + 3.0, stripe.center().y);
+        let out = run(Some(aim), false, &mut st);
+        let said: Vec<String> = run(Some(aim), false, &mut st)
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            said.iter().any(|s| s == "changed 1 line"),
+            "the hover says what the change is: {said:?}"
+        );
+        assert!(
+            said.iter().any(|s| s == "click to see the diff"),
+            "and that a click opens it"
+        );
+        assert!(
+            !rects_of(&out, th.warn).iter().any(|r| r.width() > 5.0),
+            "the stripe itself is still thin — the widened target is its own box"
+        );
+        assert!(
+            rects_of(&out, th.warn.linear_multiply(0.35))
+                .iter()
+                .any(|r| r.width() >= 9.0),
+            "the claim under the pointer is a whole gutter column wide"
+        );
+
+        // clicking it tells the app which change to put a card up for
+        let out = run(Some(aim), true, &mut st);
+        let (hi, pos) = st.git_click.take().expect("the click reports its change");
+        assert_eq!(hi, 0, "the only change in this file");
+        assert_eq!(pos, aim);
+        let _ = out;
     }
 }

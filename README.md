@@ -202,7 +202,7 @@ Where the gaps are known they stay in the test suite instead of being deleted fr
   that crosses a clock edge, a `100 ns` trace sampled every 10 ns). The one that does not is `tlfsm.v`, whose
   40-cycle trace depends on *when a level-sensitive process is re-entered*; it stays in the suite as a
   written-down record of that gap, with what it needs named in `SIMULATION_PARITY_PLAN.md`.
-- **`cargo test`** is 706 unit and GUI tests (25 of them the Icarus comparisons, which need `iverilog` and are
+- **`cargo test`** is 715 unit and GUI tests (25 of them the Icarus comparisons, which need `iverilog` and are
   skipped unless a suite asks for them). The GUI tests drive the real widgets — menus, tabs, drag, the tree —
   through egui, which is why the label-placement and layout rules above are enforced by assertions rather than
   by someone looking at pictures.
@@ -935,6 +935,14 @@ rail next to the scrollbar so edits are visible even when scrolled away. The
 baseline comes from the git index (falling back to `HEAD`); untracked files show
 no gutter. Markers refresh when you reopen a tab or save the file.
 
+The marks are also a **target**: hovering the gutter column beside a changed
+region widens the mark and names the change, and clicking it opens a card
+beside the mark showing both sides — what git has in red, what the buffer has
+in green — with **Revert change** to put that one region back as git has it
+(**Restore removed lines** for a removal) and **Revert all** to discard every
+change in the file. Reverting leaves the file dirty, and a card whose buffer
+has been edited since it opened closes rather than act on stale text.
+
 ### Creating and editing files
 - In the Explorer, click **New file** (or **New folder**) and a name box appears **in the tree**,
   inside the folder the new file will land in — no dialog, no field somewhere else in the panel.
@@ -1643,7 +1651,7 @@ make ci                  # the whole required sequence, exactly as CI runs it
 `main`; a `v*` tag runs `.github/workflows/release.yml` instead, which builds the
 downloadable artifacts from that tag and checks them before publishing (see
 [Prebuilt binaries](#prebuilt-binaries)).
-Current counts: 706 unit tests (`cargo test`; 25 of them the Icarus comparisons, skipped
+Current counts: 715 unit tests (`cargo test`; 25 of them the Icarus comparisons, skipped
 without `iverilog`), 7 fast + 15 extended differential fixtures, twenty-four
 capstone fixtures (an RV32I baseline, bus wait states, reset during execution, a
 276-word program, RV32M twice, RV32M with an idle external co-processor attached, two
