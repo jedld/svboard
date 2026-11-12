@@ -4021,12 +4021,22 @@ impl App {
 
     /// Switching to a Verilog tab makes it the design automatically; failures
     /// only update the status line and keep the previous design running.
+    ///
+    /// A tab that is already one of the sources of the design on screen is not a new design: it
+    /// is a piece of the one that is there. Re-loading it alone would throw the rest of the
+    /// hierarchy away — the session restore hit exactly that, coming back with `top.sv` +
+    /// `part.sv` open and `part.sv` active, which turned a two-module board into a one-module
+    /// board and re-resolved every waveform row against the smaller model. Reading a sibling
+    /// source is what drilling into a child on the board is for.
     fn auto_load_active_tab(&mut self) {
         let Some(t) = self.active_tab.clone() else {
             return;
         };
         let is_hdl = t.ends_with(".sv") || t.ends_with(".v");
-        if !is_hdl || (self.loaded && self.cur_key.as_deref() == Some(t.as_str())) {
+        if !is_hdl
+            || (self.loaded && self.cur_key.as_deref() == Some(t.as_str()))
+            || self.files.iter().any(|f| f == &t)
+        {
             return;
         }
         if self.dirty.contains(&t) {
@@ -21764,6 +21774,138 @@ b11111111 \"
             .get(a.sim.top)
             .map(|s| s.module.clone())
             .unwrap_or_default()
+    }
+
+    /// A session names a whole design (a filelist, or several sources) and, separately, which of
+    /// its files was up in the editor. Restoring must take the design from the session: if opening
+    /// the remembered *tab* re-loads just that one file, the hierarchy the session named is gone,
+    /// the top becomes whatever that one file holds, and the waveform rows resolved against it.
+    #[test]
+    fn a_restored_session_keeps_the_design_it_named_rather_than_the_active_tab_s_file() {
+        let dir = tree_project("designrestore");
+        let top = dir.join("top.sv");
+        let part = dir.join("part.sv");
+        std::fs::write(
+            &top,
+            "module alpha(input clk, input [3:0] d, output reg [3:0] q);\n\
+             \x20 part u(.clk(clk), .d(d), .q(q));\n\
+             endmodule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &part,
+            "module part(input clk, input [3:0] d, output reg [3:0] q);\n\
+             \x20 always @(posedge clk) q <= q + d;\n\
+             endmodule\n",
+        )
+        .unwrap();
+        let (top, part) = (
+            top.to_string_lossy().to_string(),
+            part.to_string_lossy().to_string(),
+        );
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        assert!(
+            a.load_files(&[top.clone(), part.clone()], &top),
+            "the two-file design elaborates: {}",
+            a.status
+        );
+        a.open_file_tab(&top);
+        a.open_file_tab(&part);
+        a.active_tab = Some(part.clone());
+        // the name the panel itself writes: `<scope path>.<signal>`, the scope path of the
+        // instance the signal lives in
+        let row = {
+            let sc = a
+                .sim
+                .scopes
+                .iter()
+                .find(|x| x.module == "part")
+                .expect("the child scope exists");
+            format!("{}.q", sc.path)
+        };
+        let loc = a.loc_by_name(&row).expect("the row resolves by that name");
+        a.add_watch(loc, row.clone());
+        assert_eq!(a.watches.len(), 1, "the row is on the panel");
+        a.save_session();
+
+        let mut b = App::blank();
+        b.open_folder(dir.clone());
+        // the frame loop runs this whenever the active tab changes — and a restore changes it
+        b.auto_load_active_tab();
+        assert_eq!(
+            b.files.len(),
+            2,
+            "the design the session named is still the whole design: {:?}",
+            b.files
+        );
+        assert_eq!(
+            top_module(&b),
+            "alpha",
+            "the design the session named comes back, not just the file that was on screen"
+        );
+        assert_eq!(
+            b.watches
+                .iter()
+                .map(|w| w.name.clone())
+                .collect::<Vec<_>>(),
+            vec![row],
+            "and the waveform row comes back resolved against that design"
+        );
+    }
+
+    /// The rule behind that restore bug, stated once: a tab which is one of the sources of the
+    /// design on screen is a piece of that design, not a different design. Switching to it must
+    /// not re-elaborate the design from that file alone. A tab for a source that is *not* part of
+    /// the design still switches designs, which is what the feature is for.
+    #[test]
+    fn a_tab_that_is_part_of_the_design_on_screen_does_not_become_the_whole_design() {
+        let dir = tree_project("membertab");
+        let top = dir.join("top.sv");
+        let part = dir.join("part.sv");
+        let solo = dir.join("solo.sv");
+        std::fs::write(
+            &top,
+            "module alpha(input clk, input [3:0] d, output reg [3:0] q);\n\
+             \x20 part u(.clk(clk), .d(d), .q(q));\n\
+             endmodule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &part,
+            "module part(input clk, input [3:0] d, output reg [3:0] q);\n\
+             \x20 always @(posedge clk) q <= q + d;\n\
+             endmodule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &solo,
+            "module solo(input clk, output reg q); always @(posedge clk) q <= ~q; endmodule\n",
+        )
+        .unwrap();
+        let (top, part, solo) = (
+            top.to_string_lossy().to_string(),
+            part.to_string_lossy().to_string(),
+            solo.to_string_lossy().to_string(),
+        );
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        assert!(
+            a.load_files(&[top.clone(), part.clone()], &top),
+            "{}",
+            a.status
+        );
+        a.open_file_tab(&part);
+        a.last_tab = None; // the frame loop compares this to decide whether to auto-load
+        a.auto_load_active_tab();
+        assert_eq!(top_module(&a), "alpha", "the board is still the hierarchy");
+        assert_eq!(a.files.len(), 2, "and both sources are still in the design");
+
+        // a source that belongs to no design on screen still becomes the design
+        a.open_file_tab(&solo);
+        a.auto_load_active_tab();
+        assert_eq!(top_module(&a), "solo", "as advertised: {}", a.status);
+        assert_eq!(a.files.len(), 1);
     }
 
     /// The bug: the Open Folder dialog moved the root and left everything else alone, so the

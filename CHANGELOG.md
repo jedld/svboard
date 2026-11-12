@@ -37,6 +37,18 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Fixed
 
+- **A session came back with less design than it had saved.** `top.sv` + `part.sv` open with
+  `part.sv` on screen, session saved; reopen the folder and the status line read `loaded part.sv —
+  top: part`. The restore had loaded the design the session named, and then the frame loop noticed
+  that the active tab had changed and did what it is designed to do when you click a Verilog tab —
+  make that file the design — which re-elaborated from `part.sv` alone. The hierarchy was gone, the
+  top became whichever module that one file holds, and the waveform rows were re-resolved against the
+  smaller model, so a row like `alpha.u.q` had nothing to name. The same rule decides it now: a tab
+  that is one of the *sources of the design on screen* is a piece of that design, not a different
+  design, so switching to it changes what you are reading, not what is simulated — reading a sibling
+  source is what drilling into a child on the board is for. A tab for a source that belongs to no
+  design on screen still becomes the design, which is what the feature is for and is tested both
+  ways.
 - **A headless check that looked at nothing reported success.** `svboard --check <path>` reads the
   file, elaborates, prints a report and exits; the exit was hard-coded to 0, so a typo in the path
   printed `scopes: 0  sigs: 0 boxes: 0 wires: 0` and a green light — and `--check
