@@ -898,6 +898,10 @@ struct App {
     /// only way to return a run to where it was.
     checkpoint: Option<serde_json::Value>,
     show_waves: bool,
+    /// The waveform panel's last address: docked along the bottom, or in its own
+    /// window. The panel is one body drawn in either place (`waves_panel_body`);
+    /// this only says which panel carries it this frame.
+    waves_detached: bool,
     pref_light: bool,
     theme_dirty: bool,
     // embedded OS terminal (VS Code integrated terminal) with tab support
@@ -1131,6 +1135,7 @@ impl App {
             edit_modal: None,
             checkpoint: None,
             show_waves: true,
+            waves_detached: false,
             pref_light: false,
             theme_dirty: false,
             dirty_since: Default::default(),
@@ -4974,6 +4979,7 @@ impl App {
             show_browser: self.show_browser,
             show_console: self.show_console,
             show_waves: self.show_waves,
+            waves_detached: self.waves_detached,
             show_inspector: self.show_inspector,
             show_board: self.show_board,
             show_extensions: self.show_extensions,
@@ -5012,6 +5018,7 @@ impl App {
         self.show_browser = s.show_browser;
         self.show_console = s.show_console;
         self.show_waves = s.show_waves;
+        self.waves_detached = s.waves_detached;
         self.show_inspector = s.show_inspector;
         self.show_board = s.show_board;
         self.show_extensions = s.show_extensions;
@@ -11347,366 +11354,39 @@ impl eframe::App for App {
                 });
         }
 
-        // ---- waveform panel (drag its top edge to resize) ----
-        if self.show_waves {
+        // ---- waveform panel (drag its top edge to resize; `detach` sends the
+        // same panel — header, tools, keys and all — into a window of its own) ----
+        if self.show_waves && !self.waves_detached {
             egui::Panel::bottom("waves")
                 .frame(fr(th.editor, 8, 4).stroke(Stroke::new(1.0, th.border)))
                 .resizable(true)
                 .default_size(180.0)
                 .size_range(60.0..=900.0)
-                .show_inside(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        header(ui, &th, "WAVEFORMS");
-                        if !self.watches.is_empty() {
-                            let ev: usize = self.watches.iter().map(|w| w.ev.len()).sum();
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} traces · {} recorded changes",
-                                    self.watches.len(),
-                                    ev
-                                ))
-                                .small()
-                                .color(th.dim),
-                            );
-                            let dropped: usize = self.watches.iter().map(|w| w.dropped).sum();
-                            if dropped > 0 {
-                                ui.label(
-                                    egui::RichText::new(format!("{dropped} older changes dropped"))
-                                        .small()
-                                        .color(th.warn),
-                                )
-                                .on_hover_text(
-                                    "The panel keeps a fixed number of changes per trace and \
-                                     discards the oldest ones. It says so rather than quietly \
-                                     showing a shorter history: clear signals you are not using, \
-                                     or export what you have (Export VCD) and re-run.",
-                                );
-                            }
-                        }
-                        if let Some(p) = self.wave_file.clone() {
-                            // say what is on screen: a panel showing someone
-                            // else's file must not look like a live capture
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "reading {}",
-                                    p.rsplit('/').next().unwrap_or(&p)
-                                ))
-                                .small()
-                                .color(th.warn),
-                            )
-                            .on_hover_text(
-                                "These rows were read out of a file. They zoom, mark, search and \n\
-                                 print like rows the panel recorded itself, but they are not \n\
-                                 wired to the running design: watching a signal, exporting, or \n\
-                                 re-reading the file from the design's rows waits until live.",
-                            );
-                            if ui
-                                .small_button("live")
-                                .on_hover_text(
-                                    "go back to the running design's rows (they are kept, with \n\
-                                     everything already recorded in them)",
-                                )
-                                .clicked()
-                            {
-                                self.waves_back_to_live();
-                            }
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_button(ui, &th, Icon::Close, "Hide Waveforms", 22.0, None)
-                                .clicked()
-                            {
-                                self.show_waves = false;
-                                self.cfg.set(
-                                    true,
-                                    "window.showWaveforms",
-                                    Some(serde_json::json!(false)),
-                                );
-                            }
-                            if ui
-                                .small_button("clear")
-                                .on_hover_text("remove every signal from the waveform panel")
-                                .clicked()
-                            {
-                                self.watches.clear();
-                                self.wview.marker_fs = None;
-                                self.wview.ref_fs = None;
-                                self.wview.hits.clear();
-                                self.status = "waveforms cleared".into();
-                            }
-                            if let Some(m) = self.wview.marker_fs {
-                                let now = self.sim.time_fs_i64();
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "marker {} (Δ {})",
-                                        waves::fmt_t(m),
-                                        waves::fmt_t(m - now)
-                                    ))
-                                    .small()
-                                    .color(th.warn),
-                                )
-                                .on_hover_text(
-                                    "Right-click the waves to drop a marker; it snaps to the \
-                                     nearest transition of the trace you clicked. The value \
-                                     column then reads every trace at the marker. Click clear, \
-                                     or add a marker far to the right, to get rid of it.",
-                                );
-                            }
-                            if ui
-                                .small_button("follow")
-                                .on_hover_text(
-                                    "keep the newest edge of every trace at the right edge",
-                                )
-                                .clicked()
-                            {
-                                let now = self.wave_now_fs;
-                                self.wview.follow_now(now);
-                            }
-                            if ui
-                                .small_button("now")
-                                .on_hover_text(
-                                    "jump the window to the newest time the panel is showing",
-                                )
-                                .clicked()
-                            {
-                                let now = self.wave_now_fs;
-                                self.wview.jump_to(now);
-                            }
-                            if ui
-                                .small_button("fit")
-                                .on_hover_text(
-                                    "zoom so the whole recorded history of every trace fits",
-                                )
-                                .clicked()
-                            {
-                                let w = ui.available_width();
-                                self.wview.fit(&self.watches, w.max(200.0));
-                            }
-                            if icon_button(
-                                ui,
-                                &th,
-                                Icon::EdgePrev,
-                                "park the marker on the earlier change of any watch (,)",
-                                22.0,
-                                None,
-                            )
-                            .clicked()
-                            {
-                                self.jump_edge(true);
-                            }
-                            if icon_button(
-                                ui,
-                                &th,
-                                Icon::EdgeNext,
-                                "park the marker on the next change of any watch (.)",
-                                22.0,
-                                None,
-                            )
-                            .clicked()
-                            {
-                                self.jump_edge(false);
-                            }
-                            let marker = self.wview.marker_fs.is_some();
-                            if icon_button(
-                                ui,
-                                &th,
-                                Icon::Marker,
-                                "put a marker at the right edge of the window, or clear it (m)",
-                                22.0,
-                                if marker { Some(th.warn) } else { None },
-                            )
-                            .clicked()
-                            {
-                                self.toggle_marker();
-                            }
-                            if let Some(r) = self.wview.ref_fs {
-                                // the duration the two bars enclose, spelled out
-                                let (txt, tip) = match self.wview.marker_fs {
-                                    Some(m) => (
-                                        format!("\u{394} {}", waves::fmt_t(m - r)),
-                                        "Shift+right-click the waves to put a second, quieter bar down: \n\
-                                         the marker then measures from there to here, and the panel \n\
-                                         writes the duration between the two."
-                                            .to_string(),
-                                    ),
-                                    None => (
-                                        format!("measuring from {}", waves::fmt_t(r)),
-                                        "No marker yet: put one (m or right-click) to read the \n\
-                                         duration from this bar to the marker.".to_string(),
-                                    ),
-                                };
-                                ui.label(egui::RichText::new(txt).small().color(th.warn))
-                                    .on_hover_text(tip);
-                                if ui
-                                    .small_button("\u{394}\u{00d7}")
-                                    .on_hover_text("clear the measure-from bar")
-                                    .clicked()
-                                {
-                                    self.wview.ref_fs = None;
-                                }
-                            }
-                            let te = ui.add_sized(
-                                [78.0, 18.0],
-                                egui::TextEdit::singleline(&mut self.wave_goto)
-                                    .hint_text("time\u{2026}")
-                                    .font(egui::TextStyle::Monospace),
-                            );
-                            let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if enter || ui.small_button("go").clicked() {
-                                self.goto_wave_time();
-                            }
-                            if !self.wview.hits.is_empty() {
-                                let n = self.wview.hits.len();
-                                ui.label(
-                                    egui::RichText::new(format!("{n} marks"))
-                                        .small()
-                                        .color(th.warn),
-                                )
-                                .on_hover_text(
-                                    "Places where a watched row became the searched value, \n\
-                                     ticked along the bottom of the axis. The arrows step \n\
-                                     through them; clear them to search one at a time.",
-                                );
-                                if ui
-                                    .small_button("marks\u{00d7}")
-                                    .on_hover_text("clear the marks")
-                                    .clicked()
-                                {
-                                    self.wview.hits.clear();
-                                    self.status = "marks cleared".into();
-                                }
-                            }
-                            let se = ui.add_sized(
-                                [72.0, 18.0],
-                                egui::TextEdit::singleline(&mut self.wave_search)
-                                    .hint_text("value\u{2026}")
-                                    .font(egui::TextStyle::Monospace),
-                            );
-                            let sent =
-                                se.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            let marks = !self.wview.hits.is_empty();
-                            if ui
-                                .small_button("\u{25c0}")
-                                .on_hover_text(if marks {
-                                    "previous marked place"
-                                } else {
-                                    "previous place a watched row became this value"
-                                })
-                                .clicked()
-                            {
-                                if marks {
-                                    self.jump_wave_hit(true);
-                                } else {
-                                    self.search_wave(true);
-                                }
-                            }
-                            if ui
-                                .small_button("\u{25b6}")
-                                .on_hover_text(if marks {
-                                    "next marked place"
-                                } else {
-                                    "next place a watched row became this value"
-                                })
-                                .clicked()
-                            {
-                                if marks {
-                                    self.jump_wave_hit(false);
-                                } else {
-                                    self.search_wave(false);
-                                }
-                            }
-                            if sent
-                                || ui
-                                    .small_button("mark")
-                                    .on_hover_text(
-                                        "tick every place a watched row became this value. \n\
-                                         A value is matched however the row is printed, so \n\
-                                         0c, 8'h0c and 12 all find the same row, and x / z \n\
-                                         find the undefined ones.",
-                                    )
-                                    .clicked()
-                            {
-                                self.mark_wave_hits();
-                            }
-                            if icon_button(
-                                ui,
-                                &th,
-                                Icon::FileOpen,
-                                "open a VCD into the panel (one this program wrote, or another tool's)",
-                                22.0,
-                                if self.reading_file() { Some(th.warn) } else { None },
-                            )
-                            .clicked()
-                            {
-                                self.open_waves_dialog();
-                            }
-                            if self.wave_file.is_none()
-                                && icon_button(
-                                    ui,
-                                    &th,
-                                    Icon::Export,
-                                    "write these traces out as a VCD (next to the design)",
-                                    22.0,
-                                    None,
-                                )
-                                .clicked()
-                            {
-                                self.export_waves_vcd();
-                            }
-                            if icon_button(ui, &th, Icon::ZoomIn, "Zoom in (Ctrl+wheel)", 22.0, None)
-                                .clicked()
-                            {
-                                self.wview.zoom_by(2.0);
-                            }
-                            if icon_button(
-                                ui,
-                                &th,
-                                Icon::ZoomOut,
-                                "Zoom out (Ctrl+wheel)",
-                                22.0,
-                                None,
-                            )
-                            .clicked()
-                            {
-                                self.wview.zoom_by(0.5);
-                            }
-                            if ui
-                                .small_button("row −")
-                                .on_hover_text("shorter rows (more traces visible)")
-                                .clicked()
-                            {
-                                let h = self.wview.row_h;
-                                self.wview.set_row_h(h - 2.0);
-                            }
-                            if ui
-                                .small_button("row +")
-                                .on_hover_text("taller rows (easier to read)")
-                                .clicked()
-                            {
-                                let h = self.wview.row_h;
-                                self.wview.set_row_h(h + 2.0);
-                            }
-                        });
-                    });
-                    // The panel is a real interaction target now: the wheel
-                    // scrolls time, Ctrl+wheel zooms, dragging pans, and the
-                    // name gutter opens each row's menu.
-                    let (resp, painter) = ui.allocate_painter(
-                        Vec2::new(ui.available_width(), ui.available_height().max(40.0)),
-                        Sense::click_and_drag(),
-                    );
-                    let geo = self.paint_waves(&resp, &painter);
-                    self.wave_hot = resp.rect;
-                    self.wave_px_per_fs = geo.px_per_fs;
-                    self.wave_plot_w = geo.plot.width();
-                    self.wave_now_fs = self
-                        .watches
-                        .iter()
-                        .filter_map(|w| w.last_t())
-                        .max()
-                        .unwrap_or(0);
-                    self.wave_navigate(&resp, &geo);
-                    self.wave_row_controls(&resp, &geo, &ctx);
-                });
+                .show_inside(ui, |ui| self.waves_panel_body(ui));
+        }
+        if self.show_waves && self.waves_detached {
+            let b = egui::ViewportBuilder::default()
+                .with_title("Waveforms")
+                .with_inner_size([860.0, 320.0])
+                .with_min_inner_size([360.0, 160.0]);
+            let dock_back = ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("svboard.waveforms"),
+                b,
+                |ui, _class| {
+                    let closed = ui.input(|i| i.viewport().close_requested());
+                    self.waves_panel_body(ui);
+                    // watching traces and stepping the clock are one job: the keys
+                    // belong to whichever window the reader is working in.
+                    self.clock_hotkeys(ui.ctx());
+                    closed
+                },
+            );
+            if dock_back {
+                // the window frame's close sends the panel back to the bottom dock;
+                // hiding a panel altogether stays the header's own ✕
+                self.waves_detached = false;
+                self.save_session();
+            }
         }
 
         // ---- the row-label editor, opened from a row's menu ----
@@ -12270,50 +11950,7 @@ impl eframe::App for App {
                 .collect();
         }
 
-        if !ctx.egui_wants_keyboard_input() {
-            ctx.input(|i| {
-                if i.key_pressed(egui::Key::Space) {
-                    self.running = !self.running;
-                }
-                // 1–9 throw the switches the board shows, in the order it lists them. The
-                // layout has advertised this since the beginning; until now the mouse was the
-                // only way that worked, which made walking a design through a few states a
-                // matter of hunting a two-pixel pin dot with the pointer.
-                for (n, k) in PIN_HOTKEYS.iter().enumerate() {
-                    if i.key_pressed(*k) {
-                        self.switch_input(n);
-                        break;
-                    }
-                }
-                if i.key_pressed(egui::Key::ArrowRight) {
-                    // Shift takes the half step: → is a full cycle, so the
-                    // chord has to be read first or it would also step whole.
-                    if i.modifiers.shift {
-                        self.step_half_cycle();
-                    } else {
-                        self.step_cycle();
-                    }
-                }
-                // The waveform keys are scoped to the pointer being over the
-                // panel: `,`, `.` and `m` are ordinary characters to a terminal
-                // or a form, so binding them globally would steal them.
-                if wave_key_hot(self.wave_hot, i.pointer.hover_pos()) {
-                    if i.key_pressed(egui::Key::Comma) {
-                        self.jump_edge(true);
-                    }
-                    if i.key_pressed(egui::Key::Period) {
-                        self.jump_edge(false);
-                    }
-                    if i.key_pressed(egui::Key::M) {
-                        self.toggle_marker();
-                    }
-                    if i.key_pressed(egui::Key::Home) {
-                        self.wview.follow_now(self.wave_now_fs);
-                        self.status = format!("following {}", waves::fmt_t(self.wave_now_fs));
-                    }
-                }
-            });
-        }
+        self.clock_hotkeys(&ctx);
     }
 }
 
@@ -14236,6 +13873,449 @@ impl App {
                         }
                     });
             });
+    }
+
+    /// The waveform panel: the header row of tools, the traces, and the keys
+    /// the panel owns. One body drawn in two places — the bottom dock and the
+    /// detached window (`waves_detached`) — so detaching cannot lose a button,
+    /// a hover or a keystroke.
+    fn waves_panel_body(&mut self, ui: &mut egui::Ui) {
+        let th = self.th;
+        ui.horizontal(|ui| {
+            header(ui, &th, "WAVEFORMS");
+            if !self.watches.is_empty() {
+                let ev: usize = self.watches.iter().map(|w| w.ev.len()).sum();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} traces · {} recorded changes",
+                        self.watches.len(),
+                        ev
+                    ))
+                    .small()
+                    .color(th.dim),
+                );
+                let dropped: usize = self.watches.iter().map(|w| w.dropped).sum();
+                if dropped > 0 {
+                    ui.label(
+                        egui::RichText::new(format!("{dropped} older changes dropped"))
+                            .small()
+                            .color(th.warn),
+                    )
+                    .on_hover_text(
+                        "The panel keeps a fixed number of changes per trace and \
+                         discards the oldest ones. It says so rather than quietly \
+                         showing a shorter history: clear signals you are not using, \
+                         or export what you have (Export VCD) and re-run.",
+                    );
+                }
+            }
+            if let Some(p) = self.wave_file.clone() {
+                // say what is on screen: a panel showing someone
+                // else's file must not look like a live capture
+                ui.label(
+                    egui::RichText::new(format!(
+                        "reading {}",
+                        p.rsplit('/').next().unwrap_or(&p)
+                    ))
+                    .small()
+                    .color(th.warn),
+                )
+                .on_hover_text(
+                    "These rows were read out of a file. They zoom, mark, search and \n\
+                     print like rows the panel recorded itself, but they are not \n\
+                     wired to the running design: watching a signal, exporting, or \n\
+                     re-reading the file from the design's rows waits until live.",
+                );
+                if ui
+                    .small_button("live")
+                    .on_hover_text(
+                        "go back to the running design's rows (they are kept, with \n\
+                         everything already recorded in them)",
+                    )
+                    .clicked()
+                {
+                    self.waves_back_to_live();
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button(ui, &th, Icon::Close, "Hide Waveforms", 22.0, None)
+                    .clicked()
+                {
+                    self.show_waves = false;
+                    self.cfg.set(
+                        true,
+                        "window.showWaveforms",
+                        Some(serde_json::json!(false)),
+                    );
+                }
+                // one panel, two addresses: the header carries it between the
+                // bottom dock and its own window without losing a row or a mark
+                if icon_button(
+                    ui,
+                    &th,
+                    Icon::Detach,
+                    if self.waves_detached {
+                        "put the waveform panel back at the bottom of the window"
+                    } else {
+                        "detach the waveform panel into a window of its own"
+                    },
+                    22.0,
+                    None,
+                )
+                .clicked()
+                {
+                    self.waves_detached = !self.waves_detached;
+                    self.save_session();
+                }
+                if ui
+                    .small_button("clear")
+                    .on_hover_text("remove every signal from the waveform panel")
+                    .clicked()
+                {
+                    self.watches.clear();
+                    self.wview.marker_fs = None;
+                    self.wview.ref_fs = None;
+                    self.wview.hits.clear();
+                    self.status = "waveforms cleared".into();
+                }
+                if let Some(m) = self.wview.marker_fs {
+                    let now = self.sim.time_fs_i64();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "marker {} (Δ {})",
+                            waves::fmt_t(m),
+                            waves::fmt_t(m - now)
+                        ))
+                        .small()
+                        .color(th.warn),
+                    )
+                    .on_hover_text(
+                        "Right-click the waves to drop a marker; it snaps to the \
+                         nearest transition of the trace you clicked. The value \
+                         column then reads every trace at the marker. Click clear, \
+                         or add a marker far to the right, to get rid of it.",
+                    );
+                }
+                if ui
+                    .small_button("follow")
+                    .on_hover_text(
+                        "keep the newest edge of every trace at the right edge",
+                    )
+                    .clicked()
+                {
+                    let now = self.wave_now_fs;
+                    self.wview.follow_now(now);
+                }
+                if ui
+                    .small_button("now")
+                    .on_hover_text(
+                        "jump the window to the newest time the panel is showing",
+                    )
+                    .clicked()
+                {
+                    let now = self.wave_now_fs;
+                    self.wview.jump_to(now);
+                }
+                if ui
+                    .small_button("fit")
+                    .on_hover_text(
+                        "zoom so the whole recorded history of every trace fits",
+                    )
+                    .clicked()
+                {
+                    let w = ui.available_width();
+                    self.wview.fit(&self.watches, w.max(200.0));
+                }
+                if icon_button(
+                    ui,
+                    &th,
+                    Icon::EdgePrev,
+                    "park the marker on the earlier change of any watch (,)",
+                    22.0,
+                    None,
+                )
+                .clicked()
+                {
+                    self.jump_edge(true);
+                }
+                if icon_button(
+                    ui,
+                    &th,
+                    Icon::EdgeNext,
+                    "park the marker on the next change of any watch (.)",
+                    22.0,
+                    None,
+                )
+                .clicked()
+                {
+                    self.jump_edge(false);
+                }
+                let marker = self.wview.marker_fs.is_some();
+                if icon_button(
+                    ui,
+                    &th,
+                    Icon::Marker,
+                    "put a marker at the right edge of the window, or clear it (m)",
+                    22.0,
+                    if marker { Some(th.warn) } else { None },
+                )
+                .clicked()
+                {
+                    self.toggle_marker();
+                }
+                if let Some(r) = self.wview.ref_fs {
+                    // the duration the two bars enclose, spelled out
+                    let (txt, tip) = match self.wview.marker_fs {
+                        Some(m) => (
+                            format!("\u{394} {}", waves::fmt_t(m - r)),
+                            "Shift+right-click the waves to put a second, quieter bar down: \n\
+                             the marker then measures from there to here, and the panel \n\
+                             writes the duration between the two."
+                                .to_string(),
+                        ),
+                        None => (
+                            format!("measuring from {}", waves::fmt_t(r)),
+                            "No marker yet: put one (m or right-click) to read the \n\
+                             duration from this bar to the marker.".to_string(),
+                        ),
+                    };
+                    ui.label(egui::RichText::new(txt).small().color(th.warn))
+                        .on_hover_text(tip);
+                    if ui
+                        .small_button("\u{394}\u{00d7}")
+                        .on_hover_text("clear the measure-from bar")
+                        .clicked()
+                    {
+                        self.wview.ref_fs = None;
+                    }
+                }
+                let te = ui.add_sized(
+                    [78.0, 18.0],
+                    egui::TextEdit::singleline(&mut self.wave_goto)
+                        .hint_text("time\u{2026}")
+                        .font(egui::TextStyle::Monospace),
+                );
+                let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if enter || ui.small_button("go").clicked() {
+                    self.goto_wave_time();
+                }
+                if !self.wview.hits.is_empty() {
+                    let n = self.wview.hits.len();
+                    ui.label(
+                        egui::RichText::new(format!("{n} marks"))
+                            .small()
+                            .color(th.warn),
+                    )
+                    .on_hover_text(
+                        "Places where a watched row became the searched value, \n\
+                         ticked along the bottom of the axis. The arrows step \n\
+                         through them; clear them to search one at a time.",
+                    );
+                    if ui
+                        .small_button("marks\u{00d7}")
+                        .on_hover_text("clear the marks")
+                        .clicked()
+                    {
+                        self.wview.hits.clear();
+                        self.status = "marks cleared".into();
+                    }
+                }
+                let se = ui.add_sized(
+                    [72.0, 18.0],
+                    egui::TextEdit::singleline(&mut self.wave_search)
+                        .hint_text("value\u{2026}")
+                        .font(egui::TextStyle::Monospace),
+                );
+                let sent =
+                    se.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let marks = !self.wview.hits.is_empty();
+                if ui
+                    .small_button("\u{25c0}")
+                    .on_hover_text(if marks {
+                        "previous marked place"
+                    } else {
+                        "previous place a watched row became this value"
+                    })
+                    .clicked()
+                {
+                    if marks {
+                        self.jump_wave_hit(true);
+                    } else {
+                        self.search_wave(true);
+                    }
+                }
+                if ui
+                    .small_button("\u{25b6}")
+                    .on_hover_text(if marks {
+                        "next marked place"
+                    } else {
+                        "next place a watched row became this value"
+                    })
+                    .clicked()
+                {
+                    if marks {
+                        self.jump_wave_hit(false);
+                    } else {
+                        self.search_wave(false);
+                    }
+                }
+                if sent
+                    || ui
+                        .small_button("mark")
+                        .on_hover_text(
+                            "tick every place a watched row became this value. \n\
+                             A value is matched however the row is printed, so \n\
+                             0c, 8'h0c and 12 all find the same row, and x / z \n\
+                             find the undefined ones.",
+                        )
+                        .clicked()
+                {
+                    self.mark_wave_hits();
+                }
+                if icon_button(
+                    ui,
+                    &th,
+                    Icon::FileOpen,
+                    "open a VCD into the panel (one this program wrote, or another tool's)",
+                    22.0,
+                    if self.reading_file() { Some(th.warn) } else { None },
+                )
+                .clicked()
+                {
+                    self.open_waves_dialog();
+                }
+                if self.wave_file.is_none()
+                    && icon_button(
+                        ui,
+                        &th,
+                        Icon::Export,
+                        "write these traces out as a VCD (next to the design)",
+                        22.0,
+                        None,
+                    )
+                    .clicked()
+                {
+                    self.export_waves_vcd();
+                }
+                if icon_button(ui, &th, Icon::ZoomIn, "Zoom in (Ctrl+wheel)", 22.0, None)
+                    .clicked()
+                {
+                    self.wview.zoom_by(2.0);
+                }
+                if icon_button(
+                    ui,
+                    &th,
+                    Icon::ZoomOut,
+                    "Zoom out (Ctrl+wheel)",
+                    22.0,
+                    None,
+                )
+                .clicked()
+                {
+                    self.wview.zoom_by(0.5);
+                }
+                if ui
+                    .small_button("row −")
+                    .on_hover_text("shorter rows (more traces visible)")
+                    .clicked()
+                {
+                    let h = self.wview.row_h;
+                    self.wview.set_row_h(h - 2.0);
+                }
+                if ui
+                    .small_button("row +")
+                    .on_hover_text("taller rows (easier to read)")
+                    .clicked()
+                {
+                    let h = self.wview.row_h;
+                    self.wview.set_row_h(h + 2.0);
+                }
+            });
+        });
+        // The panel is a real interaction target now: the wheel
+        // scrolls time, Ctrl+wheel zooms, dragging pans, and the
+        // name gutter opens each row's menu.
+        let (resp, painter) = ui.allocate_painter(
+            Vec2::new(ui.available_width(), ui.available_height().max(40.0)),
+            Sense::click_and_drag(),
+        );
+        let geo = self.paint_waves(&resp, &painter);
+        self.wave_hot = resp.rect;
+        self.wave_px_per_fs = geo.px_per_fs;
+        self.wave_plot_w = geo.plot.width();
+        self.wave_now_fs = self
+            .watches
+            .iter()
+            .filter_map(|w| w.last_t())
+            .max()
+            .unwrap_or(0);
+        self.wave_navigate(&resp, &geo);
+        self.wave_row_controls(&resp, &geo, ui.ctx());
+        self.wave_hotkeys(ui);
+    }
+
+    /// The clock keys: `Space` runs and pauses, `1`–`9` throw the switches the
+    /// board shows, `→` steps a cycle (Shift the half step). They work from
+    /// wherever the keys land — including the detached waveform window, where
+    /// the reader watches traces while still driving the clock.
+    fn clock_hotkeys(&mut self, ctx: &Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        ctx.input(|i| {
+            if i.key_pressed(egui::Key::Space) {
+                self.running = !self.running;
+            }
+            // 1–9 throw the switches the board shows, in the order it lists them. The
+            // layout has advertised this since the beginning; until now the mouse was the
+            // only way that worked, which made walking a design through a few states a
+            // matter of hunting a two-pixel pin dot with the pointer.
+            for (n, k) in PIN_HOTKEYS.iter().enumerate() {
+                if i.key_pressed(*k) {
+                    self.switch_input(n);
+                    break;
+                }
+            }
+            if i.key_pressed(egui::Key::ArrowRight) {
+                // Shift takes the half step: → is a full cycle, so the
+                // chord has to be read first or it would also step whole.
+                if i.modifiers.shift {
+                    self.step_half_cycle();
+                } else {
+                    self.step_cycle();
+                }
+            }
+        });
+    }
+
+    /// The GTKWave-style keys that belong to the waveform panel: `,` and `.` park
+    /// the marker on the previous / next change, `m` drops or clears one, `Home`
+    /// follows the newest edge. They stay scoped to the pointer being over the
+    /// panel — `,`, `.` and `m` are ordinary characters to a terminal or a form —
+    /// and they travel with the panel into a detached window: the hot rect and
+    /// the pointer are both in whichever window drew the panel this frame.
+    fn wave_hotkeys(&mut self, ui: &egui::Ui) {
+        let ctx = ui.ctx();
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        ctx.input(|i| {
+            if wave_key_hot(self.wave_hot, i.pointer.hover_pos()) {
+                if i.key_pressed(egui::Key::Comma) {
+                    self.jump_edge(true);
+                }
+                if i.key_pressed(egui::Key::Period) {
+                    self.jump_edge(false);
+                }
+                if i.key_pressed(egui::Key::M) {
+                    self.toggle_marker();
+                }
+                if i.key_pressed(egui::Key::Home) {
+                    self.wview.follow_now(self.wave_now_fs);
+                    self.status = format!("following {}", waves::fmt_t(self.wave_now_fs));
+                }
+            }
+        });
     }
 
     /// Paint the waveform panel and hand back the geometry it used, so the row
@@ -23450,6 +23530,50 @@ mod wave_panel_tests {
         let (out, geo) = painted(&mut app, 900.0, 200.0);
         assert_eq!(geo.rows.len(), 2);
         assert!(geo.rows[0].min.y < geo.rows[1].min.y);
+    }
+
+    /// The detached window and the dock carry the *same* panel body: header
+    /// tools, the marker readout, and the traces. With a plain headless
+    /// `Context` a new viewport embeds instead of becoming a real window —
+    /// which is exactly why one shared body, not two near-copies, is the
+    /// shape that cannot lose a tool when it detaches.
+    #[test]
+    fn the_panel_body_carries_its_tools_and_rows_to_any_window() {
+        let mut app = loaded();
+        app.add_watch(loc_of(&app, "clk"), "top.clk".into());
+        app.add_watch(loc_of(&app, "q"), "top.q".into());
+        app.wview.marker_fs = Some(5_000_000_000);
+        let ctx = Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 240.0))),
+                ..Default::default()
+            },
+            |ui| app.waves_panel_body(ui),
+        );
+        out.textures_delta.clear();
+        let drawn: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        for want in ["WAVEFORMS", "clear", "follow", "now", "fit"] {
+            assert!(
+                drawn.iter().any(|d| d == want),
+                "the header tools travel with the panel: {want} — got {drawn:?}"
+            );
+        }
+        assert!(
+            drawn.iter().any(|d| d.starts_with("marker")),
+            "the marker readout travels too"
+        );
+        assert!(
+            drawn.iter().any(|d| d.contains("clk")) && drawn.iter().any(|d| d.contains('q')),
+            "and so do the rows themselves"
+        );
     }
 
     #[test]

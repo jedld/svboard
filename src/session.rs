@@ -43,6 +43,10 @@ pub struct Session {
     pub show_browser: bool,
     pub show_console: bool,
     pub show_waves: bool,
+    /// Whether the waveform panel was last living in its own window rather than
+    /// docked along the bottom. Like `splitView`, this is window state, not a
+    /// setting: it describes where the panel was, not whether it is on.
+    pub waves_detached: bool,
     pub show_inspector: bool,
     pub show_board: bool,
     pub show_extensions: bool,
@@ -159,6 +163,7 @@ impl Session {
                 "browser": self.show_browser,
                 "console": self.show_console,
                 "waves": self.show_waves,
+                "wavesDetached": self.waves_detached,
                 "inspector": self.show_inspector,
                 "board": self.show_board,
                 "extensions": self.show_extensions,
@@ -199,6 +204,7 @@ impl Session {
             show_browser: boolean(p.get("browser"), true),
             show_console: boolean(p.get("console"), false),
             show_waves: boolean(p.get("waves"), true),
+            waves_detached: boolean(p.get("wavesDetached"), false),
             show_inspector: boolean(p.get("inspector"), true),
             show_board: boolean(p.get("board"), false),
             show_extensions: boolean(p.get("extensions"), false),
@@ -354,6 +360,7 @@ mod tests {
         let s = Session {
             design: vec!["top.sv".into()],
             show_waves: false,
+            waves_detached: true,
             ..Default::default()
         };
         Session::save(&d, &s).expect("save");
@@ -382,6 +389,7 @@ mod tests {
     fn defaults_when_fields_absent() {
         let got = Session::from_json("{}").expect("empty parses");
         assert!(got.show_inspector); // panels default visible
+        assert!(!got.waves_detached); // a session predating detach loads docked
         assert!(got.waveforms.is_empty());
         assert_eq!(got.active_file, None);
     }

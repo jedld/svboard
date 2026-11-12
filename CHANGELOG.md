@@ -11,6 +11,19 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ## [Unreleased]
 
+### Added
+
+- **The waveform panel detaches.** A detach button in the panel's header sends the
+  panel — header tools, marker readout and traces, one shared body with the dock —
+  into a window of its own: a second monitor, or the board and the traces side by
+  side, at full height. The keys travel with it: `Space`, `→` and `1`–`9` drive the
+  clock there as they do in the main window, and `,`, `.`, `m` and `Home` still mark
+  edges while the pointer is over the traces, so watching from the window and
+  stepping the design are one job. Closing the window's frame sends the panel back
+  to the dock; the header's ✕ still hides the panel itself. The address is kept in
+  the project session (`panels.wavesDetached`), and where multiple windows are not
+  available the detached panel floats inside the window instead of vanishing.
+
 ### Fixed
 
 - **Tab reaches the shell in the embedded terminal.** egui walks keyboard focus on

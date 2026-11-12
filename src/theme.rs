@@ -259,6 +259,8 @@ pub enum Icon {
     EdgePrev,
     EdgeNext,
     Marker,
+    /// a panel moving out: outlined box plus an arrow to the upper-right corner
+    Detach,
 }
 
 /// Draw `icon` centered in `r`.
@@ -559,6 +561,19 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, col: Color32, bg: Colo
                 st,
                 egui::StrokeKind::Middle,
             );
+        }
+        Icon::Detach => {
+            // a docked panel (outlined box, lower left) with an arrow pointing
+            // out past the upper-right corner: this panel is going to its own window
+            p.rect_stroke(
+                Rect::from_min_max(pt(-0.8, -0.1), pt(0.1, 0.8)),
+                1.0,
+                st,
+                egui::StrokeKind::Middle,
+            );
+            line(pt(-0.25, 0.45), pt(0.75, -0.55));
+            line(pt(0.25, -0.55), pt(0.75, -0.55));
+            line(pt(0.75, -0.55), pt(0.75, -0.05));
         }
         Icon::CodeBoard => {
             // code, drawn as lines of text; the board, drawn as a chip with pins
