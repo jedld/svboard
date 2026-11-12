@@ -1283,7 +1283,57 @@ fn clipboard_text() -> Option<String> {
 // --------------------------------------------------------------- the widget
 
 /// Editor UI state that persists between frames (shared by all open files).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug)]/// The editor's gutter strip: how wide it is, and where its two columns sit, as offsets
+/// measured leftwards from the text's own left edge. Both columns come out of the same
+/// numbers, which is the point: the line-number column widens with the font (more pixels per
+/// digit) and the fold chevron has to widen with it. The old fixed offsets — a number ending
+/// 10 px left of the text and a chevron centred 30 px left of it — put the chevron on top of
+/// a two-digit line number at the default font, and further onto it at every larger one.
+pub struct Gutter {
+    /// Total width of the strip; the text begins this far right of the strip's left edge.
+    pub w: f32,
+    /// Right edge of the line number, which is drawn right-aligned here.
+    pub num_right: f32,
+    /// Centre of the fold chevron (and of its clickable box).
+    pub chevron: f32,
+    /// Width of the chevron's clickable box.
+    pub chevron_w: f32,
+}
+
+/// How far a column of `digits` line numbers reaches at font `size`. The estimate is the one
+/// the layout has always used; it is a function rather than an expression inside the layout so a
+/// test can ask the layout the same question it was asked.
+pub fn number_column_w(digits: usize, size: f32) -> f32 {
+    digits.max(1) as f32 * size * 0.62
+}
+
+/// `digits` is how many characters the last line number needs, `size` the editor font.
+pub fn gutter_layout(digits: usize, size: f32, folds: bool) -> Gutter {
+    let text_pad = 10.0; // between the number and the line it numbers
+    let num_left = text_pad + number_column_w(digits, size);
+    if !folds {
+        return Gutter {
+            w: num_left + 12.0,
+            num_right: text_pad,
+            chevron: 0.0,
+            chevron_w: 0.0,
+        };
+    }
+    // The chevron glyph is drawn at 0.8 × the editor font, so its box is sized from the font
+    // too — never narrower than the 16 px box it has always had, so ordinary sizes look the
+    // same as before.
+    let chevron_w = (size * 1.3).max(16.0);
+    let gap = 6.0; // between the number column and the chevron box
+    let chevron = num_left + gap + chevron_w / 2.0;
+    Gutter {
+        w: chevron + chevron_w / 2.0 + 6.0,
+        num_right: text_pad,
+        chevron,
+        chevron_w,
+    }
+}
+
+
 pub struct EditorState {
     pub find_open: bool,
     pub replace_open: bool,
@@ -1857,13 +1907,11 @@ pub fn show(
     let size = st.font_size;
     let lines = buf.matches('\n').count() + 1;
     let digits = lines.to_string().len().max(2);
-    // widen the gutter when folds are present so chevron marks don't overlap
-    // the number column (VS Code reserves a gutter strip for fold controls).
-    let gutter_w = if regions.is_empty() {
-        digits as f32 * size * 0.62 + 22.0
-    } else {
-        digits as f32 * size * 0.62 + 40.0
-    };
+    // The gutter strip is derived from the same numbers as its two columns, so a larger
+    // editor font grows the line numbers and the fold chevrons together. With fixed pixel
+    // offsets the chevron landed on top of the number column as soon as the font grew.
+    let gut = gutter_layout(digits, size, !regions.is_empty());
+    let gutter_w = gut.w;
     // Width available to the text area for wrapping: the pane's full content
     // width minus the gutter. Computed BEFORE the scroll area so it is a
     // definite finite number (inside the scroll/horizontal layout the available
@@ -2228,7 +2276,7 @@ pub fn show(
                             th.dim
                         };
                         ui.painter().text(
-                            Pos2::new(origin.x - 10.0, y + row.size.y / 2.0),
+                            Pos2::new(origin.x - gut.num_right, y + row.size.y / 2.0),
                             egui::Align2::RIGHT_CENTER,
                             real_line.to_string(),
                             FontId::monospace(size),
@@ -2239,8 +2287,8 @@ pub fn show(
                             let collapsed = fold_hdr.contains(&shown_line);
                             // hoverable/clickable chevron rect in the gutter
                             let chevron = Rect::from_center_size(
-                                Pos2::new(origin.x - 30.0, y + row.size.y / 2.0),
-                                Vec2::new(16.0, row.size.y),
+                                Pos2::new(origin.x - gut.chevron, y + row.size.y / 2.0),
+                                Vec2::new(gut.chevron_w, row.size.y),
                             );
                             let hover = ppos.is_some_and(|p| chevron.contains(p));
                             if hover {
@@ -2251,7 +2299,7 @@ pub fn show(
                             }
                             let ccol = if hover { th.accent } else { th.dim };
                             ui.painter().text(
-                                Pos2::new(origin.x - 30.0, y + row.size.y / 2.0),
+                                Pos2::new(origin.x - gut.chevron, y + row.size.y / 2.0),
                                 egui::Align2::CENTER_CENTER,
                                 if collapsed { "▸" } else { "▾" },
                                 FontId::proportional((size * 0.8).max(9.0)),
@@ -3498,6 +3546,51 @@ mod tests {
             walk(std::slice::from_ref(&cs.shape), col, &mut v);
         }
         v
+    }
+
+    /// The gutter is worked out from the font rather than from fixed pixels, so at every size
+    /// the zoom offers the fold chevron's box starts left of where the number column ends, and
+    /// stays inside the strip reserved for it. The layout this replaces had a number ending 10 px
+    /// and a chevron centred 30 px left of the text, which overlapped for any file with
+    /// two-digit line numbers — visibly so once the font grew.
+    #[test]
+    fn the_fold_chevron_clears_the_line_number_column_at_every_editor_font_size() {
+        for size in (8..=32).map(|s| s as f32) {
+            for digits in 1..=5usize {
+                let g = gutter_layout(digits, size, true);
+                let chevron_left = g.chevron - g.chevron_w / 2.0;
+                let num_left = g.num_right + number_column_w(digits, size);
+                assert!(
+                    chevron_left >= num_left + 1.0,
+                    "size {size}, {digits} digits: the chevron box starts {chevron_left} px left of \
+                     the text, but the number column reaches {num_left}"
+                );
+                assert!(
+                    g.chevron + g.chevron_w / 2.0 <= g.w,
+                    "size {size}, {digits} digits: the chevron is outside the {} px strip",
+                    g.w
+                );
+                assert!(num_left <= g.w, "size {size}: the numbers do not fit the strip");
+            }
+        }
+    }
+
+    /// Nothing moves in the ordinary case: at the default 13 px font the strip is within about a
+    /// pixel of the width the old fixed formula gave it, at every digit count.
+    #[test]
+    fn the_default_font_keeps_the_gutter_it_always_had() {
+        let old = |digits: usize, size: f32, folds: bool| {
+            digits as f32 * size * 0.62 + if folds { 40.0 } else { 22.0 }
+        };
+        for (digits, folds) in [(1, true), (2, true), (3, false), (4, true), (5, true)] {
+            let g = gutter_layout(digits, 13.0, folds);
+            let was = old(digits, 13.0, folds);
+            assert!(
+                (g.w - was).abs() < 2.0,
+                "{digits} digits, folds={folds}: {} px now, {was} before",
+                g.w
+            );
+        }
     }
 
     /// A collapsed body looks like an ordinary line, which is how people end up

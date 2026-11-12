@@ -291,6 +291,17 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   elaborated with, so all of them were discarded. The command line's own extra files are now
   captured before anything is opened, which also stops a restored session being re-elaborated for
   no reason a person can see.
+
+- **A fold chevron sat on top of the line numbers.** The gutter reserved fixed pixel offsets —
+  the number ending 10 px left of the text, the chevron centred 30 px left of it — while the
+  number column grows with the editor font. At `editor.fontSize` 26 the chevrons on lines 2, 4, 7
+  and 12 were drawn through the digits, and the overlap started at the default size for any file
+  with two-digit line numbers. The strip is now derived from the same numbers as both columns:
+  the chevron box is sized from the font (never smaller than the 16 px box it had) and placed
+  clear of wherever the widest line number reaches. At 13 px the strip is within about a pixel of
+  the width it had before, so the ordinary case does not move; `gutter_layout` is checked across
+  sizes 8–32 and 1–5 digit counts.
+
 ## [0.3.0] - 2026-11-11
 Thirty-one changes in the two days since 0.2.0, most of them about what the picture
 claims: which block a syntax error points at, where a written value is allowed to sit,
