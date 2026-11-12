@@ -58,8 +58,14 @@ reason it exists:
 - `svboard` is a **private** repository, so Actions time is metered against the account. A full
   CI run is tens of Linux minutes; a macOS release run is billed at a multiple of that. Ten pushes
   in a day — parity, capstone, three macOS packaging rehearsals — spent the allotment, and past
-  the allotment every job fails **in seconds with no steps, no log and no annotation**, which
-  looks exactly like broken YAML. Check the minutes before debugging the workflow file.
+  the allotment every job fails **in seconds with no steps and no log**, which looks exactly like
+  broken YAML. It is not: the reason is an annotation on the check run, which the Actions UI hides
+  and this prints — take the job's `databaseId` from `gh run view <run-id> --json jobs --jq
+  '.jobs[0].databaseId'`, then `gh api repos/jedld/svboard/check-runs/<id>/annotations`. Verbatim
+  from the v0.4.0 tag's runs: *"The job was
+  not started because recent account payments have failed or your spending limit needs to be
+  increased. Please check the 'Billing & plans' section in your settings."* Check the minutes and
+  the payment method before debugging the workflow file.
 - `runs-on` names are **retired on a schedule** and a retired name fails the same silent way: the
   job is created, gets no runner, and the run goes red in ~2 seconds. Both workflows ask for
   `ubuntu-latest` / `macos-latest`. For the Linux release job that has a real consequence — the
@@ -74,6 +80,16 @@ reason it exists:
   for a tag.
 - A commit that only touches CI plumbing may carry `[skip ci]`, so plumbing does not spend the
   allotment it exists to protect.
+- When CI cannot run at all, a tag can still be released, but the release page has to say what was
+  built where: `make package` on the current host, `gh release create`/`gh release upload` with
+  `SHA256SUMS.txt`, and a note naming the build host, the measured glibc floor and the artifacts
+  that host cannot honestly produce (a Linux machine does not produce a macOS bundle). The floor
+  moves with the host — 0.3.0's archive stated GLIBC 2.35 (`ubuntu-22.04`), 0.4.0's states 2.39
+  (built on an Ubuntu 24.04 desktop) — which is exactly why `tools/package.py` measures it off the
+  finished binary instead of writing down what the last release said. Check the finished files, not
+  the build step: `bin/svboard --version` must name the tag, a `--check` run against
+  `share/svboard/examples/examples.f` must elaborate out of the unpacked archive, and `dpkg-deb -I`
+  must show the dependency lines `dpkg-shlibdeps` read off the packaged binary.
 
 ## Source layout
 
