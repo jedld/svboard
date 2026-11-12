@@ -202,7 +202,7 @@ Where the gaps are known they stay in the test suite instead of being deleted fr
   that crosses a clock edge, a `100 ns` trace sampled every 10 ns). The one that does not is `tlfsm.v`, whose
   40-cycle trace depends on *when a level-sensitive process is re-entered*; it stays in the suite as a
   written-down record of that gap, with what it needs named in `SIMULATION_PARITY_PLAN.md`.
-- **`cargo test`** is 697 unit and GUI tests (25 of them the Icarus comparisons, which need `iverilog` and are
+- **`cargo test`** is 704 unit and GUI tests (25 of them the Icarus comparisons, which need `iverilog` and are
   skipped unless a suite asks for them). The GUI tests drive the real widgets — menus, tabs, drag, the tree —
   through egui, which is why the label-placement and layout rules above are enforced by assertions rather than
   by someone looking at pictures.
@@ -1643,7 +1643,7 @@ make ci                  # the whole required sequence, exactly as CI runs it
 `main`; a `v*` tag runs `.github/workflows/release.yml` instead, which builds the
 downloadable artifacts from that tag and checks them before publishing (see
 [Prebuilt binaries](#prebuilt-binaries)).
-Current counts: 697 unit tests (`cargo test`; 25 of them the Icarus comparisons, skipped
+Current counts: 704 unit tests (`cargo test`; 25 of them the Icarus comparisons, skipped
 without `iverilog`), 7 fast + 15 extended differential fixtures, twenty-four
 capstone fixtures (an RV32I baseline, bus wait states, reset during execution, a
 276-word program, RV32M twice, RV32M with an idle external co-processor attached, two

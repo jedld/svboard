@@ -8,11 +8,14 @@ every release is tagged `vX.Y.Z` in git, and a build knows which tag it came fro
 About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) under
 *Releases*. The format here follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
 ## [Unreleased]
 
 ### Added
 
-- Nothing yet. Work that lands after 0.4.0 is recorded here until the next release.
+- Nothing yet. Work that lands after 0.5.0 is recorded here until the next release.
+
+## [0.5.0] - 2026-11-12
 
 ### Changed
 
