@@ -11,9 +11,17 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ## [Unreleased]
 
-### Added
+### Fixed
 
-- Nothing yet. Work that lands after 0.5.0 is recorded here until the next release.
+- **Tab reaches the shell in the embedded terminal.** egui walks keyboard focus on
+  Tab, and latches that decision before the app ever sees the event, so pressing Tab
+  in the terminal moved focus to the next widget instead of asking the shell for
+  completion — and the keystrokes after it went there too, which made completion look
+  dead and the terminal look deaf. The arrow keys (readline history) and Escape (vim)
+  were stolen the same way. A focused terminal now claims those keys with egui's
+  focus-lock filter, and all three reach the PTY. A headless test clicks the panel,
+  presses Tab, ↑ and Esc, and asserts focus never left the terminal — and it fails
+  without the fix, which is how the theft was proven rather than guessed.
 
 ## [0.5.0] - 2026-11-12
 

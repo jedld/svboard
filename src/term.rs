@@ -865,6 +865,23 @@ pub fn paint(ui: &mut egui::Ui, th: &Theme, tab: &mut TermTab, font_size: f32) -
     }
 
     if focused {
+        // egui decides what Tab, the arrows and Escape mean for focus *before* the
+        // app sees the events (it latches the move in its own `begin_pass`, and no
+        // amount of consuming inside `capture_keys` undoes it): Tab would walk focus
+        // to the next widget, Escape would surrender it, and the arrows would move
+        // it spatially — so the shell never gets Tab for completion or ArrowUp for
+        // history. A focused terminal must state that it owns those keys.
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                resp.id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            )
+        });
         capture_keys(ui.ctx(), tab);
     }
     focused
@@ -1075,5 +1092,73 @@ mod tests {
             seen.windows(2).any(|w| w[0] != w[1]),
             "sampling every 0.3 s of a blink should cross an edge: {seen:?}"
         );
+    }
+
+    /// egui moves keyboard focus on Tab (and arrows/Escape) and latches that
+    /// decision in its own `begin_pass`, before `capture_keys` can see the event —
+    /// consuming it later does not undo it. So the shell never saw the Tab that
+    /// means completion: the panel just lost focus and the next keystrokes went
+    /// elsewhere. A focused terminal has to state, up front, that it owns those
+    /// keys (`set_focus_lock_filter`), and this test is the whole reason it does.
+    #[test]
+    fn a_focused_terminal_keeps_tab_arrows_and_escape() {
+        use egui::{Context, Event, PointerButton, RawInput};
+        let cwd = std::env::temp_dir();
+        let mut tab = TermTab::new(cwd, Some("/bin/sh")).expect("spawn sh");
+        let ctx = Context::default();
+        let th = Theme::dark();
+        // One frame of the real panel, with a second focusable widget above it:
+        // without somewhere else to go, egui's focus-walk hides itself.
+        let mut frame = |events: Vec<Event>| {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 300.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = ui.button("somewhere else for focus to go");
+                    super::paint(ui, &th, &mut tab, 12.0);
+                },
+            );
+            out.textures_delta.clear();
+        };
+        let press = |p: Pos2, down: bool| Event::PointerButton {
+            pos: p,
+            button: PointerButton::Primary,
+            pressed: down,
+            modifiers: Modifiers::NONE,
+        };
+        let key = |k: Key| Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let spot = Pos2::new(320.0, 200.0); // inside the terminal, below the button
+        frame(vec![]);
+        frame(vec![Event::PointerMoved(spot), press(spot, true)]);
+        frame(vec![Event::PointerMoved(spot), press(spot, false)]);
+        // Let the window settle: egui applies a focus request the next frame, and
+        // the lock filter is only claimed once the terminal has *held* focus for a
+        // frame — a real click leaves a second of idle frames here, and this test
+        // is about the steady state, not about a key pressed 16 ms after the click.
+        frame(vec![]);
+        frame(vec![]);
+        frame(vec![]);
+        let held = ctx
+            .memory(|m| m.focused())
+            .expect("the click focused the terminal");
+        for k in [Key::Tab, Key::ArrowUp, Key::Escape] {
+            frame(vec![key(k)]);
+            frame(vec![]);
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(held),
+                "keys like {k:?} belong to the shell, not to egui's focus walk"
+            );
+        }
+        tab.kill();
     }
 }
