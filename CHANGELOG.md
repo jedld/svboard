@@ -14,6 +14,19 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 - Nothing yet. Work that lands after 0.4.0 is recorded here until the next release.
 
+### Fixed
+
+- **A headless check that looked at nothing reported success.** `svboard --check <path>` reads the
+  file, elaborates, prints a report and exits; the exit was hard-coded to 0, so a typo in the path
+  printed `scopes: 0  sigs: 0 boxes: 0 wires: 0` and a green light — and `--check
+  examples/examples.f` is a CI step, which is how it stayed unnoticed. A run that could not read
+  the file it was named for, or that failed to elaborate a design, now prints `error: …` after the
+  report and exits 1. A design that *did* load still exits 0 however many notes and diagnostics it
+  carries: the bundled example set is full of notes on purpose, and a gate that fails on a note is
+  a gate people learn to ignore. `check_exit` is the decision as a function with the three cases
+  tested; the other headless modes (`--vcd`, `--export`, `--parity`, `--gap`, `--stats`,
+  `--capstone`) were checked and already return meaningful codes.
+
 ## [0.4.0] - 2026-11-12
 
 ### Added

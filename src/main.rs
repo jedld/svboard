@@ -15118,6 +15118,36 @@ fn hex_b(h: &str) -> u8 {
     u8::from_str_radix(&h[5..7], 16).unwrap_or(200)
 }
 
+/// What a headless `--check` run means: an exit code, and the line to print when it failed.
+///
+/// A run that could not read the file it was named for, or that failed to elaborate anything,
+/// checked *nothing* — and it used to say so in a report of an empty design and still exit 0,
+/// which is how a typo in a CI path goes green (`--check exampls/example.f` printed
+/// `scopes: 0 sigs: 0 boxes: 0 wires: 0` and passed). The report is still printed in full; the
+/// run just stops claiming success.
+///
+/// Diagnostics and notes in a design that *did* load stay exit 0 deliberately: the bundled
+/// example set carries notes on purpose, the report prints every one of them, and a gate that
+/// fails on a note would be a gate people learn to ignore.
+fn check_exit(
+    path: &str,
+    load_error: Option<&(String, String)>,
+    elaborated: bool,
+) -> (i32, Option<String>) {
+    if let Some((_, msg)) = load_error {
+        return (1, Some(format!("error: {msg}")));
+    }
+    if !elaborated {
+        return (
+            1,
+            Some(format!(
+                "error: {path} elaborated no design: there is no module here to check"
+            )),
+        );
+    }
+    (0, None)
+}
+
 fn default_design() -> String {
     for c in [
         "examples/python/counter.sv",
@@ -15186,7 +15216,15 @@ fn main() -> eframe::Result {
             }
         }
         println!("cycles={}", a.sim.cycles);
-        std::process::exit(0);
+        let (code, why) = check_exit(
+            &file,
+            a.load_error.as_ref(),
+            a.sim.top != usize::MAX && !a.sim.scopes.is_empty(),
+        );
+        if let Some(why) = why {
+            println!("{why}");
+        }
+        std::process::exit(code);
     }
     if args.len() > 1 && args[1] == "--capstone" {
         // pinned-CPU differential capstone (see capstone.rs and
@@ -15324,6 +15362,50 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod gate_detail_tests {
     use super::*;
+
+    #[test]
+    fn a_headless_check_that_never_saw_a_design_does_not_report_success() {
+        // The CI gate is `svboard --check examples/examples.f`. When that path was typo'd the run
+        // printed `scopes: 0 sigs: 0 boxes: 0 wires: 0` and exited 0: a green gate that had looked
+        // at nothing.
+        let path = std::env::temp_dir()
+            .join(format!("svboard-check-missing-{}.sv", std::process::id()))
+            .to_string_lossy()
+            .to_string();
+        let mut app = App::blank();
+        app.load_file(&path);
+        assert!(!app.load_error.as_ref().map(|(_, m)| m.clone()).unwrap_or_default().is_empty(),
+            "loading a file that is not there has to leave a reason behind");
+        let elaborated = app.sim.top != usize::MAX && !app.sim.scopes.is_empty();
+        assert!(!elaborated, "a file that is not there cannot elaborate a design");
+        let (code, why) = check_exit(&path, app.load_error.as_ref(), elaborated);
+        assert_eq!(code, 1, "a check that read nothing did not check anything");
+        let why = why.expect("a nonzero code comes with a line to print");
+        assert!(why.contains(&path), "{why} should name the path it could not read");
+        assert!(
+            !why.contains("no module"),
+            "{why} blames the elaboration, but the file was never read"
+        );
+    }
+
+    #[test]
+    fn a_headless_check_of_a_source_with_no_module_in_it_fails_as_well() {
+        // Distinct failure, same outcome: the file read fine, there was simply nothing to check.
+        let (code, why) = check_exit("blank.sv", None, false);
+        assert_eq!(code, 1);
+        let why = why.expect("a nonzero code comes with a line to print");
+        assert!(why.contains("no module"), "{why} should say what was missing");
+        assert!(why.contains("blank.sv"), "{why} should say which file said it");
+    }
+
+    #[test]
+    fn a_design_that_loaded_passes_a_headless_check_however_many_notes_it_carries() {
+        // The bundled example set is full of notes and diagnostics on purpose; a gate that failed
+        // on those is a gate that would be ignored. Only a run that looked at nothing fails.
+        let (code, why) = check_exit("examples/examples.f", None, true);
+        assert_eq!(code, 0);
+        assert!(why.is_none(), "a design that loaded means a check that ran");
+    }
 
     #[test]
     fn clock_time_manual_and_background_steps_follow_rate() {
