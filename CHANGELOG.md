@@ -14,6 +14,27 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 - Nothing yet. Work that lands after 0.4.0 is recorded here until the next release.
 
+### Changed
+
+- **Opening a folder is a workspace switch.** File ▸ Open Folder… used to move the project root and
+  leave the rest of the window alone: the previous project's tabs stayed open, its design stayed on
+  the board, and the folder just opened — an svboard project with a `.svboard/session.json` of its
+  own — never had that session read. So a day of moving between two projects ended with four or five
+  tabs open, half of them from a folder the tree no longer shows, and a board for a design that is
+  not in the window's project anymore. Open Folder, a folder dropped on the window, and a folder
+  typed into the Explorer's path box now all take the route Open Recent already used: the outgoing
+  project's session is snapshotted, everything it owned is closed (tabs in every pane, the design
+  and the board drawn from it, its waveform rows, its shells and console output, its per-file view
+  map), and then the new folder's session is put back. A folder with no session opens *empty* for
+  the same reason, and says so in the status line rather than leaving a person to wonder. Unsaved
+  edits gate the switch instead of being silently dropped, using the two-step the tab menu's Close
+  All already has: the first request names how many files would be lost, and the same request again
+  with the same files still dirty is the acknowledgement — saving one of them re-arms the warning.
+  Asking for the folder that is already the project is a no-op that says so, rather than a reload
+  that throws the current work away. The decision is `workspace_switch`, a function over the current
+  root, the folder asked for, the dirty set and what was already acknowledged; five tests cover the
+  dialog route, tabs closing and coming back, the empty folder, the unsaved gate and the re-arm.
+
 ### Fixed
 
 - **A headless check that looked at nothing reported success.** `svboard --check <path>` reads the

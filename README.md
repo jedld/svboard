@@ -898,6 +898,14 @@ working directory of each terminal tab, and the step rate. It is written on quit
 and every few seconds while you work, so the workspace comes back exactly as it
 was. (`session.json` is machine-local and git-ignored.)
 
+Switching projects is a full swap, in both directions. Opening a second folder closes the tabs the
+first one had open — in every pane — and puts back the tabs the second folder was left with, with
+its design, its waveform rows, its shells and which view each of its files was in; the folder being
+left keeps a session of its own, so coming home puts that work back up. A folder svboard has never
+seen opens empty and says so in the status line, rather than keeping the previous project's board
+under a new file tree. Unsaved edits are not collateral: the first request says how many files
+would be lost, and repeating it with the same files still dirty is what discards them.
+
 A folder named on the command line is the same gesture from the shell: `svboard ~/proj`
 opens that folder as the workspace, records it in **Open Recent**, and restores the design,
 the tabs, the waveform rows and which view each file was left in. A single design file

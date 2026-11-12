@@ -846,6 +846,11 @@ struct App {
     /// close (single tab or batch) is gated; the same close repeating clears it
     /// and discards the edits.
     confirm_close: Option<std::collections::HashSet<String>>,
+    /// A workspace switch that was gated on unsaved edits: the folder that was asked for, and the
+    /// files that were dirty when the warning was given. Asking for the same folder with the same
+    /// files still dirty is the acknowledgement to discard them — the same two-step the tab menu's
+    /// Close All uses.
+    confirm_switch: Option<(std::path::PathBuf, Vec<String>)>,
     last_run_ok: Option<bool>,
     console_follow: bool,
     // VS Code–style JSON settings (user + workspace scopes)
@@ -917,6 +922,44 @@ struct App {
     /// Status bar text to put back if a dialog is cancelled — the "waiting
     /// for…" note is only meaningful while the dialog is actually open.
     dlg_prev_status: Option<String>,
+}
+
+/// What asking for a folder as the workspace means, given what is open right now.
+///
+/// A workspace switch closes the tabs of the folder being left and opens the tabs of the folder
+/// being entered, so the decision lives in one function that can be asked questions without a
+/// window: is this folder already the project, does leaving it throw away unsaved edits, or may it
+/// go ahead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Switch {
+    /// Already the project folder: nothing to do, and nothing of the current work to lose.
+    Same,
+    /// Files in the folder being left hold unsaved edits — say how many, and the switch waits for
+    /// the same request again, or for the edits to be saved.
+    Blocked(usize),
+    /// Close this workspace and put the folder's session back.
+    Go,
+}
+
+/// `dirty` are the paths with unsaved edits in the workspace being left; `confirmed` is the folder
+/// and the dirty set the previous attempt warned about. Both have to match for the second request
+/// to count as the acknowledgement, so saving one file re-arms the warning rather than letting the
+/// rest be discarded by accident. Same rule as the tab menu's batch close.
+fn workspace_switch(
+    cur: Option<&std::path::Path>,
+    want: &std::path::Path,
+    dirty: &[String],
+    confirmed: Option<&(std::path::PathBuf, Vec<String>)>,
+) -> Switch {
+    if cur == Some(want) {
+        return Switch::Same;
+    }
+    if !dirty.is_empty()
+        && !confirmed.is_some_and(|(p, d)| p == want && d == dirty)
+    {
+        return Switch::Blocked(dirty.len());
+    }
+    Switch::Go
 }
 
 impl App {
@@ -1053,6 +1096,7 @@ impl App {
             reset_before_run: true,
             dirty: Default::default(),
             confirm_close: None,
+            confirm_switch: None,
             last_run_ok: None,
             console_follow: true,
             term: term::Book::new(),
@@ -4515,10 +4559,9 @@ impl App {
         };
         match (kind, path) {
             (dialogs::Kind::Design, Some(p)) => self.open_design_path(&p),
-            (dialogs::Kind::Folder, Some(p)) => {
-                self.set_root(p);
-                self.show_browser = true;
-            }
+            // the same switch Open Recent and a dropped folder make: this folder's session comes
+            // back, and the previous project's tabs and board go away with it
+            (dialogs::Kind::Folder, Some(p)) => self.open_workspace(&p, true),
             (dialogs::Kind::Export, Some(p)) => {
                 self.status = match self.export_to(&p) {
                     Ok(()) => format!("exported {}", p.display()),
@@ -4779,8 +4822,9 @@ impl App {
 
     /// Open a project folder as the workspace root and restore its saved
     /// session (tabs, design, board, waveforms, panels, terminals). Used by
-    /// Open Folder / Open Recent / drag-drop, so reopening a project feels
-    /// like VS Code restoring the last session.
+    /// Open Folder / Open Recent / drag-drop / a folder typed in the path box, so reopening a
+    /// project feels like VS Code restoring the last session — and, just as importantly, leaving
+    /// one project closes the tabs it had open.
     fn open_folder(&mut self, p: std::path::PathBuf) {
         self.open_workspace(&p, true);
     }
@@ -4789,14 +4833,112 @@ impl App {
     /// Recent — a gesture a person made from the interface should be remembered, and one a
     /// test made should not be written into someone's recent list. The session restore is the
     /// same either way, which is the point of splitting it here.
+    ///
+    /// This is a *switch*, not a root change: the outgoing project's session is snapshotted first,
+    /// then everything it owned is closed — its tabs, its design, its waveform rows, its shells —
+    /// so the new folder opens with the tabs it was left with rather than with those of the last
+    /// folder stacked underneath them. A folder with no saved session opens empty for the same
+    /// reason: the board on screen belongs to the project that is gone.
+    ///
+    /// Unsaved edits gate the switch rather than being silently dropped, and the gate is the one
+    /// the tab menu already uses: the first request names how many files would be lost, and the
+    /// same request again — with the same files still dirty — is the acknowledgement.
     fn open_workspace(&mut self, p: &Path, remember: bool) {
+        let want = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let mut dirty: Vec<String> = self.dirty.iter().cloned().collect();
+        dirty.sort();
+        let confirmed = self.confirm_switch.clone();
+        self.confirm_switch = None;
+        match workspace_switch(self.project_root.as_deref(), &want, &dirty, confirmed.as_ref()) {
+            Switch::Same => {
+                self.status = format!("{} is already the project folder", want.display());
+                return;
+            }
+            Switch::Blocked(n) => {
+                self.confirm_switch = Some((want.clone(), dirty));
+                self.status = format!(
+                    "{} open files have unsaved changes — Ctrl+S to save, or open the folder                      again to switch projects and discard them",
+                    n
+                );
+                return;
+            }
+            Switch::Go => {}
+        }
         self.save_session(); // snapshot outgoing project first
-        self.set_root(p.to_path_buf());
+        self.clear_workspace(); // ...then close what it owned
+        self.set_root(want.clone());
+        let restored = self.restore_session(&want);
         if remember {
-            session::push_recent(p, &self.files.clone());
+            // recorded after the restore, so the design stored with the folder is the one the
+            // folder actually has rather than whatever the previous project had loaded
+            session::push_recent(&want, &self.files.clone());
             self.refresh_recents();
         }
-        self.restore_session(p);
+        if !restored {
+            self.show_browser = true;
+            self.status = format!(
+                "opened {} — no saved session here, so nothing was restored",
+                want.display()
+            );
+        }
+    }
+
+    /// Close everything the current workspace owns: every editor tab in every pane, the design and
+    /// what was drawn from it, the waveform rows, the shells and the console output. A project
+    /// switch starts from here, so the tabs of the folder a person came from do not end up open on
+    /// top of the tabs of the folder they opened.
+    ///
+    /// The tabs go through `discard_tab_in` rather than a reset of the pane tree, so the same
+    /// bookkeeping happens as closing a tab by hand: per-pane active tab, pruning of an empty
+    /// split, cached text, extension handles, and the unsaved marker.
+    fn clear_workspace(&mut self) {
+        let mut panes = Vec::new();
+        self.root.leaf_ids(&mut panes);
+        for pane in panes {
+            let tabs = self
+                .root
+                .find_leaf(pane)
+                .map(|l| l.tabs.clone())
+                .unwrap_or_default();
+            for f in tabs {
+                self.discard_tab_in(pane, &f);
+            }
+        }
+        // the tabs above already clear per-file state; these are the workspace's own lists
+        self.open_files.clear();
+        self.active_tab = None;
+        self.last_tab = None;
+        self.dirty.clear();
+        self.dirty_since.clear();
+        self.confirm_close = None;
+        self.src_cache.clear();
+        // the design, and everything derived from it
+        self.files.clear();
+        self.loaded = false;
+        self.load_error = None;
+        self.load_diags.clear();
+        self.sim = Self::blank_sim();
+        self.lay = Layout::default();
+        self.gate_detail = None;
+        self.cur_key = None;
+        self.cur_stamp = None;
+        self.checkpoint = None;
+        self.need_fit = true;
+        self.selected = None;
+        self.sel_name.clear();
+        self.board_maps.clear();
+        // waveform rows: this project's, resolved against this project's signals
+        self.watches.clear();
+        self.wave_live.clear();
+        self.wave_file = None;
+        // shells and script output belong to the folder that was open; the session of that folder
+        // recorded their working directories, so they come back with it
+        self.term = term::Book::new();
+        self.bottom_sel = BottomSel::Console;
+        self.console.clear();
+        // and which view each file was left in — that map is per project, not global
+        self.view_modes.clear();
+        self.view_tab = None;
     }
 
     /// Re-read the remembered folders after the list changed on disk.
@@ -4849,10 +4991,12 @@ impl App {
         }
     }
 
-    /// Load and apply a project's stored session (if any).
-    fn restore_session(&mut self, root: &Path) {
+    /// Load and apply a project's stored session (if any). False means the folder has no session
+    /// document — the caller says so rather than leaving a person to wonder why the window came up
+    /// with nothing in it.
+    fn restore_session(&mut self, root: &Path) -> bool {
         let Some(s) = session::Session::load(root) else {
-            return;
+            return false;
         };
         // Panels.
         self.show_browser = s.show_browser;
@@ -4911,6 +5055,7 @@ impl App {
                 self.bottom_sel = BottomSel::Term(i);
             }
         }
+        true
     }
 
     /// The session's waveform entries: each remembered row's name plus the base
@@ -6131,7 +6276,7 @@ impl App {
             if ui.button("Go").clicked() || enter {
                 let p = std::path::PathBuf::from(self.path_entry.trim());
                 if p.is_dir() {
-                    self.set_root(p);
+                    self.open_workspace(&p, true);
                 } else if p.is_file() {
                     self.open_design_path(&p);
                 } else if !self.path_entry.trim().is_empty() {
@@ -10806,8 +10951,7 @@ impl eframe::App for App {
         });
         if let Some(p) = dropped.first() {
             if p.is_dir() {
-                self.set_root(p.clone());
-                self.show_browser = true;
+                self.open_workspace(p, true);
             } else {
                 self.open_design_path(p);
             }
@@ -21576,6 +21720,227 @@ b11111111 \"
         );
         assert_eq!(b.center, Center::Both, "and the split it was left in");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A one-module project in a temp folder of its own. The module name is the tag a test reads
+    /// back off the elaboration, so "which design is on screen" is a question with an answer.
+    fn one_module_project(tag: &str, module: &str) -> (std::path::PathBuf, String) {
+        let dir = tree_project(tag);
+        let file = dir.join(format!("{module}.sv"));
+        std::fs::write(
+            &file,
+            format!(
+                "module {module}(input clk, output reg q);\n\
+                 \x20 always @(posedge clk) q <= ~q;\n\
+                 endmodule\n"
+            ),
+        )
+        .unwrap();
+        let path = file.to_string_lossy().to_string();
+        (dir, path)
+    }
+
+    /// A project with its design loaded, one tab open, a waveform row and a session on disk:
+    /// what a folder looks like at the end of a working session.
+    fn project_with_session(tag: &str, module: &str) -> (App, std::path::PathBuf, String) {
+        let (dir, path) = one_module_project(tag, module);
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        a.open_file_tab(&path);
+        a.load_file(&path);
+        assert!(a.loaded, "the design elaborates: {}", a.status);
+        if let Some(loc) = a.loc_by_name("q") {
+            a.add_watch(loc, "q".into());
+        }
+        a.save_session();
+        (a, dir, path)
+    }
+
+    /// The module the elaboration took as top, which is how a test tells one project's design
+    /// from another's.
+    fn top_module(a: &App) -> String {
+        a.sim
+            .scopes
+            .get(a.sim.top)
+            .map(|s| s.module.clone())
+            .unwrap_or_default()
+    }
+
+    /// The bug: the Open Folder dialog moved the root and left everything else alone, so the
+    /// previous project's tabs stayed open, its design stayed on the board, and the folder a
+    /// person had just opened — an svboard project with a session of its own — never got restored.
+    #[test]
+    fn the_open_folder_dialog_switches_the_workspace_instead_of_only_moving_the_root() {
+        let _guard = TempConfigDir::new();
+        let (mut a, dir_a, tab_a) = project_with_session("switch_a", "alpha");
+        let (_b, dir_b, tab_b) = project_with_session("switch_b", "beta");
+        assert_eq!(top_module(&a), "alpha");
+        assert!(a.open_files.iter().any(|f| f == &tab_a));
+
+        // the exact path the File ▸ Open Folder… dialog result takes
+        a.apply_dialog(
+            dialogs::Kind::Folder,
+            dialogs::Outcome::Picked(dir_b.clone()),
+        );
+
+        assert_eq!(a.project_root.as_deref(), Some(dir_b.as_path()));
+        assert_eq!(top_module(&a), "beta", "the folder's own design came back");
+        assert!(
+            a.open_files.iter().any(|f| f == &tab_b),
+            "and the tabs it was left with: {:?}",
+            a.open_files
+        );
+        assert!(
+            !a.open_files.iter().any(|f| f == &tab_a),
+            "the tabs of the project that was left are closed: {:?}",
+            a.open_files
+        );
+
+        // the folder being left kept its own session — the state that was on screen when the
+        // switch was asked for, which is what brings alpha back on the way home
+        let kept = session::Session::load(&dir_a).expect("the project being left has a session");
+        assert_eq!(
+            kept.open_files,
+            vec![tab_a.clone()],
+            "and it stores the tabs alpha was left with, not beta's"
+        );
+        assert_eq!(kept.design, vec![tab_a]);
+    }
+
+    /// The same switch from the other direction: reopening the folder a session was saved in
+    /// restores that folder's tabs, and never stacks them onto whatever was open before.
+    #[test]
+    fn switching_project_folders_closes_the_old_tabs_and_opens_the_ones_the_project_remembered() {
+        let (mut a, dir_a, tab_a) = project_with_session("back_a", "gamma");
+        let (_, dir_b, tab_b) = project_with_session("back_b", "delta");
+        a.open_folder(dir_b.clone());
+        assert_eq!(
+            a.open_files,
+            vec![tab_b.clone()],
+            "one tab, the one project B was left with"
+        );
+        assert!(!a.open_files.contains(&tab_a));
+        assert_eq!(top_module(&a), "delta");
+        assert_eq!(
+            a.watches.iter().map(|w| w.name.clone()).collect::<Vec<_>>(),
+            vec!["q".to_string()],
+            "the waveform rows belong to the design now on screen"
+        );
+
+        // and back the other way: B's tabs close, A's come back
+        a.open_folder(dir_a.clone());
+        assert_eq!(a.open_files, vec![tab_a]);
+        assert_eq!(top_module(&a), "gamma");
+    }
+
+    /// A folder with no session document is still a workspace switch: the previous project's
+    /// board, rows and shells do not stay on screen under a new file tree.
+    #[test]
+    fn a_folder_with_no_saved_session_opens_empty_instead_of_borrowing_the_last_project() {
+        let (mut a, _dir_a, _tab_a) = project_with_session("bare_a", "epsilon");
+        let bare = tree_project("bare_z"); // a folder svboard has never seen
+        a.open_folder(bare.clone());
+        assert_eq!(a.project_root.as_deref(), Some(bare.as_path()));
+        assert!(!a.loaded, "no design: the folder has none of its own");
+        assert!(a.lay.boxes.is_empty(), "and no board left over from epsilon");
+        assert!(a.open_files.is_empty(), "no tabs either: {:?}", a.open_files);
+        assert!(a.watches.is_empty(), "nor the rows of the old project");
+        assert!(a.term.tabs.is_empty(), "nor its shells");
+        assert!(
+            a.status.contains("no saved session"),
+            "and the window says why it is empty: {}",
+            a.status
+        );
+    }
+
+    /// Unsaved edits are not silently dropped by a workspace switch. The gate is the one the tab
+    /// menu's Close All already uses: name the count first, and the same request again — with the
+    /// same files still dirty — is the acknowledgement to discard them.
+    #[test]
+    fn switching_projects_asks_before_discarding_unsaved_edits() {
+        let (mut a, dir_a, tab_a) = project_with_session("dirty_a", "zeta");
+        a.src_cache.insert(tab_a.clone(), "edited but not saved".into());
+        a.dirty.insert(tab_a.clone());
+        let (_, dir_b, tab_b) = project_with_session("dirty_b", "eta");
+
+        a.open_folder(dir_b.clone());
+        assert_eq!(
+            a.project_root.as_deref(),
+            Some(dir_a.as_path()),
+            "the first request does not leave the project"
+        );
+        assert_eq!(top_module(&a), "zeta", "and nothing is thrown away yet");
+        assert!(
+            a.status.contains("unsaved changes"),
+            "the status says what is in the way: {}",
+            a.status
+        );
+
+        // same folder, same files dirty: that repetition is the acknowledgement
+        a.open_folder(dir_b.clone());
+        assert_eq!(a.project_root.as_deref(), Some(dir_b.as_path()));
+        assert_eq!(top_module(&a), "eta");
+        assert_eq!(a.open_files, vec![tab_b]);
+        assert!(a.dirty.is_empty(), "the discarded edits are not left flagged");
+        assert!(!a.open_files.contains(&tab_a));
+    }
+
+    /// Saving one file of several re-arms the warning rather than letting the rest go on the
+    /// strength of an acknowledgement given before the save.
+    #[test]
+    fn saving_one_of_several_dirty_files_asks_again_before_the_switch() {
+        let dir = tree_project("rearm_a");
+        let one = dir.join("one.sv").to_string_lossy().to_string();
+        let two = dir.join("two.sv").to_string_lossy().to_string();
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        for f in [&one, &two] {
+            std::fs::write(
+                f,
+                "module m(input clk, output reg q); always @(posedge clk) q <= ~q; endmodule\n",
+            )
+            .unwrap();
+            a.open_file_tab(f);
+            a.dirty.insert(f.clone());
+        }
+        let confirmed = a.confirm_switch.clone();
+        let d0 = {
+            let mut d: Vec<String> = a.dirty.iter().cloned().collect();
+            d.sort();
+            d
+        };
+        assert_eq!(
+            workspace_switch(Some(dir.as_path()), dir.as_path(), &d0, confirmed.as_ref()),
+            Switch::Same,
+            "the folder that is already the project is not a switch at all"
+        );
+        let other = tree_project("rearm_b");
+        assert_eq!(
+            workspace_switch(Some(dir.as_path()), &other, &d0, None),
+            Switch::Blocked(2)
+        );
+        // one file saved: the dirty set the warning was given for no longer matches
+        let after: Vec<String> = vec![two.clone()];
+        assert_eq!(
+            workspace_switch(
+                Some(dir.as_path()),
+                &other,
+                &after,
+                Some(&(other.clone(), d0))
+            ),
+            Switch::Blocked(1),
+            "a saved file re-arms the warning: the acknowledgement was given for a different set"
+        );
+        assert_eq!(
+            workspace_switch(
+                Some(dir.as_path()),
+                &other,
+                &after,
+                Some(&(other.clone(), after.clone()))
+            ),
+            Switch::Go,
+            "same folder, same files still dirty: that is the acknowledgement"
+        );
     }
 
     /// Points `$XDG_CONFIG_HOME` at a throwaway directory until the test ends, so a test can
