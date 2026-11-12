@@ -1319,9 +1319,10 @@ pub fn gutter_layout(digits: usize, size: f32, folds: bool) -> Gutter {
             chevron_w: 0.0,
         };
     }
-    // The chevron glyph is drawn at 0.8 × the editor font, so its box is sized from the font
-    // too — never narrower than the 16 px box it has always had, so ordinary sizes look the
-    // same as before.
+    // The chevron is drawn as a filled triangle sized off the row (see `show`)
+    // and it fits inside this box at every font size, so the strip stays the
+    // width it has always been at ordinary fonts — the mark grows, the gutter
+    // does not.
     let chevron_w = (size * 1.3).max(16.0);
     let gap = 6.0; // between the number column and the chevron box
     let chevron = num_left + gap + chevron_w / 2.0;
@@ -2258,9 +2259,10 @@ pub fn show(
 
                 // line numbers (real) + fold chevrons + inline value hints
                 // A chevron marks EVERY foldable header line (not just collapsed
-                // ones) so fold points are discoverable, VS Code style: ▾ when
-                // the body is visible, ▸ when it is hidden. Clicking the chevron
-                // (or Ctrl+Shift+[ / ] at the caret) toggles it.
+                // ones) so fold points are discoverable, VS Code style: a filled
+                // triangle pointing down when the body is visible, right when it
+                // is hidden. Clicking the chevron (or Ctrl+Shift+[ / ] at the
+                // caret) toggles it.
                 let mut shown_line = 1usize;
                 let mut new_line = true;
                 let hint_col = Color32::from_rgba_unmultiplied(0x9a, 0x9a, 0xaa, 210);
@@ -2305,14 +2307,43 @@ pub fn show(
                             if hover && pclicked {
                                 fold_click = Some(real_line);
                             }
-                            let ccol = if hover { th.accent } else { th.dim };
-                            ui.painter().text(
-                                Pos2::new(origin.x - gut.chevron, y + row.size.y / 2.0),
-                                egui::Align2::CENTER_CENTER,
-                                if collapsed { "▸" } else { "▾" },
-                                FontId::proportional((size * 0.8).max(9.0)),
-                                ccol,
-                            );
+                            // The mark is a filled triangle, not the ▾/▸ font
+                            // glyph: at editor sizes those glyphs render to a
+                            // couple of dark pixels, and a mark that small reads
+                            // as gutter noise — folded headers start looking
+                            // like ordinary lines. The triangle grows with the
+                            // row (capped by the clickable box, so it never
+                            // crowds the line numbers), and a *collapsed* one is
+                            // drawn brighter than an open one, so the state of
+                            // the fold is legible across the window.
+                            let ccol = if hover {
+                                th.accent
+                            } else if collapsed {
+                                th.text.gamma_multiply(0.8)
+                            } else {
+                                th.dim
+                            };
+                            let cc = Pos2::new(origin.x - gut.chevron, y + row.size.y / 2.0);
+                            let r = (row.size.y * 0.38)
+                                .min(gut.chevron_w * 0.40)
+                                .clamp(4.0, 9.0);
+                            let tri = if collapsed {
+                                // pointing right: the body is out of sight
+                                vec![
+                                    Pos2::new(cc.x - r * 0.65, cc.y - r),
+                                    Pos2::new(cc.x + r * 0.85, cc.y),
+                                    Pos2::new(cc.x - r * 0.65, cc.y + r),
+                                ]
+                            } else {
+                                // pointing down: the body shows below
+                                vec![
+                                    Pos2::new(cc.x - r, cc.y - r * 0.65),
+                                    Pos2::new(cc.x + r, cc.y - r * 0.65),
+                                    Pos2::new(cc.x, cc.y + r * 0.85),
+                                ]
+                            };
+                            ui.painter()
+                                .add(Shape::convex_polygon(tri, ccol, Stroke::NONE));
                         }
                         // Inline hint: right-aligned label at the line's edge.
                         if let Some(lbl) = hint_map.get(&shown_line) {
@@ -3674,6 +3705,138 @@ mod tests {
                 g.w
             );
         }
+    }
+
+    /// The fold button is a filled triangle whose own mark is the click: every
+    /// foldable header shows one big enough to read as a mark — the ▾/▸ font
+    /// glyphs it replaces rendered to a couple of dark pixels at editor sizes —
+    /// and clicking the centre of what is drawn folds the body away, so the
+    /// affordance and the hit target cannot drift apart.
+    #[test]
+    fn the_fold_button_is_a_triangle_whose_own_mark_is_the_click_target() {
+        let th = Theme::dark();
+        let ctx = egui::Context::default();
+        let src = "module m;\n  begin\n    a;\n    b;\n  end\nendmodule\n";
+        let regions = crate::index::fold_regions(src, Lang::Verilog);
+        assert!(!regions.is_empty(), "this file has foldable bodies");
+
+        let mut st = EditorState::default();
+        let mut text = src.to_string();
+        let mut run = |folded: &mut std::collections::BTreeSet<usize>, evs: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(520.0, 320.0),
+                    )),
+                    events: evs,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut goto = None;
+                    show(
+                        ui,
+                        &th,
+                        &mut st,
+                        "m.sv",
+                        &mut text,
+                        0,
+                        true,
+                        None,
+                        &[],
+                        &[],
+                        &[],
+                        &mut goto,
+                        &regions,
+                        folded,
+                        &Opts::default(),
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        // the triangles this frame painted, as drawn (a 3-point filled path)
+        let tris = |out: &egui::FullOutput| -> Vec<Rect> {
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Path(p) if p.closed && p.points.len() == 3 => {
+                        Some(Rect::from_points(&p.points))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let out = run(&mut Default::default(), vec![]);
+        let marks = tris(&out);
+        assert_eq!(
+            marks.len(),
+            2,
+            "the module body and the begin block are both foldable, so both show a chevron"
+        );
+        for m in &marks {
+            assert!(
+                m.width() >= 8.0 && m.height() >= 6.0,
+                "a fold button must read as a mark, not a speck: {m:?}"
+            );
+        }
+
+        // click the top triangle's own centre: what you see is what you hit.
+        // (st is kept alive by the closure borrow; folded is passed per call)
+        let top = marks
+            .iter()
+            .min_by(|a, b| a.center().y.total_cmp(&b.center().y))
+            .unwrap()
+            .center();
+        let mut folded = std::collections::BTreeSet::new();
+        run(&mut folded, vec![egui::Event::PointerMoved(top)]);
+        run(
+            &mut folded,
+            vec![
+                egui::Event::PointerMoved(top),
+                egui::Event::PointerButton {
+                    pos: top,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        assert!(
+            !folded.is_empty(),
+            "clicking the triangle at its own centre folded a body"
+        );
+
+        // and the collapsed header answers with the triangle pointing right —
+        // a point on the vertical middle of its box, not a flat edge: the
+        // fold state is a shape difference, not a subtle one
+        let out = run(&mut folded, vec![]);
+        let still = tris(&out);
+        assert_eq!(
+            still.len(),
+            1,
+            "the hidden body's header no longer shows a chevron"
+        );
+        let pts = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Path(p) if p.closed && p.points.len() == 3 => Some(p.points.clone()),
+                _ => None,
+            })
+            .next()
+            .expect("the collapsed header still shows its chevron");
+        let r = Rect::from_points(&pts);
+        let nose = pts
+            .iter()
+            .max_by(|a, b| a.x.total_cmp(&b.x))
+            .expect("a point");
+        assert!(
+            (nose.y - r.center().y).abs() < 1.0 && nose.x > r.center().x,
+            "the collapsed chevron should point right: {pts:?} in {r:?}"
+        );
     }
 
     /// A collapsed body looks like an ordinary line, which is how people end up

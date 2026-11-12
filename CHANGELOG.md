@@ -38,6 +38,17 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Fixed
 
+- **The fold buttons read as buttons.** The gutter chevron was the ▾/▸ font
+  glyph at 0.8 × the editor font, which at real editor sizes is a couple of
+  dark pixels between the line numbers — hard to aim at, and at that size
+  folded and unfolded were nearly the same speck. Each foldable header now
+  carries a filled triangle sized to the row: pointing **down** when the body
+  shows, pointing **right** when it is hidden, the collapsed one drawn
+  brighter so the fold state is legible across the window. The clickable box
+  and the gutter width are unchanged; only the mark grew. A headless test
+  clicks a triangle at its own drawn centre and asserts the body folds —
+  the mark you see is the target you hit — and that a collapsed header
+  answers back with the triangle pointing right.
 - **Tab reaches the shell in the embedded terminal.** egui walks keyboard focus on
   Tab, and latches that decision before the app ever sees the event, so pressing Tab
   in the terminal moved focus to the next widget instead of asking the shell for
