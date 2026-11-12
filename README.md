@@ -283,6 +283,14 @@ same tag the binary reports:
 `SHA256SUMS.txt` sits beside them. The release notes on the page are the CHANGELOG section
 for that version — the same text, not a second copy written at publish time.
 
+Two things about those files are stated rather than assumed. The glibc floor travels with the build
+host, because it is measured off the finished binary: the 0.4.0 archive says **GLIBC 2.39** (built
+on an Ubuntu 24.04 desktop) where 0.3.0's said 2.35 (built on `ubuntu-22.04`) — a narrower set of
+machines, and the only way to know is that the number is printed inside the archive. And the macOS
+pair needs a macOS runner: when the workflow cannot get one, a release ships the two Linux files
+built by `make package` and the page says so, rather than a release with a hole in the middle of the
+table above.
+
 ## Build
 
 ```sh
