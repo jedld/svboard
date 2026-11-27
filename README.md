@@ -1382,7 +1382,8 @@ Example `settings.json`:
   "layout.innerMargin": 110.0,
   "layout.innerPad": 12.0,
   "layout.foldCaseMuxes": true,
-  "layout.showLogicGates": true
+  "layout.showLogicGates": true,
+  "layout.aspectRatio": 1.4
 }
 ```
 
@@ -1406,6 +1407,7 @@ Example `settings.json`:
 | `layout.innerMargin / innerPad` | number | room a chip keeps inside its own edges, for its written port labels |
 | `layout.foldCaseMuxes` | bool | draw a case (or an if ladder) as the one multiplexer it is |
 | `layout.showLogicGates` | bool | draw internal gate schematics |
+| `layout.aspectRatio` | number | the width/height ratio the board aims for: a scope picks its child columns, and a schematic how many columns a logic level folds into, to land nearest this shape (`0` keeps the old count-only grid) |
 | `board.valueLines` | 1–8 | lines the circuit board may break a value across (1 = one line, shortened) |
 | `board.valueWrapCols` | 4–60 | characters of a value per line before the board breaks it |
 | `board.autoDetect` | bool | detect the board from apio.ini / a boards/ folder in the project |

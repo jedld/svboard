@@ -611,19 +611,22 @@ fn bind_index(e: &Expr, params: &HashMap<String, i128>) -> Expr {
 }
 
 /// Build the schematic of `scope`, or `None` when it has no logic. `fold` decides whether a
-/// `case` or `if` ladder that is one multiplexer gets drawn as one multiplexer.
-pub fn from_scope(sim: &Sim, sid: usize, fold: bool) -> Option<Net> {
-    build_with(&Source::from_scope(sim, sid), fold)
+/// `case` or `if` ladder that is one multiplexer gets drawn as one multiplexer. `aspect` is
+/// the width/height ratio the drawing aims for: level columns that stack far taller than
+/// that get split into several, so a wide module's schematic ends up a near-square grid
+/// rather than one enormous column. `0.0` keeps one column per logic level.
+pub fn from_scope(sim: &Sim, sid: usize, fold: bool, aspect: f32) -> Option<Net> {
+    build_with(&Source::from_scope(sim, sid), fold, aspect)
 }
 
-/// The fold-on default, kept for the tests that build a schematic by hand. Production goes
-/// through `from_scope`, which takes the fold from the layout settings.
+/// The fold-on, aspect-off default, kept for the tests that build a schematic by hand.
+/// Production goes through `from_scope`, which takes both from the layout settings.
 #[cfg(test)]
 pub fn build(src: &Source) -> Option<Net> {
-    build_with(src, true)
+    build_with(src, true, 0.0)
 }
 
-pub fn build_with(src: &Source, fold: bool) -> Option<Net> {
+pub fn build_with(src: &Source, fold: bool, aspect: f32) -> Option<Net> {
     if src.assigns.is_empty() && src.always.is_empty() && src.initials.is_empty() {
         return None;
     }
@@ -657,11 +660,11 @@ pub fn build_with(src: &Source, fold: bool) -> Option<Net> {
         return None;
     }
     if nodes.len() > MAX_NODES {
-        let mut net = layout(summarize(&nodes, &src.widths));
+        let mut net = layout(summarize(&nodes, &src.widths), aspect);
         net.detail_nodes = Some(nodes);
         Some(net)
     } else {
-        Some(layout(nodes))
+        Some(layout(nodes, aspect))
     }
 }
 
@@ -796,7 +799,9 @@ pub fn summary_detail(net: &Net, node_index: usize) -> Option<Net> {
             *i = remap[*i];
         }
     }
-    Some(layout(detail))
+    // The Logic detail window is its own scrollable canvas and the reader opens it to
+    // follow one signal's chain, so it keeps the plain one-column-per-level flow.
+    Some(layout(detail, 0.0))
 }
 
 // ------------------------------------------------------------------ builder
@@ -1795,15 +1800,166 @@ fn levelize(nodes: &[Node]) -> Vec<usize> {
     lv
 }
 
-fn layout(mut nodes: Vec<Node>) -> Net {
-    let level = levelize(&nodes);
-    let n_orig = nodes.len();
-    for (n, l) in nodes.iter_mut().zip(&level) {
-        n.level = *l;
-        let (w, h) = node_size(n);
-        n.w = w;
-        n.h = h;
+/// One candidate fold, applied in memory: return the column each node lands in.
+/// A level's members are first sorted near the average column of their (already
+/// placed) inputs — members without inputs, the pulled-up constants, keep their
+/// index order — then cut into `plan[level]` even chunks.
+fn fold_columns(nodes: &[Node], plan: &[usize], top: usize) -> Vec<usize> {
+    let mut members: Vec<Vec<usize>> = vec![Vec::new(); top + 1];
+    for (i, n) in nodes.iter().enumerate() {
+        members[n.level].push(i);
     }
+    let mut base = vec![0usize; top + 1];
+    for r in 1..=top {
+        base[r] = base[r - 1] + plan[r - 1];
+    }
+    let mut col = vec![0usize; nodes.len()];
+    for r in 0..=top {
+        if plan[r] > 1 {
+            let cn = &col;
+            members[r].sort_by_key(|&i| {
+                let ins = &nodes[i].ins;
+                if ins.is_empty() {
+                    usize::MAX / 2 + i
+                } else {
+                    ins.iter().map(|&s| cn[s]).sum::<usize>() / ins.len()
+                }
+            });
+        }
+        let per = members[r].len().div_ceil(plan[r]).max(1);
+        for (g, chunk) in members[r].chunks(per).enumerate() {
+            for &i in chunk {
+                col[i] = base[r] + g.min(plan[r] - 1);
+            }
+        }
+    }
+    col
+}
+
+/// Score a fold by measuring the sheet it would produce with the very formulas
+/// the router later uses: one column per sub-chunk (plus dummy waypoints for
+/// every edge that skips a column, shared per source), the gutter after each
+/// column carrying a wire lane per fan-out source, and height set by the tallest
+/// column stack.
+fn sheet_of(nodes: &[Node], col: &[usize], ncols: usize) -> (f32, f32) {
+    let mut cw = vec![4.0f32; ncols];
+    let mut stack = vec![0.0f32; ncols];
+    let mut cnt = vec![0usize; ncols];
+    for (i, n) in nodes.iter().enumerate() {
+        let c = col[i];
+        cw[c] = cw[c].max(n.w);
+        stack[c] += n.h;
+        cnt[c] += 1;
+    }
+    // dummy waypoints: source s gets one at every column between itself and its
+    // furthest consumer (this is exactly the sharing the routing does). A dummy
+    // feeds the next column, so it also occupies a wire lane in that gutter.
+    let mut last_use = vec![0usize; nodes.len()];
+    for (t, n) in nodes.iter().enumerate() {
+        for &s in &n.ins {
+            last_use[s] = last_use[s].max(col[t]);
+        }
+    }
+    let mut thru = vec![0usize; ncols];
+    let mut fan = vec![0usize; ncols];
+    for s in 0..nodes.len() {
+        if last_use[s] > col[s] {
+            fan[col[s]] += 1;
+        }
+        for l in col[s] + 1..last_use[s] {
+            stack[l] += 6.0; // a Dummy symbol is 6 tall
+            cnt[l] += 1;
+            thru[l] += 1;
+        }
+    }
+    let mut w = 0.0f32;
+    let mut h = 0.0f32;
+    for c in 0..ncols {
+        w += cw[c] + 26.0 + LANE * (fan[c] + thru[c]) as f32;
+        h = h.max(stack[c] + VGAP * cnt[c].saturating_sub(1) as f32);
+    }
+    // the last column needs no gutter after it
+    (
+        w - 26.0 - LANE * (fan[ncols - 1] + thru[ncols - 1]) as f32,
+        h.max(1.0),
+    )
+}
+
+/// The most columns a fold may open: past this the drawing is a spreadsheet, not
+/// a schematic.
+const MAX_FOLD_COLS: usize = 64;
+
+/// The most candidate folds a schematic actually re-places and measures. The
+/// model (`sheet_of`) shortlists; the final word is the placed sheet, because
+/// the wire-pull of the barycenter relaxation stretches a real fold more than
+/// the model predicts (a summarized feeder net predicted 2294 tall and stood
+/// 4729), so a plan picked from the model alone can leave the ribbon standing.
+const MAX_FOLD_TRIES: usize = 24;
+
+/// Shortlist the fold plans worth trying: for every cap `s` on how many nodes a
+/// chunk may hold, the plan cuts each level's stack into `ceil(m/s)` columns.
+/// A small schematic offers every cap; a huge one sweeps caps geometrically so
+/// planning stays near-linear whatever the design grows into. Candidates are
+/// ranked by the modelled sheet and cut to `MAX_FOLD_TRIES`; the unfolded plan
+/// — one column per level — is always among them, so a fold is only chosen
+/// when it honestly improves the shape.
+fn candidate_plans(nodes: &[Node], aspect: f32, top: usize) -> Vec<(Vec<usize>, usize)> {
+    let mut counts = vec![0usize; top + 1];
+    for n in nodes {
+        counts[n.level] += 1;
+    }
+    let maxm = counts.iter().copied().max().unwrap_or(1).max(1);
+    let mut caps: Vec<usize> = if maxm > 800 {
+        let mut v = vec![1usize];
+        while *v.last().unwrap() < maxm {
+            let next = (*v.last().unwrap() * 2).min(maxm);
+            v.push(next);
+        }
+        v
+    } else {
+        (1..=maxm).collect()
+    };
+    if !caps.contains(&maxm) {
+        caps.push(maxm);
+    }
+    let mut scored: Vec<(f32, usize, Vec<usize>)> = Vec::new();
+    let mut seen: Vec<Vec<usize>> = Vec::new();
+    caps.push(0); // s = 0 is the identity plan: one column per level
+    for s in caps {
+        let plan: Vec<usize> = if s == 0 {
+            vec![1; top + 1]
+        } else {
+            counts.iter().map(|&m| m.div_ceil(s).max(1)).collect()
+        };
+        let cols: usize = plan.iter().sum();
+        if cols > MAX_FOLD_COLS || seen.contains(&plan) {
+            continue;
+        }
+        seen.push(plan.clone());
+        let col = fold_columns(nodes, &plan, top);
+        let (w, h) = sheet_of(nodes, &col, cols);
+        scored.push((((w / h) / aspect.max(0.05)).ln().abs(), cols, plan));
+    }
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+    scored.truncate(MAX_FOLD_TRIES);
+    scored.into_iter().map(|(_, cols, p)| (p, cols)).collect()
+}
+
+/// One placed (but unrouted) sheet: the nodes with their columns and vertical
+/// positions settled — enough to measure the shape honestly before committing
+/// to it, and everything the router needs.
+struct Placed {
+    nodes: Vec<Node>,
+    n_orig: usize,
+    w: f32,
+    h: f32,
+}
+
+/// Assign columns, split edges that skip columns with dummy waypoints, order
+/// each column by barycenter to keep wires short, and settle vertical
+/// positions. `nodes` arrive with their folded column in `level`.
+fn place_net(mut nodes: Vec<Node>) -> Placed {
+    let n_orig = nodes.len();
 
     // split edges that skip columns with dummy waypoints (shared per source)
     let mut dummies: HashMap<(usize, usize), usize> = HashMap::new();
@@ -1883,7 +2039,18 @@ fn layout(mut nodes: Vec<Node>) -> Net {
         }
     }
 
-    // vertical placement: initial stack, then pull towards connected pins
+    // vertical placement: a compact stack first — a column is exactly as tall
+    // as its symbols and their gaps — then each node slides within the free
+    // space its neighbours leave to line up with the wires feeding it. The
+    // slide is clamped so a node can never push the column taller or overlap a
+    // neighbour, so the sheet's height is exactly what the fold planner
+    // measures: a fold pays in width and buys height, never hidden slack.
+    let colh: Vec<f32> = cols
+        .iter()
+        .map(|c| {
+            c.iter().map(|&i| nodes[i].h).sum::<f32>() + VGAP * c.len().saturating_sub(1) as f32
+        })
+        .collect();
     for c in &cols {
         let mut y = 0.0;
         for &i in c {
@@ -1898,12 +2065,12 @@ fn layout(mut nodes: Vec<Node>) -> Net {
         } else {
             (0..ncols.saturating_sub(1)).rev().collect()
         };
-        for l in order {
-            let desired: Vec<f32> = cols[l]
-                .iter()
-                .map(|&i| {
-                    let n = &nodes[i];
-                    let mut ys: Vec<f32> = if forward {
+        for l in &order {
+            for pos in 0..cols[*l].len() {
+                let i = cols[*l][pos];
+                let n = &nodes[i];
+                let desired = {
+                    let ys: Vec<f32> = if forward {
                         n.ins
                             .iter()
                             .map(|&s| nodes[s].y + nodes[s].h / 2.0 - (n.h / 2.0))
@@ -1928,16 +2095,21 @@ fn layout(mut nodes: Vec<Node>) -> Net {
                             .collect()
                     };
                     if ys.is_empty() {
-                        ys.push(n.y);
+                        continue;
                     }
                     ys.iter().sum::<f32>() / ys.len() as f32
-                })
-                .collect();
-            let mut bottom = f32::MIN;
-            for (&i, d) in cols[l].iter().zip(desired) {
-                let y = d.max(bottom + VGAP);
-                nodes[i].y = y;
-                bottom = y + nodes[i].h;
+                };
+                let lo = if pos == 0 {
+                    0.0
+                } else {
+                    let p = cols[*l][pos - 1];
+                    nodes[p].y + nodes[p].h + VGAP
+                };
+                let hi = match cols[*l].get(pos + 1) {
+                    Some(&j) => (nodes[j].y - VGAP - n.h).max(lo),
+                    None => (colh[*l] - n.h).max(lo),
+                };
+                nodes[i].y = desired.clamp(lo, hi);
             }
         }
     }
@@ -1946,9 +2118,29 @@ fn layout(mut nodes: Vec<Node>) -> Net {
         n.y -= top;
     }
 
-    // horizontal placement with lane space between columns
+    // horizontal placement: column widths plus a gutter for the wire lanes
+    // leaving each column
+    let (colw, _lane_srcs, colx) = col_geo(&nodes, ncols);
+    for n in &mut nodes {
+        n.x = colx[n.level] + (colw[n.level] - n.w) / 2.0;
+    }
+    let w = nodes.iter().map(|n| n.x + n.w).fold(0.0, f32::max);
+    let h = nodes.iter().map(|n| n.y + n.h).fold(0.0, f32::max);
+    Placed {
+        nodes,
+        n_orig,
+        w,
+        h,
+    }
+}
+
+/// Column widths, the source nodes that need a wire lane in the gutter after
+/// each column (ordered by the settled `y`), and the column x positions. Both
+/// the placing and the routing ask for this, from the same settled positions,
+/// so the lanes they agree on are the same lanes.
+fn col_geo(nodes: &[Node], ncols: usize) -> (Vec<f32>, Vec<Vec<usize>>, Vec<f32>) {
     let mut lane_srcs: Vec<Vec<usize>> = vec![Vec::new(); ncols];
-    for n in &nodes {
+    for n in nodes {
         for &s in &n.ins {
             let sl = nodes[s].level;
             if sl < ncols && !lane_srcs[sl].contains(&s) {
@@ -1956,24 +2148,42 @@ fn layout(mut nodes: Vec<Node>) -> Net {
             }
         }
     }
-    let colw: Vec<f32> = cols
-        .iter()
-        .map(|c| c.iter().map(|&i| nodes[i].w).fold(4.0, f32::max))
-        .collect();
+    for srcs in &mut lane_srcs {
+        srcs.sort_by(|&a, &b| nodes[a].y.total_cmp(&nodes[b].y));
+    }
+    let mut colw = vec![4.0f32; ncols];
+    for n in nodes {
+        colw[n.level] = colw[n.level].max(n.w);
+    }
     let mut colx = vec![0.0f32; ncols];
     let mut x = 0.0;
     for l in 0..ncols {
         colx[l] = x;
         x += colw[l] + 26.0 + LANE * lane_srcs[l].len() as f32;
     }
-    for srcs in &mut lane_srcs {
-        srcs.sort_by(|&a, &b| nodes[a].y.total_cmp(&nodes[b].y));
+    (colw, lane_srcs, colx)
+}
+
+/// Draw the wires of a placed sheet: one trace per input edge, leaving on a
+/// lane in the gutter beside the column its source sits in, with a dot where
+/// one net splits to several consumers.
+fn route_net(p: Placed) -> Net {
+    let Placed {
+        nodes,
+        n_orig,
+        w,
+        h,
+    } = p;
+    let ncols = nodes.iter().map(|n| n.level).max().unwrap_or(0) + 1;
+    let mut consumers: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for (i, n) in nodes.iter().enumerate() {
+        for &s in &n.ins {
+            consumers[s].push(i);
+        }
     }
+    let (colw, lane_srcs, colx) = col_geo(&nodes, ncols);
     let gap_x = |l: usize| colx[l] + colw[l];
     let gap_w = |l: usize| 26.0 + LANE * lane_srcs[l].len() as f32;
-    for n in &mut nodes {
-        n.x = colx[n.level] + (colw[n.level] - n.w) / 2.0;
-    }
 
     // orthogonal routing
     let mut wires = Vec::new();
@@ -2006,8 +2216,6 @@ fn layout(mut nodes: Vec<Node>) -> Net {
             let _ = i;
         }
     }
-    let w = nodes.iter().map(|n| n.x + n.w).fold(0.0, f32::max);
-    let h = nodes.iter().map(|n| n.y + n.h).fold(0.0, f32::max);
     Net {
         nodes,
         wires,
@@ -2016,6 +2224,50 @@ fn layout(mut nodes: Vec<Node>) -> Net {
         h,
         detail_nodes: None,
     }
+}
+
+/// Lay out a gate schematic aiming at `aspect` (width/height; 0 keeps the
+/// plain one column per logic level). A level whose stack towers over the
+/// target becomes several adjacent columns of related logic; the plans that
+/// *could* land near the target are shortlisted by the model, and the winner
+/// is the one whose placed sheet is closest — the barycenter relaxation pulls
+/// symbols further apart than any model prices, so a fold promised by the
+/// estimate has to be checked against the real thing before it ships.
+fn layout(mut nodes: Vec<Node>, aspect: f32) -> Net {
+    let level = levelize(&nodes);
+    for (n, l) in nodes.iter_mut().zip(&level) {
+        n.level = *l;
+        let (w, h) = node_size(n);
+        n.w = w;
+        n.h = h;
+    }
+    let top = nodes.iter().map(|n| n.level).max().unwrap_or(0);
+    let cost = |w: f32, h: f32| ((w / h.max(1.0)) / aspect.max(0.05)).ln().abs();
+    // The unfolded flow is the incumbent: a fold has to beat it honestly, so
+    // an already well-shaped schematic keeps its plain columns.
+    let mut best = place_net(nodes.clone());
+    let mut best_cost = cost(best.w, best.h);
+    let mut best_cols = top + 1;
+    if aspect > 0.0 && top > 0 {
+        for (plan, cols) in candidate_plans(&nodes, aspect, top) {
+            if plan.iter().all(|&k| k <= 1) {
+                continue;
+            }
+            let mut cand = nodes.clone();
+            let col = fold_columns(&cand, &plan, top);
+            for (n, c) in cand.iter_mut().zip(col) {
+                n.level = c;
+            }
+            let pl = place_net(cand);
+            let c = cost(pl.w, pl.h);
+            if c < best_cost - 1e-3 || ((c - best_cost).abs() <= 1e-3 && cols < best_cols) {
+                best = pl;
+                best_cost = c;
+                best_cols = cols;
+            }
+        }
+    }
+    route_net(best)
 }
 
 // ------------------------------------------------------------------ drawing
@@ -2259,6 +2511,13 @@ fn label_places(net: &Net, node: usize, w: f32, h: f32) -> Vec<(f32, f32)> {
                     out.push((cx + s, cy));
                 }
             }
+            // and past the ends of the run: a long label written clear of the
+            // corner has the whole trace beside it, which beside-a-midpoint
+            // never is — the midpoint rows only clear the trace's height, so a
+            // wide value collides with the symbol or the next bend instead
+            let cw = w * 0.5 + 4.0;
+            out.push((b.0 + ux * cw, b.1 + uy * cw));
+            out.push((a.0 - ux * cw, a.1 - uy * cw));
         }
     }
     if out.is_empty() || w > 40.0 {
@@ -2279,6 +2538,58 @@ fn label_places(net: &Net, node: usize, w: f32, h: f32) -> Vec<(f32, f32)> {
         }
     }
     out
+}
+
+/// Uniform-grid filing for label placement: wire segments, symbol boxes and
+/// already-written labels, reachable by the cells their bounds cross. Scoring
+/// every candidate against every trace is fine on a hand-sized schematic and a
+/// frozen screen on a summarized one (a folded summary draws a thousand traces).
+struct Buckets {
+    step: f32,
+    rect: Vec<Rect>,
+    cells: HashMap<(i32, i32), Vec<u32>>,
+    seen: Vec<u32>,
+    stamp: u32,
+}
+
+impl Buckets {
+    fn new(step: f32) -> Self {
+        Buckets {
+            step,
+            rect: Vec::new(),
+            cells: HashMap::new(),
+            seen: Vec::new(),
+            stamp: 0,
+        }
+    }
+
+    fn push(&mut self, r: Rect) {
+        let id = self.rect.len() as u32;
+        self.rect.push(r);
+        self.seen.push(0);
+        for cx in (r.0 / self.step) as i32..=(r.2 / self.step) as i32 {
+            for cy in (r.1 / self.step) as i32..=(r.3 / self.step) as i32 {
+                self.cells.entry((cx, cy)).or_default().push(id);
+            }
+        }
+    }
+
+    /// The bounds of everything that could touch `q`, each item at most once.
+    fn near(&mut self, q: Rect) -> Vec<Rect> {
+        self.stamp += 1;
+        let mut out = Vec::new();
+        for cx in (q.0 / self.step) as i32..=(q.2 / self.step) as i32 {
+            for cy in (q.1 / self.step) as i32..=(q.3 / self.step) as i32 {
+                for &id in self.cells.get(&(cx, cy)).into_iter().flatten() {
+                    if self.seen[id as usize] != self.stamp {
+                        self.seen[id as usize] = self.stamp;
+                        out.push(self.rect[id as usize]);
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 /// The labels a schematic writes: a value on every wide node with something on it, and the
@@ -2310,28 +2621,46 @@ pub fn place_labels(net: &Net, live: &dyn Fn(usize) -> Option<Live>) -> Vec<Labe
             .then(a.0.cmp(&b.0))
             .then(a.2.cmp(&b.2))
     });
+    // Everything a candidate label could lie on, filed into a grid so each
+    // candidate is scored against what lies near it, not against the whole net.
+    let mut wg = Buckets::new(64.0);
+    for wr in &net.wires {
+        for pr in wr.pts.windows(2) {
+            let (a, b) = (pr[0], pr[1]);
+            wg.push((a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)));
+        }
+    }
+    let mut ng = Buckets::new(64.0);
+    for m in &net.nodes {
+        ng.push(node_rect(m));
+    }
+    let mut lg = Buckets::new(64.0);
     let mut out: Vec<Label> = Vec::new();
     for (node, text, value) in want {
         let (w, h) = (text_w(&text), 11.0);
         let o = net.nodes[node].out_pin();
         let mut best: Option<(f32, f32, f32)> = None;
         for (cx, cy) in label_places(net, node, w, h) {
+            // A candidate off the paper slides back onto it: a label clipped at
+            // the edge belongs to no wire the reader can follow, and every
+            // honest place beside the trace it names is on the sheet anyway.
+            let cx = cx.clamp(w * 0.5, (net.w - w * 0.5).max(w * 0.5));
+            let cy = cy.clamp(h * 0.5, (net.h - h * 0.5).max(h * 0.5));
             let r = (cx - w * 0.5, cy - h * 0.5, cx + w * 0.5, cy + h * 0.5);
             let mut cost = 0.0f32;
-            for wr in &net.wires {
-                for pr in wr.pts.windows(2) {
-                    if seg_hit(pr[0], pr[1], grow(r, 1.0)) {
-                        cost += ON_TRACE;
-                    }
+            let qr = grow(r, 1.0);
+            for s in wg.near(qr) {
+                if seg_hit((s.0, s.1), (s.2, s.3), qr) {
+                    cost += ON_TRACE;
                 }
             }
-            for m in &net.nodes {
-                if hit(r, node_rect(m)) {
+            for m in ng.near(r) {
+                if hit(r, m) {
                     cost += ON_SYMBOL;
                 }
             }
-            for l in &out {
-                if hit(r, l.rect()) {
+            for lr in lg.near(r) {
+                if hit(r, lr) {
                     cost += ON_LABEL;
                 }
             }
@@ -2339,11 +2668,12 @@ pub fn place_labels(net: &Net, live: &dyn Fn(usize) -> Option<Live>) -> Vec<Labe
                 cost += OFF_SHEET;
             }
             // a label nobody could connect to a wire is a footnote on an empty corner
-            let beside = net.wires.iter().any(|wr| {
-                wr.pts
-                    .windows(2)
-                    .any(|pr| seg_hit(pr[0], pr[1], grow(r, 4.0)))
-            });
+            let beside = {
+                let gr = grow(r, 4.0);
+                wg.near(gr)
+                    .iter()
+                    .any(|s| seg_hit((s.0, s.1), (s.2, s.3), gr))
+            };
             if !beside {
                 cost += ORPHAN;
             }
@@ -2353,7 +2683,7 @@ pub fn place_labels(net: &Net, live: &dyn Fn(usize) -> Option<Live>) -> Vec<Labe
             }
         }
         let Some((_, x, y)) = best else { continue };
-        out.push(Label {
+        let label = Label {
             text,
             x,
             y,
@@ -2361,7 +2691,9 @@ pub fn place_labels(net: &Net, live: &dyn Fn(usize) -> Option<Live>) -> Vec<Labe
             h,
             node,
             value,
-        });
+        };
+        lg.push(label.rect());
+        out.push(label);
     }
     out
 }
@@ -2604,7 +2936,7 @@ mod tests {
         assert!(p.errors.is_empty(), "parse errors: {:?}", p.errors);
         let mut sim = Sim::new(design);
         sim.build(top);
-        from_scope(&sim, sim.top, true).expect("schematic")
+        from_scope(&sim, sim.top, true, 0.0).expect("schematic")
     }
 
     fn count(n: &Net, k: Kind) -> usize {
@@ -2656,7 +2988,7 @@ mod tests {
         assert_eq!(nodes[1].label, "q");
         assert_eq!(nodes[1].ins, [0]);
         assert_eq!(nodes[2].ins, [1]);
-        let mut net = layout(nodes);
+        let mut net = layout(nodes, 0.0);
         // what `build` keeps for click-through, and what the note counts
         net.detail_nodes = Some(orig);
         let q = net
@@ -2799,7 +3131,10 @@ mod tests {
         let mut out = Node::new(Kind::Output, "q", vec![2]);
         out.sig = Some("q".into());
         let nodes = vec![input, boundary, ff, out];
-        let mut net = layout(summarize(&nodes, &HashMap::from([("source".into(), 16)])));
+        let mut net = layout(
+            summarize(&nodes, &HashMap::from([("source".into(), 16)])),
+            0.0,
+        );
         net.detail_nodes = Some(nodes);
         let block = net
             .nodes
@@ -2815,6 +3150,68 @@ mod tests {
             .find(|n| n.sig.as_deref() == Some("source"))
             .unwrap();
         assert_eq!((term.kind, term.bits), (Kind::Input, 16));
+    }
+
+    /// A summary of a busy module used to stack every driven signal into one
+    /// column, so a chip with 60 signals stood nearly 5000 units on 700 wide —
+    /// a ribbon, not a picture. With a target aspect the level columns fold
+    /// into a grid of columns that lands near square, keeping the same flow.
+    #[test]
+    fn a_summary_that_becomes_a_tall_ribbon_is_folded_toward_the_target_aspect() {
+        let mut sv = String::from(
+            "module t(input [3:0] s, input [3:0] r, input [3:0] k, input [3:0] m, output [3:0] y0,",
+        );
+        for i in 1..60 {
+            sv += &format!(" output [3:0] y{i},");
+        }
+        sv.pop(); // the trailing comma becomes the port list's `)`
+        sv.push(')');
+        sv.push_str(";\n");
+        for i in 0..60 {
+            sv += &format!(" assign y{i} = s ^ r ^ k ^ m ^ 4'h{i:x};\n");
+        }
+        sv.push_str("endmodule\n");
+        let src = source(&sv);
+        let ribbon = build_with(&src, true, 0.0).expect("a schematic");
+        let square = build_with(&src, true, 1.4).expect("a folded schematic");
+        assert!(ribbon.is_summarized(), "60 driven signals summarize");
+        let ar = |n: &Net| n.w / n.h.max(1.0);
+        let off = |n: &Net| (ar(n) / 1.4f32).ln().abs();
+        assert!(
+            off(&square) + 0.3 < off(&ribbon),
+            "folding should close the aspect gap: ribbon {:.2} ({:.0}x{:.0}) \
+             folded {:.2} ({:.0}x{:.0})",
+            ar(&ribbon),
+            ribbon.w,
+            ribbon.h,
+            ar(&square),
+            square.w,
+            square.h
+        );
+        assert!(
+            square.h < ribbon.h * 0.7,
+            "the stack must come down: {:.0} -> {:.0}",
+            ribbon.h,
+            square.h
+        );
+        assert!(square.w > ribbon.w, "and the sheet spreads out to meet it");
+        // every drawn node still lands inside the sheet
+        for n in &square.nodes {
+            assert!(n.x >= 0.0 && n.y >= 0.0 && n.x + n.w <= square.w + 1.0);
+        }
+    }
+
+    /// A schematic that is already near the target keeps the plain one-column-
+    /// per-level flow: the fold only happens when it honestly improves shape.
+    #[test]
+    fn an_already_square_schematic_keeps_its_plain_columns() {
+        let src = source(
+            "module m(input a, input b, output y, output z); \
+                          assign y = a & b; assign z = a | b; endmodule",
+        );
+        let plain = build_with(&src, true, 0.0).expect("logic");
+        let aimed = build_with(&src, true, 1.4).expect("logic");
+        assert_eq!((plain.w, plain.h), (aimed.w, aimed.h));
     }
 
     #[test]
@@ -3141,7 +3538,7 @@ mod tests {
              2'b11: y = d; endcase endmodule",
         );
         let folded = build(&src).expect("logic");
-        let spelled = build_with(&src, false).expect("logic");
+        let spelled = build_with(&src, false, 0.0).expect("logic");
         assert_eq!(count(&folded, Kind::Mux), 1);
         assert_eq!(count(&spelled, Kind::Mux), 4, "a pick per arm");
         assert_eq!(
@@ -3671,7 +4068,7 @@ mod board_render_tests {
     #[test]
     fn a_schematic_writes_its_numbers_beside_the_traces_not_across_them() {
         let sim = sim_of_source(COUNTER, "counter_with_reset");
-        let net = from_scope(&sim, sim.top, true).expect("the counter renders a schematic");
+        let net = from_scope(&sim, sim.top, true, 0.0).expect("the counter renders a schematic");
         assert!(
             net.nodes.iter().any(|n| n.bits > 1),
             "this is where bus widths show up"
@@ -3753,7 +4150,7 @@ mod board_render_tests {
             "picorv32_ez_top",
             "tests/capstone/harness",
         );
-        let net = from_scope(&sim, sim.top, true).expect("the capstone harness renders");
+        let net = from_scope(&sim, sim.top, true, 0.0).expect("the capstone harness renders");
         let booted: Vec<&Node> = net
             .nodes
             .iter()
@@ -3777,7 +4174,7 @@ mod board_render_tests {
             "parity_lvalue",
             ".",
         );
-        let net = from_scope(&sim, sim.top, true).expect("fixture renders");
+        let net = from_scope(&sim, sim.top, true, 0.0).expect("fixture renders");
         let label = |k: Kind| -> Vec<String> {
             net.nodes
                 .iter()

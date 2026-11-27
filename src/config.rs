@@ -94,6 +94,10 @@ pub struct Settings {
     /// Draw a `case` / `if` ladder that is one multiplexer as one multiplexer (the circuit
     /// synthesis builds) rather than a comparator and a two-way pick per arm.
     pub fold_case_mux: bool,
+    /// The width/height ratio the circuit board aims for. Child grids pick their column
+    /// count, and schematics split over-tall levels, so the drawn shape lands near this
+    /// ratio. 0 turns the optimization off.
+    pub layout_aspect: f32,
     /// Selected board id ("" = auto-detect only).
     pub board_id: String,
     /// Auto-detect the board from the project (apio.ini / boards folder).
@@ -138,6 +142,7 @@ impl Default for Settings {
             inner_pad: 12.0,
             logic_gates: true,
             fold_case_mux: true,
+            layout_aspect: 1.4,
             board_id: String::new(),
             board_auto_detect: true,
             board_value_lines: 4,
@@ -188,6 +193,9 @@ impl Settings {
                 .clamp(0.0, 120.0) as f32,
             logic_gates: get_bool(v, "layout.showLogicGates").unwrap_or(d.logic_gates),
             fold_case_mux: get_bool(v, "layout.foldCaseMuxes").unwrap_or(d.fold_case_mux),
+            layout_aspect: get_num(v, "layout.aspectRatio")
+                .unwrap_or(d.layout_aspect as f64)
+                .clamp(0.0, 10.0) as f32,
             board_id: get_str(v, "board.id").unwrap_or("").to_string(),
             board_auto_detect: get_bool(v, "board.autoDetect").unwrap_or(d.board_auto_detect),
             board_value_lines: get_num(v, "board.valueLines")
@@ -753,6 +761,21 @@ pub const DEFS: &[Def] = &[
         default_json: "true",
     },
     Def {
+        key: "layout.aspectRatio",
+        category: "Layout",
+        label: "Target Aspect Ratio",
+        desc: "The width/height ratio the board aims for. A scope picks how many columns of \
+               children — and a schematic how many columns of gates per logic level — land the \
+               drawing nearest this shape, so a design that would otherwise run tall and thin \
+               comes out square or a slightly wide rectangle. 1.0 is square, 1.6 is a wide \
+               rectangle, 0 keeps the old count-only grid and one column per level.",
+        kind: Kind::Num {
+            min: 0.0,
+            max: 10.0,
+        },
+        default_json: "1.4",
+    },
+    Def {
         key: "window.showBoard",
         category: "Appearance",
         label: "Show Board Panel",
@@ -943,6 +966,31 @@ mod tests {
             (s.inner_margin, s.inner_pad),
             (0.0, 120.0),
             "a wild number is clamped, not obeyed"
+        );
+    }
+
+    /// The shape of the whole circuit is a setting too: a target width/height
+    /// ratio the grid and the schematic fold toward. Square by intent,
+    /// slightly-rectangular by choice, off by zero.
+    #[test]
+    fn the_layout_target_aspect_parses_and_clamps() {
+        assert_eq!(Settings::default().layout_aspect, 1.4);
+        let s = Settings::from_json(&json!({"layout.aspectRatio": 1.0}));
+        assert_eq!(s.layout_aspect, 1.0, "square on request");
+        let s = Settings::from_json(&json!({"layout.aspectRatio": 2.5}));
+        assert_eq!(s.layout_aspect, 2.5, "a deliberately wide board");
+        let s = Settings::from_json(&json!({"layout.aspectRatio": 0.0}));
+        assert_eq!(
+            s.layout_aspect, 0.0,
+            "zero switches the old count-only rule back on"
+        );
+        let s = Settings::from_json(&json!({"layout.aspectRatio": -3.0}));
+        assert_eq!(s.layout_aspect, 0.0);
+        let s = Settings::from_json(&json!({"layout.aspectRatio": 99.0}));
+        assert_eq!(s.layout_aspect, 10.0, "clamped, not obeyed");
+        assert!(
+            DEFS.iter().any(|d| d.key == "layout.aspectRatio"),
+            "and it is a documented setting"
         );
     }
 
