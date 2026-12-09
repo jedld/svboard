@@ -336,13 +336,24 @@ automatically.
   staggered by the lane pitch — and `score` picks the cheapest: `cuts` (through a module
   interior) ×1000, `grazes` (riding a module border) ×60, `Occ::shares` (lying on another
   net's trace) ×40, then bends and length. Obstacles come from `scope_blockers` (a scope's
-  children, reaching through generate frames) minus the boxes the two pins sit on
-  (`blockers_for`); every drawn trace is recorded per scope in an `Occ` bucketed by row and
-  column so later nets are steered off it. Inside a leaf chip `port_stubs` does the same
+  children, reaching through generate frames): `blockers_for` hands the router every one of
+  them — the chips at the wire's own pins included — so a trace never cuts back through the
+  chip it is leaving (a trace lies inside a leaf only as its guest, ending there); every
+  drawn trace is recorded per scope in an `Occ` bucketed by row and column so later nets are
+  steered off it. Inside a leaf chip `port_stubs` does the same
   with `overlaps_stubs` — it used to cycle through four turn columns and re-use them, which
   put two nets on one line inside a chip. `tidy` drops the corners that do nothing. Do not
   simplify this back to one lane beside the target: that is the shape that cut a `sel`
   feeding a far mux through two modules that had nothing to do with it.
+- The board **aims at a shape**: `Params.aspect` (`layout.aspectRatio`, default 1.4, `0` off)
+  is the target width/height ratio. `best_cols` picks a scope's child column count by scoring
+  each candidate's `grid_box` against it — a row of tall children gets fewer columns, a stack
+  of wide ones more — and a gate schematic folds a level that stacks taller than the sheet is
+  wide into several columns: `candidate_plans` shortlists plans by the `sheet_of` model,
+  `layout` places the best few and re-measures, and the unfolded flow is the incumbent, so a
+  fold is only taken when the sheet it actually produces is closer to the target. `place_net`
+  slides each column's nodes but clamps the sheet's height to the tallest column's compact
+  stack, so the model the planner ranks by and the sheet that gets drawn agree.
 - Board notation: `junction_dots` marks a join of **one net's own** traces (≥3 directions,
   or ≥2 with a trace ending there) and marks nothing where two nets merely cross — dot
   means connected, no dot means not, which is only an honest convention once the router

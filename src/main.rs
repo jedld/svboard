@@ -8893,6 +8893,7 @@ impl App {
             "layout.innerMargin",
             "layout.innerPad",
             "layout.showLogicGates",
+            "layout.aspectRatio",
         ]
         .iter()
         .any(|k| has(k));
@@ -8905,6 +8906,7 @@ impl App {
                 fold_mux: s.fold_case_mux,
                 inner_margin: s.inner_margin,
                 inner_pad: s.inner_pad,
+                aspect: s.layout_aspect,
             };
             if p != self.params {
                 self.params = p;
@@ -15942,7 +15944,7 @@ mod gate_detail_tests {
         let design = parser::Parser::new(lexer::tokenize(&sv), "test.sv").parse_design();
         let mut sim = Sim::new(design);
         sim.build("top");
-        let summary = gates::from_scope(&sim, sim.top, true).unwrap();
+        let summary = gates::from_scope(&sim, sim.top, true, 0.0).unwrap();
         let index = summary
             .nodes
             .iter()
@@ -19271,6 +19273,56 @@ mod gate_detail_tests {
         a.apply_settings();
         assert!(!a.params.fold_mux);
         assert_eq!(blocks(&a), 4, "and the four arms come back");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The third layout knob works the same way end to end: the target aspect
+    /// reaches `Params.aspect`, and changing it restacks what is drawn. Three
+    /// small instances in a chain are a row under the old count-only rule and a
+    /// near-square stack when the board is aimed at one.
+    #[test]
+    fn the_settings_panel_aspect_setting_reshapes_the_board() {
+        let dir = tree_project("aspectsetting");
+        std::fs::write(
+            dir.join("inv.sv"),
+            "module inv(input [3:0] a, output [3:0] y); assign y = ~a; endmodule\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("top.sv"),
+            "module top(input [3:0] x, output [3:0] z);\n\
+             wire [3:0] n0, n1, n2;\n\
+             inv u0(.a(x), .y(n0)); inv u1(.a(n0), .y(n1)); inv u2(.a(n1), .y(z));\n\
+             endmodule\n",
+        )
+        .unwrap();
+        let top = dir.join("top.sv").to_string_lossy().to_string();
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        assert!(
+            a.load_files(std::slice::from_ref(&top), &top),
+            "the design elaborates: {}",
+            a.status
+        );
+        a.relayout();
+        let aimed = a.lay.bounds(); // the near-square default from the settings
+        a.cfg.doc = serde_json::json!({ "layout.aspectRatio": 0.0 });
+        a.cfg.merged = config::Settings::from_json(&a.cfg.doc);
+        a.apply_settings();
+        assert_eq!(a.params.aspect, 0.0);
+        let strip = a.lay.bounds();
+        assert!(
+            strip[2] - strip[0] > aimed[2] - aimed[0] + 100.0,
+            "without the aim the chain draws as a wide row: {:?} vs {:?}",
+            strip,
+            aimed
+        );
+        assert!(
+            strip[3] - strip[1] + 100.0 < aimed[3] - aimed[1],
+            "aimed square it stacks: {:?} vs {:?}",
+            strip,
+            aimed
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

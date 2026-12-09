@@ -242,6 +242,8 @@ pub fn place_pills(spec: &[PillSpec], field: &LabelField, sheet: [f32; 4]) -> Ve
         }
         tries.sort_by_key(|(s, d)| (s.abs() + d, *d, *s));
         let mut done = false;
+        // whether the best place so far lies on nothing at all
+        let mut clean = false;
         for (slid, deep) in tries {
             if done {
                 break;
@@ -265,9 +267,64 @@ pub fn place_pills(spec: &[PillSpec], field: &LabelField, sheet: [f32; 4]) -> Ve
                 };
                 if best.is_none_or(|(c, _)| cost < c) {
                     best = Some((cost, Pos { x, y }));
+                    clean = cost == base;
                     // the most natural place is also free of everything: take it
                     if cost == 0.0 {
                         done = true;
+                    }
+                }
+            }
+        }
+        if !clean {
+            // The half-step lattice does not know where the copper is: two runs 60
+            // apart leave a pill 51 tall no lattice row between them, and a label
+            // lying across another net's trace reads as a trace that changed shape.
+            // So when nothing the lattice offered was clear, try the places the
+            // obstacles themselves suggest — tucked just off every horizontal run
+            // that crosses the column this pill slides in. The clear bands are
+            // exactly the places between runs, and a tuck lands in one.
+            const TUCK: f32 = 2.0;
+            let (col_lo, col_hi) = if s.inward >= 0 {
+                (
+                    s.pin.x + PILL_STANDOFF,
+                    s.pin.x + PILL_STANDOFF + 30.0 + s.w,
+                )
+            } else {
+                (
+                    s.pin.x - PILL_STANDOFF - 30.0 - s.w,
+                    s.pin.x - PILL_STANDOFF,
+                )
+            };
+            let reach = s.h * 4.0 + 40.0;
+            for (_, pts) in &field.traces {
+                for pr in pts.windows(2) {
+                    if pr[0].y != pr[1].y {
+                        continue;
+                    }
+                    let y = pr[0].y;
+                    let (lo, hi) = (pr[0].x.min(pr[1].x), pr[0].x.max(pr[1].x));
+                    // a run this pill could never lie under or over where it slides
+                    if hi < col_lo || lo > col_hi || (y - s.pin.y).abs() > reach {
+                        continue;
+                    }
+                    for deep in 0..4i32 {
+                        let gap = PILL_STANDOFF + deep as f32 * 10.0;
+                        let x = if s.inward >= 0 {
+                            s.pin.x + gap
+                        } else {
+                            s.pin.x - gap - s.w
+                        };
+                        for y0 in [y + TUCK, y - s.h - TUCK] {
+                            let along = y0 - (s.pin.y - s.h / 2.0);
+                            let r = [x, y0, x + s.w, y0 + s.h];
+                            let base = along.abs() * SLID + (gap - PILL_STANDOFF) * DEEP;
+                            let worst = best.map(|(c, _)| c).unwrap_or(f32::MAX);
+                            if let Some(cost) = score(r, base, worst) {
+                                if best.is_none_or(|(c, _)| cost < c) {
+                                    best = Some((cost, Pos { x, y: y0 }));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -412,6 +469,11 @@ pub struct Params {
     /// Space a chip keeps inside its own top and bottom edges, around its schematic or its
     /// children. The header band is separate: this is the room between it and the contents.
     pub inner_pad: f32,
+    /// The width/height ratio the board aims for. A scope chooses the column count for its
+    /// children — and a schematic splits a level that stacks higher than the drawing is
+    /// wide — so the finished shape lands near this ratio: 1.0 is square, 1.6 is a wide
+    /// rectangle. `0.0` turns the optimization off and keeps the old count-only grid.
+    pub aspect: f32,
 }
 
 impl Default for Params {
@@ -424,6 +486,7 @@ impl Default for Params {
             fold_mux: true,
             inner_margin: GATE_MARGIN,
             inner_pad: GATE_PAD,
+            aspect: 1.4,
         }
     }
 }
@@ -462,6 +525,49 @@ fn grid_cols(n: usize) -> usize {
     } else {
         (n as f32).sqrt().ceil() as usize
     }
+}
+
+/// The box a row-major fill of `sizes` into `cols` columns occupies inside a scope,
+/// with the same pads and channels `grid_size` charges: width carries the column
+/// gutters and the left/right edge lips, height the header band and inner pads.
+fn grid_box(sizes: &[(f32, f32)], cols: usize, gx: f32, edge: f32, p: &Params) -> (f32, f32) {
+    let n = sizes.len();
+    let rows = n.div_ceil(cols.max(1));
+    let mut col_w = vec![0.0f32; cols.max(1)];
+    let mut row_h = vec![0.0f32; rows];
+    for (i, &(cw, ch)) in sizes.iter().enumerate() {
+        col_w[i % cols] = col_w[i % cols].max(cw);
+        row_h[i / cols] = row_h[i / cols].max(ch);
+    }
+    let w = col_w.iter().sum::<f32>() + gx * (cols - 1) as f32 + gx.max(edge) + edge;
+    let h = row_h.iter().sum::<f32>() + p.gap * (rows - 1) as f32
+        + HEADER
+        + (p.inner_pad + 4.0)
+        + (p.inner_pad + 4.0);
+    (w, h)
+}
+
+/// Columns for a plain child grid, chosen so the scope's box lands near the target
+/// aspect ratio rather than trusting the child count alone. A row of tall children
+/// gets fewer, a stack of wide children gets more; `aspect = 0.0` keeps the old
+/// count-only rule.
+fn best_cols(sizes: &[(f32, f32)], n: usize, gx: f32, edge: f32, p: &Params) -> usize {
+    if p.aspect <= 0.0 {
+        return grid_cols(n);
+    }
+    let mut best = 1;
+    let mut best_cost = f32::MAX;
+    for c in 1..=n {
+        let (w, h) = grid_box(sizes, c, gx, edge, p);
+        let cost = ((w / h.max(1.0)) / p.aspect.max(0.05)).ln().abs();
+        // Strict improvement only: ties keep the smaller column count, and a grid
+        // that is already near the target is not churned.
+        if cost < best_cost - 1e-3 {
+            best_cost = cost;
+            best = c;
+        }
+    }
+    best
 }
 
 fn n_children(sim: &Sim, sid: usize) -> usize {
@@ -678,7 +784,7 @@ pub fn build_layout(sim: &Sim, p: &Params) -> Layout {
 fn measure(sim: &Sim, sid: usize, lay: &mut Layout, depth: usize, p: &Params) -> (f32, f32) {
     let kids = n_children(sim, sid);
     if p.logic {
-        if let Some(net) = crate::gates::from_scope(sim, sid, p.fold_mux) {
+        if let Some(net) = crate::gates::from_scope(sim, sid, p.fold_mux, p.aspect) {
             lay.gates.insert(sid, net);
         }
     }
@@ -691,7 +797,7 @@ fn measure(sim: &Sim, sid: usize, lay: &mut Layout, depth: usize, p: &Params) ->
         }
         let (gw, gh) = grid_size(
             &sizes,
-            &cells(sim, sid, &sizes),
+            &cells(sim, sid, &sizes, p),
             kids,
             channel_w(sim, sid, p),
             edge_w(sim, sid, p),
@@ -851,10 +957,10 @@ fn flanked(
 /// Grid cell (row, col) of every child of `sid`. Generate loops keep their natural
 /// shape: each loop is a row, and a loop whose iterations are themselves loops
 /// (e.g. rows x cols of PEs) is stacked vertically so the result is a 2D grid.
-fn cells(sim: &Sim, sid: usize, sizes: &[(f32, f32)]) -> Vec<(usize, usize)> {
+fn cells(sim: &Sim, sid: usize, sizes: &[(f32, f32)], p: &Params) -> Vec<(usize, usize)> {
     let kids = &sim.scopes[sid].children;
     let n = kids.len();
-    let cols = grid_cols(n);
+    let cols = best_cols(sizes, n, channel_w(sim, sid, p), edge_w(sim, sid, p), p);
     let default = || (0..n).map(|i| (i / cols, i % cols)).collect::<Vec<_>>();
     if n == 0 {
         return default();
@@ -952,7 +1058,7 @@ fn place(sim: &Sim, sid: usize, x: f32, y: f32, lay: &mut Layout, depth: usize, 
     let gx = channel_w(sim, sid, p);
     let edge = edge_w(sim, sid, p);
     let sizes: Vec<(f32, f32)> = kids.iter().map(|c| lay.size[c]).collect();
-    let cl = cells(sim, sid, &sizes);
+    let cl = cells(sim, sid, &sizes, p);
     let (_cols, col_w, row_h) = grid_dims(&sizes, &cl, n);
     let inner_x = x + gx.max(edge);
     let inner_y = y + HEADER + 16.0;
@@ -1918,22 +2024,22 @@ fn wire_path(src: Pos, tgt: Pos, want: f32, c: &Route<'_>) -> Vec<Pos> {
     })
 }
 
-/// The modules a wire between two pins has to get around: everything in its scope other
-/// than the ones the pins themselves sit on.
+/// The modules a wire between two pins has to get around: every module in its scope.
+/// The box a pin sits on stays an obstacle too — `through` only counts the strict
+/// interior, so leaving through the pin's own border is free, but a wire may not
+/// re-enter the chip it starts from and run back across its body to reach a pin
+/// below or beside it (which is what put a trace on top of that chip's own port
+/// stub once children started stacking in columns).
 fn blockers_for(
     blocks: &HashMap<usize, Vec<[f32; 4]>>,
     scope: usize,
-    a: Pos,
-    b: Pos,
+    _a: Pos,
+    _b: Pos,
     out: &mut Vec<[f32; 4]>,
 ) {
     out.clear();
     if let Some(v) = blocks.get(&scope) {
-        for r in v {
-            if !on_box(*r, a) && !on_box(*r, b) {
-                out.push(*r);
-            }
-        }
+        out.extend(v.iter().copied());
     }
 }
 
@@ -2514,6 +2620,73 @@ endmodule
             }
         }
         assert!(bad.is_empty(), "two nets share a run: {bad:?}");
+    }
+
+    /// A wire leaving a chip may use any channel outside it, but it may not exit
+    /// its pin and then run back through the chip's own body to reach a pin lower
+    /// down — that trace lies on top of the port stub it left from, and hides the
+    /// leaf's schematic on the way. Since the board reflows child grids toward the
+    /// target aspect, stacked children are exactly where that shortcut appears.
+    #[test]
+    fn a_wire_never_runs_back_through_the_chip_it_is_leaving() {
+        let design = Parser::new(lexer::tokenize(CHAIN), "simple_logic_unit.sv").parse_design();
+        let mut sim = Sim::new(design);
+        sim.build("simple_logic_unit");
+        let lay = build_layout(&sim, &Params::default());
+        let mut bad: Vec<String> = Vec::new();
+        for w in &lay.wires {
+            let last = match w.pts.last() {
+                Some(p) => *p,
+                None => continue,
+            };
+            for b in lay.boxes.iter().filter(|b| b.leaf && !b.is_gen) {
+                let crossing = w.pts.windows(2).any(|s| through(b.rect, s[0], s[1]));
+                // a trace may lie inside a leaf only as its guest: the trace ends
+                // there (its own pin or a stub into the schematic).
+                if crossing && !on_box(b.rect, last) {
+                    bad.push(format!("{} runs through {}", w.label, b.label));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "a trace cuts a chip it is leaving: {bad:?}");
+    }
+
+    /// The column count of a child grid follows the shape of the children, not
+    /// just their number: a row of tall chips gets more columns, a stack of wide
+    /// chips gets fewer, and both land nearer the configured ratio.
+    #[test]
+    fn the_grid_column_count_follows_the_target_aspect_not_just_the_child_count() {
+        let p = Params::default(); // aspect 1.4 out of the box
+        assert_eq!(grid_cols(12), 4, "the count-only rule gives 12 four columns");
+        let tall = vec![(220.0f32, 900.0f32); 12];
+        let wide = vec![(900.0, 220.0f32); 12];
+        let c_tall = best_cols(&tall, 12, 60.0, 110.0, &p);
+        let c_wide = best_cols(&wide, 12, 60.0, 110.0, &p);
+        assert!(
+            c_tall > 4,
+            "tall children want more than the count rule's columns: {c_tall}"
+        );
+        assert!(
+            c_wide < 4,
+            "wide children want fewer than the count rule's columns: {c_wide}"
+        );
+        let off = |sizes: &[(f32, f32)], c: usize| {
+            let (w, h) = grid_box(sizes, c, 60.0, 110.0, &p);
+            ((w / h) / p.aspect).ln().abs()
+        };
+        assert!(off(&tall, c_tall) <= off(&tall, 4));
+        assert!(off(&wide, c_wide) <= off(&wide, 4));
+        // the setting at zero keeps the old rule exactly
+        let off0 = Params {
+            aspect: 0.0,
+            ..Params::default()
+        };
+        assert_eq!(best_cols(&tall, 12, 60.0, 110.0, &off0), grid_cols(12));
+        assert_eq!(best_cols(&wide, 12, 60.0, 110.0, &off0), grid_cols(12));
+        // and children that are themselves square reflow into a square of
+        // columns rather than a strip
+        let one = vec![(400.0f32, 400.0f32); 4];
+        assert_eq!(best_cols(&one, 4, 60.0, 110.0, &Params::default()), 2);
     }
 
     /// A trace that is only passing a module keeps off its border. Glued to the side of a

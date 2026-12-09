@@ -274,7 +274,7 @@ fn measure_files_scoped(
     };
     st.scope = sim.scopes[sid].path.clone();
     let t2 = Instant::now();
-    let net = gates::from_scope(&sim, sid, true);
+    let net = gates::from_scope(&sim, sid, true, 0.0);
     st.schematic_ms = t2.elapsed().as_millis();
     if let Some(net) = &net {
         st.net_nodes = net.nodes.len();

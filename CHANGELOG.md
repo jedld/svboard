@@ -13,6 +13,20 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **The circuit board aims at a shape, not a column count.** A new
+  `layout.aspectRatio` setting (default `1.4`, range `0`–`10`) is the
+  width/height ratio the board aims for. A scope picks how many columns of
+  children the drawing gets by measuring the shape each count would produce
+  and keeping the one nearest the target — a row of tall chips draws in fewer
+  columns, a stack of wide chips in more — so a design that would otherwise
+  run tall and thin comes out square or a slightly wide rectangle. The aim
+  reaches the gate schematics too: a logic level that stacks higher than the
+  sheet is wide is split across columns, and a fold is only taken when the
+  sheet it actually measures comes out closer to the target than the unfolded
+  flow (candidates are shortlisted by a model of the sheet they would make,
+  then placed and re-measured), so the reshaping never hides its cost. `1.0`
+  is square, `1.6` a wide rectangle; `0` turns the aim off and keeps the old
+  count-only grid and one column per level.
 - **The Explorer says what git thinks of each file.** Every file row now
   carries the repository's verdict on the file *on disk*: a **green name with
   a `U`** is untracked, green with an **`A`** is new and staged, **amber with
@@ -52,6 +66,13 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Fixed
 
+- **A trace no longer cuts back through the chip it is leaving.** The router
+  used to treat the chips at a wire's two pins as no obstacle, so a trace
+  could loop back through the chip it was leaving on its way to a lane.
+  Every scope's child boxes are now obstacles for every wire, and the scored
+  router routes around them: a trace lies inside a leaf only as its guest —
+  it ends there, at its own pin or a stub into the schematic. A test over a
+  chain of instances pins it: no trace cuts a chip it is not ending in.
 - **The fold buttons read as buttons.** The gutter chevron was the ▾/▸ font
   glyph at 0.8 × the editor font, which at real editor sizes is a couple of
   dark pixels between the line numbers — hard to aim at, and at that size
