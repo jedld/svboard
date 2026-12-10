@@ -8725,6 +8725,27 @@ mod semantics_regressions {
     }
 
     #[test]
+    fn a_comma_list_of_localparams_elaborates_to_the_right_values_and_widths() {
+        // The parser keeps every declarator of `localparam int A = 3, B = 5;`;
+        // this is the other half -- the engine gives the second and later ones
+        // real values, in expressions and in declaration widths alike. Before
+        // the fix only the first survived, and a design wiring the dropped
+        // names into a module's overrides elaborated on unknowns and spun.
+        let src = "module t; \
+             localparam int A = 3, B = 5; \
+             wire [A+B-1:0] wide; \
+             wire [7:0] sum; \
+             assign sum = A + B; \
+             assign wide = 8'h55; \
+             endmodule";
+        let sim = build_top("t", src);
+        assert_eq!(bits(&sim, "sum"), "00001000", "3 + 5 = 8");
+        let id = *sim.scopes[sim.top].signals.get("wide").expect("wide");
+        assert_eq!(sim.sigs[id].w, 8, "[A+B-1:0] = [7:0] is 8 bits wide");
+        assert_eq!(bits(&sim, "wide"), "01010101");
+    }
+
+    #[test]
     fn a_settled_network_recomputes_only_after_a_bit_really_moves() {
         // The combinational fixed point is remembered, and `change_seq` is the
         // witness that nothing has moved.  That is only sound because every write

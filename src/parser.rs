@@ -38,6 +38,10 @@ pub struct Parser<'a> {
     /// How many loops deep the delay being parsed sits. A loop body runs in sequence, so a delay
     /// inside one is not scheduled either.
     loop_depth: usize,
+    /// Declarators of a parameter/localparam list after the first: `parse_item`
+    /// returns one `GenItem`, so the comma-list extras land here and the item
+    /// loop drains them in order.
+    pending_items: Vec<GenItem>,
     _f: &'a str,
 }
 
@@ -425,6 +429,7 @@ impl<'a> Parser<'a> {
             timescale: None,
             proc_level: false,
             loop_depth: 0,
+            pending_items: Vec::new(),
             _f: f,
         }
     }
@@ -445,6 +450,7 @@ impl<'a> Parser<'a> {
             timescale: None,
             proc_level: false,
             loop_depth: 0,
+            pending_items: Vec::new(),
             _f: f,
         }
     }
@@ -708,6 +714,15 @@ impl<'a> Parser<'a> {
         if !is_local {
             self.eat_kw("parameter");
         }
+        self.parse_param_declarator(is_local)
+    }
+
+    /// One declarator of a parameter/localparam declaration: an optional type
+    /// keyword, optional packed dims, a name, and an optional `= init`. The
+    /// declaration keyword and the leading type belong to the first declarator;
+    /// the ones after a comma repeat neither, though a per-declarator type is
+    /// still tolerated (`parameter int A = 1, logic [3:0] B = 2`).
+    fn parse_param_declarator(&mut self, is_local: bool) -> Param {
         self.eat_kw("int");
         self.eat_kw("integer");
         self.eat_kw("logic");
@@ -766,8 +781,25 @@ impl<'a> Parser<'a> {
             self.expect_p("(");
             while self.peek().is_some() && !self.is_p(")") {
                 if self.is_kw("parameter") || self.is_kw("localparam") {
+                    let is_local = self.is_kw("localparam");
                     params.push(self.parse_param_decl());
-                    self.eat(",");
+                    // The same declarator list as at item level:
+                    // `parameter int A = 1, B = 2`. A comma ends one
+                    // declarator; a plain name after it is another declarator
+                    // of the same declaration, and a keyword after it starts
+                    // the next declaration -- the repeated-keyword spelling
+                    // output_router's parameter list uses.
+                    while self.is_p(",") {
+                        self.pos += 1;
+                        if self.is_kw("parameter")
+                            || self.is_kw("localparam")
+                            || self.is_p(")")
+                            || !matches!(self.peek(), Some(Tok::Word(_)))
+                        {
+                            break;
+                        }
+                        params.push(self.parse_param_declarator(is_local));
+                    }
                 } else {
                     self.pos += 1;
                 }
@@ -945,6 +977,11 @@ impl<'a> Parser<'a> {
             if let Some(it) = self.parse_item() {
                 items.push(it);
             }
+            // A comma-list parameter's extra declarators ride out alongside
+            // the item parse_item returned.
+            if !self.pending_items.is_empty() {
+                items.extend(self.pending_items.drain(..));
+            }
             if self.pos == before {
                 // safety: consume one token to avoid infinite loop on unparseable junk
                 let w = self.peek().cloned();
@@ -995,19 +1032,48 @@ impl<'a> Parser<'a> {
             return None;
         }
         if self.is_kw("parameter") || self.is_kw("localparam") {
+            let is_local = self.is_kw("localparam");
             let p = self.parse_param_decl();
-            self.eat(";");
-            return Some(GenItem::Decl {
-                kind: if p.is_local {
-                    "localparam".into()
-                } else {
-                    "param".into()
-                },
+            // One declaration can carry a list of declarators:
+            // `localparam int A = 1, B = 2;`. Only the first declarator used
+            // to be read; the comma ended it, and the rest fell through to
+            // the instantiation path and were skipped as junk -- silently
+            // dropping every name after the first. A design that wires those
+            // names into a module's parameters or port widths then elaborated
+            // on the resulting unknowns and spun (mini4: multi-declarator
+            // localparams plus the output_router instantiation). The extras
+            // ride out through `pending_items` for the item loop to collect.
+            let kind: String = if p.is_local {
+                "localparam".into()
+            } else {
+                "param".into()
+            };
+            let mut items = vec![GenItem::Decl {
+                kind: kind.clone(),
                 ty: PType::new_logic(),
                 name: p.name,
                 dims: Vec::new(),
                 init: p.init,
-            });
+            }];
+            while self.eat(",") {
+                // A keyword after the comma starts a new declaration (legal
+                // only in the repeated-keyword spelling some #() lists use);
+                // leave it for the next parse_item rather than guess.
+                if self.is_kw("parameter") || self.is_kw("localparam") || self.peek().is_none() {
+                    break;
+                }
+                let q = self.parse_param_declarator(is_local);
+                items.push(GenItem::Decl {
+                    kind: kind.clone(),
+                    ty: PType::new_logic(),
+                    name: q.name,
+                    dims: Vec::new(),
+                    init: q.init,
+                });
+            }
+            self.eat(";");
+            self.pending_items.extend(items.drain(1..));
+            return Some(items.into_iter().next().unwrap());
         }
         if self.is_kw("assign") {
             self.pos += 1;
@@ -1594,9 +1660,11 @@ impl<'a> Parser<'a> {
             self.eat_kw("end");
             (name, items)
         } else if let Some(it) = self.parse_item() {
-            (None, vec![it])
+            let mut v = vec![it];
+            v.extend(self.pending_items.drain(..));
+            (None, v)
         } else {
-            (None, Vec::new())
+            (None, self.pending_items.drain(..).collect())
         }
     }
 
@@ -2791,6 +2859,48 @@ mod tests {
             "and the event a testbench raises has to be named too: {:?}",
             m.items
         );
+    }
+
+    /// A comma list of declarators registers every name, at both sites a list
+    /// can appear: the module-level `localparam int A = 1, B = 2;` and the
+    /// parameter port list `#(parameter int P = 1, Q = 2)`. Only the first
+    /// declarator used to survive; the rest were skipped as junk, so a design
+    /// naming them in widths or in a module's overrides elaborated on
+    /// unknowns -- and, wired into a real instantiation, spun forever.
+    #[test]
+    fn a_comma_list_of_param_declarators_registers_every_name() {
+        let src = "module sub #(parameter int P = 1, Q = 2); \
+             endmodule \
+             module m; \
+             localparam int A = 3, B = 5; \
+             sub #(.P(A)) u(); \
+             endmodule";
+        let mut p = Parser::new(tokenize(src), "t.sv");
+        let d = p.parse_design();
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+
+        let sub = d.modules.iter().find(|m| m.name == "sub").expect("sub");
+        let pn: Vec<&str> = sub.params.iter().map(|q| q.name.as_str()).collect();
+        assert_eq!(pn, ["P", "Q"], "the #() list keeps both declarators");
+
+        let m = d.modules.iter().find(|m| m.name == "m").expect("m");
+        let names: Vec<&str> = m
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                GenItem::Decl { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["A", "B"], "the item-level list keeps both declarators");
+
+        // The instantiation's override references the second declarator: it
+        // must have resolved to a value, not to a dropped name.
+        let inst = m.items.iter().find_map(|i| match i {
+            GenItem::Inst { params, .. } => Some(params.clone()),
+            _ => None,
+        });
+        assert!(inst.is_some(), "the instantiation survived");
     }
 
     /// A delay written as zero does not make a block "timed": it asks for one delta, which
