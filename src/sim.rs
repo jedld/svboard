@@ -1207,6 +1207,65 @@ impl Sim {
         Some(self.type_width(&td, env.scope))
     }
 
+    /// The signedness a cast *to this type name* produces (LRM 11.6.1): the
+    /// cast yields a value of the type, so it carries the type's signedness,
+    /// not the operand's. An enum takes its base's — `enum logic [2:0]` is
+    /// unsigned, so `op_e'(x)` extends as unsigned even from a signed
+    /// operand; a packed struct is signed only when every field is; a
+    /// typedef follows the chain to whichever it lands on. Same resolution
+    /// rules as `type_name_width`, including the value-path guard.
+    fn type_name_signed(&self, arg: Option<&Expr>, env: &Env) -> Option<bool> {
+        let a = arg?;
+        let path = match a {
+            Expr::Id(n) => {
+                if self.try_resolve(a, env).is_some() {
+                    return None;
+                }
+                vec![n.clone()]
+            }
+            Expr::Scoped(p) => p.clone(),
+            _ => return None,
+        };
+        let td = self.lookup_typedef(env.scope, path.last()?)?.clone();
+        Some(self.type_is_signed(&td, env.scope))
+    }
+
+    /// Signedness of a type, following the same typedef indirections
+    /// `type_width` does.  Mirrors its resolution rather than sharing a
+    /// helper because the two walk the shape differently: width sums fields
+    /// and takes enum bases, signedness *ands* fields and asks the base.
+    fn type_is_signed(&self, t: &PType, sid: usize) -> bool {
+        let mut ty = t.clone();
+        if ty.struct_fields.is_empty() && ty.enum_members.is_empty() && ty.enum_base.is_none() {
+            if let Some(last) = ty.pkg_path.last() {
+                if last != "logic" && last != "bit" && last != "wire" && last != "reg" {
+                    if let Some(td) = self.lookup_typedef(sid, last).cloned() {
+                        ty.struct_fields = td.struct_fields.clone();
+                        ty.enum_members = td.enum_members.clone();
+                        ty.enum_base = td.enum_base.clone();
+                        ty.signed |= td.signed;
+                        ty.is_int |= td.is_int;
+                    }
+                }
+            }
+        }
+        if !ty.struct_fields.is_empty() {
+            // A packed struct is signed only when every field is (LRM 1800
+            // 7.4.3): one unsigned member makes the whole struct unsigned.
+            return ty
+                .struct_fields
+                .iter()
+                .all(|(_, f)| self.type_is_signed(f, sid));
+        }
+        if !ty.enum_members.is_empty() {
+            return match &ty.enum_base {
+                Some(b) => self.type_is_signed(b, sid),
+                None => false,
+            };
+        }
+        ty.signed || ty.is_int
+    }
+
     /// Packed width of a type, read-only. `resolve_type` computes the same
     /// widths but registers enum member names as a side effect, which an
     /// expression evaluation at `&self` cannot do; the two must agree, and
@@ -3527,12 +3586,35 @@ impl Sim {
                 // LSB, turning `op_e'(4'b0101)` into 1 instead of 5. So the
                 // target is resolved as a type first; only a target that is not
                 // a type name falls back to being evaluated as a width.
-                let w = match self.type_name_width(Some(we), env) {
-                    Some(w) => w,
-                    None => self.eval_expr(we, env)?.to_int().max(1) as usize,
-                };
+                //
+                // The signedness follows the same split (LRM 11.6.1): a cast
+                // to a type yields a value *of that type*, so it extends by
+                // the type's signedness — `enum logic [2:0]` is unsigned and
+                // `op_e'(x)` zero-extends whatever it was given. A bare width
+                // cast has no type to consult and keeps the operand's.
                 let v = self.eval_expr(inner, env)?;
-                Ok(v.resize(w.max(1), v.signed))
+                match self.type_name_width(Some(we), env) {
+                    Some(w) => {
+                        let signed = self
+                            .type_name_signed(Some(we), env)
+                            .unwrap_or(false);
+                        // `resize` picks its fill bit from the flag but keeps the
+                        // value's own signedness on the result, so the type's is
+                        // stamped on here: an unsized literal is a signed 32-bit
+                        // integer, and without this the sign would ride the
+                        // truncation into the extension — `op_e'(5)` sign-extended
+                        // to fd where the unsigned enum says 05.
+                        let r = v.resize(w.max(1), signed);
+                        Ok(Val {
+                            bits: r.bits,
+                            signed,
+                        })
+                    }
+                    None => {
+                        let w = self.eval_expr(we, env)?.to_int().max(1) as usize;
+                        Ok(v.resize(w.max(1), v.signed))
+                    }
+                }
             }
             Expr::PostOp(op, a) => {
                 let v = self.eval_expr(a, env)?;
@@ -8938,6 +9020,84 @@ mod semantics_regressions {
         assert_eq!(hex(&sim, "q2"), "0001");
         assert_eq!(hex(&sim, "q3"), "a660");
         assert_eq!(hex(&sim, "q4"), "0004");
+    }
+
+    #[test]
+    fn enum_member_values_come_from_their_initializers() {
+        // Icarus prints q1=05 q2=09 q3=01. `FIVE = 4'd5` used to fail the
+        // i128 parse and silently keep the *sequential* value: every enum
+        // whose first member was not 0 ran shifted — host_if's region_e
+        // (R_FEAT = 4'd1 …) routed feature loads one region low, while its
+        // op_e (0..9 listed in order) decoded right by luck.
+        let sim = build_top(
+            "t",
+            "module t(output [7:0] q1, output [7:0] q2, output [7:0] q3); \
+             typedef enum logic [3:0] { A = 4'd0, FIVE = 4'd5, NINE = 4'd9 } e_t; \
+             assign q1 = FIVE; \
+             assign q2 = NINE; \
+             assign q3 = A + 1; endmodule",
+        );
+        assert_eq!(hex(&sim, "q1"), "05");
+        assert_eq!(hex(&sim, "q2"), "09");
+        assert_eq!(hex(&sim, "q3"), "01");
+    }
+
+    #[test]
+    fn a_typedef_enum_cast_resizes_to_the_type_not_to_a_value() {
+        // `op_e'(5)` read the enum's *name* as a value — zero, clamped to a
+        // bit — and shrank the operand to its LSB: 5 came out 1. The target
+        // resolves as a type first, so a 3-bit enum cast keeps the 5.
+        let sim = build_top(
+            "t",
+            "module t(output [7:0] q, output [7:0] r); \
+             typedef enum logic [2:0] { IDLE = 3'd0, RUN = 3'd5 } op_e; \
+             assign q = op_e'(5); \
+             assign r = op_e'(4'b0101); endmodule",
+        );
+        assert_eq!(hex(&sim, "q"), "05");
+        assert_eq!(hex(&sim, "r"), "05");
+    }
+
+    #[test]
+    fn a_cast_to_a_type_takes_the_type_signedness_not_the_operators() {
+        // Icarus 12.0 prints q1=ff q2=05. An enum cast yields a value *of the
+        // enum*: its base's signedness decides the extension, not the operand's.
+        // `enum logic signed [3:0]` takes 4'hF as -1 and sign-extends to ff;
+        // a packed struct with one unsigned field is unsigned, so mix_t' pads
+        // with zeros. (An unsized literal is a signed 32-bit integer, so a cast
+        // that kept the operand's signedness turned every `op_e'(5)` into fd.)
+        let sim = build_top(
+            "t",
+            "module t(output [7:0] q1, output [7:0] q2); \
+             typedef enum logic signed [3:0] { NEG = -4'sd1 } se_e; \
+             typedef struct packed { logic [3:0] u; logic signed [3:0] s; } mix_t; \
+             assign q1 = se_e'(4'hF); \
+             assign q2 = mix_t'(4'b0101); endmodule",
+        );
+        assert_eq!(hex(&sim, "q1"), "ff");
+        assert_eq!(hex(&sim, "q2"), "05");
+    }
+
+    #[test]
+    fn type_width_matches_resolve_type_shapes() {
+        // `$bits(T)` asks a question about the *type*, not about a signal of
+        // that name: a packed struct sums its fields, an enum takes its base's
+        // width, and a typedef of a typedef follows through. The accelerator
+        // design's own `$bits(layer_cfg_t) != ...` elaboration checks read
+        // unknown until this resolved.
+        let sim = build_top(
+            "t",
+            "module t(output [7:0] q1, output [7:0] q2, output [7:0] q3); \
+             typedef struct packed { logic [3:0] a; logic [5:0] b; } pair_t; \
+             typedef pair_t pair_alias_t; \
+             typedef enum logic [2:0] { X = 3'd0 } op_e; \
+             assign q1 = $bits(pair_t); \
+             assign q2 = $bits(op_e); \
+             assign q3 = $bits(pair_alias_t); endmodule",
+        );
+        assert_eq!(hex(&sim, "q1"), "0a", "4 + 6 bits");
+        assert_eq!(hex(&sim, "q2"), "03");
+        assert_eq!(hex(&sim, "q3"), "0a");
     }
 
     #[test]

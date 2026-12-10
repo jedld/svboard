@@ -1633,6 +1633,48 @@ impl<'a> Parser<'a> {
         ty
     }
 
+    /// Value of an enum member initializer: a plain decimal or a sized
+    /// literal (`4'd5`, `4'sd-5`, `8'hF`, `3'b101`), optionally negated.
+    /// Underscores are ignored; x/z digits and other shapes answer None and
+    /// the member keeps its sequential value, as it always did.
+    fn enum_member_value(text: &str) -> Option<i128> {
+        let t: String = text.chars().filter(|&c| c != '_').collect();
+        let t = t.trim();
+        let (neg, t) = match t.strip_prefix('-') {
+            Some(r) => (true, r.trim_start()),
+            None => (false, t.strip_prefix('+').unwrap_or(t).trim_start()),
+        };
+        let v = if let Some(q) = t.find('\'') {
+            // sized: [width]['s][base]digits — the width itself is not the
+            // member's value, and a width that is not a number is no value.
+            let wpart = &t[..q];
+            if wpart.parse::<u64>().is_err() {
+                return None;
+            }
+            let rest = &t[q + 1..];
+            let rest = match rest.strip_prefix(['s', 'S']) {
+                Some(r) => r,
+                None => rest,
+            };
+            let mut cs = rest.chars();
+            let base = match cs.next()?.to_ascii_lowercase() {
+                'b' => 2,
+                'o' => 8,
+                'd' => 10,
+                'h' => 16,
+                _ => return None,
+            };
+            let digits: String = cs.collect();
+            match i128::from_str_radix(&digits, base) {
+                Ok(v) => v,
+                Err(_) => return None,
+            }
+        } else {
+            i128::from_str_radix(t, 10).ok()?
+        };
+        Some(if neg { -v } else { v })
+    }
+
     /// `enum { A, B = 5, C }`, optionally with a base type, in type position.
     fn parse_enum_body(&mut self) -> PType {
         let mut ty = PType::new_logic();
@@ -1644,14 +1686,25 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             let mut val = 0i128;
             while self.peek().is_some() && !self.is_p("}") {
+                let before = self.pos;
                 if let Some(n) = self.word_string() {
                     let mut v = val;
                     if self.eat("=") {
-                        if let Tok::Num(num) =
-                            self.peek().cloned().unwrap_or(Tok::Num("0".into()))
-                        {
-                            if let Ok(x) = num.parse::<i128>() {
-                                v = x;
+                        // A member initializer is a constant expression in
+                        // form: optionally negated, then a plain decimal or a
+                        // sized literal. The old code accepted only a bare
+                        // Tok::Num that parsed as i128, so `FIVE = 4'd5`
+                        // silently kept the sequential value — every enum
+                        // whose first member was not 0 ran shifted — and a
+                        // `-4'sd1` left the minus parked where no branch
+                        // consumed it and the loop spun forever.
+                        let neg = self.is_p("-");
+                        if neg {
+                            self.pos += 1;
+                        }
+                        if let Some(Tok::Num(num)) = self.peek().cloned() {
+                            if let Some(x) = Self::enum_member_value(&num) {
+                                v = if neg { -x } else { x };
                             }
                             self.pos += 1;
                         }
@@ -1660,6 +1713,16 @@ impl<'a> Parser<'a> {
                     val = v + 1;
                 }
                 self.eat(",");
+                if self.pos == before {
+                    // Nothing was consumed this round. Skipping one token
+                    // keeps a malformed member list from spinning; the parse
+                    // continues with the next name or the closing brace.
+                    self.errors.push(format!(
+                        "skipping unexpected token {:?} in enum member list",
+                        self.peek().map(|t| format!("{t:?}"))
+                    ));
+                    self.pos += 1;
+                }
             }
             self.eat("}");
         }
