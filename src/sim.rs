@@ -8669,6 +8669,62 @@ mod semantics_regressions {
     }
 
     #[test]
+    fn a_function_local_survives_the_call_round_trip_at_any_width() {
+        // fn_var_expr serializes a call's locals as sized hex literals, and the
+        // digits must anchor to bit 0 the way the literal parser reads them.
+        // Grouping from the top left a partial group at the bottom, so every
+        // width not a multiple of 4 came back shifted -- 62 bits by 2, 14 bits
+        // losing everything above bit 11, 11 bits by 1 -- with the top bits
+        // truncating away. output_router's pix_on (PIXW=62, x_b=14) is what
+        // exposed it: extraction read a shifted pixel, the odometer produced
+        // garbage, and every layer ended after a single tile. Identity through
+        // the call, at each of the three corrupting widths, plus the x case.
+        let src = "module t; \
+             function automatic logic [10:0] id11(input logic [10:0] a); \
+                 logic [5:0] h = a[5 +: 6]; \
+                 logic [4:0] l = a[0 +: 5]; \
+                 id11 = {h, l}; \
+             endfunction \
+             function automatic logic [13:0] id14(input logic [13:0] a); \
+                 logic [6:0] h = a[7 +: 7]; \
+                 logic [6:0] l = a[0 +: 7]; \
+                 id14 = {h, l}; \
+             endfunction \
+             function automatic logic [61:0] id62(input logic [61:0] a); \
+                 logic [15:0] n = a[46 +: 16]; \
+                 logic [15:0] p = a[30 +: 16]; \
+                 logic [15:0] q = a[14 +: 16]; \
+                 logic [13:0] b = a[0 +: 14]; \
+                 id62 = {n, p, q, b}; \
+             endfunction \
+             wire [10:0] y11  = id11(11'b00000001000); \
+             wire [13:0] y14  = id14(14'h2000); \
+             wire [61:0] y62  = id62(62'h400000000000); \
+             wire [61:0] y62b = id62(62'h2000000000000000); \
+             wire [10:0] y11x = id11(11'bxx000000000); \
+             endmodule";
+        let sim = build_top("t", src);
+        assert_eq!(bits(&sim, "y11"), "00000001000", "bit 3 of an 11-bit local");
+        assert_eq!(bits(&sim, "y14"), "10000000000000", "bit 13 of a 14-bit local");
+        assert_eq!(
+            bits(&sim, "y62"),
+            format!("{:0>62b}", 1u128 << 46),
+            "bit 46 -- the pix_on n-field extraction"
+        );
+        assert_eq!(
+            bits(&sim, "y62b"),
+            format!("{:0>62b}", 1u128 << 61),
+            "the top bit of a 62-bit local"
+        );
+        // The x case: fn_var_expr encodes unknowns at nibble granularity and
+        // says so ("an unknown never turns into a confident 0"), so an x bit
+        // widens its whole nibble through each substitution. What matters is
+        // that the unknowns arrive -- as x, in place, never as a confident
+        // 0 or 1 -- which is the failure mode this guards against.
+        assert_eq!(bits(&sim, "y11x"), "xxxxxx00000", "unknowns ride along in place");
+    }
+
+    #[test]
     fn a_settled_network_recomputes_only_after_a_bit_really_moves() {
         // The combinational fixed point is remembered, and `change_seq` is the
         // witness that nothing has moved.  That is only sound because every write
@@ -9266,14 +9322,24 @@ fn subst(e: &Expr, map: &HashMap<String, Expr>) -> Expr {
 /// 0 on the way through a call.
 fn fn_var_expr(v: &Val) -> Expr {
     let w = v.width();
-    let mut digits = String::new();
-    let mut i = w;
-    while i > 0 {
-        let lo = i.saturating_sub(4);
+    // Digits group from bit 0: the i-th digit from the right covers value bits
+    // [4i+3 : 4i] -- exactly where the literal parser anchors digits. Grouping
+    // from the top instead left a partial group at the bottom, and for any
+    // width not divisible by 4 every value bit landed 4-(w%4) positions above
+    // where it belongs, with the top bits truncating away: a 62-bit function
+    // local came back shifted by 2, silently corrupting every call whose
+    // declared widths were not multiples of four (output_router's pix_on:
+    // PIXW=62, x_b=14 -- the odometer garbage that ended layers after one
+    // tile). The partial group lives at the top now, where the unused digit
+    // positions are zeros the declared width discards.
+    let mut digits: Vec<char> = Vec::new();
+    let mut i = 0usize;
+    while i < w {
+        let hi = (i + 4).min(w);
         let mut x = false;
         let mut z = false;
         let mut d = 0u8;
-        for (k, b) in v.bits[lo..i].iter().enumerate() {
+        for (k, b) in v.bits[i..hi].iter().enumerate() {
             match b {
                 Bit::One => d |= 1 << k,
                 Bit::X => x = true,
@@ -9288,12 +9354,13 @@ fn fn_var_expr(v: &Val) -> Expr {
         } else {
             char::from_digit(d as u32, 16).unwrap_or('0')
         });
-        i = lo;
+        i = hi;
     }
     if digits.is_empty() {
         digits.push('0');
     }
-    let lit = Expr::Num(format!("{}'h{}", w, digits));
+    digits.reverse(); // built LSB-first; literal text is MSB-first
+    let lit = Expr::Num(format!("{}'h{}", w, String::from_iter(digits)));
     if v.signed {
         Expr::Call("$signed".into(), vec![lit])
     } else {
