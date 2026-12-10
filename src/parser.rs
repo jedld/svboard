@@ -67,6 +67,85 @@ fn refs_name(e: &Expr, name: &str) -> bool {
     }
 }
 
+/// A statement shape the function-body interpreter can run: no delays, no event
+/// control, no call statements, and assignments only to plain names — the
+/// function's own return value, a formal or a local. Nested statements inherit
+/// the rule.
+fn fn_body_stmt_ok(s: &Stmt) -> bool {
+    match s {
+        Stmt::Empty => true,
+        Stmt::Seq(v) | Stmt::Block(_, v) => v.iter().all(fn_body_stmt_ok),
+        Stmt::Decl { .. } => true,
+        Stmt::If(_, t, e) => {
+            fn_body_stmt_ok(t) && e.as_ref().is_none_or(|e| fn_body_stmt_ok(e))
+        }
+        Stmt::Case { items, default, .. } => {
+            items.iter().all(|(_, s)| fn_body_stmt_ok(s))
+                && default.as_ref().is_none_or(|d| fn_body_stmt_ok(d))
+        }
+        Stmt::For { body, .. } => fn_body_stmt_ok(body),
+        Stmt::Assign(l, ..) => matches!(l, Expr::Id(_)),
+        _ => false,
+    }
+}
+
+/// What a statement shape is, for the reason a function body was refused.
+fn fn_stmt_what(s: &Stmt) -> &'static str {
+    match s {
+        Stmt::Delay(..) => "delay",
+        Stmt::DelayedAssign(..) => "delayed assignment",
+        Stmt::Call(..) => "call",
+        Stmt::Assign(..) => "assignment to a target that is not a name",
+        _ => "unsupported",
+    }
+}
+
+/// True if a statement names `name` anywhere in it — recursion through a call
+/// nested in an expression. The left-hand side of an assignment is not looked
+/// at: naming the function there is the return-value assignment, not a call.
+fn stmt_refs_name(s: &Stmt, name: &str) -> bool {
+    match s {
+        Stmt::Empty => false,
+        Stmt::Seq(v) | Stmt::Block(_, v) => v.iter().any(|s| stmt_refs_name(s, name)),
+        Stmt::Assign(_, r, _) => refs_name(r, name),
+        Stmt::DelayedAssign(_, r, _, d) => refs_name(r, name) || refs_name(d, name),
+        Stmt::Delay(d, s) => refs_name(d, name) || stmt_refs_name(s, name),
+        Stmt::If(c, t, e) => {
+            refs_name(c, name)
+                || stmt_refs_name(t, name)
+                || e.as_ref().is_some_and(|e| stmt_refs_name(e, name))
+        }
+        Stmt::Case {
+            expr,
+            items,
+            default,
+            ..
+        } => {
+            refs_name(expr, name)
+                || items.iter().any(|(vals, s)| {
+                    vals.iter().any(|v| refs_name(v, name)) || stmt_refs_name(s, name)
+                })
+                || default.as_ref().is_some_and(|d| stmt_refs_name(d, name))
+        }
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            init.as_ref().is_some_and(|i| refs_name(i, name))
+                || refs_name(cond, name)
+                || refs_name(step, name)
+                || stmt_refs_name(body, name)
+        }
+        Stmt::Decl { vars } => vars
+            .iter()
+            .any(|(_, i)| i.as_ref().is_some_and(|i| refs_name(i, name))),
+        Stmt::Call(n, args) => n == name || args.iter().any(|a| refs_name(a, name)),
+    }
+}
+
 fn tok_name(t: Option<&Tok>) -> String {
     match t {
         None => "end of file".to_string(),
@@ -236,6 +315,7 @@ const MODELLED_SYSTEM_FNS: &[&str] = &[
     "$time",
     "$stime",
     "$realtime",
+    "$test$plusargs",
 ];
 
 /// Tasks that mean something at statement depth (`$display`, `$finish`, `$error`, the dump
@@ -268,6 +348,7 @@ const STATEMENT_SYSTEM_TASKS: &[&str] = &[
     "$readmemb",
     "$writememh",
     "$writememb",
+    "$value$plusargs",
 ];
 
 fn is_zero_delay(e: &Expr) -> bool {
@@ -1082,7 +1163,7 @@ impl<'a> Parser<'a> {
             let formals = self.parse_formals();
             self.eat(";");
             let mut rets: Vec<Expr> = Vec::new();
-            let mut other = 0usize;
+            let mut stmts: Vec<Stmt> = Vec::new();
             while self.peek().is_some() && !self.is_kw("endfunction") {
                 if self.is_kw("return") {
                     self.pos += 1;
@@ -1098,31 +1179,51 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                 }
                 if !matches!(st, Stmt::Empty) {
-                    other += 1;
+                    stmts.push(st);
                 }
             }
             self.eat_kw("endfunction");
             // A function body of one `return <expr>;` can be put into the middle of the
-            // caller's expression, which is where a function is called. Anything else —
-            // locals, statements between the returns, more than one return, a body that
-            // names itself — needs a call frame, and svboard has none. Saying so at the
-            // declaration is the honest version of what used to happen: the whole body was
-            // skipped and every call answered zero, silently.
-            let recursive = rets.iter().any(|e| refs_name(e, &name));
-            let inlineable = rets.len() == 1 && other == 0 && !recursive;
+            // caller's expression, which is where a function is called. A body of plain
+            // statements — blocking assignments to locals and the function's own name,
+            // `if`/`case`/`for`, declarations with initialisers — runs per call through
+            // the body interpreter instead. Anything else (delays, event control, writes
+            // to design state, a `return` among statements, recursion) needs machinery
+            // svboard does not have, and is refused at its declaration: the honest
+            // version of what used to happen, where the whole body was skipped and every
+            // call answered zero, silently.
+            let recursive = rets.iter().any(|e| refs_name(e, &name))
+                || stmts.iter().any(|s| stmt_refs_name(s, &name));
+            let inlineable = rets.len() == 1 && stmts.is_empty() && !recursive;
+            let mut body = None;
             if !inlineable {
-                let why = if recursive {
-                    "it calls itself"
+                if !recursive
+                    && rets.is_empty()
+                    && !stmts.is_empty()
+                    && stmts.iter().all(fn_body_stmt_ok)
+                {
+                    body = Some(Stmt::Seq(stmts));
                 } else {
-                    "svboard inlines a body that is one `return <expr>;`"
-                };
-                self.fail(format!("function '{name}' is not modelled: {why}"));
+                    let why = if recursive {
+                        "it calls itself".to_string()
+                    } else if rets.len() > 1 {
+                        "more than one `return`".to_string()
+                    } else if !rets.is_empty() {
+                        "a `return` among other statements".to_string()
+                    } else if let Some(bad) = stmts.iter().find(|s| !fn_body_stmt_ok(s)) {
+                        format!("its body holds a {} statement", fn_stmt_what(bad))
+                    } else {
+                        "an empty body".to_string()
+                    };
+                    self.fail(format!("function '{name}' is not modelled: {why}"));
+                }
             }
             return Some(GenItem::Function(FuncDef {
                 name,
                 formals,
                 ret,
                 ret_expr: if inlineable { Some(rets.remove(0)) } else { None },
+                body,
             }));
         }
         if self.is_p("#") {
@@ -1767,6 +1868,30 @@ impl<'a> Parser<'a> {
             );
             return Stmt::Empty;
         }
+        // `unique` / `unique0` / `priority` before a case qualify the *protocol*: the
+        // first two state that exactly one arm matches, the third that the arms are
+        // ordered. The match itself is the plain case rule, which is what the engine
+        // runs; the note keeps the acceptance from being silent, the way every other
+        // approximation is named where it is written. Without this the qualifier word
+        // fell through to the expression parser and came back as "unsupported task
+        // call 'unique'" with the case body orphaned.
+        if self.is_kw("unique") || self.is_kw("unique0") || self.is_kw("priority") {
+            let kw = if self.is_kw("unique0") {
+                "unique0"
+            } else if self.is_kw("priority") {
+                "priority"
+            } else {
+                "unique"
+            };
+            self.pos += 1;
+            if self.is_kw("case") || self.is_kw("casez") || self.is_kw("casex") {
+                self.note_unmodelled(&format!(
+                    "'{kw} case' is matched by the plain case rule; the {kw} protocol (one arm matching, or priority order) is not checked"
+                ));
+            } else {
+                self.fail(format!("'{kw}' must qualify a case statement"));
+            }
+        }
         // Event control in a statement — `@(negedge clk)`, `@(posedge a or posedge b)`,
         // `@*`. The syntax is real; *suspending a process until an edge* is the half of
         // the language svboard's cycle engine does not have. It is parsed, kept in the
@@ -1995,20 +2120,34 @@ impl<'a> Parser<'a> {
             ) {
                 let save = self.pos;
                 self.pos += 1;
-                // Skip packed dimensions ([msb:lsb] or [count]); declared
-                // locals are width-agnostic 32-bit ints, matching how for
-                // loop counters are stored.
-                while self.is_p("[") {
-                    self.pos += 1;
-                    let mut depth = 1;
-                    while self.peek().is_some() && depth > 0 {
-                        if self.is_p("[") {
-                            depth += 1;
-                        } else if self.is_p("]") {
-                            depth -= 1;
-                        }
+                // `signed`/`unsigned` may sit between the type keyword and the
+                // packed dims, or between the dims and the name; both orders
+                // are legal SV, and without consuming them the name below is
+                // never reached — the declaration degrades to an expression
+                // statement naming the type keyword.
+                let mut qualifiers = 0;
+                while qualifiers < 4 {
+                    // Skip packed dimensions ([msb:lsb] or [count]); declared
+                    // locals are width-agnostic 32-bit ints, matching how for
+                    // loop counters are stored.
+                    while self.is_p("[") {
                         self.pos += 1;
+                        let mut depth = 1;
+                        while self.peek().is_some() && depth > 0 {
+                            if self.is_p("[") {
+                                depth += 1;
+                            } else if self.is_p("]") {
+                                depth -= 1;
+                            }
+                            self.pos += 1;
+                        }
                     }
+                    if self.is_kw("signed") || self.is_kw("unsigned") {
+                        self.pos += 1;
+                        qualifiers += 1;
+                        continue;
+                    }
+                    break;
                 }
                 let mut vars: Vec<(String, Option<Expr>)> = Vec::new();
                 loop {

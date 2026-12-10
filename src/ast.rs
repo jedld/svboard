@@ -76,13 +76,18 @@ pub struct Formal {
 
 /// A `function` declaration. `ret_expr` is the single `return` expression when the body
 /// is exactly that one statement and does not name the function itself; `None` means
-/// svboard cannot inline it, which is also when the parser said so out loud.
+/// svboard cannot inline it. `body` keeps a multi-statement body the interpreter can
+/// run (blocking assignments to locals and the function's own name, `if`/`case`/`for`,
+/// declarations with initialisers — no delays, no event control, no writes to design
+/// state), which is evaluated per call with the actuals bound as locals. A body that
+/// is neither shape is refused at its declaration, and calls read unknown.
 #[derive(Clone, Debug)]
 pub struct FuncDef {
     pub name: String,
     pub formals: Vec<Formal>,
     pub ret: Option<PType>,
     pub ret_expr: Option<Expr>,
+    pub body: Option<Stmt>,
 }
 
 #[derive(Clone, Debug)]
