@@ -223,6 +223,12 @@ pub struct PortConn {
     pub expr: Option<Expr>,
     /// Scope `expr` is evaluated in (the instantiating scope).
     pub pscope: usize,
+    /// A concatenation actual on an output port (`.r_data({sh, m0})`): the port
+    /// value is distributed over these destination nets instead of one `loc`.
+    /// Each entry is `(parent loc, width)`, **MSB first as written**; the child
+    /// bit offsets follow from the widths (LSB-justified, like an assignment to
+    /// the concatenation). Empty for every ordinary connection.
+    pub parts: Vec<(Loc, usize)>,
 }
 
 /// A top-level pin that reads as a reset, and which level of it holds the design still.
@@ -275,6 +281,28 @@ pub struct Scope {
     pub sig_order: Vec<usize>,
     pub children: Vec<usize>,
     pub assigns: Vec<(Expr, Expr)>,
+    /// Which stored signals each `assigns` entry reads (its RHS, plus the index
+    /// expressions of an indexed LHS), worked out once at elaboration — parallel
+    /// to `assigns` by index. Same contract as `comb_sens`: `None` means the
+    /// walk could not account for a name, and the assignment then evaluates on
+    /// every settle pass the way it always did.
+    pub assign_sens: Vec<Option<Vec<usize>>>,
+    /// The bits each `assigns` entry saw on its last run, so "did anything it
+    /// reads move?" is a comparison against a snapshot rather than a re-run.
+    pub assign_seen: Vec<Option<Vec<Vec<Bit>>>>,
+    /// Per assignment: may the settle pass skip it when its read set has not
+    /// moved? True only when the read set is known, small enough that the
+    /// snapshot costs less than the re-run, and the target is not a resolved
+    /// (multi-driver) net — a resolved net re-resolves from the drivers of the
+    /// pass, and a driver missing from the batch would drop out of it.
+    pub assign_filterable: Vec<bool>,
+    /// Per port connection: which stored signals the copy reads (the parent
+    /// actual for an input/inout, the child port for an output), and whether
+    /// the copy may be skipped when they have not moved. Same contract as
+    /// `assign_sens` / `assign_filterable`.
+    pub conn_sens: Vec<Option<Vec<usize>>>,
+    pub conn_seen: Vec<Option<Vec<Vec<Bit>>>>,
+    pub conn_filterable: Vec<bool>,
     pub ffs: Vec<Always>,
     pub combs: Vec<Always>,
     /// Which stored signals each `combs` entry reads, worked out once at elaboration — parallel
@@ -394,12 +422,56 @@ pub struct Sim {
     pub settle_passes: u64,
     pub comb_runs: u64,
     pub comb_considered: u64,
+    /// Continuous-assignment evaluations, FF-level snapshots and FF scans the
+    /// engine has performed. Profiling bookkeeping: they say whether a slow
+    /// cycle is spent re-evaluating assignments, re-reading FF levels, or
+    /// running FF bodies.
+    pub assign_evals: u64,
+    pub settle_calls: u64,
+    pub ff_snapshots: u64,
+    pub ff_scans: u64,
+    pub ff_bodies_run: u64,
+    /// Iterations of the edge-settle fixed-point loop (the `for _ in 0..1024`
+    /// in `settle_with_updates`). A clocked design that keeps re-triggering FFs
+    /// after each combinational settle walks this loop more than once per cycle;
+    /// the count says how much of a slow cycle is repeated edge rounds rather
+    /// than the combinational network itself.
+    pub settle_loop_iters: u64,
+    /// Total nanoseconds inside every `settle_with_updates` call, and inside
+    /// the pre-settle part of `step_half` (delayed-update processing and the
+    /// clock write). With `step_total` from the runner, these two split the
+    /// unaccounted time between "the edge machinery" and "everything around
+    /// it" without touching any inner region.
+    pub prof_swu_ns: u64,
+    pub prof_step_pre_ns: u64,
+    /// Whole-array writes: a `write_loc` whose Loc covers an entire unpacked
+    /// array signal rewrites every one of its cells. Counted here because on a
+    /// multi-hundred-thousand-cell memory that is a per-cycle catastrophe, and
+    /// the count plus `cells` plus the first offender's name is how it is found.
+    pub full_array_writes: u64,
+    pub full_array_cells: u64,
+    pub full_array_who: Option<String>,
+    /// Nanoseconds spent in each hot region, when `SVBOARD_PROF=1` started the
+    /// timers.  Counts say how much work a cycle does; these say which kind
+    /// of work it is.
+    pub prof: bool,
+    pub prof_settle_ns: u64,
+    pub prof_assigns_ns: u64,
+    pub prof_conns_ns: u64,
+    pub prof_combs_ns: u64,
+    pub prof_fixedpoint_ns: u64,
+    pub prof_snapshot_ns: u64,
+    pub prof_ffscan_ns: u64,
+    pub prof_ffexec_ns: u64,
     pub prints: Vec<Print>,
     /// Where the design's own files were read from, so a name the *design* gives — the argument
     /// of `$readmemh`, say — can be found. A batch simulator is started from a shell sitting in
     /// the project directory; svboard is started from an icon, in a directory that has nothing
     /// to do with the design in front of it.
     pub source_dirs: Vec<std::path::PathBuf>,
+    /// Command-line switches (`+seed=1`, `+tag=sim`) the run was started with, readable by
+    /// `$test$plusargs` and `$value$plusargs`. Stored as given, leading `+` included.
+    pub plusargs: Vec<String>,
     /// `$finish`, `$fatal` or `$stop` has run: the design has said its last word, and a
     /// run that keeps clocking after that is just waiting to be wrong again.
     pub finished: bool,
@@ -439,6 +511,26 @@ pub struct Sim {
     /// The change clock at which the combinational network last reached its
     /// fixed point.  `None` means it has to be run again.
     comb_settled_at: Option<u64>,
+    /// Bits written during the in-flight settle pass, each with the value it
+    /// had before the pass started.  Used for end-state-equality settling:
+    /// a pass is settled when every written bit ends at its pass-start value,
+    /// even if it briefly flipped to something else mid-pass.
+    settle_log: Vec<(usize, usize, Bit)>,
+    /// True while `settle_combinational` is recording `settle_log` entries.
+    settle_logging: bool,
+    /// First value each bit written during the in-flight settle pass had before
+    /// the pass started — the end-state fixed-point test's reference. A field
+    /// (cleared per pass, capacity kept) so a long run does not allocate a
+    /// fresh hash table every pass.
+    settle_start: HashMap<(usize, usize), Bit>,
+    /// The same map for the *previous* pass. When this pass ends with every
+    /// bit it wrote holding the value the previous pass began with — and both
+    /// passes wrote the same set of bits — the network has completed a full
+    /// two-pass cycle: a period-2 oscillation, detected from the written set
+    /// alone. This replaced whole-design snapshots, which copied every signal's
+    /// bits from pass three onward; on a model whose testbench holds
+    /// megabit-sized memories that copy cost more per pass than the simulation.
+    settle_prev_start: HashMap<(usize, usize), Bit>,
     delayed_updates: Vec<(i128, Loc, Val)>,
     suspended_processes: Vec<SuspendedProcess>,
     /// Union-find over signal ids: continuous-assign and bidirectional
@@ -514,10 +606,17 @@ impl Sim {
             Some(s) => s,
             None => return false,
         };
-        if *slot == b {
+        let old = *slot;
+        if old == b {
             return false;
         }
         *slot = b;
+        // The settle pass collects what it moved, with the value each bit had
+        // before the pass: a pass that flips bits and flips them back has reached
+        // its fixed point at pass granularity even though the change clock moved.
+        if self.settle_logging {
+            self.settle_log.push((sig, idx, old));
+        }
         self.change_seq = self.change_seq.wrapping_add(1);
         true
     }
@@ -837,8 +936,29 @@ impl Sim {
             settle_passes: 0,
             comb_runs: 0,
             comb_considered: 0,
+            assign_evals: 0,
+            settle_calls: 0,
+            ff_snapshots: 0,
+            ff_scans: 0,
+            ff_bodies_run: 0,
+            settle_loop_iters: 0,
+            prof_swu_ns: 0,
+            prof_step_pre_ns: 0,
+            full_array_writes: 0,
+            full_array_cells: 0,
+            full_array_who: None,
+            prof: std::env::var("SVBOARD_PROF").is_ok(),
+            prof_settle_ns: 0,
+            prof_assigns_ns: 0,
+            prof_conns_ns: 0,
+            prof_combs_ns: 0,
+            prof_fixedpoint_ns: 0,
+            prof_snapshot_ns: 0,
+            prof_ffscan_ns: 0,
+            prof_ffexec_ns: 0,
             prints: Vec::new(),
             source_dirs: Vec::new(),
+            plusargs: Vec::new(),
             finished: false,
             flushing: false,
             clk_sig: usize::MAX,
@@ -856,6 +976,10 @@ impl Sim {
             net_parent: Vec::new(),
             has_const_ports: false,
             comb_settled_at: None,
+            settle_log: Vec::new(),
+            settle_logging: false,
+            settle_start: HashMap::new(),
+            settle_prev_start: HashMap::new(),
         }
     }
 
@@ -924,6 +1048,12 @@ impl Sim {
             sig_order: Vec::new(),
             children: Vec::new(),
             assigns: Vec::new(),
+            assign_sens: Vec::new(),
+            assign_seen: Vec::new(),
+            assign_filterable: Vec::new(),
+            conn_sens: Vec::new(),
+            conn_seen: Vec::new(),
+            conn_filterable: Vec::new(),
             ffs: Vec::new(),
             combs: Vec::new(),
             comb_sens: Vec::new(),
@@ -1051,6 +1181,381 @@ impl Sim {
         // of *bits*, so its elements are 1 bit wide.
         let elem_w = if dims.len() > 1 { last_cnt.max(1) } else { 1 };
         (total.max(1), elem_w, dims, ty.signed, Vec::new())
+    }
+
+    /// The packed width of a type *name* written as `$bits`/`$size`'s argument: a
+    /// bare typedef name or a `pkg::type` path. `None` when the argument is not
+    /// such a name, or no typedef carries it — the value-width path then answers.
+    /// A qualified `pkg::name` is looked up by its last piece: `pkg_types` is
+    /// flat by type name today, so the package prefix cannot disambiguate.
+    fn type_name_width(&self, arg: Option<&Expr>, env: &Env) -> Option<usize> {
+        let a = arg?;
+        let path = match a {
+            Expr::Id(n) => {
+                // A bare name that resolves to a signal, parameter or enum constant
+                // is a value question: the value-width path below answers it with
+                // the value's width, as it always has.
+                if self.try_resolve(a, env).is_some() {
+                    return None;
+                }
+                vec![n.clone()]
+            }
+            Expr::Scoped(p) => p.clone(),
+            _ => return None,
+        };
+        let td = self.lookup_typedef(env.scope, path.last()?)?.clone();
+        Some(self.type_width(&td, env.scope))
+    }
+
+    /// Packed width of a type, read-only. `resolve_type` computes the same
+    /// widths but registers enum member names as a side effect, which an
+    /// expression evaluation at `&self` cannot do; the two must agree, and
+    /// `type_width_matches_resolve_type_*` tests pin struct/enum shapes
+    /// against `$bits`. Unpacked dimensions are not counted: `$bits` of a
+    /// type here is the packed width, which is what a packed struct or an
+    /// enum carries and what the design's elaboration checks ask about.
+    fn type_width(&self, t: &PType, sid: usize) -> usize {
+        let mut ty = t.clone();
+        if ty.struct_fields.is_empty() && ty.enum_members.is_empty() && ty.enum_base.is_none() {
+            if let Some(last) = ty.pkg_path.last() {
+                if last != "logic" && last != "bit" && last != "wire" && last != "reg" {
+                    if let Some(td) = self.lookup_typedef(sid, last).cloned() {
+                        ty.struct_fields = td.struct_fields.clone();
+                        ty.enum_members = td.enum_members.clone();
+                        ty.enum_base = td.enum_base.clone();
+                        if ty.dims.is_empty() {
+                            ty.dims = td.dims.clone();
+                        }
+                    }
+                }
+            }
+        }
+        if !ty.struct_fields.is_empty() {
+            let total: usize = ty
+                .struct_fields
+                .iter()
+                .map(|(_, f)| self.type_width(f, sid).max(1))
+                .sum();
+            return total.max(1);
+        }
+        if !ty.enum_members.is_empty() {
+            if let Some(b) = ty.enum_base.clone() {
+                let w = self.type_width(&b, sid);
+                if ty.dims.is_empty() {
+                    return w.max(1);
+                }
+            }
+        }
+        if ty.is_int {
+            return 32;
+        }
+        if ty.is_real {
+            return 64;
+        }
+        if ty.is_string {
+            return STRING_BITS;
+        }
+        if ty.dims.is_empty() {
+            return 1;
+        }
+        let mut total = 1usize;
+        for (a, b) in &ty.dims {
+            let av = self.eval_const(a, sid).unwrap_or(0);
+            let bv = self.eval_const(b, sid).unwrap_or(0);
+            total *= (av - bv).abs() as usize + 1;
+        }
+        total.max(1)
+    }
+
+    /// The net destinations of a concatenation actual on an output port, **MSB
+    /// first as written**: each element's parent-side `Loc` and width. The
+    /// child-side bit offsets follow from the widths at write-back time
+    /// (LSB-justified, like an assignment to the concatenation lvalue). `None`
+    /// when any element is not a resolvable net lvalue — the port then keeps
+    /// the "not assignable" warning rather than a half-made connection.
+    fn concat_destinations(&self, e: &Expr, env: &Env) -> Option<Vec<(Loc, usize)>> {
+        let mut parts = Vec::new();
+        self.collect_concat_dests(e, env, &mut parts)?;
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts)
+        }
+    }
+
+    fn collect_concat_dests(
+        &self,
+        e: &Expr,
+        env: &Env,
+        parts: &mut Vec<(Loc, usize)>,
+    ) -> Option<()> {
+        if let Expr::Concat(items) = e {
+            for it in items {
+                self.collect_concat_dests(it, env, parts)?;
+            }
+            return Some(());
+        }
+        let loc = self.try_resolve(e, env)?;
+        let lw = loc.w;
+        parts.push((loc, lw));
+        Some(())
+    }
+
+    /// Run a multi-statement function body for one call. The actuals are bound
+    /// as per-call locals (a fresh `HashMap` per call, so `automatic` semantics
+    /// come for free); the body's statements run against them through
+    /// [`Sim::exec_fn_body`], and the value assigned to the function's own name
+    /// is the result. Expressions see the locals as sized literals — width and
+    /// signedness included — substituted for their names, so every arithmetic
+    /// rule below runs the engine's own expression evaluation, not a second
+    /// copy of it.
+    ///
+    /// What a local cannot carry is its *declared* type: `Stmt::Decl` keeps the
+    /// name and the initializer, so a local's width is the initializer's and its
+    /// signedness is the initializer's (a `logic signed [3:0] t = x[3:0];`
+    /// local reads unsigned). For the arithmetic and concatenation the design's
+    /// helpers do with them that is bit-identical; a comparison or a shift that
+    /// depends on a declared signedness the initializer does not carry is the
+    /// known limit, named here rather than discovered in a waveform.
+    fn eval_function_call(
+        &self,
+        def: &crate::ast::FuncDef,
+        body: &Stmt,
+        args: &[Expr],
+        env: &Env,
+    ) -> Result<Val, String> {
+        let mut vars: HashMap<String, Val> = HashMap::new();
+        for (fm, a) in def.formals.iter().zip(args.iter()) {
+            if fm.dir != "input" {
+                return Err(format!(
+                    "function '{}': {} formal '{}' is not modelled",
+                    def.name, fm.dir, fm.name
+                ));
+            }
+            let v = self.eval_expr(a, env)?;
+            vars.insert(fm.name.clone(), v);
+        }
+        let mut ret: Option<Val> = None;
+        self.exec_fn_body(def, body, &mut vars, &mut ret, env, 0)?;
+        let mut out = ret.ok_or_else(|| {
+            format!("function '{}' ran to its end without naming a value", def.name)
+        })?;
+        if let Some(rt) = &def.ret {
+            let w = self.type_width(rt, env.scope).max(1);
+            out = out.resize(w, rt.signed);
+        }
+        Ok(out)
+    }
+
+    /// The statement walker for a function body: the shapes
+    /// [`fn_body_stmt_ok`](crate::parser) admits, evaluated against the call's
+    /// locals. `depth` bounds nested calls (the parser refuses direct recursion;
+    /// this is the backstop for a cycle through two functions).
+    fn exec_fn_body(
+        &self,
+        def: &crate::ast::FuncDef,
+        st: &Stmt,
+        vars: &mut HashMap<String, Val>,
+        ret: &mut Option<Val>,
+        env: &Env,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > 64 {
+            return Err(format!("function '{}' nests deeper than 64 calls", def.name));
+        }
+        match st {
+            Stmt::Empty => Ok(()),
+            Stmt::Seq(v) | Stmt::Block(_, v) => {
+                for s in v {
+                    self.exec_fn_body(def, s, vars, ret, env, depth)?;
+                }
+                Ok(())
+            }
+            Stmt::Decl { vars: decls } => {
+                for (name, init) in decls {
+                    // A declaration's width is its initializer's: `Stmt::Decl`
+                    // does not carry the declared type. An initializer-less
+                    // local starts unknown at 32 bits — Icarus leaves it x, and
+                    // a zero here would be the lie the engine refuses elsewhere.
+                    match init {
+                        Some(e) => {
+                            let v = self.eval_fn_expr(e, vars, env)?;
+                            vars.insert(name.clone(), v);
+                        }
+                        None => {
+                            vars.insert(name.clone(), Val { bits: vec![Bit::X; 32], signed: false });
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Stmt::If(c, t, e) => {
+                let cv = self.eval_fn_expr(c, vars, env)?;
+                if cv.as_u64() != 0 {
+                    self.exec_fn_body(def, t, vars, ret, env, depth + 1)?;
+                } else if let Some(es) = e {
+                    self.exec_fn_body(def, es, vars, ret, env, depth + 1)?;
+                }
+                Ok(())
+            }
+            Stmt::Case {
+                expr,
+                items,
+                default,
+                kind,
+            } => {
+                let d = self.eval_fn_expr(expr, vars, env)?;
+                let mut taken = false;
+                for (vals, s) in items {
+                    for v in vals {
+                        let vv = self.eval_fn_expr(v, vars, env)?;
+                        let cw = d.width().max(vv.width());
+                        let dd = d.resize(cw, d.signed);
+                        let ii = vv.resize(cw, vv.signed);
+                        if Self::case_match(*kind, &dd, &ii) {
+                            self.exec_fn_body(def, s, vars, ret, env, depth + 1)?;
+                            taken = true;
+                            break;
+                        }
+                    }
+                    if taken {
+                        break;
+                    }
+                }
+                if !taken {
+                    if let Some(ds) = default {
+                        self.exec_fn_body(def, ds, vars, ret, env, depth + 1)?;
+                    }
+                }
+                Ok(())
+            }
+            Stmt::For {
+                var,
+                init,
+                cond,
+                step,
+                step_is_assign,
+                body,
+            } => {
+                // The loop variable is a 64-bit local like the engine's own;
+                // the bodies here index and compare, which 64 bits covers.
+                let start: i128 = match init {
+                    Some(e) => self.eval_fn_expr(e, vars, env)?.to_int(),
+                    None => vars.get(var).map(|v| v.to_int()).unwrap_or(0),
+                };
+                vars.insert(var.clone(), Val::from_i128(start, 64));
+                let mut guard = 0u64;
+                while guard < 1_000_000 {
+                    let cv = self.eval_fn_expr(cond, vars, env)?;
+                    if cv.as_u64() == 0 {
+                        break;
+                    }
+                    self.exec_fn_body(def, body, vars, ret, env, depth + 1)?;
+                    let next = match step {
+                        Expr::PostOp(_, a) => {
+                            // `i++`: the next value is the current one plus one,
+                            // read back from the local it steps.
+                            let cur = match a.as_ref() {
+                                Expr::Id(n) => vars.get(n).map(|v| v.to_int()),
+                                _ => None,
+                            };
+                            cur.unwrap_or(0) + 1
+                        }
+                        _ => {
+                            let nv = self.eval_fn_expr(step, vars, env)?;
+                            if *step_is_assign {
+                                nv.to_int()
+                            } else {
+                                nv.to_int() + 1
+                            }
+                        }
+                    };
+                    vars.insert(var.clone(), Val::from_i128(next, 64));
+                    guard += 1;
+                }
+                if guard >= 1_000_000 {
+                    return Err(format!("function '{}': a loop ran past 1,000,000 iterations", def.name));
+                }
+                Ok(())
+            }
+            Stmt::Assign(l, r, _blocking) => {
+                let n = match l {
+                    Expr::Id(n) => n.clone(),
+                    _ => {
+                        return Err(format!(
+                            "function '{}': an assignment to a target that is not a name reached run time",
+                            def.name
+                        ))
+                    }
+                };
+                if n == def.name {
+                    // The return-value assignment: the declared return type is
+                    // its context width.
+                    let ctx = def.ret.as_ref().map(|t| self.type_width(t, env.scope).max(1));
+                    let v = self.eval_fn_expr_ctx(r, vars, env, ctx)?;
+                    let v = match ctx {
+                        Some(w) => v.resize(w, v.signed),
+                        None => v,
+                    };
+                    *ret = Some(v);
+                    Ok(())
+                } else {
+                    // A local or a formal: the existing local's width is the
+                    // assignment context, and an undeclared name becomes a local
+                    // of the value's own width (the parser admits the shape; a
+                    // signal of the same name is refused below, so this cannot
+                    // quietly write design state).
+                    let ctx = vars.get(&n).map(|v| v.width());
+                    let mut v = self.eval_fn_expr_ctx(r, vars, env, ctx)?;
+                    if let Some(w) = ctx {
+                        v = v.resize(w, v.signed);
+                    }
+                    vars.insert(n, v);
+                    Ok(())
+                }
+            }
+            Stmt::Delay(..) => Err(format!(
+                "function '{}': a delay in the body is not modelled",
+                def.name
+            )),
+            Stmt::DelayedAssign(..) => Err(format!(
+                "function '{}': a delayed assignment in the body is not modelled",
+                def.name
+            )),
+            Stmt::Call(name, _) => Err(format!(
+                "function '{}': the call statement '{name}' is not modelled",
+                def.name
+            )),
+        }
+    }
+
+    /// Evaluate a function-body expression with the call's locals substituted
+    /// for their names as sized literals (signedness carried by a `$signed`
+    /// wrap), then run the engine's own evaluation in the caller's scope.
+    fn eval_fn_expr(
+        &self,
+        e: &Expr,
+        vars: &HashMap<String, Val>,
+        env: &Env,
+    ) -> Result<Val, String> {
+        self.eval_fn_expr_ctx(e, vars, env, None)
+    }
+
+    fn eval_fn_expr_ctx(
+        &self,
+        e: &Expr,
+        vars: &HashMap<String, Val>,
+        env: &Env,
+        ctx: Option<usize>,
+    ) -> Result<Val, String> {
+        if vars.is_empty() {
+            return self.eval_ctx(e, env, ctx);
+        }
+        let map: HashMap<String, Expr> = vars
+            .iter()
+            .map(|(n, v)| (n.clone(), fn_var_expr(v)))
+            .collect();
+        self.eval_ctx(&subst(e, &map), env, ctx)
     }
 
     fn eval_const(&self, e: &Expr, sid: usize) -> Option<i128> {
@@ -1212,6 +1717,8 @@ impl Sim {
         }
         self.build_net_groups();
         self.build_comb_reads();
+        self.build_assign_reads();
+        self.build_conn_reads();
         self.settle();
     }
 
@@ -1230,6 +1737,169 @@ impl Sim {
             let n = sets.len();
             self.scopes[sid].comb_sens = sets;
             self.scopes[sid].comb_seen = vec![None; n];
+        }
+    }
+
+    /// The same question `build_comb_reads` asks of `always_comb` bodies, asked
+    /// of every continuous assignment: which stored signals does this `assign`
+    /// read?  An assignment whose read set is known and small can be skipped on
+    /// a settle pass when nothing it reads has moved since it last ran — and on
+    /// a design whose assignments mostly recompute the values they already hold,
+    /// that is most of them.  A skipped assignment is not an approximation: its
+    /// inputs are bit-identical to what it saw last run, so it would compute
+    /// the value it already drives.
+    fn build_assign_reads(&mut self) {
+        // A resolved (multi-driver) net re-resolves from the drivers of the
+        // pass; a filterable driver missing from the batch would drop out of
+        // the resolution, so assignments into resolved nets always run.
+        let any_resolved = self.sigs.iter().any(|s| s.resolved);
+        for sid in 0..self.scopes.len() {
+            let pairs = self.scopes[sid].assigns.clone();
+            let n = pairs.len();
+            let mut sens: Vec<Option<Vec<usize>>> = Vec::with_capacity(n);
+            let mut filterable: Vec<bool> = Vec::with_capacity(n);
+            for (l, r) in &pairs {
+                // Continuous assignments declare no block locals; the LHS is
+                // walked for its index expressions (`assign arr[i] = …` reads
+                // `i`), the RHS for everything it reads.
+                let locals = std::collections::BTreeSet::new();
+                let mut out: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+                let mut ok = true;
+                self.walk_select_addr(sid, l, &locals, &mut out, &mut ok);
+                self.walk_expr_reads(sid, r, &locals, &mut out, &mut ok);
+                // A read set this large costs as much to snapshot as to re-run.
+                if !ok || out.len() > 4096 {
+                    sens.push(None);
+                    filterable.push(false);
+                    continue;
+                }
+                let target_ok = if any_resolved {
+                    match self.try_resolve(l, &self.mk_env(sid)) {
+                        Some(lo) => match self.leaf_of(&lo) {
+                            Some(leaf) => {
+                                let root = self.net_find(leaf);
+                                !self.sigs[root].resolved
+                            }
+                            None => false,
+                        },
+                        None => false,
+                    }
+                } else {
+                    true
+                };
+                sens.push(Some(out.into_iter().collect()));
+                filterable.push(target_ok);
+            }
+            self.scopes[sid].assign_sens = sens;
+            self.scopes[sid].assign_seen = vec![None; n];
+            self.scopes[sid].assign_filterable = filterable;
+        }
+    }
+
+    /// Whether a continuous assignment has anything to do: a signal it reads
+    /// holds different bits from the last time it ran, or it has never run.
+    fn assign_is_due(&self, sid: usize, idx: usize) -> bool {
+        let sens = match self.scopes.get(sid).and_then(|s| s.assign_sens.get(idx)) {
+            Some(Some(v)) => v,
+            _ => return true,
+        };
+        let seen = match self.scopes[sid].assign_seen.get(idx) {
+            Some(Some(v)) => v,
+            _ => return true,
+        };
+        !sens.iter().zip(seen.iter()).all(|(&sig, was)| {
+            self.sigs.get(sig).is_some_and(|s| &s.bits == was)
+        })
+    }
+
+    /// Remember what a continuous assignment could see just before it runs, so
+    /// the next pass can tell a change from a repeat.
+    fn assign_note_ran(&mut self, sid: usize, idx: usize) {
+        let sens = match self.scopes.get(sid).and_then(|s| s.assign_sens.get(idx)) {
+            Some(Some(v)) => v.clone(),
+            _ => return,
+        };
+        let snap: Vec<Vec<Bit>> = sens
+            .iter()
+            .map(|&sig| self.sigs.get(sig).map(|s| s.bits.clone()).unwrap_or_default())
+            .collect();
+        if let Some(slot) = self.scopes.get_mut(sid).and_then(|s| s.assign_seen.get_mut(idx)) {
+            *slot = Some(snap);
+        }
+    }
+
+    /// The same due-set question, asked of the port connections: which stored
+    /// signals does each per-pass copy read?  An input/inout copy reads the
+    /// parent actual (or the expression that drives it); an output copy reads
+    /// the child port.  When those bits have not moved since the last copy,
+    /// the far side already holds exactly the value the copy would write.
+    fn build_conn_reads(&mut self) {
+        for sid in 0..self.scopes.len() {
+            let conns = self.scopes[sid].conns.clone();
+            let n = conns.len();
+            let mut sens: Vec<Option<Vec<usize>>> = Vec::with_capacity(n);
+            let mut filterable: Vec<bool> = Vec::with_capacity(n);
+            for c in &conns {
+                let known_dir = matches!(c.dir.as_str(), "input" | "inout" | "output");
+                let locals = std::collections::BTreeSet::new();
+                let mut out: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+                let mut ok = known_dir;
+                if known_dir {
+                    if c.dir == "output" {
+                        // The copy reads the child port and writes the parent.
+                        self.watch_signal(c.child_sig, &mut out);
+                    } else if let Some(e) = &c.expr {
+                        // An expression actual: the parent loc is not read.
+                        self.walk_expr_reads(c.pscope, e, &locals, &mut out, &mut ok);
+                    } else if let Some(leaf) = self.leaf_of(&c.loc) {
+                        self.watch_signal(leaf, &mut out);
+                    } else {
+                        ok = false;
+                    }
+                }
+                if !ok || out.len() > 4096 {
+                    sens.push(None);
+                    filterable.push(false);
+                    continue;
+                }
+                sens.push(Some(out.into_iter().collect()));
+                filterable.push(true);
+            }
+            self.scopes[sid].conn_sens = sens;
+            self.scopes[sid].conn_seen = vec![None; n];
+            self.scopes[sid].conn_filterable = filterable;
+        }
+    }
+
+    /// Whether a port connection's copy has anything to do: a signal it reads
+    /// holds different bits from the last time it copied.
+    fn conn_is_due(&self, sid: usize, idx: usize) -> bool {
+        let sens = match self.scopes.get(sid).and_then(|s| s.conn_sens.get(idx)) {
+            Some(Some(v)) => v,
+            _ => return true,
+        };
+        let seen = match self.scopes[sid].conn_seen.get(idx) {
+            Some(Some(v)) => v,
+            _ => return true,
+        };
+        !sens.iter().zip(seen.iter()).all(|(&sig, was)| {
+            self.sigs.get(sig).is_some_and(|s| &s.bits == was)
+        })
+    }
+
+    /// Remember what a port connection could see just before it copies, so the
+    /// next pass can tell a change from a repeat.
+    fn conn_note_ran(&mut self, sid: usize, idx: usize) {
+        let sens = match self.scopes.get(sid).and_then(|s| s.conn_sens.get(idx)) {
+            Some(Some(v)) => v.clone(),
+            _ => return,
+        };
+        let snap: Vec<Vec<Bit>> = sens
+            .iter()
+            .map(|&sig| self.sigs.get(sig).map(|s| s.bits.clone()).unwrap_or_default())
+            .collect();
+        if let Some(slot) = self.scopes.get_mut(sid).and_then(|s| s.conn_seen.get_mut(idx)) {
+            *slot = Some(snap);
         }
     }
 
@@ -1915,8 +2585,33 @@ impl Sim {
                                 // write would freeze whatever it happened to
                                 // evaluate to at elaboration.
                                 if dir == "output" || dir == "inout" {
+                                    // A concatenation actual is a list of net
+                                    // destinations: connect the port's bits to
+                                    // them instead of leaving the port unmade.
+                                    // inout is not covered - its nets share
+                                    // storage with the child port - so it keeps
+                                    // the warning below.
+                                    if dir == "output" {
+                                        if let Some(parts) =
+                                            self.concat_destinations(&expr, env)
+                                        {
+                                            let head = parts[0].0.clone();
+                                            self.scopes[cs].conns.push(PortConn {
+                                                port: pn.clone(),
+                                                dir: dir.clone(),
+                                                child_sig: port_sig,
+                                                loc: head,
+                                                cval: None,
+                                                expr: None,
+                                                pscope: sid,
+                                                parts,
+                                            });
+                                            connected.push(pn.clone());
+                                            continue;
+                                        }
+                                    }
                                     self.warn(format!(
-                                        "{}.{}: port '{}' is an output connected to something not assignable; a Verilog output port must connect to a signal, a bit or part select, a struct field, or an array element with a constant index - svboard leaves the connection unmade rather than inventing a value",
+                                        "{}.{}: port '{}' is an output connected to something not assignable; a Verilog output port must connect to a signal, a bit or part select, a struct field, an array element with a constant index, or a concatenation of those - svboard leaves the connection unmade rather than inventing a value",
                                         self.scopes[sid].path, name, pn
                                     ));
                                     continue;
@@ -1934,6 +2629,7 @@ impl Sim {
                                     cval: None,
                                     expr: Some(expr.clone()),
                                     pscope: sid,
+                                    parts: Vec::new(),
                                 });
                                 connected.push(pn.clone());
                                 continue;
@@ -1965,6 +2661,7 @@ impl Sim {
                                         cval: Some(v),
                                         expr: None,
                                         pscope: sid,
+                                        parts: Vec::new(),
                                     });
                                     self.has_const_ports = true;
                                     connected.push(pn.clone());
@@ -1977,10 +2674,11 @@ impl Sim {
                             dir,
                             child_sig: port_sig,
                             loc,
- cval: None,
-    expr: None,
-    pscope: 0,
-});
+                            cval: None,
+                            expr: None,
+                            pscope: 0,
+                            parts: Vec::new(),
+                        });
                         connected.push(pn.clone());
                     }
                     // auto-connect unconnected ports by exact name (heuristic for
@@ -2001,10 +2699,11 @@ impl Sim {
                                     lo: 0,
                                     w: pw,
                                 },
- cval: None,
-    expr: None,
-    pscope: 0,
-});
+                                cval: None,
+                                expr: None,
+                                pscope: 0,
+                                parts: Vec::new(),
+                            });
                             self.warn(format!(
                                 "{}.{}: port '{}' not connected; auto-linked by name to net '{}'",
                                 self.scopes[sid].path, name, pn, pn
@@ -2426,6 +3125,13 @@ impl Sim {
             if nch == 0 {
                 return false;
             }
+            // Profiling: a whole-array write rewrites every cell. If this
+            // fires per cycle on a 2^20-cell memory it *is* the simulation.
+            self.full_array_writes += 1;
+            self.full_array_cells += nch as u64;
+            if self.full_array_who.is_none() {
+                self.full_array_who = Some(self.sigs[leaf].name.clone());
+            }
             let cw = self.sigs[leaf].children[0];
             let _ = cw;
             // split v LSB-first across children in order (index 0 = LSB side)
@@ -2814,9 +3520,19 @@ impl Sim {
                 })
             }
             Expr::Cast(we, inner) => {
-                let w = self.eval_expr(we, env)?.to_int().max(1) as usize;
+                // A cast target is either a width expression (`4'(x)`,
+                // `IFW'(x)`) or a type name (`op_e'(x)`, `pkg::t'(x)`). A bare
+                // typedef/enum name evaluated as a value reads zero — and zero
+                // clamped to one bit would silently truncate the operand to its
+                // LSB, turning `op_e'(4'b0101)` into 1 instead of 5. So the
+                // target is resolved as a type first; only a target that is not
+                // a type name falls back to being evaluated as a width.
+                let w = match self.type_name_width(Some(we), env) {
+                    Some(w) => w,
+                    None => self.eval_expr(we, env)?.to_int().max(1) as usize,
+                };
                 let v = self.eval_expr(inner, env)?;
-                Ok(v.resize(w, v.signed))
+                Ok(v.resize(w.max(1), v.signed))
             }
             Expr::PostOp(op, a) => {
                 let v = self.eval_expr(a, env)?;
@@ -2850,12 +3566,14 @@ impl Sim {
                 Ok(Val { bits: v.bits, signed })
             }
             Expr::Call(f, args) => {
-                // A call to a function of this module. svboard has no call frames, so the
-                // one shape it can evaluate at expression depth is a body that is a single
-                // `return <expr>;`: the actuals are substituted for the formals and that
-                // expression runs in the caller. Any other body was reported at its
-                // declaration, and it reads unknown here — the zero it used to answer could
-                // pass a check the unknown correctly fails.
+                // A call to a function of this module. Two shapes are evaluated at
+                // expression depth: a body that is a single `return <expr>;`, whose
+                // actuals are substituted for the formals and that expression runs in
+                // the caller, and a multi-statement body, which runs through
+                // `eval_function_call` with the actuals bound as per-call locals. Any
+                // other body was reported at its declaration, and it reads unknown
+                // here — the zero it used to answer could pass a check the unknown
+                // correctly fails.
                 if !f.starts_with('$') {
                     return match self.scopes[env.scope].functions.get(f.as_str()) {
                         Some(def) => match &def.ret_expr {
@@ -2869,13 +3587,35 @@ impl Sim {
                             // The wrong arity, or a body svboard cannot put in the middle of
                             // an expression: unknown, which spreads through the design,
                             // rather than the zero that nods along with every check.
-                            Some(_) | None => Ok(Val { bits: vec![Bit::X; 32], signed: false }),
+                            Some(_) if def.body.is_none() => {
+                                Ok(Val { bits: vec![Bit::X; 32], signed: false })
+                            }
+                            None | Some(_) => {
+                                if def.formals.len() != args.len() {
+                                    return Ok(Val { bits: vec![Bit::X; 32], signed: false });
+                                }
+                                match &def.body {
+                                    Some(body) => self.eval_function_call(def, body, args, env),
+                                    None => Ok(Val { bits: vec![Bit::X; 32], signed: false }),
+                                }
+                            }
                         },
                         // A name the module never declared as a function. Answering zero is
                         // how a typo, a helper left out of the filelist, and a function
                         // svboard refuses to run all came to look like a passing check.
                         None => Ok(Val { bits: vec![Bit::X; 32], signed: false }),
                     };
+                }
+                // `$bits(T)` / `$size(T)` with a *type name* is a question about a
+                // declaration, not about a value: answer it from the typedef. Going
+                // through the value path below made every such call read the name as a
+                // signal, find nothing, and answer a 32-bit X — which is how a design's
+                // own `$bits(layer_cfg_t) != CFG_FIELDS * FW` elaboration check came to
+                // fire against svboard with "layer_cfg_t is 32 bits".
+                if matches!(f.as_str(), "$bits" | "$size") {
+                    if let Some(w) = self.type_name_width(args.first(), env) {
+                        return Ok(Val::from_i128(w as i128, 32));
+                    }
                 }
                 let av: Vec<Val> = args
                     .iter()
@@ -2968,6 +3708,16 @@ impl Sim {
                         // the whole expression.
                         let t = self.time_in_units(env);
                         Ok(Val::from_i128(t, 64).with_signed(true))
+                    }
+                    // `$test$plusargs("name")`: whether the run was started with this
+                    // command-line switch. A function, so it answers 1/0 where an `if`
+                    // can read it.
+                    "$test$plusargs" => {
+                        let want = av
+                            .first()
+                            .map(val_to_string)
+                            .unwrap_or_default();
+                        Ok(Val::from_i128(self.has_plusarg(&want) as i128, 1))
                     }
                     // A system function nobody modelled answers unknown, not zero: the zero is
                     // what turns a missing feature into a passing check. The parser names it
@@ -3392,6 +4142,54 @@ impl Sim {
         }
     }
 
+    /// Whether the run was started with a `+name` (or `+name=…`) switch.
+    pub fn has_plusarg(&self, name: &str) -> bool {
+        let want = name.trim_start_matches('+');
+        self.plusargs.iter().any(|p| {
+            let p = p.trim_start_matches('+');
+            p == want || p.strip_prefix(want).is_some_and(|r| r.starts_with('='))
+        })
+    }
+
+    /// `$value$plusargs(fmt, var)`: find the switch whose text starts with the format's
+    /// literal prefix and write the remainder to `var` under the conversion that follows
+    /// it (`%s %d %h %o %b`). No match leaves `var` alone — the same silence Icarus gives —
+    /// and a conversion svboard does not read falls back to the string, because a tag read
+    /// as text is worth more than a refusal.
+    fn value_plusargs(&mut self, env: &Env, args: &[Expr]) {
+        let (fmt, target) = match (args.first(), args.get(1)) {
+            (Some(Expr::Str(f)), Some(t)) => (f.clone(), t),
+            _ => {
+                self.warn("'$value$plusargs' needs a string format and a target variable");
+                return;
+            }
+        };
+        let cut = fmt.find('%').unwrap_or(fmt.len());
+        let (prefix, conv) = fmt.split_at(cut);
+        let found = self.plusargs.iter().find_map(|p| {
+            let p = p.strip_prefix('+').unwrap_or(p);
+            p.strip_prefix(prefix).map(|rest| rest.to_string())
+        });
+        let Some(value) = found else { return };
+        let loc = match self.try_resolve(target, env) {
+            Some(l) => l,
+            None => {
+                self.warn(format!(
+                    "'$value$plusargs' target is not a signal in this scope: nothing was read"
+                ));
+                return;
+            }
+        };
+        let val = match conv.trim_start_matches('%').chars().next() {
+            Some('d') => Val::from_i128(parse_radix(&value, 10), 32),
+            Some('h') | Some('x') => Val::from_i128(parse_radix(&value, 16), 32),
+            Some('o') => Val::from_i128(parse_radix(&value, 8), 32),
+            Some('b') => Val::from_i128(parse_radix(&value, 2), 32),
+            _ => pack_str(&value),
+        };
+        self.write_loc(&loc, val);
+    }
+
     /// `$readmemh` / `$readmemb`: `file, memory[, start[, end]]`. Words land in the memory in
     /// order from `start`; an `@hex` token says where the next one goes; `x`, `z` and `?` are
     /// digits like any other. A word is placed in the *low* bits of its element, and a word
@@ -3507,6 +4305,12 @@ impl Sim {
         // to discover that the file was never read.
         if name == "$readmemh" || name == "$readmemb" {
             self.read_mem(env, name, args);
+            return true;
+        }
+        // `$value$plusargs("name=%d", var)`: the command-line switch channel a batch
+        // testbench takes its seed or tag from. A task — it writes `var`, it answers nothing.
+        if name == "$value$plusargs" {
+            self.value_plusargs(env, args);
             return true;
         }
         // `$fatal(code, "…")` names its exit code before its message, so the code is
@@ -4337,49 +5141,101 @@ impl Sim {
         if self.comb_settled_at == Some(self.change_seq) {
             return;
         }
-        const MAX_SETTLE_PASSES: usize = 1024;
-        // Fixed-point detection uses `change_seq`: "no stored bit changed during
-        // this pass" is the same condition as "the whole-design bit snapshot is
-        // unchanged", without copying every signal twice per pass.  An
-        // oscillation is only interesting once the network has already failed to
-        // settle, and only then is a snapshot taken: a design that converges (all
-        // of the checked-in ones) never pays for the copy.
-        const SNAPSHOT_FROM_PASS: usize = 3;
-        let snapshot = |sigs: &[Sig]| -> Vec<Vec<Bit>> {
-            sigs.iter().map(|sig| sig.bits.clone()).collect()
-        };
-        let mut previous: Option<Vec<Vec<Bit>>> = None;
-        let mut previous_previous: Option<Vec<Vec<Bit>>> = None;
-        for pass in 0..MAX_SETTLE_PASSES {
+        self.settle_calls += 1;
+        // How many times one settle re-drives the combinational network before giving up.
+        // 1024 by default; `SVBOARD_MAX_SETTLE_PASSES` lowers it for diagnosis — a design
+        // that will not settle otherwise spends every pass past the third copying every
+        // signal's bits, which on a multi-million-signal model turns "does not converge"
+        // into "appears hung", and a bounded settle at least reports the oscillating nets.
+        static MAX_PASSES_OVERRIDE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let cap: usize = *MAX_PASSES_OVERRIDE.get_or_init(|| {
+            std::env::var("SVBOARD_MAX_SETTLE_PASSES")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1024)
+        });
+        let max_passes = cap.max(1);
+        // Convergence is decided entirely from the bits a pass *writes*:
+        //   - no bit changed            -> `change_seq` did not move, settled;
+        //   - written bits all restored -> end-state fixed point, settled;
+        //   - written bits all at the previous pass's start values, same set
+        //     -> period-2 oscillation, reported and stopped.
+        // The whole-design snapshots this replaced copied every signal's bits
+        // from pass three onward. On a model whose testbench holds megabit
+        // memories that copy — and the equality compares against it — cost
+        // tens of milliseconds *per pass*, dwarfing the simulation itself: an
+        // active accelerator ran at 15 cycles/s against 800 for an idle one.
+        // The written set is the only part of storage that can differ between
+        // two passes, so it is the only part worth looking at.
+        // A fresh settle episode starts with no previous-pass reference: a
+        // stale one from an earlier episode could "confirm" a period-2 cycle
+        // that this episode never formed.
+        self.settle_prev_start.clear();
+        let mut last_still_moving: Vec<usize> = Vec::new();
+        for pass in 0..max_passes {
             self.settle_passes += 1;
             let seq_before = self.change_seq;
+            // Record every bit this pass writes together with the value it had
+            // before the pass started, so the fixed-point test below can ask
+            // "did the end state move?" instead of "did any bit ever move?".
+            self.settle_log.clear();
+            self.settle_logging = true;
             let nsc = self.scopes.len();
             // All continuous assignments are concurrent: evaluate every
             // scope's drivers first, then apply them together so resolved
             // nets see their complete driver set in one pass.
             let mut all_updates: Vec<(Loc, Val)> = Vec::new();
+            let t_assigns = std::time::Instant::now();
             for s in 0..nsc {
                 let assigns = std::mem::take(&mut self.scopes[s].assigns);
                 let env = self.mk_env(s);
-                for (l, r) in &assigns {
+                for (i, (l, r)) in assigns.iter().enumerate() {
+                    // A filterable assignment whose read set has not moved
+                    // since it last ran would compute the value it already
+                    // drives: skip it, and the pass stops costing the whole
+                    // design every time it settles.
+                    let filtered = self.scopes[s].assign_filterable
+                        .get(i)
+                        .copied()
+                        .unwrap_or(false);
+                    if filtered && !self.assign_is_due(s, i) {
+                        continue;
+                    }
                     // Assignment context width (LRM 11.4.1.2): the LHS drives
                     // operand extension for context-determined RHS operators.
+                    self.assign_evals += 1;
                     let lo = self.try_resolve(l, &env);
                     let ctx_w = lo.as_ref().map(|lc| lc.w);
                     let v = self.eval_ctx(r, &env, ctx_w).unwrap_or(Val::zero(1));
                     if let Some(lo) = lo {
                         all_updates.push((lo, v));
                     }
+                    if filtered {
+                        self.assign_note_ran(s, i);
+                    }
                 }
                 self.scopes[s].assigns = assigns;
             }
+            if self.prof {
+                self.prof_assigns_ns += t_assigns.elapsed().as_nanos() as u64;
+            }
             self.apply_net_updates(all_updates);
             let nsc = self.scopes.len();
+            let t_conns = std::time::Instant::now();
             for s in 0..nsc {
                 self.apply_const_ports();
                 let conns = std::mem::take(&mut self.scopes[s].conns);
-                for c in &conns {
+                for (ci, c) in conns.iter().enumerate() {
                     if c.dir == "const" {
+                        continue;
+                    }
+                    // A copy whose source has not moved since it last ran
+                    // would write the value the far side already holds.
+                    let filtered = self.scopes[s].conn_filterable
+                        .get(ci)
+                        .copied()
+                        .unwrap_or(false);
+                    if filtered && !self.conn_is_due(s, ci) {
                         continue;
                     }
                     match c.dir.as_str() {
@@ -4428,14 +5284,41 @@ impl Sim {
                                 lo: 0,
                                 w: self.sigs[c.child_sig].w,
                             });
-                            self.write_loc(&c.loc, v);
+                            if c.parts.is_empty() {
+                                self.write_loc(&c.loc, v);
+                            } else {
+                                // A concatenation actual: the port value is
+                                // distributed over the destination nets,
+                                // LSB-justified like an assignment to the
+                                // concatenation lvalue — a narrower port is
+                                // zero-extended, a wider one loses its top
+                                // bits.
+                                let total: usize = c.parts.iter().map(|(_, w)| w).sum();
+                                let vv = v.resize(total, false);
+                                let mut off = 0usize;
+                                for (pl, w) in c.parts.iter().rev() {
+                                    let sv = Val {
+                                        bits: vv.bits[off..off + *w].to_vec(),
+                                        signed: false,
+                                    };
+                                    self.write_loc(pl, sv);
+                                    off += *w;
+                                }
+                            }
                         }
                         _ => {}
+                    }
+                    if filtered {
+                        self.conn_note_ran(s, ci);
                     }
                 }
                 self.scopes[s].conns = conns;
             }
+            if self.prof {
+                self.prof_conns_ns += t_conns.elapsed().as_nanos() as u64;
+            }
             let nsc = self.scopes.len();
+            let t_combs = std::time::Instant::now();
             for s in 0..nsc {
                 let combs = std::mem::take(&mut self.scopes[s].combs);
                 for (i, a) in combs.iter().enumerate() {
@@ -4450,42 +5333,107 @@ impl Sim {
                 }
                 self.scopes[s].combs = combs;
             }
+            if self.prof {
+                self.prof_combs_ns += t_combs.elapsed().as_nanos() as u64;
+            }
+            self.settle_logging = false;
             if self.change_seq == seq_before {
                 self.comb_settled_at = Some(self.change_seq);
                 return;
             }
-            if pass >= SNAPSHOT_FROM_PASS {
-                let current = snapshot(&self.sigs);
-                if previous.as_ref() == Some(&current) {
-                    return;
-                }
-                if previous_previous.as_ref() == Some(&current) {
-                    // "It will not settle" with no location is a dead end across a whole
-                    // design. The signals that differ between the last two snapshots are the
-                    // ones still flipping, and their scope paths say which block to look in.
-                    let flipping =
-                        self.flipping_signals(previous.as_ref().unwrap_or(&current), &current);
-                    self.warn(format!(
-                        "combinational simulation oscillates and did not settle{}",
-                        if flipping.is_empty() {
-                            String::new()
-                        } else {
-                            format!(": {flipping}")
-                        }
-                    ));
-                    return;
-                }
-                previous_previous = previous;
-                previous = Some(current);
+            // End-state fixed point: every bit written during this pass ended
+            // at the value it had before the pass started.  Wide combinational
+            // cones and feedback mux chains can flip bits mid-pass and flip
+            // them back; the change clock moved, but the state the next
+            // half-step reads is exactly the state this pass began with, so
+            // the network has converged.  A genuine oscillation keeps its end
+            // state different from its start state and is not settled here.
+            let t_fp = std::time::Instant::now();
+            // Reused across passes: the map is cleared, not rebuilt, so a long
+            // run does not allocate a fresh hash table every pass.
+            self.settle_start.clear();
+            for &(sig, idx, old) in &self.settle_log {
+                self.settle_start.entry((sig, idx)).or_insert(old);
             }
+            let mut still_moving: Vec<usize> = Vec::new();
+            for (&(sig, idx), &start) in &self.settle_start {
+                if self.sigs[sig].bits[idx] != start
+                    && !still_moving.contains(&sig)
+                {
+                    if still_moving.len() >= 5 {
+                        // Sentinel: the list is capped, but "there are more"
+                        // is itself diagnostic information.
+                        still_moving.push(usize::MAX);
+                        break;
+                    }
+                    still_moving.push(sig);
+                }
+            }
+            last_still_moving = still_moving;
+            if self.prof {
+                self.prof_fixedpoint_ns += t_fp.elapsed().as_nanos() as u64;
+            }
+            if last_still_moving.is_empty() {
+                self.comb_settled_at = Some(self.change_seq);
+                return;
+            }
+            // Period-2 oscillation, from the written set alone. If every bit
+            // this pass wrote now holds the value the *previous* pass began
+            // with — and both passes wrote the same set of bits — then every
+            // bit that could have moved is back where it was two passes ago:
+            // the network has completed one full cycle of a two-pass limit
+            // cycle and will keep repeating it. Bits outside the written set
+            // were not touched by either pass, so they cannot differ between
+            // the two states being compared; equal written sets therefore
+            // prove equality of the whole storage. Unequal sets prove nothing
+            // either way, so the settle keeps iterating (conservatively) to the
+            // pass cap.
+            let keys: Vec<(usize, usize)> = self.settle_start.keys().copied().collect();
+            let period_two = !keys.is_empty()
+                && keys.len() == self.settle_prev_start.len()
+                && keys.iter().all(|k| {
+                    self.settle_prev_start.get(k) == Some(&self.sigs[k.0].bits[k.1])
+                });
+            if period_two {
+                let names = self.moving_signal_names(&last_still_moving);
+                self.warn(format!(
+                    "combinational simulation oscillates and did not settle{}",
+                    if names.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {names}")
+                    }
+                ));
+                return;
+            }
+            // Rotate: the next pass compares against *this* pass's start values.
+            std::mem::swap(&mut self.settle_start, &mut self.settle_prev_start);
         }
-        self.warn(format!("combinational simulation did not settle after {MAX_SETTLE_PASSES} passes"));
+        // Out of passes without a fixed point. Naming the signals whose end
+        // state this pass failed to restore turns "the design does not settle"
+        // into "these nets are the loop", which is the difference between a
+        // dead end and a starting point.
+        let detail = {
+            let names = self.moving_signal_names(&last_still_moving);
+            if names.is_empty() {
+                String::new()
+            } else {
+                format!(": still changing: {names}")
+            }
+        };
+        self.warn(format!(
+            "combinational simulation did not settle after {max_passes} passes{detail}"
+        ));
     }
 
-    /// The signals that read differently between two snapshots of the design, named with
-    /// the path of the scope that owns them. Capped, because an oscillating counter of a
-    /// hundred bits would otherwise spend the whole message on one net.
-    fn flipping_signals(&self, a: &[Vec<Bit>], b: &[Vec<Bit>]) -> String {
+    /// Name signal ids as `scope.path.signame`, capped at six entries: an
+    /// oscillating counter of a hundred bits would otherwise spend the whole
+    /// message on one net.  `usize::MAX` in the list is the overflow sentinel
+    /// and renders as "…".
+    fn moving_signal_names(&self, sigs: &[usize]) -> String {
+        if sigs.is_empty() {
+            return String::new();
+        }
         let mut owner: HashMap<usize, String> = HashMap::new();
         for sc in self.scopes.iter() {
             for &sig in &sc.sig_order {
@@ -4493,14 +5441,15 @@ impl Sim {
             }
         }
         let mut out: Vec<String> = Vec::new();
-        for i in 0..b.len().min(a.len()) {
-            if a.get(i) != b.get(i) {
-                if let Some(p) = owner.get(&i) {
-                    out.push(format!("{}.{}", p, self.sigs[i].name));
-                }
+        for &s in sigs {
+            if s == usize::MAX {
+                out.push("…".into());
+                continue;
+            }
+            if let Some(p) = owner.get(&s) {
+                out.push(format!("{}.{}", p, self.sigs[s].name));
             }
             if out.len() >= 6 {
-                out.push("…".into());
                 break;
             }
         }
@@ -4577,6 +5526,7 @@ impl Sim {
 
     /// Which edge each event of each process now stands on, read from the design's storage.
     fn event_snapshot(&mut self) -> Vec<Vec<Vec<Bit>>> {
+        self.ff_snapshots += 1;
         self.scopes.iter().enumerate().map(|(s, scope)| {
             let env = self.mk_env(s);
             scope.ffs.iter().enumerate().map(|(i, a)| {
@@ -4636,18 +5586,41 @@ impl Sim {
         self.settle();
     }
 
-    fn settle_with_updates(&mut self, mut scheduled: Vec<(Loc, Val)>) {
+    /// Wrapper so the *whole* edge machinery can be timed, not just its first
+    /// settle: inner region timers double-count their own scaffolding gaps, and
+    /// `step_total` from the runner minus this is everything around it.
+    fn settle_with_updates(&mut self, scheduled: Vec<(Loc, Val)>) {
+        let t_swu = std::time::Instant::now();
+        self.settle_with_updates_inner(scheduled);
+        if self.prof {
+            self.prof_swu_ns += t_swu.elapsed().as_nanos() as u64;
+        }
+    }
+
+    fn settle_with_updates_inner(&mut self, mut scheduled: Vec<(Loc, Val)>) {
+        let t0 = std::time::Instant::now();
         self.settle_combinational();
+        if self.prof {
+            self.prof_settle_ns += t0.elapsed().as_nanos() as u64;
+        }
         self.ff_table();
         if self.event_levels.len() != self.scopes.len() {
             self.event_levels = self.event_snapshot();
             return;
         }
         for _ in 0..1024 {
+            self.settle_loop_iters += 1;
+            let t_snap = std::time::Instant::now();
             let levels = self.event_snapshot();
+            if self.prof {
+                self.prof_snapshot_ns += t_snap.elapsed().as_nanos() as u64;
+            }
+            let t_scan = std::time::Instant::now();
             let mut active = Vec::new();
+            let mut scanned = 0u64;
             for (s, scope) in self.scopes.iter().enumerate() {
                 for (i, a) in scope.ffs.iter().enumerate() {
+                    scanned += a.events.len() as u64;
                     let fired = a.events.iter().enumerate().any(|(j, _event)| {
                         edge_fires(self.ff_events[s][i][j].kind, self.event_levels[s][i][j], levels[s][i][j])
                     });
@@ -4655,6 +5628,10 @@ impl Sim {
                         active.push((s, i, self.ff_bodies[s][i].clone()));
                     }
                 }
+            }
+            self.ff_scans += scanned;
+            if self.prof {
+                self.prof_ffscan_ns += t_scan.elapsed().as_nanos() as u64;
             }
             self.event_levels = levels;
             if active.is_empty() {
@@ -4669,6 +5646,8 @@ impl Sim {
                     }
                 }
             } else {
+                self.ff_bodies_run += active.len() as u64;
+                let t_exec = std::time::Instant::now();
                 for (s, i, body) in active {
                     if self.scopes[s].timescale.is_some() && Self::has_suspending_delay(&body) {
                         let process = SuspendedProcess {
@@ -4681,10 +5660,32 @@ impl Sim {
                         self.exec(&mut env, &body, Some(&mut scheduled));
                     }
                 }
+                if self.prof {
+                    self.prof_ffexec_ns += t_exec.elapsed().as_nanos() as u64;
+                }
             }
             self.settle_combinational();
         }
         self.warn("edge-triggered simulation did not settle after 1024 iterations");
+    }
+
+    /// Point the engine's clock at a named signal. `build` picks a clock by name
+    /// (`clk`, `*_clk`); a design whose real clock is derived inside the testbench — a
+    /// `clk_fast` the engine steps while `clk` is generated from it — has to say which
+    /// signal is *the* clock, and this is how. Returns false when no such signal exists
+    /// in the top scope, so a typo is reported rather than silently leaving the guessed
+    /// clock in place.
+    pub fn set_clock(&mut self, name: &str) -> bool {
+        if self.top == usize::MAX || self.top >= self.scopes.len() {
+            return false;
+        }
+        let sc = &self.scopes[self.top];
+        let Some(&sid) = sc.signals.get(name) else {
+            return false;
+        };
+        self.clk_sig = sid;
+        self.clk_high = false;
+        true
     }
 
     pub fn set_clock_rate_mhz(&mut self, rate: f64) -> Result<(), String> {
@@ -4826,6 +5827,12 @@ impl Sim {
         // outputs were just wiped to x with everything else.
         for sc in self.scopes.iter_mut() {
             sc.comb_seen = vec![None; sc.combs.len()];
+            // The same reasoning as the combs above, for the same reason: an
+            // assignment whose read set is empty (or whose inputs the wipe
+            // happened to restore) must not sit out the settle with an output
+            // that was just erased to Z.
+            sc.assign_seen = vec![None; sc.assigns.len()];
+            sc.conn_seen = vec![None; sc.conns.len()];
         }
         // A reset starts the telling-over again: the lines the old run printed belong
         // to that run, and a `$finish` that has already happened must not hold the new
@@ -8054,6 +9061,48 @@ fn subst(e: &Expr, map: &HashMap<String, Expr>) -> Expr {
     }
 }
 
+/// A function-call local as the expression that substitutes for its name: a
+/// sized literal carrying the local's width and value, `$signed`-wrapped when
+/// it reads signed. A nibble with any unknown bit becomes an `x` digit (a `z`
+/// nibble with no `x` becomes `z`), so an unknown never turns into a confident
+/// 0 on the way through a call.
+fn fn_var_expr(v: &Val) -> Expr {
+    let w = v.width();
+    let mut digits = String::new();
+    let mut i = w;
+    while i > 0 {
+        let lo = i.saturating_sub(4);
+        let mut x = false;
+        let mut z = false;
+        let mut d = 0u8;
+        for (k, b) in v.bits[lo..i].iter().enumerate() {
+            match b {
+                Bit::One => d |= 1 << k,
+                Bit::X => x = true,
+                Bit::Z => z = true,
+                Bit::Zero => {}
+            }
+        }
+        digits.push(if x {
+            'x'
+        } else if z {
+            'z'
+        } else {
+            char::from_digit(d as u32, 16).unwrap_or('0')
+        });
+        i = lo;
+    }
+    if digits.is_empty() {
+        digits.push('0');
+    }
+    let lit = Expr::Num(format!("{}'h{}", w, digits));
+    if v.signed {
+        Expr::Call("$signed".into(), vec![lit])
+    } else {
+        lit
+    }
+}
+
 /// How many bits svboard gives a `string` signal.
 pub const STRING_BITS: usize = 64 * 8;
 
@@ -8155,6 +9204,25 @@ fn mem_tokens(text: &str, radix: u32) -> Vec<MemTok> {
         }
     }
     out
+}
+
+/// A plusarg's value read under a conversion radix: `0x`/`0b` prefixes are honoured for
+/// any radix, an unparsable text reads as 0 (the switch was there but malformed, and a
+/// silent 0 is easier to trace than a dead run).
+fn parse_radix(s: &str, radix: u32) -> i128 {
+    let t = s.trim();
+    let (radix, t) = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        (16, h)
+    } else if let Some(b) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
+        (2, b)
+    } else {
+        (radix, t)
+    };
+    let (sign, t) = match t.strip_prefix('-') {
+        Some(r) => (-1i128, r),
+        None => (1i128, t.strip_prefix('+').unwrap_or(t)),
+    };
+    i128::from_str_radix(t, radix).map_or(0, |v| sign * v)
 }
 
 fn pack_str(s: &str) -> Val {
