@@ -7423,6 +7423,44 @@ mod tests {
         assert_eq!(rd(&s, acc), -42);
     }
 
+    #[test]
+    fn a_compound_assignment_steps_its_target() {
+        // `x += e` is `x = x + e` with the target read once more as a value.
+        // Before the desugar the operator matched nothing: the LHS became a
+        // task call, the increment vanished, and an address generator's
+        // running base stopped stepping — with nothing said. The comb loop
+        // accumulates 4·stride; the edge register adds each cycle.
+        let mut s = sim_for(
+            "module main(input clk, input [3:0] stride, output [15:0] q);\n\
+             logic [15:0] cur;\n\
+             logic [15:0] acc;\n\
+             initial acc = 16'd0;\n\
+             always_comb begin\n\
+               cur = '0;\n\
+               for (int j = 0; j < 4; j = j + 1) cur += stride;\n\
+             end\n\
+             always_ff @(posedge clk) acc += stride;\n\
+             assign q = cur + acc;\n\
+             endmodule",
+        );
+        s.reset();
+        s.set_val(
+            &Loc {
+                sig: sig_id(&s, "stride"),
+                path: vec![],
+                lo: 0,
+                w: 4,
+            },
+            Val::from_i128(3, 4),
+        );
+        s.full_cycle();
+        assert_eq!(rd(&s, sig_id(&s, "cur")), 12, "4 steps of 3 in the comb loop");
+        assert_eq!(rd(&s, sig_id(&s, "acc")), 3, "one edge added the stride");
+        s.full_cycle();
+        assert_eq!(rd(&s, sig_id(&s, "acc")), 6);
+    }
+
+
     /// Regression: signed and unsigned sized literals.
     #[test]
     fn signed_and_unsigned_literals() {

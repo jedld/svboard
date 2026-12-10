@@ -2247,6 +2247,32 @@ impl<'a> Parser<'a> {
         // Parse the LHS as a postfix expression only, so a top-level `<=`
         // becomes a non-blocking assignment rather than a `<=` comparison.
         let e = self.parse_postfix();
+        // A compound assignment (`x += e`) is `x = x + e` with the target
+        // read once more as a value. The lexer keeps each operator as one
+        // token; desugaring here means the statement shapes stay the two the
+        // engine knows. Before this, `+=` matched nothing: the LHS fell
+        // through to a task call and the operator's tokens became noise — an
+        // address generator's running base silently stopped stepping, and the
+        // filter loads that consumed it read the wrong addresses. Only the
+        // blocking forms exist in the language.
+        static COMPOUND: [(&str, &str); 10] = [
+            ("+=", "+"),
+            ("-=", "-"),
+            ("*=", "*"),
+            ("/=", "/"),
+            ("%=", "%"),
+            ("&=", "&"),
+            ("|=", "|"),
+            ("^=", "^"),
+            ("<<=", "<<"),
+            (">>=", ">>"),
+        ];
+        if let Some((_, bin)) = COMPOUND.iter().find(|(op, _)| self.is_p(op)) {
+            self.pos += 1;
+            let rhs = self.parse_expr();
+            self.eat(";");
+            return Stmt::Assign(e.clone(), Expr::Bin(bin, Box::new(e), Box::new(rhs)), true);
+        }
         let blocking = if self.eat("=") {
             Some(true)
         } else if self.eat("<=") {
