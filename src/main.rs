@@ -18,6 +18,7 @@ mod gap;
 mod gates;
 mod git;
 mod index;
+mod introspect;
 mod layout;
 mod lexer;
 mod logic4;
@@ -28,6 +29,7 @@ mod pytb;
 mod search;
 mod session;
 mod sim;
+mod simrun;
 mod source_resolve;
 mod state;
 mod stats;
@@ -15713,6 +15715,11 @@ fn main() -> eframe::Result {
         }
         std::process::exit(code);
     }
+    if args.len() > 1 && args[1] == "--sim" {
+        // headless testbench run to a verdict (see simrun.rs): elaborate, clock N
+        // cycles or until $finish, stream the design's own output, exit with its verdict
+        std::process::exit(simrun::cli(&args));
+    }
     if args.len() > 1 && args[1] == "--capstone" {
         // pinned-CPU differential capstone (see capstone.rs and
         // tests/capstone/README.md): RTL parity and the architectural oracle
@@ -15723,6 +15730,17 @@ fn main() -> eframe::Result {
         // headless measurement of elaboration, simulation and board rendering
         // (see stats.rs): size and speed of both the engine and the schematic.
         std::process::exit(stats::cli(&args));
+    }
+    if args.len() > 1 && args[1] == "--dump-json" {
+        // headless design model export (see introspect.rs): the elaborated
+        // hierarchy, parameters, ports and signals as JSON — the map a coding
+        // agent reads instead of grepping the source.
+        std::process::exit(introspect::dump_json_cli(&args));
+    }
+    if args.len() > 1 && args[1] == "--signals" {
+        // headless signal listing (see introspect.rs): qualified names with
+        // widths, the discovery step before --probe and --vcd.
+        std::process::exit(introspect::signals_cli(&args));
     }
     if args.len() > 1 && args[1] == "--read-vcd" {
         // headless summary of a VCD written anywhere (see vcd::read_cli)
