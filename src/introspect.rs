@@ -143,6 +143,11 @@ pub fn resolve_probes(sim: &Sim, specs: &[String]) -> Result<Vec<Probe>, String>
 pub fn format_probe(sim: &Sim, sig: usize, radix: char) -> String {
     let w = sim.sigs[sig].w;
     let bits = &sim.sigs[sig].bits;
+    // An unpacked array's root has no flat bit vector — probing one used to
+    // index past an empty vec and panic the whole run. Say what it is instead.
+    if bits.len() != w {
+        return format!("<{w}-bit signal is not a flat vector (an unpacked array?); probe one element>");
+    }
     match radix {
         'b' => bits
             .iter()
