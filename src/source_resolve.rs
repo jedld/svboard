@@ -19,6 +19,11 @@ fn read_source(path: &Path) -> Result<Source, String> {
     let mut pp = preproc::Preproc::new();
     pp.add_include_dir(dir);
     let text = pp.run(&text, dir);
+    if let Ok(out) = std::env::var("SVB_PP_DEBUG") {
+        if !out.is_empty() {
+            let _ = std::fs::write(&out, &text);
+        }
+    }
     let own_modules = preproc::declared_modules(&text, pp.included_ranges());
     let tokens = lexer::tokenize(&text);
     let packages_used = tokens

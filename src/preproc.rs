@@ -126,6 +126,24 @@ impl Preproc {
                         let is_def = self.macros.contains_key(&name);
                         let take = if word == "ifdef" { is_def } else { !is_def };
                         stack.push((take, take));
+                        // Text trailing the directive's argument is ordinary
+                        // text and must survive: the lexer never sees the
+                        // directive line itself. `/*`ifdef X ... `endif*/`
+                        // is how a commented-out block keeps its comment
+                        // close, and losing the `*/` swallows the rest of
+                        // the file into an unterminated block comment.
+                        let after = &t[1 + word.len()..];
+                        let after = match after.trim_start().strip_prefix('"') {
+                            Some(q) => q.split_once('"').map(|(_, r)| r).unwrap_or(q),
+                            None => after
+                                .trim_start()
+                                .split_once(char::is_whitespace)
+                                .map(|(_, r)| r)
+                                .unwrap_or(""),
+                        };
+                        if !after.trim().is_empty() {
+                            out.push_str(after);
+                        }
                     }
                     "elsif" | "else" if !stack.is_empty() => {
                         let (_, taken) = stack.last_mut().unwrap();
@@ -142,26 +160,78 @@ impl Preproc {
                         if take {
                             top.1 = true;
                         }
+                        // Trailing text survives, as for `ifdef above. For
+                        // `elsif the macro-name argument is consumed with the
+                        // directive, so it does not leak as a stray token.
+                        let after = &t[1 + word.len()..];
+                        let after = if word == "elsif" {
+                            after
+                                .trim_start()
+                                .split_once(char::is_whitespace)
+                                .map(|(_, r)| r)
+                                .unwrap_or("")
+                        } else {
+                            after
+                        };
+                        if !after.trim().is_empty() {
+                            out.push_str(after);
+                        }
                     }
                     "endif" => {
                         stack.pop();
+                        // Trailing text survives, as for `ifdef above.
+                        let after = &t[1 + word.len()..];
+                        if !after.trim().is_empty() {
+                            out.push_str(after);
+                        }
                     }
-                    "timescale" if active(&stack) => {
-                        let directive =
-                            format!("`timescale{}", self.expand(&t["`timescale".len()..]));
-                        self.timescale = Some(directive.clone());
-                        out.push_str(&directive);
+                    "timescale" => {
+                        if active(&stack) {
+                            let directive =
+                                format!("`timescale{}", self.expand(&t["`timescale".len()..]));
+                            self.timescale = Some(directive.clone());
+                            out.push_str(&directive);
+                        }
+                        // Inactive: the directive is consumed whole; nothing
+                        // survives, so its unit/precision pair does not leak
+                        // into the token stream as stray literals.
                     }
-                    "resetall" if active(&stack) => {
-                        self.timescale = None;
-                        out.push_str(raw);
+                    "resetall" => {
+                        if active(&stack) {
+                            self.timescale = None;
+                            out.push_str(raw);
+                        }
                     }
                     // ignored-but-valid directives
-                    "default_nettype" | "celldefine" | "endcelldefine" | "ifdef_unused" => {}
+                    "default_nettype" | "celldefine" | "endcelldefine" | "ifdef_unused" => {
+                        // Trailing text survives, as for `ifdef above. For
+                        // `default_nettype the nettype name is the directive's
+                        // argument and is dropped with it.
+                        let after = &t[1 + word.len()..];
+                        let after = if word == "default_nettype" {
+                            after
+                                .trim_start()
+                                .split_once(char::is_whitespace)
+                                .map(|(_, r)| r)
+                                .unwrap_or("")
+                        } else {
+                            after
+                        };
+                        if !after.trim().is_empty() {
+                            out.push_str(after);
+                        }
+                    }
                     _ => {
-                        if active(&stack) && self.macros.contains_key(&word) {
+                        if active(&stack) {
+                            // The word is a macro reference or a directive the
+                            // arms above don't claim. Macro expansion resolves
+                            // the references; an unknown one is dropped by
+                            // expand, and the rest of the line survives as
+                            // ordinary text.
                             out.push_str(&self.expand(raw));
                         }
+                        // Inactive: the line is consumed whole; nothing
+                        // survives.
                     }
                 }
                 out.push('\n'); // preserve line count

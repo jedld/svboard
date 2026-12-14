@@ -1583,56 +1583,113 @@ impl Sim {
                 Ok(())
             }
             Stmt::Assign(l, r, _blocking) => {
-                let n = match l {
-                    Expr::Id(n) => n.clone(),
-                    _ => {
-                        return Err(format!(
-                            "function '{}': an assignment to a target that is not a name reached run time",
-                            def.name
-                        ));
-                    }
-                };
-                if n == def.name {
-                    // The return-value assignment: the declared return type is
-                    // its context width.
-                    let ctx = def
-                        .ret
+                // The target: a bare name, or selectors into one —
+                // `next_combo[index]`, `part[79:0]`, `body.field[1:0]`.
+                // The base reads the same either way: the function's own
+                // name is the return value; everything else is a local or
+                // a formal.
+                let (base, sels) = split_target(l);
+                if base.is_empty() {
+                    return Err(format!(
+                        "function '{}': an assignment to a target that is not a name reached run time",
+                        def.name
+                    ));
+                }
+                let is_ret = base == def.name;
+                // The assignment context: the declared return type for the
+                // function's own name; the existing local's width otherwise.
+                // A still-placeholder name — 32 bits of x from an
+                // initializer-less declaration — takes its context from the
+                // value, so `reg [39:0] body;` followed by a 40-bit
+                // right-hand side keeps all 40 bits instead of truncating to
+                // the placeholder's 32.
+                let ctx = if is_ret {
+                    def.ret
                         .as_ref()
-                        .map(|t| self.type_width(t, env.scope).max(1));
-                    let v = self.eval_fn_expr_ctx(r, vars, env, ctx)?;
-                    let v = match ctx {
-                        Some(w) => v.resize(w, v.signed),
-                        None => v,
-                    };
-                    *ret = Some(v);
-                    Ok(())
+                        .map(|t| self.type_width(t, env.scope).max(1))
                 } else {
-                    // A local or a formal: the existing local's width is the
-                    // assignment context, and an undeclared name becomes a local
-                    // of the value's own width (the parser admits the shape; a
-                    // signal of the same name is refused below, so this cannot
-                    // quietly write design state). An initializer-less
-                    // declaration binds the name to 32 bits of x — a
-                    // placeholder, not a declared width: a still-placeholder
-                    // name takes its context from the value, so `reg [39:0]
-                    // body;` followed by a 40-bit right-hand side keeps all 40
-                    // bits instead of truncating to the placeholder's 32.
-                    let prev = vars.get(&n);
+                    let prev = vars.get(&base);
                     let placeholder = prev.is_some_and(|v| {
                         v.width() == 32 && v.bits.iter().all(|b| matches!(b, Bit::X))
                     });
-                    let ctx = if placeholder {
+                    if placeholder {
                         None
                     } else {
                         prev.map(|v| v.width())
-                    };
-                    let mut v = self.eval_fn_expr_ctx(r, vars, env, ctx)?;
-                    if let Some(w) = ctx {
-                        v = v.resize(w, v.signed);
                     }
-                    vars.insert(n, v);
-                    Ok(())
+                };
+                let mut v = self.eval_fn_expr_ctx(r, vars, env, ctx)?;
+                if let Some(w) = ctx {
+                    v = v.resize(w, v.signed);
                 }
+                if sels.is_empty() {
+                    if is_ret {
+                        *ret = Some(v);
+                    } else {
+                        vars.insert(base, v);
+                    }
+                    return Ok(());
+                }
+                // Selectors fold the value into the base cell's bits. The
+                // cell that does not exist yet starts at the context width
+                // (or 32 bits), all zeros; a placeholder keeps its x bits.
+                let mut cur = if is_ret {
+                    ret.clone()
+                        .unwrap_or_else(|| Val::zero(ctx.unwrap_or(32).max(1)))
+                } else {
+                    vars.get(&base).cloned().unwrap_or_else(|| Val::zero(32))
+                };
+                if let Some(w) = ctx {
+                    if cur.width() < w {
+                        cur = cur.resize(w, cur.signed);
+                    }
+                }
+                for sel in &sels {
+                    match sel {
+                        TSel::Idx(e) => {
+                            // A one-bit element: the value's LSB lands on it.
+                            let idx = self.eval_fn_expr(e, vars, env)?.to_int().max(0) as usize;
+                            if idx < cur.width() {
+                                cur.bits[idx] = v.bits.first().copied().unwrap_or(Bit::Zero);
+                            }
+                        }
+                        TSel::Rng(a, b) => {
+                            let av = self.eval_fn_expr(a, vars, env)?.to_int();
+                            let bv = self.eval_fn_expr(b, vars, env)?.to_int();
+                            let (hi, lo) = if av >= bv { (av, bv) } else { (bv, av) };
+                            let width = (hi - lo + 1).max(1) as usize;
+                            let vv = v.resize(width, v.signed);
+                            for k in 0..width {
+                                let pos = (lo + k as i128).max(0) as usize;
+                                if pos < cur.width() {
+                                    cur.bits[pos] = vv.bits[k];
+                                }
+                            }
+                        }
+                        TSel::Part(a, w) => {
+                            let lo = self.eval_fn_expr(a, vars, env)?.to_int().max(0) as usize;
+                            let width = self.eval_fn_expr(w, vars, env)?.to_int().max(1) as usize;
+                            let vv = v.resize(width, v.signed);
+                            for k in 0..width {
+                                let pos = lo + k;
+                                if pos < cur.width() {
+                                    cur.bits[pos] = vv.bits[k];
+                                }
+                            }
+                        }
+                        TSel::Field(_) => {
+                            // A function body's cell is a plain vector: the
+                            // field selector has no layout to fold into, and
+                            // the whole value was assigned above.
+                        }
+                    }
+                }
+                if is_ret {
+                    *ret = Some(cur);
+                } else {
+                    vars.insert(base, cur);
+                }
+                Ok(())
             }
             Stmt::Delay(..) => Err(format!(
                 "function '{}': a delay in the body is not modelled",
@@ -1833,7 +1890,11 @@ impl Sim {
                 .collect();
             for event in events {
                 let name = event.split_whitespace().nth(1).unwrap_or("");
-                if self.find_sig(&env, name).is_none() {
+                // A selector on the event signal (`clk_ref[0]`) resolves
+                // through its base name here; the ff table folds the
+                // selector in when it builds the event location.
+                let base = name.split(['[', '.']).next().unwrap_or("");
+                if self.find_sig(&env, base).is_none() {
                     self.warn(format!(
                         "unresolved edge signal '{}' in {}",
                         name, self.scopes[s].path
@@ -6014,12 +6075,18 @@ impl Sim {
                 let mut per_ev: Vec<FFEvent> = Vec::new();
                 for ev in a.events.iter() {
                     let (kind, name) = split_event(ev);
-                    let plain = !name.contains('.')
-                        && !name.contains('[')
-                        && !name.contains(' ')
-                        && !name.is_empty();
-                    let loc = if kind == EdgeKind::Other || !plain {
+                    let loc = if kind == EdgeKind::Other || name.is_empty() {
                         None
+                    } else if name.contains('.') || name.contains('[') || name.contains(' ') {
+                        // A selector on the event signal — `posedge
+                        // clk_ref[1]` — re-read through the expression
+                        // parser (the pattern the expression tests use) and
+                        // resolved like any other expression, so the event
+                        // lands on the selected bit.
+                        let mut p =
+                            crate::parser::Parser::new(crate::lexer::tokenize(name), "event.sv");
+                        let e = p.parse_expr();
+                        self.try_resolve(&e, &env)
                     } else {
                         self.try_resolve(&Expr::Id(name.to_string()), &env)
                     };
@@ -6085,7 +6152,22 @@ impl Sim {
                                     return self.level_at(&loc);
                                 }
                                 let name = event.split_whitespace().nth(1).unwrap_or("");
-                                self.eval_expr(&Expr::Id(name.to_string()), &env)
+                                let e = if name.contains('.')
+                                    || name.contains('[')
+                                    || name.contains(' ')
+                                {
+                                    // A selector on the event signal reads
+                                    // through the expression parser, the way
+                                    // the ff table resolves it.
+                                    let mut p = crate::parser::Parser::new(
+                                        crate::lexer::tokenize(name),
+                                        "event.sv",
+                                    );
+                                    p.parse_expr()
+                                } else {
+                                    Expr::Id(name.to_string())
+                                };
+                                self.eval_expr(&e, &env)
                                     .ok()
                                     .and_then(|v| v.bits.first().copied())
                                     .unwrap_or(Bit::X)
@@ -10294,6 +10376,53 @@ fn subst(e: &Expr, map: &HashMap<String, Expr>) -> Expr {
 /// it reads signed. A nibble with any unknown bit becomes an `x` digit (a `z`
 /// nibble with no `x` becomes `z`), so an unknown never turns into a confident
 /// 0 on the way through a call.
+/// A selector in an assignment target inside a function body: the pieces
+/// between the base name and the value — `a[b]`, `a[7:0]`, `a[3 +: 4]`,
+/// `a.field`.
+#[derive(Clone, Debug)]
+enum TSel {
+    Idx(Expr),
+    Rng(Expr, Expr),
+    Part(Expr, Expr),
+    Field(String),
+}
+
+/// Split an assignment target into its base name and its selectors, in
+/// application order: `a[b][c]` -> ("a", [Idx(b), Idx(c)]). An empty base
+/// means the target was not rooted at a name.
+fn split_target(l: &Expr) -> (String, Vec<TSel>) {
+    let mut sels: Vec<TSel> = Vec::new();
+    let mut cur = l;
+    loop {
+        match cur {
+            Expr::Index(a, b) => {
+                sels.push(TSel::Idx((**b).clone()));
+                cur = a;
+            }
+            Expr::Range(a, b, c) => {
+                sels.push(TSel::Rng((**b).clone(), (**c).clone()));
+                cur = a;
+            }
+            Expr::Part(a, b, c) => {
+                sels.push(TSel::Part((**b).clone(), (**c).clone()));
+                cur = a;
+            }
+            Expr::Field(a, f) => {
+                sels.push(TSel::Field(f.clone()));
+                cur = a;
+            }
+            Expr::Id(n) => {
+                sels.reverse();
+                return (n.clone(), sels);
+            }
+            _ => {
+                sels.reverse();
+                return (String::new(), sels);
+            }
+        }
+    }
+}
+
 fn fn_var_expr(v: &Val) -> Expr {
     let w = v.width();
     // Digits group from bit 0: the i-th digit from the right covers value bits

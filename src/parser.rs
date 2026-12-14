@@ -144,6 +144,30 @@ fn stmt_calls_name(s: &Stmt, name: &str) -> bool {
 /// control, no call statements, and assignments only to plain names — the
 /// function's own return value, a formal or a local. Nested statements inherit
 /// the rule.
+/// (width, digits) of a sized-literal label — `4'b00zz` — for the
+/// don't-care mask computation of a generate-casez/casex; `None` for
+/// anything that is not a sized literal (unsized, an expression, …).
+/// The digits keep their source order (MSB first), underscores removed.
+fn sized_label_parts(e: &Expr) -> Option<(usize, String)> {
+    let text = match e {
+        Expr::Num(n) => n.clone(),
+        Expr::SizedNum(_, s) => s.clone(),
+        _ => return None,
+    };
+    let (w, rest) = text.split_once('\'')?;
+    if w.is_empty() {
+        return None;
+    }
+    let width: usize = w.parse().ok()?;
+    // rest: radix char, optional `s` sign marker and the digits.
+    let rest = rest.strip_prefix('s').unwrap_or(rest);
+    let digits: String = rest.chars().skip(1).filter(|c| *c != '_').collect();
+    if digits.is_empty() {
+        return None;
+    }
+    Some((width, digits))
+}
+
 fn fn_body_stmt_ok(s: &Stmt) -> bool {
     match s {
         Stmt::Empty => true,
@@ -155,7 +179,13 @@ fn fn_body_stmt_ok(s: &Stmt) -> bool {
                 && default.as_ref().is_none_or(|d| fn_body_stmt_ok(d))
         }
         Stmt::For { body, .. } => fn_body_stmt_ok(body),
-        Stmt::Assign(l, ..) => matches!(l, Expr::Id(_)),
+        // A target may carry selectors — `next_combo[index]`,
+        // `part[79:0]`, `body.field[1:0]` — resolved against the function's
+        // locals at run time.
+        Stmt::Assign(l, ..) => matches!(
+            l,
+            Expr::Id(_) | Expr::Index(..) | Expr::Range(..) | Expr::Part(..) | Expr::Field(..)
+        ),
         _ => false,
     }
 }
@@ -711,6 +741,10 @@ impl<'a> Parser<'a> {
             typedefs: Vec::new(),
         };
         while self.peek().is_some() {
+            // Attributes at file scope — `(* use_dsp = "no" *)` before a
+            // module — are synthesis pragmas; drop them instead of letting
+            // their '(' read as a stray token.
+            self.skip_attrs();
             if let Some(Tok::Directive(directive)) = self.peek().cloned() {
                 self.pos += 1;
                 if directive.starts_with("`resetall") {
@@ -846,11 +880,16 @@ impl<'a> Parser<'a> {
         };
         self.eat_kw("module");
         let name = self.word_string().unwrap_or_default();
+        self.skip_attrs();
         let mut params = Vec::new();
         if self.is_p("#") {
             self.pos += 1;
             self.expect_p("(");
             while self.peek().is_some() && !self.is_p(")") {
+                self.skip_attrs();
+                if self.is_p(")") {
+                    break;
+                }
                 if self.is_kw("parameter") || self.is_kw("localparam") {
                     let is_local = self.is_kw("localparam");
                     params.push(self.parse_param_decl());
@@ -880,10 +919,17 @@ impl<'a> Parser<'a> {
         let mut ports = Vec::new();
         if self.is_p("(") {
             self.pos += 1;
+            // Attributes between ports (`(* max_fanout = 50 *) output ...`)
+            // are dropped before the ANSI check reads the first item.
+            self.skip_attrs();
             // ANSI vs non-ANSI: ANSI if the first item starts with a dir keyword.
             let ansi = matches!(self.peek(), Some(Tok::Word(w))
                 if w == "input" || w == "output" || w == "inout");
             while self.peek().is_some() && !self.is_p(")") {
+                self.skip_attrs();
+                if self.is_p(")") {
+                    break;
+                }
                 if ansi && (self.is_kw("input") || self.is_kw("output") || self.is_kw("inout")) {
                     let dir = self.word_string().unwrap();
                     // The net type is optional: `input clk` (a bare word
@@ -977,6 +1023,24 @@ impl<'a> Parser<'a> {
         self.eat(";");
         let opened_before = self.open_blocks;
         let raw_items = self.parse_items(&["endmodule"]);
+        if std::env::var_os("SVB_PARSE_DEBUG").is_some() {
+            let n = self.toks.len();
+            let tail: Vec<String> = self
+                .toks
+                .iter()
+                .skip(n.saturating_sub(6))
+                .map(|t| format!("{t:?}"))
+                .collect();
+            eprintln!(
+                "[parse] module {name}: pos={} peek={:?} open_blocks={} (was {}) toks_len={} tail={:?}",
+                self.pos,
+                self.peek(),
+                self.open_blocks,
+                opened_before,
+                n,
+                tail
+            );
+        }
         if !self.eat_kw("endmodule") && self.open_blocks == opened_before {
             self.fail(format!(
                 "expected 'endmodule' to close module '{name}' near {}",
@@ -1042,18 +1106,44 @@ impl<'a> Parser<'a> {
                 continue;
             }
             match self.peek() {
-                None => break,
-                Some(Tok::Word(w)) if ends.contains(&w.as_str()) => break,
+                None => {
+                    if std::env::var_os("SVB_ITEMS_DEBUG").is_some() {
+                        eprintln!("[items] break: EOF");
+                    }
+                    break;
+                }
+                Some(Tok::Word(w)) if ends.contains(&w.as_str()) => {
+                    if std::env::var_os("SVB_ITEMS_DEBUG").is_some() {
+                        eprintln!("[items] break: {} at pos {}", w, self.pos);
+                    }
+                    break;
+                }
                 _ => {}
             }
             let before = self.pos;
             if self.is_type_kw_start() {
                 let ds = self.parse_decl_items();
                 items.extend(ds);
+                if std::env::var_os("SVB_ITEMS_DEBUG").is_some() {
+                    eprintln!(
+                        "[items] decl: pos {} -> {} peek={:?}",
+                        before,
+                        self.pos,
+                        self.peek()
+                    );
+                }
                 continue;
             }
             if let Some(it) = self.parse_item() {
                 items.push(it);
+            }
+            if std::env::var_os("SVB_ITEMS_DEBUG").is_some() {
+                eprintln!(
+                    "[items] item: pos {} -> {} peek={:?}",
+                    before,
+                    self.pos,
+                    self.peek()
+                );
             }
             // A comma-list parameter's extra declarators ride out alongside
             // the item parse_item returned.
@@ -1155,6 +1245,11 @@ impl<'a> Parser<'a> {
         }
         if self.is_kw("assign") {
             self.pos += 1;
+            // `assign #(25) x = ...` — a delay annotation on the continuous
+            // assignment sits between the keyword and the target.
+            if self.is_p("#") {
+                let _ = self.parse_delay_control();
+            }
             let lhs = self.parse_expr();
             self.expect_p("=");
             let rhs = self.parse_expr();
@@ -1225,6 +1320,115 @@ impl<'a> Parser<'a> {
                 (None, Vec::new())
             };
             return Some(GenItem::IfGen { cond, t, e });
+        }
+        if self.is_kw("begin") {
+            // A bare (possibly named) block in item position: `generate begin
+            // : name ... end` — the shape the MIG uses to scope generated
+            // logic. The inner items ride out through pending_items for the
+            // item loop to collect; the block name carries no storage here.
+            self.pos += 1;
+            let _blk = if self.eat(":") {
+                self.word_string()
+            } else {
+                None
+            };
+            let inner = self.parse_items(&["end"]);
+            self.eat_kw("end");
+            self.pending_items.extend(inner);
+            return None;
+        }
+        if self.is_kw("case") || self.is_kw("casez") || self.is_kw("casex") {
+            // Generate-case: label items whose bodies are item lists.
+            // Desugared to a chain of IfGens — first matching label wins, as
+            // the LRM says — so elaboration needs no new shape. A casez/casex
+            // label with z/x (or `?`) bits compares those as don't-cares: for
+            // a sized-literal label the mask is known at parse time, and only
+            // the bits the label pins down take part in the comparison.
+            let opened_case = self.at_span();
+            let zx = self.is_kw("casez") || self.is_kw("casex");
+            self.pos += 1;
+            self.expect_p("(");
+            let cexpr = self.parse_expr();
+            self.expect_p(")");
+            let mut arms: Vec<(Vec<Expr>, Vec<GenItem>)> = Vec::new();
+            let mut default_arm: Vec<GenItem> = Vec::new();
+            let mut have_default = false;
+            while self.peek().is_some() && !self.is_kw("endcase") {
+                if self.is_kw("default") {
+                    self.pos += 1;
+                    self.eat(":");
+                    default_arm = self.parse_case_arm_items();
+                    have_default = true;
+                    continue;
+                }
+                let mut labels = Vec::new();
+                loop {
+                    labels.push(self.parse_expr());
+                    if !self.eat(",") {
+                        break;
+                    }
+                }
+                self.expect_p(":");
+                let body = self.parse_case_arm_items();
+                arms.push((labels, body));
+            }
+            if !self.eat_kw("endcase") {
+                self.open_blocks += 1;
+                self.fail_at("'case' is never closed by 'endcase'", opened_case);
+            }
+            // Chain back to front: every arm becomes an IfGen whose else side
+            // is everything after it, the default innermost.
+            let mut rest: Vec<GenItem> = if have_default {
+                default_arm
+            } else {
+                Vec::new()
+            };
+            for (labels, body) in arms.into_iter().rev() {
+                let mut cond = Expr::Num("0".into());
+                for (li, v) in labels.iter().enumerate() {
+                    let mut eq =
+                        Expr::Bin("==".into(), Box::new(cexpr.clone()), Box::new(v.clone()));
+                    if zx {
+                        if let Some((w, digits)) = sized_label_parts(v) {
+                            // Mask: a 1 wherever the label pins the bit down.
+                            let dc = |c: char| {
+                                if zx {
+                                    matches!(c, 'x' | 'X' | '?')
+                                } else {
+                                    matches!(c, 'z' | 'Z' | '?')
+                                }
+                            };
+                            let mut md: Vec<char> = digits.chars().collect();
+                            while md.len() < w {
+                                md.insert(0, '0');
+                            }
+                            let mask: String =
+                                md.iter().map(|c| if dc(*c) { '0' } else { '1' }).collect();
+                            let m = Expr::Num(format!("{}'b{}", w, mask));
+                            eq = Expr::Bin(
+                                "==".into(),
+                                Box::new(Expr::Bin(
+                                    "&".into(),
+                                    Box::new(cexpr.clone()),
+                                    Box::new(m.clone()),
+                                )),
+                                Box::new(Expr::Bin("&".into(), Box::new(v.clone()), Box::new(m))),
+                            );
+                        }
+                    }
+                    cond = if li == 0 {
+                        eq
+                    } else {
+                        Expr::Bin("||".into(), Box::new(cond), Box::new(eq))
+                    };
+                }
+                rest = vec![GenItem::IfGen {
+                    cond,
+                    t: body,
+                    e: std::mem::take(&mut rest),
+                }];
+            }
+            return rest.into_iter().next();
         }
         if self.is_kw("final") {
             self.fail("ignored 'final' block");
@@ -1665,9 +1869,17 @@ impl<'a> Parser<'a> {
         } else if self.eat_kw("unsigned") {
             ty.signed = false;
         }
+        // `wire #0 phase_ref = freq_refclk;` — a delay annotation on the
+        // declaration, on either side of the packed dims.
+        if self.is_p("#") {
+            let _ = self.parse_delay_control();
+        }
         let pd = self.parse_packed_dims();
         if !pd.is_empty() {
             ty.dims = pd;
+        }
+        if self.is_p("#") {
+            let _ = self.parse_delay_control();
         }
         let mut out = Vec::new();
         loop {
@@ -1805,6 +2017,63 @@ impl<'a> Parser<'a> {
         } else {
             (None, self.pending_items.drain(..).collect())
         }
+    }
+
+    /// The item list of one generate-case arm: items until the next label,
+    /// `default`, or `endcase`. A label is recognised by probing the real
+    /// expression parser — `<expr> (, <expr>)* :` — the shape every case-item
+    /// label has, which keeps ranges (`[3:0]`) and concatenations (`{a, b}`)
+    /// inside labels intact.
+    fn parse_case_arm_items(&mut self) -> Vec<GenItem> {
+        let mut items: Vec<GenItem> = Vec::new();
+        loop {
+            match self.peek() {
+                None => break,
+                Some(Tok::Word(w)) if w == "endcase" || w == "default" => break,
+                _ => {}
+            }
+            if self.probe_case_label() {
+                break;
+            }
+            let before = self.pos;
+            if self.is_type_kw_start() {
+                items.extend(self.parse_decl_items());
+            } else if let Some(it) = self.parse_item() {
+                items.push(it);
+            }
+            items.extend(self.pending_items.drain(..));
+            if self.pos == before {
+                self.pos += 1;
+            }
+        }
+        items
+    }
+
+    /// True when the tokens under the pointer are a case-item label list:
+    /// `expr (, expr)* :`. The parse rolls back either way — the caller
+    /// re-parses the labels for real, diagnostics included. A `begin` whose
+    /// next token is `:` is a block header, not a label: its colon belongs to
+    /// the block.
+    fn probe_case_label(&mut self) -> bool {
+        let save_pos = self.pos;
+        let save_errs = self.errors.len();
+        let save_spans = self.error_spans.len();
+        let block_hdr =
+            self.is_kw("begin") && matches!(self.peek_at(1), Some(Tok::P(p)) if *p == ":");
+        if !block_hdr {
+            let _ = self.parse_expr();
+            while self.eat(",") {
+                let _ = self.parse_expr();
+            }
+        }
+        let ok = self.is_p(":");
+        // Roll back either way: the caller re-parses what the probe read, so
+        // the tokens are consumed exactly once and the label's expression
+        // starts at its first token.
+        self.pos = save_pos;
+        self.errors.truncate(save_errs);
+        self.error_spans.truncate(save_spans);
+        ok
     }
 
     fn parse_typedef_item(&mut self) -> Option<(String, PType)> {
@@ -2037,7 +2306,52 @@ impl<'a> Parser<'a> {
             while self.peek().is_some() && (!paren || !self.is_p(")")) {
                 if self.is_kw("posedge") || self.is_kw("negedge") || self.is_kw("edge") {
                     let e = self.word_string().unwrap();
-                    let sig = self.word_string().unwrap_or_default();
+                    let mut sig = self.word_string().unwrap_or_default();
+                    // Postfix selectors on the event signal — `posedge
+                    // clk_ref[1]`, `posedge bus[3].field` — consumed token
+                    // by token, so the event keeps the exact selector text
+                    // for the resolution side to re-read.
+                    loop {
+                        if self.is_p("[") {
+                            sig.push('[');
+                            self.pos += 1;
+                            let mut depth = 1;
+                            while self.peek().is_some() && depth > 0 {
+                                match self.peek().cloned() {
+                                    Some(Tok::P(p)) if p == "[" => {
+                                        depth += 1;
+                                        sig.push('[');
+                                    }
+                                    Some(Tok::P(p)) if p == "]" => {
+                                        depth -= 1;
+                                        sig.push(']');
+                                    }
+                                    Some(Tok::Word(w)) => sig.push_str(&w),
+                                    Some(Tok::Num(n)) => sig.push_str(&n),
+                                    Some(Tok::Str(s)) => {
+                                        sig.push('"');
+                                        sig.push_str(&s);
+                                        sig.push('"');
+                                    }
+                                    Some(Tok::Directive(d)) => {
+                                        sig.push('`');
+                                        sig.push_str(&d);
+                                    }
+                                    Some(Tok::P(p)) => sig.push_str(p),
+                                    None => break,
+                                }
+                                self.pos += 1;
+                            }
+                        } else if self.is_p(".") {
+                            sig.push('.');
+                            self.pos += 1;
+                            if let Some(w) = self.word_string() {
+                                sig.push_str(&w);
+                            }
+                        } else {
+                            break;
+                        }
+                    }
                     events.push(format!("{} {}", e, sig));
                     if !self.is_p(")") && !self.is_kw("or") && !self.is_p(",") {
                         self.fail("only simple named edge signals are supported");
@@ -2332,6 +2646,61 @@ impl<'a> Parser<'a> {
                 cond,
                 step,
                 step_is_assign,
+                body: Box::new(body),
+            };
+        }
+        if self.is_kw("while") {
+            // `while (cond) stmt` desugars to a For over a hidden counter:
+            // the condition is checked before every iteration (as the LRM
+            // says), and the step re-stores the counter untouched so nothing
+            // moves between iterations. The counter's name carries the token
+            // position, so nested whiles never share one.
+            self.pos += 1;
+            self.expect_p("(");
+            let cond = self.parse_expr();
+            self.expect_p(")");
+            let outer_loops = self.loop_depth;
+            self.loop_depth += 1;
+            let body = self.parse_stmt();
+            self.loop_depth = outer_loops;
+            let var = format!("__wh{}", self.at_span().0);
+            return Stmt::For {
+                var: var.clone(),
+                init: None,
+                cond,
+                step: Expr::Id(var),
+                step_is_assign: true,
+                body: Box::new(body),
+            };
+        }
+        if self.is_kw("do") {
+            // `do stmt while (cond);` desugars to a For whose condition also
+            // holds on the first trip (`h == 0 || cond`) and whose step sets
+            // the hidden counter to 1, so later trips follow `cond` alone.
+            self.pos += 1;
+            let outer_loops = self.loop_depth;
+            self.loop_depth += 1;
+            let body = self.parse_stmt();
+            self.loop_depth = outer_loops;
+            if !self.eat_kw("while") {
+                self.fail("expected 'while' after a 'do' block");
+            }
+            self.expect_p("(");
+            let cond = self.parse_expr();
+            self.expect_p(")");
+            self.eat(";");
+            let var = format!("__do{}", self.at_span().0);
+            let first = Expr::Bin(
+                "==".into(),
+                Box::new(Expr::Id(var.clone())),
+                Box::new(Expr::Num("0".into())),
+            );
+            return Stmt::For {
+                var: var.clone(),
+                init: Some(Expr::Num("0".into())),
+                cond: Expr::Bin("||".into(), Box::new(first), Box::new(cond)),
+                step: Expr::Num("1".into()),
+                step_is_assign: true,
                 body: Box::new(body),
             };
         }
