@@ -14,7 +14,6 @@ mod extensions;
 mod files;
 mod flow;
 mod fold;
-mod fsm;
 mod gap;
 mod gates;
 mod git;
@@ -2170,7 +2169,7 @@ impl App {
             return false;
         }
         let from = self.sim.time_ns();
-        // Walk as far as the frame budget allows — never 20 000 half-steps
+        // Walk as far as the frame budget allows — never 20 000 half-steps
         // unconditionally (that froze the window on a slow design).
         let start = Instant::now();
         while start.elapsed() < SIM_FRAME_BUDGET {
@@ -8968,7 +8967,6 @@ impl App {
             "layout.pinSpacing",
             "layout.wireSpacing",
             "layout.foldCaseMuxes",
-            "layout.stateDiagrams",
             "layout.innerMargin",
             "layout.innerPad",
             "layout.showLogicGates",
@@ -8986,7 +8984,6 @@ impl App {
                 inner_margin: s.inner_margin,
                 inner_pad: s.inner_pad,
                 aspect: s.layout_aspect,
-                state_diagram: s.state_diagrams,
             };
             if p != self.params {
                 self.params = p;
@@ -11157,45 +11154,6 @@ impl eframe::App for App {
                         .clicked()
                         {
                             self.settings_open = !self.settings_open;
-                        }
-                        // Toggle state-diagram vs circuit view when any leaf
-                        // on the board was recognised as an FSM.
-                        let has_fsm = self.lay.gates.values().any(|n| n.fsm.is_some());
-                        if has_fsm {
-                            let mut on = self.params.state_diagram;
-                            let tip = if on {
-                                "Showing state diagrams — click for circuit view"
-                            } else {
-                                "Showing circuit view — click for state diagrams"
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(if on {
-                                            "FSM"
-                                        } else {
-                                            "Gates"
-                                        })
-                                        .size(11.0)
-                                        .color(if on { th.accent } else { th.text }),
-                                    )
-                                    .fill(if on {
-                                        th.accent.gamma_multiply(0.18)
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    }),
-                                )
-                                .on_hover_text(tip)
-                                .clicked()
-                            {
-                                on = !on;
-                                self.cfg.set(
-                                    true,
-                                    "layout.stateDiagrams",
-                                    Some(serde_json::Value::Bool(on)),
-                                );
-                                self.apply_settings();
-                            }
                         }
                         if icon_button(ui, &th, Icon::ZoomOut, "Zoom out", 24.0, None).clicked() {
                             self.zoom = (self.zoom / 1.25).max(0.08);
@@ -13651,9 +13609,8 @@ impl App {
             }
         }
 
-        // internal logic of modules — state diagram when recognised and enabled,
-        // otherwise standard gate symbols. Only for leaves large enough on screen;
-        // collapsed parents keep their guts hidden.
+        // internal logic of modules (standard gate symbols) — only for leaves
+        // large enough on screen; collapsed parents keep their guts hidden
         if !lod.gates.is_empty() {
             let scopes: Vec<usize> = lod.gates.iter().copied().collect();
             for sid in scopes {
@@ -13662,16 +13619,9 @@ impl App {
                 else {
                     continue;
                 };
-                let draw_fsm = self.params.state_diagram && net.fsm.is_some();
-                let (cw, ch) = if draw_fsm {
-                    let f = net.fsm.as_ref().unwrap();
-                    (f.w, f.h)
-                } else {
-                    (net.w, net.h)
-                };
                 let r = Rect::from_min_max(
                     self.to_screen(Pos2::new(o[0], o[1])),
-                    self.to_screen(Pos2::new(o[0] + cw, o[1] + ch)),
+                    self.to_screen(Pos2::new(o[0] + net.w, o[1] + net.h)),
                 );
                 if !r.intersects(rect) {
                     continue;
@@ -13687,47 +13637,38 @@ impl App {
                     origin: r.min,
                     k: zoom,
                 };
-                if draw_fsm {
-                    let fsm = net.fsm.as_ref().unwrap();
-                    let cur = fsm::live_state(sim, sid, fsm);
-                    fsm::draw(fsm, &mut canvas, &th, cur);
-                } else {
-                    gates::draw(net, &mut canvas, &th, bg, &|i| {
-                        gates::live_value(sim, sid, &net.nodes[i])
-                    });
-                    // change flash: a ring around state symbols (FFs) that lights
-                    // at full brightness the instant their stored value changes and
-                    // fades out over the next sim cycle.
-                    let dur = (1.0f32 / self.rate_mhz.max(0.001) as f32).clamp(0.15, 1.0);
-                    for (ni, n) in net.nodes.iter().enumerate() {
-                        if n.kind != gates::Kind::Dff {
-                            continue;
-                        }
-                        let Some(t0) = self.node_blink.get(&(sid, ni)).copied() else {
-                            continue;
-                        };
-                        let age = t0.elapsed().as_secs_f32();
-                        if age > dur {
-                            continue;
-                        }
-                        let a = (1.0 - age / dur).powf(1.6);
-                        let col = th.good.gamma_multiply(0.25 + 0.75 * a);
-                        let rr = Rect::from_min_max(
-                            self.to_screen(Pos2::new(o[0] + n.x - 4.0, o[1] + n.y - 4.0)),
-                            self.to_screen(Pos2::new(
-                                o[0] + n.x + n.w + 4.0,
-                                o[1] + n.y + n.h + 4.0,
-                            )),
-                        );
-                        let wdt = 1.5 + 1.5 * a;
-                        painter.rect_stroke(
-                            rr,
-                            4.0,
-                            Stroke::new(wdt, col),
-                            egui::StrokeKind::Middle,
-                        );
-                        ctx.request_repaint();
+                gates::draw(net, &mut canvas, &th, bg, &|i| {
+                    gates::live_value(sim, sid, &net.nodes[i])
+                });
+                // change flash: a ring around state symbols (FFs) that lights
+                // at full brightness the instant their stored value changes and
+                // fades out over the next sim cycle. No free-running
+                // oscillation to slip phase: the ring's lifetime is anchored to
+                // the change itself, so the flash and the new value always
+                // appear together on the same frame.
+                let dur = (1.0f32 / self.rate_mhz.max(0.001) as f32).clamp(0.15, 1.0);
+                for (ni, n) in net.nodes.iter().enumerate() {
+                    if n.kind != gates::Kind::Dff {
+                        continue;
                     }
+                    let Some(t0) = self.node_blink.get(&(sid, ni)).copied() else {
+                        continue;
+                    };
+                    let age = t0.elapsed().as_secs_f32();
+                    if age > dur {
+                        continue;
+                    }
+                    // fast attack (instant), slow decay — brightness peaks at age 0
+                    let a = (1.0 - age / dur).powf(1.6);
+                    let col = th.good.gamma_multiply(0.25 + 0.75 * a);
+                    let rr = Rect::from_min_max(
+                        self.to_screen(Pos2::new(o[0] + n.x - 4.0, o[1] + n.y - 4.0)),
+                        self.to_screen(Pos2::new(o[0] + n.x + n.w + 4.0, o[1] + n.y + n.h + 4.0)),
+                    );
+                    let wdt = 1.5 + 1.5 * a;
+                    painter.rect_stroke(rr, 4.0, Stroke::new(wdt, col), egui::StrokeKind::Middle);
+                    // keep animating the fade until the flash expires
+                    ctx.request_repaint();
                 }
             }
         }
@@ -15990,20 +15931,13 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     if args.len() > 1 && args[1] == "--export" {
-        // svboard --export out.svg|out.png design.f [--light] [--circuit]
+        // svboard --export out.svg|out.png design.f [--light]
         let (Some(out), Some(design)) = (args.get(2), args.get(3)) else {
-            eprintln!(
-                "usage: svboard --export <out.svg|out.png> <design.f|.sv> [--light] [--circuit]"
-            );
+            eprintln!("usage: svboard --export <out.svg|out.png> <design.f|.sv> [--light]");
             std::process::exit(2);
         };
         let mut a = App::blank();
         a.th = Theme::by_name(args.iter().any(|x| x == "--light"));
-        // Default export keeps state diagrams when an FSM was recognised;
-        // `--circuit` forces the gate/mux view of the same leaf.
-        if args.iter().any(|x| x == "--circuit") {
-            a.params.state_diagram = false;
-        }
         a.load_file(design);
         if !a.loaded {
             eprintln!("{}", a.status);

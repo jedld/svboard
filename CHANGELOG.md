@@ -13,14 +13,6 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
-- **State machines draw as state diagrams.** A recognisable FSM (clocked state
-  register plus a `case` on that state with constant next-states — one-process
-  or two-process) paints as bubbles and arcs, with the live state highlighted,
-  instead of a nest of multiplexers. **Layout → State Diagrams** (default on)
-  and the board-bar **FSM / Gates** button switch to the circuit view of the
-  same leaf without reloading. `svboard --export … --circuit` forces the gate
-  view for screenshots. Detection is strict: counters and plain muxes stay
-  gates. Example: `examples/fsm_light.sv`.
 - **Zoomed-out boards become block diagrams.** When child instances are too
   small on screen to name, the parent paints as a solid chip (`instance :
   module`) instead of a field of disappearing dots. Gate schematics and port
