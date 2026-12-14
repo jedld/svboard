@@ -1,233 +1,157 @@
 <p align="center">
-  <img src="svboard.svg" width="132" alt="svboard logo: a chip with pins, in the program's own colours">
+  <img src="svboard.svg" width="132" alt="svboard logo">
 </p>
 
 <h1 align="center">svboard</h1>
 
-<p align="center"><strong>Interactive SystemVerilog circuit-board visualizer and simulator</strong></p>
+<p align="center"><strong>Open a SystemVerilog design. See the circuit. Step the clock.</strong></p>
 
 <p align="center">
-  <a href="#what-you-see-here-that-a-batch-simulator-does-not">What it shows</a> ·
-  <a href="#how-it-compares-with-icarus-verilog">Icarus, honestly</a> ·
   <a href="#quick-start">Quick start</a> ·
-  <a href="#prebuilt-binaries">Prebuilt binaries</a> ·
+  <a href="#prebuilt-binaries">Downloads</a> ·
+  <a href="#what-it-looks-like">Screenshots</a> ·
+  <a href="#how-it-compares-with-icarus-verilog">vs Icarus</a> ·
   <a href="#the-ui">The window</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
   <a href="https://github.com/jedld/svboard/releases">Releases</a>
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/board.png" width="1000" alt="The svboard window: a hierarchical 16-input multiplexer drawn as a circuit board, Explorer on the left, Inspector on the right">
+  <img src="assets/screenshots/board.png" width="1000" alt="svboard showing a hierarchical 16-input multiplexer as a circuit board">
 </p>
 
-<p align="center"><sub><code>examples/verilog/16by1_hier.v</code> — sixteen inputs, five 4-input multiplexers,
-one output. The chips are the modules the elaborator made, the ticks on the traces are the bus widths, and the
-wires go <em>around</em> the chip in the middle instead of through it.</sub></p>
+<p align="center"><sub><code>examples/verilog/16by1_hier.v</code> — chips are module instances, ticks on
+traces are bus widths, wires route around modules instead of through them.</sub></p>
 
-`svboard` reads a synthesizable SystemVerilog design — `.sv`/`.v` files or a `.f` filelist —
-elaborates the whole module hierarchy, and lays it out like a **printed circuit board**: chips
-inside chips, pins along the edges, buses marked once with their width, traces routed around the
-modules they only pass through. The drawing is derived from the elaboration rather than annotated
-onto the source, so what you are looking at is the multiplexers, registers and gates the front end
-found — and their values change while the design runs.
+**svboard** turns synthesizable SystemVerilog (`.sv` / `.v`, or a `.f` filelist) into a live
+circuit board: nested chips, edge pins, routed nets, values that update as you run. The picture
+comes from elaboration — multiplexers, registers, and gates the front end actually built — not
+from hand-drawn annotations on the source.
 
-It is a native Rust program ([egui/eframe](https://github.com/emilk/egui)) with its **own
-preprocessor, lexer, parser, elaborator and cycle-based simulator**: no Verilog toolchain has to be
-installed for it to work. Around the engine sits an IDE-shaped window — project browser, tabs,
-search across files and across the board, an integrated terminal, waveforms, an Inspector, and
-sessions that put a workspace back exactly the way you left it.
+It is a native Rust desktop app ([egui](https://github.com/emilk/egui)) with its own preprocessor,
+parser, elaborator, and cycle-based simulator. You do not need `iverilog`, Verilator, or slang
+installed to open a file and poke at it. Around that engine is a small IDE: Explorer, editor tabs,
+search (files and board), waveforms, Inspector, terminal, and per-project sessions.
 
-It is not a synthesis tool, not a formal tool, and not a replacement for a simulator with an event
-scheduler (see [Icarus, honestly](#how-it-compares-with-icarus-verilog)). What it gives you is the
-thing those tools don't: the circuit the code describes, on screen, live, about twenty seconds
-after you open the file — and a way to drive it without writing a testbench first.
+**It is not** a synthesis tool, a formal verifier, or a drop-in replacement for a full
+event-driven simulator. Use it when you want to *see* what the RTL became and drive it from the
+keyboard or a short Python script. For overnight regression farms and deep timing semantics, keep
+Icarus / Verilator / commercial tools in the loop (see [vs Icarus](#how-it-compares-with-icarus-verilog)).
 
-## What you see here that a batch simulator does not
+Contributors and coding agents: day-to-day build/test conventions live in [AGENTS.md](AGENTS.md).
+This README is for people deciding whether to install it and how to use the window.
 
-The figures below are screenshots and exports from the program in this repository, taken by
-[`tools/screenshots.py`](tools/screenshots.py): it starts svboard on a private X display with a
-throwaway project built from real files under `examples/`, sends real key and mouse events through
-XTEST, and grabs the window. Nothing is drawn on afterwards, and there is no screenshot mode — the
-scenes are staged with the same session file the program writes for itself, so a picture of a
-counting counter means the keys in that scene made this build count. `make screenshots` reruns it;
-the scenes are also in [AGENTS.md](AGENTS.md) as the project's documentation convention.
+## What it looks like
 
-### Source and board of the same design, at the same time
+Screenshots below are from this build (`make screenshots`) — real UI, real examples, no mock-ups.
+
+### Source and board together
 
 <p align="center">
-  <img src="assets/screenshots/split.png" width="1000" alt="The middle panel split: 16by1_hier.v source on the left, its circuit board on the right">
+  <img src="assets/screenshots/split.png" width="1000" alt="Split view: source on the left, circuit board on the right">
 </p>
 
-<sub>**Alt+B** splits the middle panel; **Alt+Shift+B** moves the board to the other side. The view belongs to
-the file, not to the last button pressed: `16by1_hier.v` left in split view comes back in split view when you
-switch tabs, and a file you have never opened keeps whatever view is already up. **Ctrl+Click** a module name in
-the source to jump to its declaration; **Ctrl+Click** a chip on the board to open the source that declares that
-module type, beside the board you were looking at.</sub>
+<sub>**Alt+B** splits the centre; **Alt+Shift+B** stacks board under source. Each file remembers
+its own view. **Ctrl+Click** a module name in source, or a chip on the board, to jump to the
+declaration (board stays visible in split).</sub>
 
-### The circuit the code became — including what synthesis would make of a `case`
+### Zoom: block diagram when far, gates when close
+
+Zoom out on a busy hierarchy and child chips do not shrink into unreadable dots. When instances
+are too small on screen, the parent paints as a solid block (`instance : module`, with a hint to
+double-click). Zoom or double-click in to open that scope; gate schematics appear only when a leaf
+is large enough to read them. Inter-module wiring that leaves a block still draws; wiring trapped
+inside a collapsed chip stays hidden with it.
+
+### `case` as the mux it is
 
 <p align="center">
-  <img src="assets/screenshots/muxfold.png" width="620" alt="A decoder drawn as one large multiplexer with its select values labelled on the inputs">
+  <img src="assets/screenshots/muxfold.png" width="620" alt="Decoder drawn as one multiplexer">
 </p>
 
-<p align="center"><sub><code>examples/verilog/2by4.v</code>, exported with <code>--export --light</code>. A four-arm
-<code>case</code> with a default is drawn as the one multiplexer it is, with the select values written on the inputs
-they choose between and the constants beside them — and the <code>7</code> symbol at the right is the seven-segment
-display the example drives.</sub></p>
+<p align="center"><sub><code>examples/verilog/2by4.v</code> (`--export --light`). A four-arm
+<code>case</code> folds to one mux with select values on the arms. Turn off
+<strong>Layout → Fold case multiplexers</strong> if you want the expanded comparators.</sub></p>
 
-The same drawing rule applies whether the design says `case (sel)` or `if (sel == 2'b00) … else if …`: both fold to
-one multiplexer, because that is what the circuit is. Turn **Layout → Fold case multiplexers**
-(`layout.foldCaseMuxes`) off and you get the spelled-out comparators instead, which is the other thing you
-sometimes want to see. An incomplete `case` keeps its holes: an input with no arm driving it is marked `-` and
-holds the signal's own previous value rather than inventing a zero. A `case` that isn't a multiplexer — wildcards,
-sparse labels, several lvalues per arm — refuses to fold rather than drawing one misleading giant mux.
-
-Inside a leaf chip, svboard draws the gate-level schematic the design elaborated to:
+Inside a leaf, continuous assigns and primitives become a gate schematic:
 
 <p align="center">
-  <img src="assets/screenshots/adder.png" width="700" alt="A full adder drawn from two XOR gates, two AND gates and an OR gate, with the intermediate nets named">
+  <img src="assets/screenshots/adder.png" width="700" alt="Full adder gate schematic">
 </p>
 
-<p align="center"><sub><code>examples/verilog/full_adder.v</code>: primitives and continuous assignment, with the
-carries named after the nets the source names. Written values, net names and pin labels are <em>placed</em> — the
-layout solver keeps them off the trace they describe, off the symbol they belong to, off other labels and off the
-sheet edge, and gives up in the honest direction when there is nowhere clean to put one.</sub></p>
+<p align="center"><sub><code>examples/verilog/full_adder.v</code> — XOR/AND/OR with named nets.</sub></p>
 
-### State history, in the window
+### Waves and keyboard drive
 
 <p align="center">
-  <img src="assets/screenshots/waves.png" width="1000" alt="The waveform panel with clk and a 4-bit bus, the Johnson counter's gate schematic inside its chip, and the Inspector listing signal values">
+  <img src="assets/screenshots/waves.png" width="1000" alt="Waveform panel and Inspector">
 </p>
 
-<sub>The waveform panel records as you step or run: rows for as many bits or buses as you like, each with its own
-base (binary, hex, signed, ASCII), optional inversion, alias and colour; a cursor that reads the value at the
-pointer; markers, edge jumps, and search that lands on the edge where a signal first changed. Rows are addressed
-by <em>signal name</em>, which is what lets a project reopen, a session reload and a saved-state
-restore put the rows back. A design that is re-elaborated is a different design, and the live rows
-go with it — that is honest, not a loss — so the panel keeps them by name for the way back.
-The panel also reads VCD — including one written by Icarus — so an existing dump is a waveform you can inspect
-without a second program.</sub>
-
-### Drive the design from the keyboard
+<sub>Watch signals by name (survives re-elaborate and session reload). Import VCD from other tools.
+**1**–**9** toggle one-bit inputs of the scope on screen; **Space** run/pause; **→** full cycle;
+**Shift+→** half cycle. Reset finds pins named like `nrst` / `rst` and pulses them.</sub>
 
 <p align="center">
-  <img src="assets/screenshots/run.png" width="1000" alt="The counter design running: waveform rows, the Inspector listing counter8.en, and the status bar naming the pin the last key pressed">
+  <img src="assets/screenshots/run.png" width="1000" alt="Counter running with waves">
 </p>
 
-<sub>The bottom-left status line reads `counter8.en = 1 (en — the pins of the scope on screen are 1 to 9 in order)`:
-**1**–**9** throw the one-bit inputs of the scope currently on screen, in the order the board lists them, and the
-status line says which pin it moved. **Space** runs and pauses, **→** steps a full clock cycle, **Shift+→** steps
-half a cycle — one edge, so you can watch the falling edge of the clock too. The **Reset** button does more than
-clear state: it finds the reset pin the design's own names imply (`nrst`, `rst_n`, `por_rst_n` active low; `rst`,
-`areset` active high), drives it to its active level, holds it for as many cycles as you asked
-(**Simulation → Reset Hold Cycles**), and releases it — which is the difference between a counter that starts at
-zero and a counter stuck at `x` because nothing ever resolved its reset.</sub>
+### Also in the box
 
-### Everything else that is not a simulator
-
-- **Sessions.** A project folder keeps `.svboard/session.json`: open tabs, the design filelist, which
-  view each file was left in, panel visibility, the selected FPGA board, the waveform watch list by
-  name, terminal working directories, step rate. Reopening the folder — from **File → Open Recent**,
-  by dragging it onto the window, or by `svboard ~/proj` — brings the workspace back as it was.
-- **Save and restore the state of a running design** (`svboard-state-1`), by signal name rather than by
-  index, so a restore still means something after the source changed; and a VCD's time-step as a way *in*
-  from someone else's simulation.
-- **Search that covers both halves**: one query over files (plain or regex, case, whole word, include/exclude
-  globs, unsaved buffers included) and the same query over the board, where matches become callouts.
-- **Python testbenches**: `import svboard` and drive the same engine the window shows — set pins, step
-  cycles, read values, dump waves, assert in Python — with no C PLI and no recompilation. See
-  [Python testbenches](#python-testbenches).
-- **FPGA board support**: board definitions in JSON, pin constraint and `apio.ini`/XDC scaffolding,
-  on-board I/O widgets, and Build/Deploy buttons that shell out to `apio`.
-  See [FPGA board support](#fpga-board-support).
-- **Export the circuit as SVG or PNG**, headlessly: `svboard --export out.svg design.f`. The two
-  light-background figures above came out of that command; the SVG is the same layout the window draws.
-- **An editor you can actually read code in**: syntax errors marked where they are (and reddening the file
-  in the tree before you open it), folding, matching pairs, same-word marks, whitespace and ruler settings,
-  git change gutters, git verdicts on every Explorer row (untracked / changed / clean), split panes,
-  drag-reorderable tabs, an integrated PTY terminal, and VS Code-shaped settings in JSON.
+- **Sessions** — reopen a folder and get tabs, design, waves, panels, and view-per-file back.
+- **Design state** — save/restore values by hierarchical name; load a VCD time as a starting point.
+- **Search** — one query over files and over chips/ports/nets on the board.
+- **Python** — `import svboard` against the same engine ([Python testbenches](#python-testbenches)).
+- **FPGA helpers** — board JSON, XDC / `apio.ini`, Build/Deploy ([FPGA board support](#fpga-board-support)).
+- **Export** — `svboard --export out.svg design.f` (same layout as the window).
+- **Editor** — diagnostics, folding, git gutters, split panes, integrated terminal, VS Code-style JSON settings.
 
 ## How it compares with Icarus Verilog
 
-Icarus is the reference this project measures itself against — CI runs the same RTL through both — so the
-comparison is not a guess.
+Icarus is the oracle this repo measures against (`make gap`, `make parity`, `make capstone`).
+Numbers below are from the current tree, not marketing copy.
 
 | | `iverilog` + `vvp` | `svboard` |
 |---|---|---|
-| What you get out of a run | a VCD you open in another program | the circuit, drawn, with live values, in the window |
-| See the multiplexers, registers and gates an `always` block became | ✗ | ✓ (including folding a `case` to the one mux synthesis builds) |
-| Throw an input, step a clock, hover a wire, zoom into a child module | ✗ — it is a batch tool | ✓ toolbar, keys, half-cycle steps, Ctrl+Click between source and board |
-| Waveforms | dump one, open it in GTKWave | ✓ in-window rows with history, markers, search, cursor read-outs; VCD in **and** out |
-| Resume a simulation where it was | ✗ | ✓ saved state, or a VCD position |
-| Workspace state (tabs, panels, watch list, view per file) | ✗ | ✓ sessions |
-| Scripting the run | PLI/VPI C modules, or `initial` blocks | ✓ Python against the engine directly |
-| FPGA project niceties (pin maps, `apio.ini`, XDC, Build/Deploy) | ✗ | ✓ |
-| `#delay` processes, event regions, `always @(posedge clk) #1`, absolute time | ✓ | partly — a `#` in a clocked process of a module with a `timescale` suspends that process and the clock advances around it, and time is exact integer femtoseconds; what is missing is the *region* structure (no observable delta between active and nonblocking) and the delays that are not scheduled at all: in a level-sensitive process, inside a loop, or in a module with no time unit |
-| Four-state resolution: a floating bus reads `z`, two drivers fighting read `x` | ✓ | ✓ for a resolved bus — a floated bus reads `z`, one strong driver wins, two disagreeing drivers read `x`, and the differential fixtures for all three pass; what is missing is driver *strength* (`wired_or`, weak drivers) and `specify` delays |
-| Verilog/SystemVerilog breadth | large, with its own SV gaps | a smaller synthesizable subset; what is not modelled is **reported**, not quietly approximated |
-| Speed on a large design | compiled to bytecode | an interpreter; sized for the designs you are trying to understand, not for an overnight regression farm |
+| Output of a run | VCD → another viewer | Live circuit + values in one window |
+| See what an `always` / `case` became | ✗ | ✓ (optional fold of `case` → mux) |
+| Poke pins, step clock, dive into instances | ✗ | ✓ |
+| Waveforms | dump + GTKWave | in-window; VCD in and out |
+| Resume / checkpoint | ✗ | saved state or VCD time |
+| Workspace (tabs, watches, per-file view) | ✗ | sessions |
+| Scripting | PLI/VPI or `initial` | Python on the engine |
+| FPGA pin maps / Build-Deploy | ✗ | ✓ (`apio` and friends) |
+| Full `#delay` / event regions / strength | ✓ | partial — see gap scoreboard |
+| Language coverage | large | smaller synthesizable subset; gaps are **reported**, not silently faked |
+| Speed | bytecode | interpreter — for designs you are studying, not farm-scale regressions |
 
-Where the gaps are known they stay in the test suite instead of being deleted from it:
+How we keep that honest:
 
-- **A scoreboard for what is still missing, run against Icarus.** `make gap` takes 44 small
-  designs — one per language construct — hands the same file to Icarus and to svboard, and
-  classifies each: modelled, refused where it is written, approximated with a warning, or
-  accepted in silence with a different answer. The last of those is the only really dangerous
-  one, and the count is in the open because the file is: today **25 modelled**, 1 modelled with a
-  note, 9 refused, 5 approximated, 4 with no oracle (Icarus 12 cannot compile them either), and
-  **none answered quietly**. The claims live in `tests/gap/gap.json`, and a claim that drifts in
-  either direction fails the run — the matrix is a gate now, not a table. The eight cells that
-  were silent when the scoreboard was written became eight fewer excuses for the engine: some by
-  modelling what the construct does (`$countones` and friends, `casez`/`casex`, `#0` at the head
-  of an `initial`, positional parameter overrides, references into a child instance), the rest by
-  refusing or noting the construct where it is written so no plausible value is printed for it.
-- **Differential parity against Icarus.** `make parity` runs authored RTL and stimulus through Icarus and
-  through svboard and compares the normalized traces sample for sample; seven fixtures in the fast tier and
-  fifteen in the extended tier (elaboration and generate, packages, composition, signed cast context, X
-  propagation, type gaps…). **A skip is a failure** — if `iverilog` is missing the run fails rather than
-  quietly passing.
-- **A CPU as the capstone.** `make capstone` runs 24 fixtures on pinned, unmodified
-  [PicoRV32](tests/capstone/README.md) RTL: an RV32I baseline, a 276-word program, RV32M twice (one with an
-  idle external co-processor attached), bus wait states, reset during execution, compressed instructions,
-  interrupts, PCPI against a co-processor that is slow and one that says nothing at all, and an unimplemented
-  instruction caught or ignored depending on one parameter. Each fixture is reported at three layers that are
-  never merged: RTL parity with Icarus, the program's own self-check, and an architectural oracle where one
-  exists. The second layer is there because agreement is not correctness: a fault injected into the
-  co-processor left `rtl-parity=PASS` on both engines and was caught only by the self-check.
-- **Bundled-example comparisons** are a separate, deliberately harder suite: plain Verilog-2001 written to be
-  awkward (see [the bundled examples](#the-bundled-verilog-nobody-wrote-for-svboard)). Currently **24 of the
-  25** agree. The cases that used to fail on four-state resolution — a floated bus read as `0` instead of `z`,
-  contended drivers producing a Boolean instead of `x`, a chain four scopes deep with no clock — now pass, as
-  do the timed ones (a fractional `#(10.5)` read between the active and nonblocking regions, a `#10` process
-  that crosses a clock edge, a `100 ns` trace sampled every 10 ns). The one that does not is `tlfsm.v`, whose
-  40-cycle trace depends on *when a level-sensitive process is re-entered*; it stays in the suite as a
-  written-down record of that gap, with what it needs named in `SIMULATION_PARITY_PLAN.md`.
-- **`cargo test`** is 721 unit and GUI tests (25 of them the Icarus comparisons, which need `iverilog` and are
-  skipped unless a suite asks for them). The GUI tests drive the real widgets — menus, tabs, drag, the tree —
-  through egui, which is why the label-placement and layout rules above are enforced by assertions rather than
-  by someone looking at pictures.
+- **`make gap`** — 44 one-construct probes vs Icarus. Today: **26 modelled**, 1 modelled with a note,
+  8 refused, 5 approximated, 4 no-oracle, **0 quietly wrong**. Claims in `tests/gap/gap.json` are a ratchet.
+- **`make parity`** / **`make capstone`** — differential traces and PicoRV32 fixtures; details in
+  [AGENTS.md](AGENTS.md) and `tests/capstone/README.md`.
+- **Bundled examples** — awkward Verilog-2001 in `examples/verilog/`; **24 / 25** match Icarus
+  (`tlfsm.v` is the known holdout — `#1` inside `always @*`).
+- **`cargo test`** — **764** unit/GUI tests (Icarus comparisons need `iverilog` and stay ignored until asked).
 
 ## Contents
 
-**Getting it** — [Quick start](#quick-start) · [Prebuilt binaries](#prebuilt-binaries) ·
-[Build](#build) · [The bundled Verilog nobody wrote for svboard](#the-bundled-verilog-nobody-wrote-for-svboard) ·
-[Run, and what the command line does](#command-line)
+**Get it** — [Quick start](#quick-start) · [Prebuilt binaries](#prebuilt-binaries) ·
+[Build](#build) · [Bundled examples](#bundled-examples) · [Command line](#command-line)
 
-**Using it** — [The UI](#the-ui) · [A reset that is actually driven](#a-reset-that-is-actually-driven) ·
-[How the picture is derived from the Verilog](#how-the-picture-is-derived-from-the-verilog) ·
-[How wires are routed](#how-wires-are-routed) · [Waveform inspector](#waveform-inspector) ·
-[Choosing the base a value is shown and typed in](#choosing-the-base-a-value-is-shown-and-typed-in) ·
-[Saving and restoring the state of the design](#saving-and-restoring-the-state-of-the-design) ·
-[Searching](#searching--the-project-a-folder-and-the-board) ·
-[Integrated terminal](#integrated-terminal) · [Sessions and Open Recent](#opening-projects--sessions--open-recent)
+**Use it** — [The UI](#the-ui) · [Reset](#a-reset-that-is-actually-driven) ·
+[How the picture is built](#how-the-picture-is-derived-from-the-verilog) ·
+[Wire routing](#how-wires-are-routed) · [Waveforms](#waveform-inspector) ·
+[Number bases](#choosing-the-base-a-value-is-shown-and-typed-in) ·
+[Save / restore state](#saving-and-restoring-the-state-of-the-design) ·
+[Search](#searching--the-project-a-folder-and-the-board) ·
+[Terminal](#integrated-terminal) · [Sessions](#opening-projects--sessions--open-recent)
 
-**Language and engine** — [Supported SystemVerilog subset](#supported-systemverilog-subset) ·
-[Simulator model](#simulator-model)
+**Language** — [Supported subset](#supported-systemverilog-subset) · [Simulator model](#simulator-model)
 
-**Extending it** — [Python testbenches](#python-testbenches) ·
-[FPGA board support](#fpga-board-support) · [Settings](#settings-json--vs-code-style-configuration) ·
-[Source layout](#source-layout) · [Development, parity and measurement](#development) ·
-[Licence](#licence)
+**Extend** — [Python](#python-testbenches) · [FPGA](#fpga-board-support) ·
+[Settings](#settings-json--vs-code-style-configuration) ·
+[Source layout](#source-layout) · [Development](#development) · [Licence](#licence)
 
 ## Quick start
 
@@ -298,88 +222,24 @@ cd svboard
 cargo build --release        # or: cargo run
 ```
 
-## The bundled Verilog nobody wrote for svboard
+## Bundled examples
 
-[`examples/verilog/`](examples/verilog/) is eleven plain Verilog-2001 sources — basic
-gates → adders, muxes, a decoder; D flip-flop; Johnson & ripple counters; a clock divider;
-a programmable counter; and a traffic-light FSM — chosen and written to be awkward:
-non-ANSI port lists, positional port connections, two unrelated modules named `mux4`,
-back-tick macros, `` `include ``, `always @*`, `casez`, `inout` buses released to `z`, and
-`#delay`. They are included specifically so the engine is judged on Verilog nobody designed
-for it, and the README in that folder records which feature each file exists to exercise.
-
-They are **svboard's own, under svboard's licence**, each written from a module's interface
-rather than from someone's source. They replace a set of files copied out of public GitHub
-repositories whose provenance was mostly never recorded; that set has been removed from the
-repository and [LICENSE_AUDIT.md](LICENSE_AUDIT.md) keeps the record of what it was, with
-hashes, and why it had to go. `examples/cntclk.v`, beside them, is the same kind of
-clean-room source: an independently written stand-in for a module those designs instantiate
-but which could not be found. Load any single file, or the whole set:
+[`examples/verilog/`](examples/verilog/) is plain Verilog-2001 written to stress the front
+end: non-ANSI ports, positional connections, duplicate `mux4` names, macros, `` `include ``,
+`always @*`, `casez`, `inout` → `z`, and `#delay`. File-by-file notes are in that folder's
+README. Sources are svboard's own (MIT/Apache-2.0); provenance of what they replaced is in
+[LICENSE_AUDIT.md](LICENSE_AUDIT.md). `examples/cntclk.v` is a clean-room stand-in for a
+missing dependency of `onehzclk.v` / `tlfsm.v`.
 
 ```sh
-cargo run --release -- examples/verilog/16by1_hier.v  # hierarchical mux, positional ports
-cargo run --release -- examples/verilog/tlfsm.v       # `define macros, always @*, #delay
-cargo run --release -- examples/examples.f     # bundled sources; mux16 is the selected top
+cargo run --release -- examples/verilog/16by1_hier.v
+cargo run --release -- examples/verilog/tlfsm.v
+cargo run --release -- examples/examples.f          # mux16 top
 ```
 
-Browse them in the UI via the project panel (open folder = `examples`).
-The set contains two different modules named `mux4`; `examples.f` lists
-the definition used by `mux16` first, which is the one that file list resolves.
-The other definition is in `4by1.v`, although automatic top selection currently
-chooses `mux4_t` for that file.
-`onehzclk.v` and `tlfsm.v` require a `cntclk` module. The original was not
-found; `examples/cntclk.v` is an independently written replacement, not a
-verified reconstruction. The callers indicate a loadable counter with a
-bidirectional value bus, a clock output, and a zero indication; `onehzclk`
-describes a half-period of `COMPARE + 1` input cycles. They do not specify
-the counter's exact reset, reload, or zero-indication timing. A search of
-public GitHub code found another copy of the
-[traffic-light caller](https://github.com/jitendra-bhandari/LLM-Aided-Testbench-Generation-for-FSM/tree/main/FSM92)
-but no matching `cntclk` implementation.
-
-The replacement's explicit contract is: an active-low asynchronous reset
-clears the count, saved period and clock; a rising edge with load asserted
-loads and saves the external bus value and clears the output clock; otherwise
-the count decrements, or reloads and toggles the output clock when already
-zero. The zero output is high while the count equals zero. The bus is released
-during load and otherwise drives the current count. A saved period `N` therefore
-produces an output-clock half-period of `N + 1` input edges; `N = 0` toggles on
-every non-load edge. This chosen behavior is not proof of equivalence to the
-missing original.
-
-The optional Icarus differential checks for the examples require `iverilog` and
-`vvp` on PATH and run with `cargo test example_parity -- --ignored --nocapture`.
-The traffic-light comparison currently fails because its trace depends on when a
-level-sensitive process is re-entered, which is the half of the event work that
-needs sensitivity lists. The clock divider comparison uses the replacement above
-and a reduced period.
-The resolved-bus fixtures that used to fail now pass: an undriven bus reads `z`,
-and two disagreeing strong drivers read `x` rather than a Boolean or a level.
-Passing cases compare specified initialized observations, not every possible
-input, tri-state bus, delay, or asynchronous behavior — which is why the
-harness performs the same `dut.q = 0;` initialisation the reference testbench
-does: four of the six comparisons once blamed on the engine were that the two
-sides were not comparing the same starting state. Clocked comparisons sample
-both simulators with the clock high, after the rising edge; a fixture also
-checks the preceding falling edge. Edge events follow the four-state rule
-measured against Icarus across all sixteen transitions: `x -> 0` and `z -> 0`
-are negedges, `0 -> x` and `0 -> z` are posedges, and `x -> z` is no edge — so
-an async reset driven low from an unknown start is a falling edge and resets
-the design. The simulator still has no timed event scheduler, so this is not an
-absolute-time comparison. Of the bundled-example comparisons, one does not
-match: the traffic light's `#1` inside an `always @*`. A level-sensitive process
-now has a real sensitivity list — it is re-evaluated when something it reads
-moves, not on every pass of the settle loop — but it is still re-evaluated
-*from its inputs* rather than resumed mid-body, so a `#` inside one cannot wait.
-The missing half is remembering which of its inputs moved while it was blocked,
-which is the starred-event rule the LRM states. That is the remaining item in
-`SIMULATION_PARITY_PLAN.md`. The regular
-`cargo test` does not require Icarus and reports these checks as ignored;
-`cargo test example_parity -- --ignored` runs them, and currently measures
-24 passed / 1 failed.
-An additional clock-only differential fixture compares femtosecond timestamps,
-signal widths and values before clock edges and after updates settle. This
-does not validate delayed processes or arbitrary timed stimulus.
+Optional Icarus checks: `cargo test example_parity -- --ignored` (needs `iverilog`/`vvp`).
+Today **24 / 25** match; `tlfsm.v` fails on `#1` inside `always @*` — tracked in
+`SIMULATION_PARITY_PLAN.md`.
 
 ## Command line
 
@@ -442,18 +302,19 @@ Icarus's dump of the same design, and the reader is tested on a file Icarus wrot
 | **Left panel** | **Project browser** (📂 native folder/file dialogs, drag-and-drop, or paste a path; **New file / New folder** buttons): browse `.sv`/`.v` files, ▶ Load project (all sources). Clicking a file opens it in a source tab; a clicked row can be **cut / copied / pasted** (**Ctrl+X / Ctrl+C / Ctrl+V**), and **↑** takes the tree one level up — out of the project folder if need be — without changing the project. |
 | **Center tabs** | tabbed editor strip (double-click / ✕ to close, **drag a tab** to reorder it or drop it into another split) with a **⚡ Board / Source** toggle; Source view is a full code editor (see below), ▶ load compiles it. Lines the front end could not parse are squiggled, dotted in the gutter and ticked on the overview rail; the status bar counts them |
 | **2nd bar** | 🔍 fit · ＋/－ zoom · breadcrumb of the zoom scope chain (`top › u_core › g_pe_rows[0] › …`) |
-| **Canvas** | the circuit board: nested chips, routed wires, live per-port value badges. Hovering a gate symbol, module instance, or generate block shows a tooltip naming its kind (e.g. *D flip-flop — clocked storage*, with its live value); state symbols (FFs such as a counter's) pulse a subtle ring for a moment after they update. A bus wider than 8 bits is written across up to four lines beside its pin, so a 128-bit value does not make the chip as wide as its own message; what will not fit ends in an ellipsis, and hovering that pill shows the whole value grouped for reading |
+| **Canvas** | Circuit board: nested chips, routed wires, live port values. Zoom out and tiny children collapse into parent **block diagram** chips (double-click to dive). Hover a gate or instance for its kind and value; FFs flash briefly on change. Wide buses wrap beside the pin; an ellipsis means hover for the full value |
 | **Right panel** | Inspector (selected port/net value with **base buttons** — auto/bin/oct/dec/signed/hex/ascii — set 0/1, text entry) + a filterable **signal browser** of any scope in the design (scope chooser, **double-click** a row to watch/unwatch, a wave button that watches everything the filter matches) |
 | **Bottom panel** | **waveform inspector** — watched signals as rows on a real time axis: 1-bit signals draw square waves, wider signals draw bus bands with a printed value, and `x`/`z` are drawn and printed as unknown/floating rather than as a level or a `0`. Records *value changes*, so zooming out costs no extra recording. Wheel zooms/scrolls, drag pans, markers and edge search read exact times. See [Waveform inspector](#waveform-inspector) |
 | **Board panel** | FPGA-board activity-bar icon (chip): board picker, one-click Build/Deploy, constraint + apio.ini scaffolding, and interactive on-board I/O widgets (see [FPGA board support](#fpga-board-support)) |
 
 ### Controls
-- **Drag** canvas = pan, **scroll** = zoom (centered on cursor).
+- **Drag** canvas = pan, **scroll** = zoom (centered on cursor). Far out, small
+  instances become solid parent blocks; scroll or double-click to open them again.
 - **Click a port** = inspect + toggle its value (while paused).
 - **Click a wire** = inspect that net.
-- **Hover a trace or edge connector** = highlight its connected routed branches and pins; the tooltip lists connected ports. Inside logic schematics, hover a trace to highlight its branches and connected symbols.
-- **Double-click a chip** = dive in (zoom to that scope). Use the breadcrumb or
-  the `fit`/`－` buttons to zoom back out.
+- **Hover a trace or edge connector** = highlight connected branches and pins.
+- **Double-click a chip** = dive in (zoom to that scope), including a collapsed
+  block. Breadcrumb / `fit` / `－` zoom back out.
 - **Ctrl+Click a chip** = the other way out: open the source that **declares** the module
   the chip instantiates, scrolled to the declaration, with the board kept on screen
   (the code opens beside it). Hovering a chip with Ctrl held underlines its title and the
@@ -1665,30 +1526,14 @@ make ci                  # the whole required sequence, exactly as CI runs it
 `main`; a `v*` tag runs `.github/workflows/release.yml` instead, which builds the
 downloadable artifacts from that tag and checks them before publishing (see
 [Prebuilt binaries](#prebuilt-binaries)).
-Current counts: 721 unit tests (`cargo test`; 25 of them the Icarus comparisons, skipped
-without `iverilog`), 7 fast + 15 extended differential fixtures, twenty-four
-capstone fixtures (an RV32I baseline, bus wait states, reset during execution, a
-276-word program, RV32M twice, RV32M with an idle external co-processor attached, two
-counter configurations, a counter value driven onto the bus, a mostly-16-bit compressed
-program, two interrupt programs - one plain, one with queue registers and the core timer
-- three fixtures that share one interrupt program and differ only in `LATCHED_IRQ` and
-`MASKED_IRQ`, a pair whose only difference is when the request stops relative to the
-interrupt handler returning, two co-processor programs, and a pair that shows the same
-unimplemented CSR write being caught or ignored depending only on `CATCH_ILLINSN`, plus a
-co-processor that is merely slow against one that says nothing at all), and the firmware
-image oracle whose checks A-F run the fixed-width variants byte for byte against clang
-and the compressed one as an instruction stream, plus capstone decoding of every program
-byte, a matrix of compressed encodings, and a check that each of the seven
-interrupt-enabled fixtures puts its handler at the vector the core will actually jump
-to.
+Current counts: **764** unit/GUI tests (`cargo test`; Icarus comparisons stay ignored
+without `iverilog`), 7 fast + 15 extended differential fixtures, 24 capstone fixtures
+on PicoRV32 (inventory in `tests/capstone/README.md`), plus the firmware image oracle.
 
-The capstone reports three layers per fixture and never merges them: RTL parity
-(Icarus against svboard, sample for sample), a program self-check (the commits the
-program decided it would make - expected markers in order, and failure markers that
-must never appear, checked in each engine), and the architectural oracle where one
-applies.  The second layer exists because agreement is not correctness: injecting a
-fault into the co-processor device left `rtl-parity=PASS` on both engines and failed
-only at the self-check.
+Capstone reports three layers per fixture and never merges them: RTL parity with Icarus,
+the program's own self-check, and an architectural oracle where one applies. Agreement
+is not correctness — a fault injected into a co-processor once left `rtl-parity=PASS`
+on both engines and failed only at the self-check.
 
 A capstone fixture can now drive a level on any declared input for a window of run
 cycles (`input_pulses`), which is what made the interrupt fixture possible: one

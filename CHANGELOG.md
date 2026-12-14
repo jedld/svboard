@@ -13,6 +13,18 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **Zoomed-out boards become block diagrams.** When child instances are too
+  small on screen to name, the parent paints as a solid chip (`instance :
+  module`) instead of a field of disappearing dots. Gate schematics and port
+  value pills appear only when that chip is large enough to read them; wiring
+  trapped inside a collapsed block stays hidden, while nets that leave its pins
+  still draw. Double-click (or zoom in) opens the block again. Thresholds are
+  screen pixels per chip, not a global zoom cutoff, so a deep nest collapses
+  level by level as you scroll out.
+- **README rewritten for humans first.** Shorter pitch, corrected suite
+  counts, zoom LOD described, and contributor/CI digressions pointed at
+  `AGENTS.md` instead of living in the landing page.
+
 - **The circuit is drawn to a shape, not just a row.** A new
   **Target Aspect Ratio** (`layout.aspectRatio`, default 1.4) says what shape
   the board aims for, and both levels of placement work toward it. A scope

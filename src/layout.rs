@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use crate::sim::{Loc, Sim, Val};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const PALETTE: [&str; 14] = [
     "#e6b45a", "#e07a5f", "#6bb7e0", "#7fd67f", "#c98fe0", "#e0e07a", "#7fe0c9", "#e07f9f",
@@ -659,6 +659,201 @@ impl Layout {
             f
         })
     }
+}
+
+/// Screen-pixel thresholds for how much of the hierarchy to draw.
+///
+/// Zoom alone is the wrong knob: a deep child can be unreadable while its
+/// parent still fills half the window. These thresholds are measured in
+/// *screen* pixels of each chip, so a zoomed-out board becomes a block
+/// diagram of the modules that still have room to be named, instead of a
+/// field of disappearing dots.
+#[derive(Clone, Copy, Debug)]
+pub struct LodThresh {
+    /// Collapse a parent into an opaque block when every direct child is
+    /// shorter than this on screen.
+    pub child_px: f32,
+    /// Gate-level schematics only when the leaf is at least this tall.
+    pub gate_px: f32,
+    /// Port name/value pills when the owning chip is at least this tall.
+    pub pill_px: f32,
+    /// Title font never goes below this many screen pixels when the box fits it.
+    pub label_min: f32,
+    pub label_max: f32,
+}
+
+impl LodThresh {
+    pub const DEFAULT: Self = Self {
+        child_px: 28.0,
+        gate_px: 72.0,
+        pill_px: 48.0,
+        label_min: 10.0,
+        label_max: 14.0,
+    };
+}
+
+/// Which scopes the board should draw in detail vs as opaque blocks.
+#[derive(Clone, Debug, Default)]
+pub struct BoardLod {
+    /// Parents whose children (and their internals) are hidden — painted as
+    /// solid chips with a readable title. The parent itself stays visible.
+    pub collapsed: HashSet<usize>,
+    /// Descendants of a collapsed scope: do not paint their boxes, gates, or
+    /// port pills. Wires wholly inside a collapsed parent are skipped too.
+    pub hidden: HashSet<usize>,
+    /// Leaf scopes whose gate schematic is large enough to draw.
+    pub gates: HashSet<usize>,
+    /// Scopes large enough for port name/value pills.
+    pub pills: HashSet<usize>,
+}
+
+impl BoardLod {
+    pub fn shows(&self, scope: usize) -> bool {
+        !self.hidden.contains(&scope)
+    }
+
+    pub fn is_block(&self, scope: usize) -> bool {
+        self.collapsed.contains(&scope)
+    }
+}
+
+/// Height of a world-space rect on screen at the current zoom.
+pub fn screen_h(rect: [f32; 4], zoom: f32) -> f32 {
+    (rect[3] - rect[1]) * zoom.max(1e-6)
+}
+
+/// Title font size in screen pixels for a chip of the given screen height, or
+/// `None` when the chip is too short to carry a label honestly.
+pub fn lod_title_px(zoom: f32, box_screen_h: f32, t: LodThresh) -> Option<f32> {
+    if box_screen_h < t.label_min + 6.0 {
+        return None;
+    }
+    let px = (12.5 * zoom).clamp(t.label_min, t.label_max);
+    if px > box_screen_h * 0.42 {
+        return None;
+    }
+    Some(px)
+}
+
+/// Decide the board's level of detail for this zoom.
+///
+/// Walks deepest boxes first so a nest of tiny leaves collapses into its
+/// mid-level modules, and those mid-level blocks can then collapse into the
+/// parent when they themselves become too small — the picture a person sees
+/// when they zoom out is the hierarchy, not empty space where chips used to be.
+pub fn board_lod(lay: &Layout, sim: &Sim, zoom: f32, t: LodThresh) -> BoardLod {
+    let by_scope: HashMap<usize, &BoxNode> = lay.boxes.iter().map(|b| (b.scope, b)).collect();
+    let mut collapsed = HashSet::new();
+    let mut order: Vec<&BoxNode> = lay.boxes.iter().collect();
+    order.sort_by_key(|b| std::cmp::Reverse(b.depth));
+    for b in order {
+        if b.leaf {
+            continue;
+        }
+        let kids = &sim.scopes[b.scope].children;
+        if kids.is_empty() {
+            continue;
+        }
+        let child_boxes: Vec<&BoxNode> = kids
+            .iter()
+            .filter_map(|c| by_scope.get(c).copied())
+            .collect();
+        if child_boxes.is_empty() {
+            continue;
+        }
+        // Every child too short to name → this parent becomes the block.
+        if child_boxes
+            .iter()
+            .all(|c| screen_h(c.rect, zoom) < t.child_px)
+        {
+            collapsed.insert(b.scope);
+        }
+    }
+
+    // When both a mid-level module and its parent want to collapse, the outer
+    // block wins: keep only collapses with no collapsed ancestor, then hide
+    // everything under those. (Removing collapsed ids from `hidden` afterwards
+    // used to un-hide a mid-level block that sat under a collapsed top.)
+    let candidates = collapsed.clone();
+    collapsed.retain(|s| {
+        let mut p = sim.scopes[*s].parent;
+        while p != usize::MAX {
+            if candidates.contains(&p) {
+                return false;
+            }
+            p = sim.scopes[p].parent;
+        }
+        true
+    });
+    let mut hidden = HashSet::new();
+    for &sid in &collapsed {
+        mark_hidden_descendants(sim, sid, &mut hidden);
+    }
+
+    let mut gates = HashSet::new();
+    for b in &lay.boxes {
+        if hidden.contains(&b.scope) || collapsed.contains(&b.scope) {
+            continue;
+        }
+        if lay.gates.contains_key(&b.scope) && screen_h(b.rect, zoom) >= t.gate_px {
+            gates.insert(b.scope);
+        }
+    }
+
+    let mut pills = HashSet::new();
+    for b in &lay.boxes {
+        if hidden.contains(&b.scope) {
+            continue;
+        }
+        if screen_h(b.rect, zoom) >= t.pill_px {
+            pills.insert(b.scope);
+        }
+    }
+
+    BoardLod {
+        collapsed,
+        hidden,
+        gates,
+        pills,
+    }
+}
+
+fn mark_hidden_descendants(sim: &Sim, sid: usize, hidden: &mut HashSet<usize>) {
+    for &c in &sim.scopes[sid].children {
+        if hidden.insert(c) {
+            mark_hidden_descendants(sim, c, hidden);
+        }
+    }
+}
+
+/// True when every point of the trace sits strictly inside a collapsed
+/// block (inset so edge-port stubs still draw). Internal wiring of a block
+/// diagram chip is noise; the nets that leave its pins are the picture.
+pub fn wire_inside_collapsed(pts: &[Pos], lod: &BoardLod, lay: &Layout) -> bool {
+    if pts.is_empty() || lod.collapsed.is_empty() {
+        return false;
+    }
+    for &sid in &lod.collapsed {
+        let Some(b) = lay.box_for(sid) else {
+            continue;
+        };
+        let r = b.rect;
+        let inset = 6.0;
+        let x0 = r[0] + inset;
+        let y0 = r[1] + inset;
+        let x1 = r[2] - inset;
+        let y1 = r[3] - inset;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        if pts
+            .iter()
+            .all(|p| p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 impl Layout {
@@ -3271,7 +3466,75 @@ endmodule
         );
     }
 
+    /// A nest of small instances stays a readable block diagram when zoomed
+    /// out: the parent collapses, its children are hidden, and zooming back in
+    /// restores the leaves. Gate schematics follow the same rule — a leaf that
+    /// still has room for a title is not yet a place to draw a hundred gates.
+    #[test]
+    fn zoomed_out_hierarchy_collapses_to_block_diagram() {
+        let sv = "module cell(input logic a, output logic y);\n assign y = ~a;\nendmodule\n\
+                  module mid(input logic a, output logic y);\n\
+                  cell u0(.a(a), .y(y));\nendmodule\n\
+                  module top(input logic a, output logic y);\n\
+                  logic w;\n\
+                  mid m0(.a(a), .y(y));\n\
+                  mid m1(.a(a), .y(w));\nendmodule\n";
+        let design = Parser::new(lexer::tokenize(sv), "t.sv").parse_design();
+        let mut sim = Sim::new(design);
+        sim.build("top");
+        let lay = build_layout(&sim, &Params::default());
+        let t = LodThresh::DEFAULT;
 
+        // Close enough: every chip is large on screen — nothing collapses.
+        let near = board_lod(&lay, &sim, 1.0, t);
+        assert!(near.collapsed.is_empty(), "zoomed in: {near:?}");
+        assert!(near.hidden.is_empty());
+        for b in lay.boxes.iter().filter(|b| b.leaf) {
+            if lay.gates.contains_key(&b.scope) {
+                assert!(
+                    near.gates.contains(&b.scope) || screen_h(b.rect, 1.0) < t.gate_px,
+                    "leaf {} should keep its schematic when large enough",
+                    b.label
+                );
+            }
+        }
 
+        // Far enough that every mid/leaf child is a speck: top becomes the block.
+        let far = board_lod(&lay, &sim, 0.06, t);
+        assert!(
+            far.collapsed.contains(&sim.top),
+            "top should be a block when its children are tiny: {far:?}"
+        );
+        for &c in &sim.scopes[sim.top].children {
+            assert!(far.hidden.contains(&c), "child {c} stays under the block");
+        }
+        assert!(far.gates.is_empty(), "no gate soup inside a zoomed-out block");
+        assert!(
+            lod_title_px(0.06, screen_h(lay.rect[&sim.top], 0.06), t).is_some()
+                || screen_h(lay.rect[&sim.top], 0.06) < t.label_min + 6.0,
+            "a visible block keeps a readable title floor when it has room"
+        );
+    }
 
+    #[test]
+    fn wire_inside_a_collapsed_block_is_culled() {
+        let lod = BoardLod {
+            collapsed: [0].into_iter().collect(),
+            ..BoardLod::default()
+        };
+        let mut lay = Layout::default();
+        lay.boxes.push(BoxNode {
+            scope: 0,
+            rect: [0.0, 0.0, 100.0, 80.0],
+            label: "u".into(),
+            module: "m".into(),
+            leaf: false,
+            is_gen: false,
+            depth: 0,
+        });
+        let inner = vec![Pos { x: 20.0, y: 20.0 }, Pos { x: 40.0, y: 40.0 }];
+        let edge = vec![Pos { x: 2.0, y: 40.0 }, Pos { x: 120.0, y: 40.0 }];
+        assert!(wire_inside_collapsed(&inner, &lod, &lay));
+        assert!(!wire_inside_collapsed(&edge, &lod, &lay));
+    }
 }

@@ -309,6 +309,16 @@ automatically.
   `ui.allocate_rect` happens *after* the canvas painter allocation — egui
   resolves overlapping widgets top-down by allocation order, so this is what
   lets a press on the minimap move the view instead of panning the board.
+- **Board LOD** (`layout::board_lod`, used from `paint_board`): thresholds are
+  *screen pixels per chip*, not a global zoom flag. When every direct child of
+  a scope is shorter than `LodThresh::child_px` on screen, that parent
+  collapses into an opaque block and its descendants are hidden; gate
+  schematics and port pills follow `gate_px` / `pill_px` on the scopes that
+  remain visible. Nested collapses keep the outermost block. Wires and dots
+  wholly inside a collapsed rect are culled (`wire_inside_collapsed`); edge
+  nets still draw. `box_at` / clicks / hover use the same plan so a
+  double-click on a block dives into that block, not a hidden child. Export
+  stays full detail (no LOD).
 - A **number base** is one decision shared by three places: the read-out, the edit
   box, and the wave rows. `waves::Fmt::render_bits(w, signed, bits)` is the single
   renderer (the snapshot-taking `Fmt::render` delegates to it). Editing adds the

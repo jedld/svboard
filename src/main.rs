@@ -3504,8 +3504,17 @@ impl App {
     /// double-click dive and the Ctrl+Click follow share this so the chip the board
     /// underlines is the chip the board opens.
     fn box_at(&self, wp: Pos2) -> Option<usize> {
+        // Match what paint draws: descendants of a collapsed block are not
+        // click targets. Deepest *visible* chip wins, so a double-click on a
+        // zoomed-out block dives into that block rather than a hidden child.
+        let lod = layout::board_lod(&self.lay, &self.sim, self.zoom, layout::LodThresh::DEFAULT);
         let mut best: Option<(usize, usize)> = None; // (scope, depth)
-        for b in self.lay.boxes.iter().filter(|b| !b.is_gen) {
+        for b in self
+            .lay
+            .boxes
+            .iter()
+            .filter(|b| !b.is_gen && lod.shows(b.scope))
+        {
             let r = Rect::from_min_max(
                 Pos2::new(b.rect[0], b.rect[1]),
                 Pos2::new(b.rect[2], b.rect[3]),
@@ -13124,13 +13133,25 @@ impl App {
             }
         }
 
+        // Screen-space level of detail: when children are too small to name, their
+        // parent paints as an opaque block and their internals stay hidden. Zoom
+        // alone used to blank titles and gate symbols while leaving a field of
+        // unreadable dots — a block diagram of the modules that still have room
+        // is what a zoomed-out board should look like.
+        let lod = layout::board_lod(&self.lay, &self.sim, zoom, layout::LodThresh::DEFAULT);
+
         // The written port values, laid out once for this frame. Everything below reads
         // this: where a click lands, how much clear space a chip's title has left, and what
-        // the pill actually says.
-        let pills = if zoom > 0.45 {
-            self.port_pills(painter, zoom)
-        } else {
+        // the pill actually says. Only scopes large enough on screen pay for a pill.
+        let pills = if lod.pills.is_empty() {
             Vec::new()
+        } else {
+            let mut all = self.port_pills(painter, zoom);
+            all.retain(|pl| {
+                let sc = self.lay.ports[pl.port].scope;
+                lod.pills.contains(&sc) && lod.shows(sc)
+            });
+            all
         };
         let pill_boxes: Vec<(usize, [f32; 4])> =
             pills.iter().map(|pl| (pl.port, pl.world)).collect();
@@ -13146,15 +13167,21 @@ impl App {
             let wp = self.to_world(mp);
             let hit = 9.0 / zoom;
             self.hover_port = nearest_port(&self.lay.ports, wp, hit)
+                .filter(|&pi| lod.shows(self.lay.ports[pi].scope))
                 .or_else(|| layout::pill_at(&pill_boxes, layout::Pos { x: wp.x, y: wp.y }));
             if self.hover_port.is_none() {
-                self.hover_net = nearest_wire(&self.lay.wires, wp, hit);
+                self.hover_net = nearest_wire(&self.lay.wires, wp, hit).filter(|&wi| {
+                    !layout::wire_inside_collapsed(&self.lay.wires[wi].pts, &lod, &self.lay)
+                });
             }
             // gate symbols are the innermost thing under the pointer (deepest
             // scope wins when nested modules overlap)
-            if zoom > 0.3 {
+            if !lod.gates.is_empty() {
                 let mut best: Option<(usize, usize, usize)> = None; // (scope, node, depth)
                 for b in &self.lay.boxes {
+                    if !lod.gates.contains(&b.scope) {
+                        continue;
+                    }
                     let (Some(net), Some(o)) = (
                         self.lay.gates.get(&b.scope),
                         self.lay.gate_origin.get(&b.scope),
@@ -13191,6 +13218,9 @@ impl App {
                 {
                     let mut closest = hit;
                     for b in &self.lay.boxes {
+                        if !lod.gates.contains(&b.scope) {
+                            continue;
+                        }
                         let (Some(net), Some(o)) = (
                             self.lay.gates.get(&b.scope),
                             self.lay.gate_origin.get(&b.scope),
@@ -13222,7 +13252,8 @@ impl App {
                 }
             }
             // module / generate box: fallback when nothing more specific is
-            // under the pointer; the shallowest (outermost) box wins
+            // under the pointer; the shallowest *visible* box wins (hidden
+            // children of a collapsed block are not hover targets)
             if self.hover_port.is_none()
                 && self.hover_net.is_none()
                 && self.hover_gate.is_none()
@@ -13230,6 +13261,9 @@ impl App {
             {
                 let mut best: Option<(usize, usize)> = None; // (scope, depth)
                 for b in &self.lay.boxes {
+                    if !lod.shows(b.scope) {
+                        continue;
+                    }
                     if b.rect[0] <= wp.x
                         && wp.x <= b.rect[2]
                         && b.rect[1] <= wp.y
@@ -13320,7 +13354,8 @@ impl App {
         {
             let wp = self.to_world(pp);
             let hit = 9.0 / zoom;
-            let on_pin = nearest_port(&self.lay.ports, wp, hit);
+            let on_pin = nearest_port(&self.lay.ports, wp, hit)
+                .filter(|&pi| lod.shows(self.lay.ports[pi].scope));
             // The pill of written text counts as the port it names: aiming at a value and
             // missing the pin dot by three pixels, to select nothing, was the usual complaint.
             let hit_port =
@@ -13341,7 +13376,9 @@ impl App {
                 self.edit_buf.clear();
                 self.insp_jump_to(&p.loc, Some(p.scope), now);
             } else {
-                let hit_wire = nearest_wire(&self.lay.wires, wp, hit);
+                let hit_wire = nearest_wire(&self.lay.wires, wp, hit).filter(|&wi| {
+                    !layout::wire_inside_collapsed(&self.lay.wires[wi].pts, &lod, &self.lay)
+                });
                 if let Some(wi) = hit_wire {
                     let w = self.lay.wires[wi].clone();
                     let sc = self.scope_of_sig(w.loc.sig);
@@ -13364,13 +13401,17 @@ impl App {
             }
         }
 
-        // boxes: deepest on top
+        // boxes: deepest on top; descendants of a collapsed parent are skipped
         let vis_min = self.to_world(rect.min);
         let vis_max = self.to_world(rect.max);
         let world_vis = Rect::from_min_max(vis_min, vis_max).expand(8.0);
+        let lod_t = layout::LodThresh::DEFAULT;
         let mut boxes: Vec<&layout::BoxNode> = self.lay.boxes.iter().collect();
         boxes.sort_by_key(|b| b.depth as i64);
         for b in boxes {
+            if !lod.shows(b.scope) {
+                continue;
+            }
             let r = Rect::from_min_max(
                 self.to_screen(Pos2::new(b.rect[0], b.rect[1])),
                 self.to_screen(Pos2::new(b.rect[2], b.rect[3])),
@@ -13382,34 +13423,38 @@ impl App {
             {
                 continue;
             }
-            if b.is_gen {
+            let block = lod.is_block(b.scope);
+            let sh = layout::screen_h(b.rect, zoom);
+            if b.is_gen && !block {
                 painter.rect_stroke(
                     r,
                     4.0,
                     Stroke::new(1.0, th.gen_stroke),
                     egui::StrokeKind::Middle,
                 );
-                if zoom > 0.3 {
+                if let Some(px) = layout::lod_title_px(zoom, sh, lod_t) {
                     painter.text(
-                        r.min + Vec2::new(6.0, 11.0),
+                        r.min + Vec2::new(6.0, 4.0f32.max(px * 0.2)),
                         egui::Align2::LEFT_TOP,
                         &b.label,
-                        egui::FontId::proportional(11.0 * zoom),
+                        egui::FontId::proportional(px.min(11.0).max(lod_t.label_min)),
                         th.dim,
                     );
                 }
                 continue;
             }
-            let dim = zoom < 0.12;
             let fill = if b.leaf { th.box_leaf } else { th.box_node };
-            painter.rect_filled(r, 6.0, if dim { fill.gamma_multiply(0.5) } else { fill });
+            // A collapsed parent is a solid chip — full fill, slightly stronger
+            // stroke — so the hierarchy reads as a block diagram rather than a
+            // washed-out nest of boxes whose children fell below a zoom cutoff.
+            painter.rect_filled(r, 6.0, fill);
             painter.rect_stroke(
                 r,
                 6.0,
-                Stroke::new(1.4, th.box_stroke),
+                Stroke::new(if block { 2.0 } else { 1.4 }, th.box_stroke),
                 egui::StrokeKind::Middle,
             );
-            if zoom > 0.12 {
+            if let Some(title_px) = layout::lod_title_px(zoom, sh, lod_t) {
                 // The chip title lives on the header band, but so does the
                 // first port pin on each side edge — its name/value pill is
                 // drawn *inside* the border, so a left-aligned title used to
@@ -13438,7 +13483,7 @@ impl App {
                         clear_l = clear_l.max(reach);
                     }
                 }
-                let font = egui::FontId::proportional(12.5 * zoom);
+                let font = egui::FontId::proportional(title_px);
                 let mut title = format!("{} : {}", b.label, b.module);
                 let max_w = (r.width() - clear_l - clear_r - 16.0).max(24.0);
                 let mut gal = painter.layout_no_wrap(title.clone(), font.clone(), th.box_label);
@@ -13456,15 +13501,31 @@ impl App {
                     title = format!("{head}…");
                     gal = painter.layout_no_wrap(title.clone(), font.clone(), th.box_label);
                 }
+                // Block chips centre the title in the body; detailed chips keep
+                // it on the header band above the schematic / children.
+                let title_y = if block {
+                    r.center().y - gal.rect.height() * 0.5
+                } else {
+                    r.min.y + (8.0 * zoom).max(4.0).min(title_px + 2.0)
+                };
                 let tr = egui::Align2::CENTER_TOP
-                    .anchor_size(
-                        Pos2::new(r.center().x, r.min.y + 8.0 * zoom),
-                        gal.rect.size(),
-                    )
+                    .anchor_size(Pos2::new(r.center().x, title_y), gal.rect.size())
                     .expand2(Vec2::new(4.0, 1.0));
                 let (gw, gh) = (gal.rect.width(), gal.rect.height());
                 painter.rect_filled(tr, 3.0, th.pill);
                 painter.galley(tr.min + Vec2::new(4.0, 1.0), gal, th.box_label);
+                if block {
+                    let n = self.sim.scopes[b.scope].children.len();
+                    if n > 0 && sh > title_px * 3.0 {
+                        painter.text(
+                            Pos2::new(r.center().x, tr.max.y + 4.0),
+                            egui::Align2::CENTER_TOP,
+                            format!("{n} inside · double-click to open"),
+                            egui::FontId::proportional(lod_t.label_min),
+                            th.dim,
+                        );
+                    }
+                }
                 // The same thin accent rule the editor draws under a followable
                 // name, so "this jumps" means one thing across the whole app. Only
                 // while Ctrl is held, and only on the chip a click would act on.
@@ -13486,9 +13547,10 @@ impl App {
             }
         }
 
-        // internal logic of modules (standard gate symbols)
-        if zoom > 0.3 {
-            let scopes: Vec<usize> = self.lay.gates.keys().copied().collect();
+        // internal logic of modules (standard gate symbols) — only for leaves
+        // large enough on screen; collapsed parents keep their guts hidden
+        if !lod.gates.is_empty() {
+            let scopes: Vec<usize> = lod.gates.iter().copied().collect();
             for sid in scopes {
                 let (Some(net), Some(o)) =
                     (self.lay.gates.get(&sid), self.lay.gate_origin.get(&sid))
@@ -13550,10 +13612,14 @@ impl App {
         }
 
         // Wires and connected pins are highlighted as one net, above other traces.
+        // Traces wholly inside a collapsed block stay hidden with that block's
+        // children; nets that leave its pins still draw.
         let highlight = self.lay.highlight(self.hover_net, self.hover_port);
         let sel_key = self.selected.as_ref().map(|l| loc_key(l));
-        for (i, w) in self.lay.wires.iter().enumerate() {
-            if !polyline_visible(&w.pts, world_vis) {
+        for w in &self.lay.wires {
+            if !polyline_visible(&w.pts, world_vis)
+                || layout::wire_inside_collapsed(&w.pts, &lod, &self.lay)
+            {
                 continue;
             }
             let col = th.wire(pal_rgb(w.color));
@@ -13586,7 +13652,10 @@ impl App {
             .enumerate()
             .filter(|(i, _)| highlight.wires[*i])
         {
-            if !polyline_visible(&w.pts, world_vis) || w.pts.len() < 2 {
+            if !polyline_visible(&w.pts, world_vis)
+                || w.pts.len() < 2
+                || layout::wire_inside_collapsed(&w.pts, &lod, &self.lay)
+            {
                 continue;
             }
             let pts: Vec<Pos2> = w
@@ -13650,10 +13719,13 @@ impl App {
         }
         // Bus widths, in the notation digital diagrams actually use: a tick across the
         // trace and the bit count. A bus drawn as one plain line claims a single signal;
-        // a bus drawn as eight claims eight. One tick per net says it once.
-        if zoom > 0.35 {
+        // a bus drawn as eight claims eight. One tick per net says it once. Skip marks
+        // on traces that the LOD already hid inside a block.
+        if zoom > 0.25 {
             for w in self.lay.wires.iter().filter(|w| w.bus_mark && w.width >= 2) {
-                if !polyline_visible(&w.pts, world_vis) {
+                if !polyline_visible(&w.pts, world_vis)
+                    || layout::wire_inside_collapsed(&w.pts, &lod, &self.lay)
+                {
                     continue;
                 }
                 let col = th.wire(pal_rgb(w.color));
@@ -13698,6 +13770,20 @@ impl App {
             if !world_vis.contains(Pos2::new(d.pos.x, d.pos.y)) {
                 continue;
             }
+            // A lone junction inside a collapsed block belongs with that block's
+            // hidden wiring; dots on the nets that leave the block still show.
+            if lod.collapsed.iter().any(|&sid| {
+                self.lay.box_for(sid).is_some_and(|b| {
+                    let r = b.rect;
+                    let inset = 6.0;
+                    d.pos.x >= r[0] + inset
+                        && d.pos.x <= r[2] - inset
+                        && d.pos.y >= r[1] + inset
+                        && d.pos.y <= r[3] - inset
+                })
+            }) {
+                continue;
+            }
             let p = self.to_screen(Pos2::new(d.pos.x, d.pos.y));
             painter.circle_filled(
                 p,
@@ -13710,9 +13796,10 @@ impl App {
             );
         }
 
-        // ports with live values
+        // ports with live values — pins on hidden children of a block stay
+        // under that block; pins on the block itself (and every shown chip) remain
         for (i, p) in self.lay.ports.iter().enumerate() {
-            if !world_vis.contains(Pos2::new(p.pos.x, p.pos.y)) {
+            if !lod.shows(p.scope) || !world_vis.contains(Pos2::new(p.pos.x, p.pos.y)) {
                 continue;
             }
             let sp = self.to_screen(Pos2::new(p.pos.x, p.pos.y));
