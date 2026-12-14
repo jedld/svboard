@@ -77,7 +77,9 @@ pub fn parse_value(text: &str, width: usize) -> Result<ValueSpec, String> {
     // decimal and hex literals are parsed through u128, so they cap at 127
     // bits; wider declared signals are drivable only via bit patterns.
     if width > 127 && !text.contains('\'') {
-        return Err(format!("value {text:?} for a {width}-bit signal must be an explicit bit pattern"));
+        return Err(format!(
+            "value {text:?} for a {width}-bit signal must be an explicit bit pattern"
+        ));
     }
     let (prefix, digits) = match text.find('\'') {
         Some(i) => (text[..i].to_ascii_lowercase(), text[i + 1..].to_string()),
@@ -85,15 +87,22 @@ pub fn parse_value(text: &str, width: usize) -> Result<ValueSpec, String> {
     };
     // A numeric width prefix (8'hFB) must agree with the declared signal width.
     if !prefix.is_empty() && prefix != "0" && prefix != "0x" && prefix != "0b" {
-        let declared: usize = prefix.parse().map_err(|_| format!("bad width prefix in {text:?}"))?;
+        let declared: usize = prefix
+            .parse()
+            .map_err(|_| format!("bad width prefix in {text:?}"))?;
         if declared != width {
-            return Err(format!("width prefix {declared} in {text:?} disagrees with signal width {width}"));
+            return Err(format!(
+                "width prefix {declared} in {text:?} disagrees with signal width {width}"
+            ));
         }
     }
     let (bits, icarus) = if digits.starts_with('b') && !digits.starts_with("0b") {
         let raw: String = digits[1..].chars().filter(|c| *c != '_').collect();
         if raw.len() != width {
-            return Err(format!("bit pattern {text:?} has {} bits, expected {width}", raw.len()));
+            return Err(format!(
+                "bit pattern {text:?} has {} bits, expected {width}",
+                raw.len()
+            ));
         }
         let bits: Result<Vec<Bit>, String> = raw
             .chars()
@@ -115,36 +124,68 @@ pub fn parse_value(text: &str, width: usize) -> Result<ValueSpec, String> {
         (spec.bits, spec.icarus)
     } else if digits.starts_with('h') || digits.starts_with("0x") {
         if width >= 128 {
-            return Err(format!("hex literal {text:?} exceeds 127 bits; use a bit pattern"));
+            return Err(format!(
+                "hex literal {text:?} exceeds 127 bits; use a bit pattern"
+            ));
         }
-        let hex = digits.trim_start_matches('h').trim_start_matches("0x").replace('_', "");
+        let hex = digits
+            .trim_start_matches('h')
+            .trim_start_matches("0x")
+            .replace('_', "");
         if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("invalid hex literal {text:?}"));
         }
-        let v = u128::from_str_radix(&hex, 16).map_err(|_| format!("hex literal {text:?} out of range"))?;
+        let v = u128::from_str_radix(&hex, 16)
+            .map_err(|_| format!("hex literal {text:?} out of range"))?;
         if v >= (1u128 << width) {
             return Err(format!("hex literal {text:?} does not fit {width} bits"));
         }
-        let bits = (0..width).map(|i| if (v >> i) & 1 == 1 { Bit::One } else { Bit::Zero }).collect();
+        let bits = (0..width)
+            .map(|i| {
+                if (v >> i) & 1 == 1 {
+                    Bit::One
+                } else {
+                    Bit::Zero
+                }
+            })
+            .collect();
         (bits, format!("{width}'h{hex}"))
     } else {
         if width >= 128 {
-            return Err(format!("decimal literal {text:?} exceeds 127 bits; use a bit pattern"));
+            return Err(format!(
+                "decimal literal {text:?} exceeds 127 bits; use a bit pattern"
+            ));
         }
         if text.starts_with('-') {
-            return Err(format!("negative decimal {text:?} is ambiguous; use hex or a bit pattern"));
+            return Err(format!(
+                "negative decimal {text:?} is ambiguous; use hex or a bit pattern"
+            ));
         }
         if !digits.bytes().all(|b| b.is_ascii_digit()) {
             return Err(format!("invalid value {text:?}"));
         }
-        let v: u128 = digits.parse().map_err(|_| format!("value {text:?} out of range"))?;
+        let v: u128 = digits
+            .parse()
+            .map_err(|_| format!("value {text:?} out of range"))?;
         if v >= (1u128 << width) {
             return Err(format!("value {text:?} does not fit {width} bits"));
         }
-        let bits = (0..width).map(|i| if (v >> i) & 1 == 1 { Bit::One } else { Bit::Zero }).collect();
+        let bits = (0..width)
+            .map(|i| {
+                if (v >> i) & 1 == 1 {
+                    Bit::One
+                } else {
+                    Bit::Zero
+                }
+            })
+            .collect();
         (bits, format!("{width}'d{digits}"))
     };
-    Ok(ValueSpec { width, bits, icarus })
+    Ok(ValueSpec {
+        width,
+        bits,
+        icarus,
+    })
 }
 
 // ---------------------------------------------------------------- fixtures
@@ -214,7 +255,11 @@ fn str_list(obj: &Value, key: &str, default: Vec<String>) -> Result<Vec<String>,
         None => Ok(default),
         Some(Value::Array(items)) => items
             .iter()
-            .map(|v| v.as_str().map(str::to_string).ok_or_else(|| format!("{key} entries must be strings")))
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("{key} entries must be strings"))
+            })
             .collect(),
         Some(_) => Err(format!("{key} must be an array")),
     }
@@ -224,14 +269,25 @@ fn str_list(obj: &Value, key: &str, default: Vec<String>) -> Result<Vec<String>,
 /// errors: a malformed fixture can never count toward acceptance.
 pub fn load_fixture(path: &Path) -> Result<Fixture, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let doc: Value = serde_json::from_str(&text).map_err(|e| format!("{}: invalid JSON: {e}", path.display()))?;
+    let doc: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("{}: invalid JSON: {e}", path.display()))?;
     if doc.get("schema").and_then(Value::as_str) != Some(SCHEMA) {
-        return Err(format!("{}: unsupported schema {:?}", path.display(), doc.get("schema")));
+        return Err(format!(
+            "{}: unsupported schema {:?}",
+            path.display(),
+            doc.get("schema")
+        ));
     }
     let id = req_str(&doc, "id")?;
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
     if id != stem {
-        return Err(format!("fixture id {id:?} does not match file stem {stem:?}"));
+        return Err(format!(
+            "fixture id {id:?} does not match file stem {stem:?}"
+        ));
     }
     let top = req_str(&doc, "top")?;
     let files = str_list(&doc, "files", vec![])?;
@@ -253,9 +309,12 @@ pub fn load_fixture(path: &Path) -> Result<Fixture, String> {
             let width = item
                 .get("width")
                 .and_then(Value::as_u64)
-                .ok_or_else(|| format!("{id}: {key} entry needs a width"))? as usize;
+                .ok_or_else(|| format!("{id}: {key} entry needs a width"))?
+                as usize;
             if width == 0 || width > 1024 {
-                return Err(format!("{id}: {key} {name:?} width {width} out of range 1..=1024"));
+                return Err(format!(
+                    "{id}: {key} {name:?} width {width} out of range 1..=1024"
+                ));
             }
             if out.iter().any(|s: &SigDecl| s.name == name) {
                 return Err(format!("{id}: duplicate {key} signal {name:?}"));
@@ -296,7 +355,8 @@ pub fn load_fixture(path: &Path) -> Result<Fixture, String> {
                 let text = val
                     .as_str()
                     .ok_or_else(|| format!("{id}: vector {i} drive values must be strings"))?;
-                parse_value(text, sig.width).map_err(|e| format!("{id}: vector {i} input {:?}: {e}", sig.name))
+                parse_value(text, sig.width)
+                    .map_err(|e| format!("{id}: vector {i} input {:?}: {e}", sig.name))
             })
             .collect();
         let observe = match v.get("observe") {
@@ -311,12 +371,18 @@ pub fn load_fixture(path: &Path) -> Result<Fixture, String> {
                 }
                 flags
                     .iter()
-                    .map(|f| f.as_bool().ok_or_else(|| format!("{id}: vector {i} observe entries must be bool")))
+                    .map(|f| {
+                        f.as_bool()
+                            .ok_or_else(|| format!("{id}: vector {i} observe entries must be bool"))
+                    })
                     .collect::<Result<_, _>>()?
             }
             Some(_) => return Err(format!("{id}: vector {i} observe must be an array")),
         };
-        vectors.push(Vector { drive: drive?, observe });
+        vectors.push(Vector {
+            drive: drive?,
+            observe,
+        });
     }
     let clocked = match doc.get("clocked") {
         None => true,
@@ -324,25 +390,44 @@ pub fn load_fixture(path: &Path) -> Result<Fixture, String> {
         Some(_) => return Err(format!("{id}: clocked must be a boolean")),
     };
     let clock = doc.get("clock");
-    let high_ns = clock.and_then(|c| c.get("high_ns")).and_then(Value::as_f64).unwrap_or(5.0);
-    let low_ns = clock.and_then(|c| c.get("low_ns")).and_then(Value::as_f64).unwrap_or(5.0);
+    let high_ns = clock
+        .and_then(|c| c.get("high_ns"))
+        .and_then(Value::as_f64)
+        .unwrap_or(5.0);
+    let low_ns = clock
+        .and_then(|c| c.get("low_ns"))
+        .and_then(Value::as_f64)
+        .unwrap_or(5.0);
     if clocked {
         for (what, v) in [("high_ns", high_ns), ("low_ns", low_ns)] {
             let ticks = (v * 1000.0).round();
             if ticks < 2.0 || (v * 1000.0 - ticks).abs() > 1e-6 {
-                return Err(format!("{id}: clock {what} must be a multiple of 1 ps and at least 2 ps (got {v})"));
+                return Err(format!(
+                    "{id}: clock {what} must be a multiple of 1 ps and at least 2 ps (got {v})"
+                ));
             }
         }
     }
-    let declared_timeout = doc.get("timeout_cycles").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let timeout_cycles = if declared_timeout == 0 { vectors.len().max(32) } else { declared_timeout };
+    let declared_timeout = doc
+        .get("timeout_cycles")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let timeout_cycles = if declared_timeout == 0 {
+        vectors.len().max(32)
+    } else {
+        declared_timeout
+    };
     if timeout_cycles < vectors.len() {
         return Err(format!(
             "{id}: timeout_cycles ({timeout_cycles}) is below the {} vector count",
             vectors.len()
         ));
     }
-    let tier = doc.get("tier").and_then(Value::as_str).unwrap_or("fast").to_string();
+    let tier = doc
+        .get("tier")
+        .and_then(Value::as_str)
+        .unwrap_or("fast")
+        .to_string();
     if !TIERS.contains(&tier.as_str()) {
         return Err(format!(
             "{id}: unknown tier {tier:?} (expected fast|extended|scheduled|random)"
@@ -387,7 +472,11 @@ pub fn load_fixture(path: &Path) -> Result<Fixture, String> {
         top,
         files,
         clocked,
-        clock_port: doc.get("clock_port").and_then(Value::as_str).unwrap_or("clk").to_string(),
+        clock_port: doc
+            .get("clock_port")
+            .and_then(Value::as_str)
+            .unwrap_or("clk")
+            .to_string(),
         high_ns,
         low_ns,
         inputs,
@@ -410,7 +499,10 @@ pub fn load_fixture(path: &Path) -> Result<Fixture, String> {
         },
         allow_unknown: str_list(&doc, "allow_unknown", vec![])?,
         unknown_policy,
-        expected_fail: doc.get("expected_fail").and_then(Value::as_str).map(str::to_string),
+        expected_fail: doc
+            .get("expected_fail")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
@@ -421,7 +513,9 @@ pub fn discover(root: &Path, tier_filter: &str) -> Vec<Fixture> {
     let mut fixtures = Vec::new();
     for dir in [FIXTURE_DIR, SCHEDULED_DIR] {
         let dir = root.join(dir);
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
         let mut paths: Vec<_> = entries
             .flatten()
             .map(|e| e.path())
@@ -444,7 +538,11 @@ pub fn discover(root: &Path, tier_filter: &str) -> Vec<Fixture> {
 }
 
 fn invalid_placeholder(path: PathBuf) -> Fixture {
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("manifest").to_string();
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("manifest")
+        .to_string();
     Fixture {
         path,
         id: format!("INVALID:{stem}"), // checked by run_fixture: always a hard failure
@@ -491,7 +589,10 @@ pub struct Obs {
 }
 
 pub fn format_obs(o: &Obs) -> String {
-    format!("TRACE {} {} {} {} {}", o.cycle, o.phase, o.signal, o.width, o.bits)
+    format!(
+        "TRACE {} {} {} {} {}",
+        o.cycle, o.phase, o.signal, o.width, o.bits
+    )
 }
 
 /// Parse an engine's stdout into normalized records. Every line must be a
@@ -521,10 +622,24 @@ pub fn parse_trace(stdout: &str) -> Result<Vec<Obs>, String> {
             .parse()
             .map_err(|_| format!("invalid width {:?} at line {}", fields[4], n + 1))?;
         let bits = fields[5].to_ascii_lowercase();
-        if width == 0 || bits.len() != width || !bits.bytes().all(|b| matches!(b, b'0' | b'1' | b'x' | b'z')) {
-            return Err(format!("invalid {}-bit value {:?} at line {}", width, fields[5], n + 1));
+        if width == 0
+            || bits.len() != width
+            || !bits.bytes().all(|b| matches!(b, b'0' | b'1' | b'x' | b'z'))
+        {
+            return Err(format!(
+                "invalid {}-bit value {:?} at line {}",
+                width,
+                fields[5],
+                n + 1
+            ));
         }
-        trace.push(Obs { cycle, phase: fields[2].into(), signal: fields[3].into(), width, bits });
+        trace.push(Obs {
+            cycle,
+            phase: fields[2].into(),
+            signal: fields[3].into(),
+            width,
+            bits,
+        });
     }
     if trace.is_empty() {
         return Err("empty trace".into());
@@ -546,8 +661,14 @@ pub fn compare_traces(expected: &[Obs], actual: &[Obs]) -> Result<(), String> {
                 .map(|j| {
                     format!(
                         "  [{j}] expected {} | svboard {}",
-                        expected.get(j).map(format_obs).unwrap_or_else(|| "<missing>".into()),
-                        actual.get(j).map(format_obs).unwrap_or_else(|| "<missing>".into())
+                        expected
+                            .get(j)
+                            .map(format_obs)
+                            .unwrap_or_else(|| "<missing>".into()),
+                        actual
+                            .get(j)
+                            .map(format_obs)
+                            .unwrap_or_else(|| "<missing>".into())
                     )
                 })
                 .collect();
@@ -634,23 +755,33 @@ fn resolve_top_path(sim: &Sim, path: &str) -> Result<Loc, String> {
                     .children
                     .iter()
                     .find(|c| sim.scopes[**c].name == *name)
-                    .ok_or_else(|| format!("no child scope {name:?} in {:?}", sim.scopes[scope].name))?;
+                    .ok_or_else(|| {
+                        format!("no child scope {name:?} in {:?}", sim.scopes[scope].name)
+                    })?;
             }
             (parts[n - 1], scope)
         }
     };
-    let sig = *sim
-        .scopes[scope]
+    let sig = *sim.scopes[scope]
         .signals
         .get(signal_name)
         .ok_or_else(|| format!("signal {path:?} not found in elaborated design"))?;
-    Ok(Loc { sig, path: vec![], lo: 0, w: sim.sigs[sig].w })
+    Ok(Loc {
+        sig,
+        path: vec![],
+        lo: 0,
+        w: sim.sigs[sig].w,
+    })
 }
 
 /// Drive the svboard engine from the fixture and emit its normalized trace.
 pub fn run_svboard(f: &Fixture) -> Result<(Vec<Obs>, Vec<String>), String> {
     let root = crate_root();
-    let mut design = Design { modules: vec![], packages: vec![] , typedefs: Vec::new()};
+    let mut design = Design {
+        modules: vec![],
+        packages: vec![],
+        typedefs: Vec::new(),
+    };
     let mut preproc = preproc::Preproc::new();
     for file in &f.files {
         let path = root.join(file);
@@ -694,7 +825,10 @@ pub fn run_svboard(f: &Fixture) -> Result<(Vec<Obs>, Vec<String>), String> {
             let mut p = parser::Parser::new(lexer::tokenize(text), "param");
             let e = p.parse_expr();
             if !p.errors.is_empty() {
-                return Err(format!("{}: cannot parse parameter {name} = {text:?}: {:?}", f.id, p.errors));
+                return Err(format!(
+                    "{}: cannot parse parameter {name} = {text:?}: {:?}",
+                    f.id, p.errors
+                ));
             }
             ovr.push((name.clone(), e));
         }
@@ -720,38 +854,76 @@ pub fn run_svboard(f: &Fixture) -> Result<(Vec<Obs>, Vec<String>), String> {
     }
     if f.clocked {
         if !sim.scopes[sim.top].signals.contains_key(&f.clock_port) {
-            return Err(format!("{}: clock port {:?} is not a top-level signal", f.id, f.clock_port));
+            return Err(format!(
+                "{}: clock port {:?} is not a top-level signal",
+                f.id, f.clock_port
+            ));
         }
         sim.set_clock_rate_mhz(1000.0 / f.period_ns())
             .map_err(|e| format!("{}: clock rate: {e}", f.id))?;
     }
     sim.reset();
-    let in_locs: Result<Vec<Loc>, String> = f.inputs.iter().map(|s| resolve_top_path(&sim, &s.name)).collect();
-    let out_locs: Result<Vec<Loc>, String> = f.outputs.iter().map(|s| resolve_top_path(&sim, &s.name)).collect();
+    let in_locs: Result<Vec<Loc>, String> = f
+        .inputs
+        .iter()
+        .map(|s| resolve_top_path(&sim, &s.name))
+        .collect();
+    let out_locs: Result<Vec<Loc>, String> = f
+        .outputs
+        .iter()
+        .map(|s| resolve_top_path(&sim, &s.name))
+        .collect();
     let in_locs = in_locs?;
     let out_locs = out_locs?;
     if f.vectors.len() > f.timeout_cycles {
-        return Err(format!("{}: {} vectors exceed timeout_cycles {}", f.id, f.vectors.len(), f.timeout_cycles));
+        return Err(format!(
+            "{}: {} vectors exceed timeout_cycles {}",
+            f.id,
+            f.vectors.len(),
+            f.timeout_cycles
+        ));
     }
     let mut trace = Vec::new();
     for (cycle, v) in f.vectors.iter().enumerate() {
         for (spec, loc) in v.drive.iter().zip(&in_locs) {
-            sim.set_val(loc, Val { bits: spec.bits.clone(), signed: false });
+            sim.set_val(
+                loc,
+                Val {
+                    bits: spec.bits.clone(),
+                    signed: false,
+                },
+            );
         }
         for oi in 0..f.outputs.len() {
             if v.observe[oi] {
                 let o = &f.outputs[oi];
-                trace.push(Obs { cycle: cycle as u64, phase: "pre".into(), signal: o.name.clone(), width: o.width, bits: sim.read(&out_locs[oi]).binary() });
+                trace.push(Obs {
+                    cycle: cycle as u64,
+                    phase: "pre".into(),
+                    signal: o.name.clone(),
+                    width: o.width,
+                    bits: sim.read(&out_locs[oi]).binary(),
+                });
             }
         }
         if f.clocked {
             if !sim.step_half() {
-                return Err(format!("{}: rising edge {} was not detected", f.id, cycle + 1));
+                return Err(format!(
+                    "{}: rising edge {} was not detected",
+                    f.id,
+                    cycle + 1
+                ));
             }
             for oi in 0..f.outputs.len() {
                 if v.observe[oi] {
                     let o = &f.outputs[oi];
-                    trace.push(Obs { cycle: cycle as u64, phase: "post".into(), signal: o.name.clone(), width: o.width, bits: sim.read(&out_locs[oi]).binary() });
+                    trace.push(Obs {
+                        cycle: cycle as u64,
+                        phase: "post".into(),
+                        signal: o.name.clone(),
+                        width: o.width,
+                        bits: sim.read(&out_locs[oi]).binary(),
+                    });
                 }
             }
             sim.step_half(); // falling edge before the next stimulus
@@ -766,7 +938,8 @@ pub struct Scratch(pub PathBuf);
 
 impl Scratch {
     pub fn new(tag: &str) -> Scratch {
-        let path = std::env::temp_dir().join(format!("svboard-parity-{}-{}", tag, std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("svboard-parity-{}-{}", tag, std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("temp dir");
         Scratch(path)
@@ -785,7 +958,11 @@ pub fn tool(name: &str) -> Option<PathBuf> {
         let p = PathBuf::from(v);
         return if p.exists() { Some(p) } else { None };
     }
-    Command::new(name).arg("-V").output().is_ok().then(|| PathBuf::from(name))
+    Command::new(name)
+        .arg("-V")
+        .output()
+        .is_ok()
+        .then(|| PathBuf::from(name))
 }
 
 pub fn tool_version(name: &str) -> String {
@@ -795,7 +972,13 @@ pub fn tool_version(name: &str) -> String {
             .output()
             .ok()
             .and_then(|o| String::from_utf8(o.stdout).ok())
-            .and_then(|s| s.lines().next().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string))
+            .and_then(|s| {
+                s.lines()
+                    .next()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_string)
+            })
             .unwrap_or_else(|| format!("{name}: version unknown")),
         None => format!("{name}: MISSING"),
     }
@@ -832,14 +1015,23 @@ pub fn gen_testbench(f: &Fixture) -> String {
     } else {
         format!(
             " #({})",
-            f.params.iter().map(|(n, e)| format!(".{n}({e})")).collect::<Vec<_>>().join(", ")
+            f.params
+                .iter()
+                .map(|(n, e)| format!(".{n}({e})"))
+                .collect::<Vec<_>>()
+                .join(", ")
         )
     };
     tb.push_str(&format!("  {}{pfx} u_dut({});\n", f.top, conns.join(", ")));
-    let watchdog =
-        if f.clocked { (f.timeout_cycles as f64 + 1.0) * f.period_ns() } else { f.timeout_cycles as f64 + 1.0 };
+    let watchdog = if f.clocked {
+        (f.timeout_cycles as f64 + 1.0) * f.period_ns()
+    } else {
+        f.timeout_cycles as f64 + 1.0
+    };
     // $finish(0): suppress Icarus's exit banner so stdout stays parseable.
-    tb.push_str(&format!("  initial begin #{watchdog}; $display(\"TRACE TIMEOUT\"); $finish(0); end\n"));
+    tb.push_str(&format!(
+        "  initial begin #{watchdog}; $display(\"TRACE TIMEOUT\"); $finish(0); end\n"
+    ));
     tb.push_str("  initial begin\n");
     for s in f.inputs.iter() {
         tb.push_str(&format!("    {} = {}'d0;\n", s.name, s.width));
@@ -892,20 +1084,38 @@ pub fn run_icarus(f: &Fixture, scratch: &Path) -> Result<Vec<Obs>, String> {
     fs::write(&bench, &generated).map_err(|e| format!("write bench: {e}"))?;
     let image = scratch.join("sim.vvp");
     let mut compile = Command::new(&iverilog);
-    compile.args(["-g2012", "-s", "parity_tb", "-o"]).arg(&image).arg(&bench);
+    compile
+        .args(["-g2012", "-s", "parity_tb", "-o"])
+        .arg(&image)
+        .arg(&bench);
     for file in &f.files {
         let path = root.join(file);
-        compile.arg("-I").arg(path.parent().unwrap_or(&root)).arg(&path);
+        compile
+            .arg("-I")
+            .arg(path.parent().unwrap_or(&root))
+            .arg(&path);
     }
-    let out = compile.output().map_err(|e| format!("cannot run iverilog: {e}"))?;
+    let out = compile
+        .output()
+        .map_err(|e| format!("cannot run iverilog: {e}"))?;
     write_best_effort(
         &scratch.join("icarus-compile.log"),
-        &format!("status: {}\nstderr:\n{}", out.status, String::from_utf8_lossy(&out.stderr)),
+        &format!(
+            "status: {}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ),
     );
     if !out.status.success() {
-        return Err(format!("Icarus compile failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!(
+            "Icarus compile failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
-    let run = Command::new(&vvp).arg(&image).output().map_err(|e| format!("cannot run vvp: {e}"))?;
+    let run = Command::new(&vvp)
+        .arg(&image)
+        .output()
+        .map_err(|e| format!("cannot run vvp: {e}"))?;
     write_best_effort(
         &scratch.join("icarus-run.log"),
         &format!(
@@ -916,16 +1126,21 @@ pub fn run_icarus(f: &Fixture, scratch: &Path) -> Result<Vec<Obs>, String> {
         ),
     );
     if !run.status.success() {
-        return Err(format!("vvp exited {}: stderr: {}", run.status, String::from_utf8_lossy(&run.stderr).trim()));
+        return Err(format!(
+            "vvp exited {}: stderr: {}",
+            run.status,
+            String::from_utf8_lossy(&run.stderr).trim()
+        ));
     }
     let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
     if !stderr.is_empty() {
-        return Err(format!("vvp emitted diagnostics (refused as unexpected): {stderr}"));
+        return Err(format!(
+            "vvp emitted diagnostics (refused as unexpected): {stderr}"
+        ));
     }
     let stdout = String::from_utf8_lossy(&run.stdout).to_string();
-    parse_trace(&stdout).map_err(|e| {
-        format!("Icarus trace invalid: {e}\nstdout was:\n{}", stdout.trim())
-    })
+    parse_trace(&stdout)
+        .map_err(|e| format!("Icarus trace invalid: {e}\nstdout was:\n{}", stdout.trim()))
 }
 
 pub fn write_best_effort(path: &Path, content: &str) {
@@ -1003,7 +1218,12 @@ pub fn run_fixture(f: &Fixture) -> Report {
         artifact,
     };
     if f.id.starts_with("INVALID:") {
-        return report(Status::Fail, Some("malformed fixture manifest (see stderr)".into()), 0, None);
+        return report(
+            Status::Fail,
+            Some("malformed fixture manifest (see stderr)".into()),
+            0,
+            None,
+        );
     }
     let required = std::env::var("SVBOARD_PARITY_REQUIRED").is_ok_and(|v| v == "1");
     if tool("iverilog").is_none() || tool("vvp").is_none() {
@@ -1021,7 +1241,11 @@ pub fn run_fixture(f: &Fixture) -> Report {
     let (icarus_trace, svb_trace) = match (icarus, svb) {
         (Ok(a), Ok(b)) => (a, b.0),
         (Err(e), Ok(_)) | (Ok(_), Err(e)) | (Err(e), Err(_)) => {
-            let status = if f.expected_fail.is_some() { Status::ExpectedFail } else { Status::Fail };
+            let status = if f.expected_fail.is_some() {
+                Status::ExpectedFail
+            } else {
+                Status::Fail
+            };
             let art = if status == Status::Fail {
                 Some(keep_artifacts(f, &scratch, None))
             } else {
@@ -1037,8 +1261,12 @@ pub fn run_fixture(f: &Fixture) -> Report {
                 Status::Fail,
                 Some(e),
                 icarus_trace.len(),
-                Some(keep_artifacts(f, &scratch, Some((&icarus_trace, &svb_trace)))),
-            )
+                Some(keep_artifacts(
+                    f,
+                    &scratch,
+                    Some((&icarus_trace, &svb_trace)),
+                )),
+            );
         }
     };
     let mut r = match compare_traces(&icarus_trace, &svb_trace) {
@@ -1046,7 +1274,9 @@ pub fn run_fixture(f: &Fixture) -> Report {
             if let Some(reason) = &f.expected_fail {
                 report(
                     Status::UnexpectedPass,
-                    Some(format!("fixture declared expected_fail ({reason}) but the engines match")),
+                    Some(format!(
+                        "fixture declared expected_fail ({reason}) but the engines match"
+                    )),
                     icarus_trace.len(),
                     None,
                 )
@@ -1055,7 +1285,11 @@ pub fn run_fixture(f: &Fixture) -> Report {
             }
         }
         Err(e) => {
-            let art = Some(keep_artifacts(f, &scratch, Some((&icarus_trace, &svb_trace))));
+            let art = Some(keep_artifacts(
+                f,
+                &scratch,
+                Some((&icarus_trace, &svb_trace)),
+            ));
             if f.expected_fail.is_some() {
                 report(Status::ExpectedFail, Some(e), icarus_trace.len(), art)
             } else {
@@ -1072,11 +1306,7 @@ pub fn run_fixture(f: &Fixture) -> Report {
 /// The traces are what make a mismatch reviewable without re-running either
 /// engine, and they are kept for expected-fail fixtures too, so a documented
 /// deviation keeps its evidence next to its reason.
-fn keep_artifacts(
-    f: &Fixture,
-    scratch: &Scratch,
-    traces: Option<(&[Obs], &[Obs])>,
-) -> PathBuf {
+fn keep_artifacts(f: &Fixture, scratch: &Scratch, traces: Option<(&[Obs], &[Obs])>) -> PathBuf {
     let dir = failure_dir(&f.id);
     let _ = fs::create_dir_all(&dir);
     for name in ["bench.sv", "icarus-compile.log", "icarus-run.log"] {
@@ -1115,7 +1345,11 @@ fn keep_artifacts(
         );
         write_best_effort(
             &dir.join("svboard-trace.txt"),
-            &svboard.iter().map(format_obs).collect::<Vec<_>>().join("\n"),
+            &svboard
+                .iter()
+                .map(format_obs)
+                .collect::<Vec<_>>()
+                .join("\n"),
         );
     }
     dir
@@ -1142,11 +1376,7 @@ impl Rng {
         z ^ (z >> 31)
     }
     pub fn below(&mut self, n: u64) -> u64 {
-        if n == 0 {
-            0
-        } else {
-            self.next_u64() % n
-        }
+        if n == 0 { 0 } else { self.next_u64() % n }
     }
     pub fn chance(&mut self, percent: u64) -> bool {
         self.below(100) < percent
@@ -1207,9 +1437,19 @@ fn rand_expr(rng: &mut Rng, depth: u32, w: usize) -> String {
         0 => {
             // mixed-width arithmetic: the result width is the max of the
             // operand widths, then the assignment truncates it
-            format!("({} {} {})", inner(rng), rng.pick(&["+", "-", "*", "+", "-"]), inner(rng))
+            format!(
+                "({} {} {})",
+                inner(rng),
+                rng.pick(&["+", "-", "*", "+", "-"]),
+                inner(rng)
+            )
         }
-        1 => format!("({} {} {})", inner(rng), rng.pick(&["&", "|", "^", "&", "|"]), inner(rng)),
+        1 => format!(
+            "({} {} {})",
+            inner(rng),
+            rng.pick(&["&", "|", "^", "&", "|"]),
+            inner(rng)
+        ),
         2 => {
             // variable and over-wide shift amounts are allowed
             format!(
@@ -1219,9 +1459,18 @@ fn rand_expr(rng: &mut Rng, depth: u32, w: usize) -> String {
                 inner(rng)
             )
         }
-        3 => format!("({} {} {})", inner(rng), rng.pick(&["<", ">", "<=", ">=", "==", "!="]), inner(rng)),
+        3 => format!(
+            "({} {} {})",
+            inner(rng),
+            rng.pick(&["<", ">", "<=", ">=", "==", "!="]),
+            inner(rng)
+        ),
         4 => format!("({} ? {} : {})", inner(rng), inner(rng), inner(rng)),
-        5 => format!("({}{} )", rng.pick(&["~", "!", "-", "|", "&", "^"]), inner(rng)),
+        5 => format!(
+            "({}{} )",
+            rng.pick(&["~", "!", "-", "|", "&", "^"]),
+            inner(rng)
+        ),
         6 => format!("({} && {})", inner(rng), inner(rng)),
         7 => format!("({} || {})", inner(rng), inner(rng)),
         8 => {
@@ -1270,7 +1519,11 @@ fn rand_expr(rng: &mut Rng, depth: u32, w: usize) -> String {
             // depends on where the signedness came from.
             let len = 2 + rng.below((w / 2).max(1) as u64) as usize;
             let lo = rng.below((w - len) as u64 + 1) as usize;
-            format!("$signed( {}[{}:{lo}] )", rng.pick(&["a", "b"]), lo + len - 1)
+            format!(
+                "$signed( {}[{}:{lo}] )",
+                rng.pick(&["a", "b"]),
+                lo + len - 1
+            )
         }
         10 => format!("mem[{}]", rng.pick(&["widx", "sel", "widx"])),
         _ => {
@@ -1291,9 +1544,15 @@ fn rand_expr(rng: &mut Rng, depth: u32, w: usize) -> String {
 /// multi-bit predicates, indexed memory writes, and lvalue-concatenation
 /// scatter — and every output is a required observation on every cycle after
 /// reset, with no unknown-value allowances at all.
-pub fn generate_random(root: &Path, seed: u64, vectors: usize) -> Result<(Generated, Fixture), String> {
+pub fn generate_random(
+    root: &Path,
+    seed: u64,
+    vectors: usize,
+) -> Result<(Generated, Fixture), String> {
     if vectors < 3 {
-        return Err("random fixtures need at least three vectors (reset, then two observed)".into());
+        return Err(
+            "random fixtures need at least three vectors (reset, then two observed)".into(),
+        );
     }
     let mut rng = Rng::new(seed);
     let id = format!("rnd_{seed}");
@@ -1350,11 +1609,17 @@ pub fn generate_random(root: &Path, seed: u64, vectors: usize) -> Result<(Genera
     // must name js_q: reusing the combinational piece list would give `js` two
     // drivers (a blocking always @* and a nonblocking clocked one) and leave
     // js_q only ever written by the reset branch.
-    let js_pieces_q: Vec<String> = js_pieces.iter().map(|p| p.replace("js[", "js_q[")).collect();
+    let js_pieces_q: Vec<String> = js_pieces
+        .iter()
+        .map(|p| p.replace("js[", "js_q["))
+        .collect();
     let js_lhs_q = format!("{{ {} }}", js_pieces_q.join(", "));
     let src_len = (w / 2).max(2);
     let src_lo = rng.below((w - src_len + 1) as u64) as usize;
-    let js_src_c = format!("$signed( {{ a[{}:{src_lo}], 1'b0 }} )", src_lo + src_len - 1);
+    let js_src_c = format!(
+        "$signed( {{ a[{}:{src_lo}], 1'b0 }} )",
+        src_lo + src_len - 1
+    );
     let js_src_q = format!("$signed( {{ b[{}:{src_lo}], one }} )", src_lo + src_len - 1);
     let mem_d = rand_expr(&mut rng, 2, w);
     let mem_read_index = rng.pick(&["sel[1:0]", "widx", "sel[1:0]"]);
@@ -1407,7 +1672,9 @@ pub fn generate_random(root: &Path, seed: u64, vectors: usize) -> Result<(Genera
             "[3:0] mq".to_string()
         },
     ));
-    src.push_str(&format!("  assign y_comb = ({y_comb});\n  assign y_mix = ({y_mix});\n"));
+    src.push_str(&format!(
+        "  assign y_comb = ({y_comb});\n  assign y_mix = ({y_mix});\n"
+    ));
     src.push_str(&format!(
         "  assign ipc = a[widx +: {ip_len}];\n  assign mdo = md;\n  assign md = en ? ({drv_hi}) : {zvec};\n  assign md = en ? {zvec} : ({drv_lo});\n"
     ));
@@ -1438,7 +1705,9 @@ pub fn generate_random(root: &Path, seed: u64, vectors: usize) -> Result<(Genera
         src.push_str("      mq <= 4'h0;\n");
     }
     src.push_str("    end else begin\n");
-    src.push_str(&format!("      q_reg <= ({q_reg_d});\n      if (one) q_en <= ({q_en_d});\n"));
+    src.push_str(&format!(
+        "      q_reg <= ({q_reg_d});\n      if (one) q_en <= ({q_en_d});\n"
+    ));
     src.push_str(&format!("      {scat_lhs} <= ({scat_d});\n      {js_lhs_q} <= {js_src_q};\n      ipq <= b[widx +: {ip_len}];\n"));
     if mem_write {
         src.push_str(&format!("      if (en) mem[widx] <= ({mem_d});\n"));
@@ -1662,9 +1931,17 @@ pub fn cli(args: &[String]) -> i32 {
             RANDOM_DIR
         );
     } else {
-        println!("parity: {} fixture(s), tier filter {tier:?}", fixtures.len());
+        println!(
+            "parity: {} fixture(s), tier filter {tier:?}",
+            fixtures.len()
+        );
     }
-    println!("tools: {} | {} | svboard {}", tool_version("iverilog"), tool_version("vvp"), about::BUILD.revision());
+    println!(
+        "tools: {} | {} | svboard {}",
+        tool_version("iverilog"),
+        tool_version("vvp"),
+        about::BUILD.revision()
+    );
     let mut counts = [0u32; 5]; // pass fail skip xfail xpass
     let mut failed = load_error;
     for f in &fixtures {
@@ -1684,8 +1961,14 @@ pub fn cli(args: &[String]) -> i32 {
                             a.join(format!("{}.sv", g.id)).display()
                         );
                         println!("  | manifest: {}", g.manifest_path.display());
-                        println!("  | reproduce: cargo run --release -- --parity --random 1 --seed {}", g.seed);
-                        println!("  |            cargo run --release -- --parity {}", g.manifest_path.display());
+                        println!(
+                            "  | reproduce: cargo run --release -- --parity --random 1 --seed {}",
+                            g.seed
+                        );
+                        println!(
+                            "  |            cargo run --release -- --parity {}",
+                            g.manifest_path.display()
+                        );
                     }
                     println!("  | replay: {}", a.join("REPLAY.txt").display());
                 }
@@ -1756,7 +2039,9 @@ mod tests {
             let mut declared: Vec<String> = Vec::new();
             for line in src.lines() {
                 let t = line.trim();
-                if !(t.starts_with("input ") || t.starts_with("output ") || t.starts_with("reg ")
+                if !(t.starts_with("input ")
+                    || t.starts_with("output ")
+                    || t.starts_with("reg ")
                     || t.starts_with("wire "))
                 {
                     continue;
@@ -1777,7 +2062,11 @@ mod tests {
             let before = declared.len();
             declared.sort();
             declared.dedup();
-            assert_eq!(before, declared.len(), "seed {seed}: a name is declared twice\n{src}");
+            assert_eq!(
+                before,
+                declared.len(),
+                "seed {seed}: a name is declared twice\n{src}"
+            );
 
             // (b) the two scatters must aim at different registers: a blocking
             // `always @*` and a nonblocking clocked process driving the same
@@ -1785,13 +2074,16 @@ mod tests {
             let js_blocking = src
                 .lines()
                 .any(|l| l.contains("{ js[") && l.trim_end().ends_with(';') && l.contains(" = "));
-            let js_q_clocked = src.lines().any(|l| l.contains("{ js_q[") && l.contains(" <= "));
+            let js_q_clocked = src
+                .lines()
+                .any(|l| l.contains("{ js_q[") && l.contains(" <= "));
             assert!(
                 js_blocking && js_q_clocked,
                 "seed {seed}: the two scatter processes are not driving distinct registers\n{src}"
             );
             assert!(
-                !src.lines().any(|l| l.contains("{ js[") && l.contains(" <= ")),
+                !src.lines()
+                    .any(|l| l.contains("{ js[") && l.contains(" <= ")),
                 "seed {seed}: `js` is also driven non-blocking, so two processes drive it\n{src}"
             );
 
@@ -1840,32 +2132,40 @@ mod tests {
             // non-blocking one.  Testing the whole line would false-positive,
             // because the right hand side of the write routinely contains a
             // comparison of its own.
-            let mm_nonblocking = src.lines().filter(|l| l.trim().starts_with("mm[")).any(|l| {
-                let t = l.trim();
-                match t.find(']') {
-                    Some(k) => t[k + 1..].trim_start().starts_with('<'),
-                    None => false,
-                }
-            });
+            let mm_nonblocking = src
+                .lines()
+                .filter(|l| l.trim().starts_with("mm["))
+                .any(|l| {
+                    let t = l.trim();
+                    match t.find(']') {
+                        Some(k) => t[k + 1..].trim_start().starts_with('<'),
+                        None => false,
+                    }
+                });
             assert!(
                 !mm_nonblocking,
                 "seed {seed}: `mm` is also written non-blocking, so two processes drive it\n{src}"
             );
 
             assert!(
-                src.lines().any(|l| l.contains("a[widx +: ") || l.contains("b[widx +: ")),
+                src.lines()
+                    .any(|l| l.contains("a[widx +: ") || l.contains("b[widx +: ")),
                 "seed {seed}: no indexed part select was generated\n{src}"
             );
-
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-
     use super::*;
 
     fn obs(cycle: u64, phase: &str, signal: &str, width: usize, bits: &str) -> Obs {
-        Obs { cycle, phase: phase.into(), signal: signal.into(), width, bits: bits.into() }
+        Obs {
+            cycle,
+            phase: phase.into(),
+            signal: signal.into(),
+            width,
+            bits: bits.into(),
+        }
     }
 
     fn fixture(clocked: bool) -> Fixture {
@@ -1878,10 +2178,22 @@ mod tests {
             clock_port: "clk".into(),
             high_ns: 5.0,
             low_ns: 5.0,
-            inputs: vec![SigDecl { name: "d".into(), width: if clocked { 1 } else { 4 } }],
-            outputs: vec![SigDecl { name: "q".into(), width: if clocked { 1 } else { 4 } }],
+            inputs: vec![SigDecl {
+                name: "d".into(),
+                width: if clocked { 1 } else { 4 },
+            }],
+            outputs: vec![SigDecl {
+                name: "q".into(),
+                width: if clocked { 1 } else { 4 },
+            }],
             vectors: vec![Vector {
-                drive: vec![parse_value(if clocked { "1" } else { "0xa" }, if clocked { 1 } else { 4 }).unwrap()],
+                drive: vec![
+                    parse_value(
+                        if clocked { "1" } else { "0xa" },
+                        if clocked { 1 } else { 4 },
+                    )
+                    .unwrap(),
+                ],
                 observe: vec![true],
             }],
             timeout_cycles: 8,
@@ -1904,7 +2216,8 @@ mod tests {
     }
 
     fn load_text(text: &str) -> Result<Fixture, String> {
-        let dir = std::env::temp_dir().join(format!("svboard-parity-loader-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("svboard-parity-loader-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("m.json");
         fs::write(&path, text).unwrap();
@@ -1917,10 +2230,24 @@ mod tests {
     fn value_parsing_normalizes_all_forms() {
         let dec = parse_value("250", 8).unwrap();
         assert_eq!(dec.icarus, "8'd250");
-        assert_eq!(dec.bits.iter().rev().map(|b| b.as_char()).collect::<String>(), "11111010");
+        assert_eq!(
+            dec.bits
+                .iter()
+                .rev()
+                .map(|b| b.as_char())
+                .collect::<String>(),
+            "11111010"
+        );
         let hex = parse_value("0xfb", 16).unwrap();
         assert_eq!(hex.icarus, "16'hfb");
-        assert_eq!(hex.bits.iter().rev().map(|b| b.as_char()).collect::<String>(), "0000000011111011");
+        assert_eq!(
+            hex.bits
+                .iter()
+                .rev()
+                .map(|b| b.as_char())
+                .collect::<String>(),
+            "0000000011111011"
+        );
         let sized = parse_value("4'hF", 4).unwrap();
         assert_eq!(sized.icarus, "4'hF");
         let pat = parse_value("8'b1010_01x1", 8).unwrap();
@@ -1955,7 +2282,10 @@ mod tests {
             minimal_manifest("").replace("\"width\":4}],\"outputs\"", "\"width\":0}],\"outputs\""),
             minimal_manifest("").replace("\"files\":[\"x.sv\"]", "\"files\":[]"),
             minimal_manifest("").replace("\"drive\":[\"0\"]", "\"drive\":[\"40\"]"),
-            minimal_manifest("").replace("{\"drive\":[\"0\"]}", "{\"drive\":[\"0\"],\"observe\":[true,false,true]}"),
+            minimal_manifest("").replace(
+                "{\"drive\":[\"0\"]}",
+                "{\"drive\":[\"0\"],\"observe\":[true,false,true]}",
+            ),
             minimal_manifest(",\"tier\":\"nope\""),
             minimal_manifest(",\"clock\":{\"high_ns\":5.0001}"),
             minimal_manifest(",\"clock\":{\"low_ns\":0.0005}"),
@@ -1980,18 +2310,35 @@ mod tests {
         assert!(parse_trace("TRACE 1 pre y 3 0010").is_err());
         assert!(parse_trace("TRACE 1 pre y 4 00q0").is_err());
         assert!(parse_trace("TRACE 1 pre y 4 0010\nwarning from tool").is_err());
-        assert_eq!(parse_trace("TRACE 1 post y 4 01xZ").unwrap()[0].bits, "01xz");
-        assert!(parse_trace("TRACE TIMEOUT").unwrap_err().contains("timeout"));
+        assert_eq!(
+            parse_trace("TRACE 1 post y 4 01xZ").unwrap()[0].bits,
+            "01xz"
+        );
+        assert!(
+            parse_trace("TRACE TIMEOUT")
+                .unwrap_err()
+                .contains("timeout")
+        );
     }
 
     #[test]
     fn comparator_detects_every_divergence_class() {
-        let base = || vec![obs(0, "pre", "y", 4, "0010"), obs(0, "post", "y", 4, "0011"), obs(1, "post", "y", 4, "0100")];
+        let base = || {
+            vec![
+                obs(0, "pre", "y", 4, "0010"),
+                obs(0, "post", "y", 4, "0011"),
+                obs(1, "post", "y", 4, "0100"),
+            ]
+        };
         assert!(compare_traces(&base(), &base()).is_ok());
         // value
         let mut v = base();
         v[1].bits = "0010".into();
-        assert!(compare_traces(&base(), &v).unwrap_err().contains("first divergence at observation 1"));
+        assert!(
+            compare_traces(&base(), &v)
+                .unwrap_err()
+                .contains("first divergence at observation 1")
+        );
         // width rendering
         let mut w = base();
         w[2].bits = "100".into();
@@ -2000,14 +2347,21 @@ mod tests {
         // timing (cycle/phase)
         let mut t = base();
         t[2].cycle = 2;
-        assert!(compare_traces(&base(), &t).unwrap_err().contains("observation 2"));
+        assert!(
+            compare_traces(&base(), &t)
+                .unwrap_err()
+                .contains("observation 2")
+        );
         let mut p = base();
         p[1].phase = "pre".into();
         assert!(compare_traces(&base(), &p).is_err());
         // missing observation on either side
         let short = base()[..2].to_vec();
         let err = compare_traces(&base(), &short).unwrap_err();
-        assert!(err.contains("svboard is missing 1 records") && err.contains("TRACE 1 post y 4 0100"), "{err}");
+        assert!(
+            err.contains("svboard is missing 1 records") && err.contains("TRACE 1 post y 4 0100"),
+            "{err}"
+        );
         let err = compare_traces(&short, &base()).unwrap_err();
         assert!(err.contains("Icarus is missing"), "{err}");
     }
@@ -2016,10 +2370,22 @@ mod tests {
     fn unknowns_in_required_observations_fail_unless_declared() {
         let f = fixture(true);
         let with_x = vec![obs(0, "pre", "q", 1, "0"), obs(0, "post", "q", 1, "x")];
-        assert_eq!(check_unknowns(&f, &with_x).unwrap_err().contains("unknown value in required observation"), true);
-        let relaxed = Fixture { allow_unknown: vec!["q".into()], ..f.clone() };
+        assert_eq!(
+            check_unknowns(&f, &with_x)
+                .unwrap_err()
+                .contains("unknown value in required observation"),
+            true
+        );
+        let relaxed = Fixture {
+            allow_unknown: vec!["q".into()],
+            ..f.clone()
+        };
         let notes = check_unknowns(&relaxed, &with_x).unwrap();
-        assert_eq!(notes.len(), 1, "declared exclusion must be reported, not hidden");
+        assert_eq!(
+            notes.len(),
+            1,
+            "declared exclusion must be reported, not hidden"
+        );
         assert!(check_unknowns(&relaxed, &[obs(0, "post", "q", 1, "1")]).is_ok());
     }
 
@@ -2037,7 +2403,11 @@ mod tests {
         assert_eq!(run_fixture(&f).status, Status::Skip);
         unsafe { std::env::set_var("SVBOARD_PARITY_REQUIRED", "1") };
         let r = run_fixture(&f);
-        assert_eq!(r.status, Status::Fail, "required CI must fail when tools are absent");
+        assert_eq!(
+            r.status,
+            Status::Fail,
+            "required CI must fail when tools are absent"
+        );
         unsafe {
             std::env::remove_var("SVBOARD_PARITY_REQUIRED");
             std::env::remove_var("SVBOARD_PARITY_IVERILOG");
@@ -2051,11 +2421,17 @@ mod tests {
         if tool("iverilog").is_none() || tool("vvp").is_none() {
             return; // runs without Icarus explicitly skip this check
         }
-        let f = Fixture { files: vec!["tests/parity/fixtures/../fixtures/nonexistent_dut_missing.sv".into()], ..fixture(false) };
+        let f = Fixture {
+            files: vec!["tests/parity/fixtures/../fixtures/nonexistent_dut_missing.sv".into()],
+            ..fixture(false)
+        };
         let r = run_fixture(&f);
         assert_eq!(r.status, Status::Fail, "{:?}", r.detail);
         let err = r.detail.unwrap();
-        assert!(err.contains("compile failed") || err.contains("not found in elaborated"), "{err}");
+        assert!(
+            err.contains("compile failed") || err.contains("not found in elaborated"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2068,7 +2444,11 @@ mod tests {
         let dir = root.join("target/parity-selftest");
         fs::create_dir_all(&dir).unwrap();
         let dut = dir.join("width_mismatch.sv");
-        fs::write(&dut, "module wdm(input [3:0] a, output [3:0] y); assign y = a; endmodule\n").unwrap();
+        fs::write(
+            &dut,
+            "module wdm(input [3:0] a, output [3:0] y); assign y = a; endmodule\n",
+        )
+        .unwrap();
         let manifest = dir.join("wdm.json");
         fs::write(
             &manifest,
@@ -2095,12 +2475,21 @@ mod tests {
         let pre = tb.find("TRACE 0 pre q").unwrap();
         let edge = tb.find("clk = 1'b1;").unwrap();
         let post = tb.find("TRACE 0 post q").unwrap();
-        assert!(pre < edge && edge < post, "pre sample before the edge, post sample after it:\n{tb}");
+        assert!(
+            pre < edge && edge < post,
+            "pre sample before the edge, post sample after it:\n{tb}"
+        );
         // sampling happens exactly one tick (1 ps) from the edge; the
         // trailing low half completes the period before the next drive.
         assert!(tb.contains("#4.999;") && tb.contains("#0.001;"), "{tb}");
-        assert!(tb.contains("    d = 1'd1;\n    #4.999;"), "stimulus driven at cycle start, before the edge:\n{tb}");
-        assert!(tb.contains("clk = 1'b0;\n    #4.999;"), "falling edge closes the half period:\n{tb}");
+        assert!(
+            tb.contains("    d = 1'd1;\n    #4.999;"),
+            "stimulus driven at cycle start, before the edge:\n{tb}"
+        );
+        assert!(
+            tb.contains("clk = 1'b0;\n    #4.999;"),
+            "falling edge closes the half period:\n{tb}"
+        );
         assert!(tb.contains("TRACE TIMEOUT"), "watchdog present");
     }
 
@@ -2108,7 +2497,10 @@ mod tests {
     fn combinational_testbench_omits_clock() {
         let f = fixture(false);
         let tb = gen_testbench(&f);
-        assert!(!tb.contains("clk"), "clock must be absent for combinational fixtures:\n{tb}");
+        assert!(
+            !tb.contains("clk"),
+            "clock must be absent for combinational fixtures:\n{tb}"
+        );
         assert!(tb.contains("$display(\"TRACE 0 pre q 4 %b\", q);"), "{tb}");
         assert!(tb.contains("d = 4'ha;"), "{tb}");
     }
@@ -2119,15 +2511,21 @@ mod tests {
         let mut checked = 0;
         for dir in [FIXTURE_DIR, SCHEDULED_DIR] {
             let dir = root.join(dir);
-            let Ok(entries) = fs::read_dir(&dir) else { continue };
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().is_some_and(|x| x == "json") {
-                    load_fixture(&path).unwrap_or_else(|e| panic!("invalid fixture {}: {e}", path.display()));
+                    load_fixture(&path)
+                        .unwrap_or_else(|e| panic!("invalid fixture {}: {e}", path.display()));
                     checked += 1;
                 }
             }
         }
-        assert!(checked >= 1, "fixture directories must not be empty once populated");
+        assert!(
+            checked >= 1,
+            "fixture directories must not be empty once populated"
+        );
     }
 }

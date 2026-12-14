@@ -861,7 +861,11 @@ pub fn indent(text: &str, sel: (usize, usize), o: &Opts) -> Edit {
         };
     }
     let unit = o.typed();
-    let width = if o.insert_spaces { o.tab_size.max(1) } else { 1 };
+    let width = if o.insert_spaces {
+        o.tab_size.max(1)
+    } else {
+        1
+    };
     transform_lines(text, sel, |l| {
         if l.trim().is_empty() {
             (l.to_string(), 0, 0)
@@ -1256,13 +1260,17 @@ pub fn highlight_target(text: &str, sel: (usize, usize)) -> Option<(String, bool
 /// Every place `needle` occurs, as char ranges. Whole-word matching only when asked;
 /// matching is case-sensitive because Verilog, SystemVerilog and Python all are, and a
 /// mark on a name that only looks like the one being read is a lie about the design.
-pub fn occurrence_ranges(text: &str, needle: &str, whole_word: bool, cap: usize) -> Vec<(usize, usize)> {
+pub fn occurrence_ranges(
+    text: &str,
+    needle: &str,
+    whole_word: bool,
+    cap: usize,
+) -> Vec<(usize, usize)> {
     let mut hits = find_all(text, needle, true);
     if whole_word {
         let b: Vec<char> = text.chars().collect();
         hits.retain(|&(s, e)| {
-            !(s > 0 && is_ident_char(b[s - 1]))
-                && !b.get(e).is_some_and(|c| is_ident_char(*c))
+            !(s > 0 && is_ident_char(b[s - 1])) && !b.get(e).is_some_and(|c| is_ident_char(*c))
         });
     }
     hits.truncate(cap);
@@ -1283,7 +1291,8 @@ fn clipboard_text() -> Option<String> {
 // --------------------------------------------------------------- the widget
 
 /// Editor UI state that persists between frames (shared by all open files).
-#[derive(Clone, Debug)]/// The editor's gutter strip: how wide it is, and where its two columns sit, as offsets
+#[derive(Clone, Debug)]
+/// The editor's gutter strip: how wide it is, and where its two columns sit, as offsets
 /// measured leftwards from the text's own left edge. Both columns come out of the same
 /// numbers, which is the point: the line-number column widens with the font (more pixels per
 /// digit) and the fold chevron has to widen with it. The old fixed offsets — a number ending
@@ -1333,7 +1342,6 @@ pub fn gutter_layout(digits: usize, size: f32, folds: bool) -> Gutter {
         chevron_w,
     }
 }
-
 
 pub struct EditorState {
     pub find_open: bool,
@@ -1481,9 +1489,7 @@ pub fn ws_marks(chars: &[char], mode: Whitespace) -> Vec<usize> {
             continue;
         }
         if mode == Whitespace::Boundary {
-            let ink_left = i
-                .checked_sub(1)
-                .is_some_and(|j| !chars[j].is_whitespace());
+            let ink_left = i.checked_sub(1).is_some_and(|j| !chars[j].is_whitespace());
             let ink_right = chars
                 .get(i + 1)
                 .is_some_and(|n| !n.is_whitespace() && *n != '\n');
@@ -2025,7 +2031,14 @@ pub fn show(
                     adv,
                     th.dim.gamma_multiply(0.22),
                 );
-                paint_rulers(ui.painter(), origin, clip, opts, adv, th.dim.gamma_multiply(0.38));
+                paint_rulers(
+                    ui.painter(),
+                    origin,
+                    clip,
+                    opts,
+                    adv,
+                    th.dim.gamma_multiply(0.38),
+                );
 
                 if let Some(r) = out.cursor_range {
                     // translate shown caret offset → real caret line/col
@@ -3070,7 +3083,12 @@ mod tests {
         let e = newline("    foo();", (10, 10), Lang::Verilog, &Opts::default());
         assert_eq!(e.text, "    foo();\n    ");
         assert_eq!(e.sel, (15, 15));
-        let e = newline("always_ff @(posedge clk) begin", (30, 30), Lang::Verilog, &Opts::default());
+        let e = newline(
+            "always_ff @(posedge clk) begin",
+            (30, 30),
+            Lang::Verilog,
+            &Opts::default(),
+        );
         assert_eq!(e.text, "always_ff @(posedge clk) begin\n    ");
         let e = newline("def f():", (8, 8), Lang::Python, &Opts::default());
         assert_eq!(e.text, "def f():\n    ");
@@ -3258,7 +3276,11 @@ mod tests {
         assert_eq!(indent_cols(&sp, 8), 6);
         let tb: Vec<char> = "\t\tx".chars().collect();
         assert_eq!(indent_cols(&tb, 4), 8);
-        assert_eq!(indent_cols(&sp, 4) / 4, 1, "six spaces is one full level deep");
+        assert_eq!(
+            indent_cols(&sp, 4) / 4,
+            1,
+            "six spaces is one full level deep"
+        );
     }
 
     /// Tab indents to the next stop of the configured width, and types spaces or a tab
@@ -3309,7 +3331,11 @@ mod tests {
         assert_eq!(Whitespace::parse("boundary"), Whitespace::Boundary);
         assert_eq!(Whitespace::parse("selection"), Whitespace::Selection);
         assert_eq!(Whitespace::parse("all"), Whitespace::All);
-        assert_eq!(Whitespace::parse(""), Whitespace::All, "unknown means visible");
+        assert_eq!(
+            Whitespace::parse(""),
+            Whitespace::All,
+            "unknown means visible"
+        );
     }
 
     /// The caret's word: the whole thing, whichever side of it the caret is on, and
@@ -3319,13 +3345,21 @@ mod tests {
         //         0    6 7   10 11 12 13 14 15 16   20 21
         //        assign  q_r  =  q  &  sel  ;
         let t = "assign q_r = q & sel;";
-        assert_eq!(word_at(t, 8), (7, 10), "a caret inside a word takes the whole word");
+        assert_eq!(
+            word_at(t, 8),
+            (7, 10),
+            "a caret inside a word takes the whole word"
+        );
         assert_eq!(word_at(t, 7), (7, 10), "so does one pressed at its front");
         assert_eq!(word_at(t, 10), (7, 10), "and one at its back");
         // punctuation is not a word: nothing to mark
         assert_eq!(word_at(t, 11), (11, 11), "an operator is not a word");
         assert_eq!(word_at(t, 0), (0, 6));
-        assert_eq!(word_at(t, t.len()), (t.len(), t.len()), "past the last char");
+        assert_eq!(
+            word_at(t, t.len()),
+            (t.len(), t.len()),
+            "past the last char"
+        );
     }
 
     #[test]
@@ -3344,15 +3378,27 @@ mod tests {
         // `q_` taken out of the middle of a longer name is a substring search
         let (needle, whole) = highlight_target(t, (14, 16)).expect("a selection is a search");
         assert_eq!((needle.as_str(), whole), ("q_", false));
-        assert_eq!(occurrence_ranges(t, &needle, whole, MAX_MARKS), vec![(14, 16)]);
+        assert_eq!(
+            occurrence_ranges(t, &needle, whole, MAX_MARKS),
+            vec![(14, 16)]
+        );
         // punctuation: no boundary demanded, so every `&` is one
         let (needle, whole) = highlight_target(t, (22, 23)).expect("the ampersand");
         assert_eq!((needle.as_str(), whole), ("&", false));
-        assert_eq!(occurrence_ranges(t, &needle, whole, MAX_MARKS), vec![(22, 23)]);
+        assert_eq!(
+            occurrence_ranges(t, &needle, whole, MAX_MARKS),
+            vec![(22, 23)]
+        );
         // nothing worth marking: whitespace, an operator-less caret on a blank, and a
         // selection longer than anyone's search term
-        assert!(highlight_target(t, (1, 1)).is_some(), "a caret on a word counts");
-        assert!(highlight_target("  \n", (1, 2)).is_none(), "a space is not a word");
+        assert!(
+            highlight_target(t, (1, 1)).is_some(),
+            "a caret on a word counts"
+        );
+        assert!(
+            highlight_target("  \n", (1, 2)).is_none(),
+            "a space is not a word"
+        );
         let long = "a".repeat(MAX_MARK_CHARS + 1);
         assert!(highlight_target(&long, (0, long.len())).is_none());
     }
@@ -3360,7 +3406,11 @@ mod tests {
     #[test]
     fn marks_are_capped_and_case_matters() {
         let t = "q q q q q".to_string();
-        assert_eq!(occurrence_ranges(&t, "q", true, 3).len(), 3, "a cap is a cap");
+        assert_eq!(
+            occurrence_ranges(&t, "q", true, 3).len(),
+            3,
+            "a cap is a cap"
+        );
         let mixed = "q Q q";
         assert_eq!(
             occurrence_ranges(mixed, "q", true, MAX_MARKS),
@@ -3457,11 +3507,7 @@ mod tests {
             rulers: Vec::new(),
             ..Opts::default()
         });
-        let visible_spaces = text
-            .chars()
-            .filter(|c| *c == ' ')
-            .count()
-            .saturating_sub(1);
+        let visible_spaces = text.chars().filter(|c| *c == ' ').count().saturating_sub(1);
         assert!(
             dots(&on) >= visible_spaces,
             "every space in the line should be marked: {} dots for {} spaces",
@@ -3469,10 +3515,7 @@ mod tests {
             visible_spaces
         );
         assert_eq!(dots(&off), 0, "renderWhitespace none draws no dots");
-        assert!(
-            rules(&on) > rules(&off),
-            "the margin rule is not drawn"
-        );
+        assert!(rules(&on) > rules(&off), "the margin rule is not drawn");
         // guides at every level of indentation, at least one per indented line
         let guides = paint(&Opts {
             whitespace: Whitespace::None,
@@ -3684,7 +3727,10 @@ mod tests {
                     "size {size}, {digits} digits: the chevron is outside the {} px strip",
                     g.w
                 );
-                assert!(num_left <= g.w, "size {size}: the numbers do not fit the strip");
+                assert!(
+                    num_left <= g.w,
+                    "size {size}: the numbers do not fit the strip"
+                );
             }
         }
     }

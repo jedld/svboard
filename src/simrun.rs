@@ -88,14 +88,13 @@ pub fn cli(args: &[String]) -> i32 {
     // Live-state probes: named signals sampled as the run clocks (see
     // introspect.rs). Parsed with the design arguments so a bad probe spec
     // fails before a long elaboration.
-    let (probe_specs, probe_every, probe_window) =
-        match crate::introspect::parse_probe_args(args) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("✘ {e}");
-                return 2;
-            }
-        };
+    let (probe_specs, probe_every, probe_window) = match crate::introspect::parse_probe_args(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("✘ {e}");
+            return 2;
+        }
+    };
 
     // The same loaders --vcd and --stats use: a .f list expands against its own
     // directory, `include resolves against each file, several sources become one model.
@@ -152,7 +151,10 @@ pub fn cli(args: &[String]) -> i32 {
     }
     if let Some(name) = &clock {
         if !sim.set_clock(name) {
-            eprintln!("✘ no signal named {name:?} in top scope {:?}", sim.scopes[sim.top].path);
+            eprintln!(
+                "✘ no signal named {name:?} in top scope {:?}",
+                sim.scopes[sim.top].path
+            );
             return 2;
         }
     }
@@ -187,7 +189,10 @@ pub fn cli(args: &[String]) -> i32 {
     let mut last_probe_cyc = u64::MAX;
     if !probes.is_empty() {
         last_probe_cyc = sim.cycles;
-        println!("{}", crate::introspect::sample_probes(&sim, &probes, sim.cycles));
+        println!(
+            "{}",
+            crate::introspect::sample_probes(&sim, &probes, sim.cycles)
+        );
     }
 
     let mut saw_fail = false;
@@ -214,7 +219,10 @@ pub fn cli(args: &[String]) -> i32 {
                 .map(|(a, b)| sim.cycles >= a && sim.cycles <= b)
                 .unwrap_or(true);
             if in_window && sim.cycles % probe_every == 0 {
-                println!("{}", crate::introspect::sample_probes(&sim, &probes, sim.cycles));
+                println!(
+                    "{}",
+                    crate::introspect::sample_probes(&sim, &probes, sim.cycles)
+                );
             }
         }
         // Drain often: the print queue is bounded, and a long run that only reports
@@ -283,7 +291,8 @@ pub fn cli(args: &[String]) -> i32 {
     if sim.full_array_writes > 0 {
         eprintln!(
             "--sim: {} whole-array write(s), {} cell writes total, first on '{}'",
-            sim.full_array_writes, sim.full_array_cells,
+            sim.full_array_writes,
+            sim.full_array_cells,
             sim.full_array_who.as_deref().unwrap_or("?")
         );
     }
@@ -294,8 +303,12 @@ pub fn cli(args: &[String]) -> i32 {
         // Internal timers accumulate across *every* call (including the
         // settle_combinational runs inside the edge loop), so their sum is the
         // real accounted work; whatever step_total has beyond it is unmeasured.
-        let accounted = (sim.prof_assigns_ns + sim.prof_conns_ns + sim.prof_combs_ns
-            + sim.prof_fixedpoint_ns + sim.prof_snapshot_ns + sim.prof_ffscan_ns
+        let accounted = (sim.prof_assigns_ns
+            + sim.prof_conns_ns
+            + sim.prof_combs_ns
+            + sim.prof_fixedpoint_ns
+            + sim.prof_snapshot_ns
+            + sim.prof_ffscan_ns
             + sim.prof_ffexec_ns) as f64
             / 1000.0
             / c;

@@ -974,9 +974,7 @@ fn workspace_switch(
     if cur == Some(want) {
         return Switch::Same;
     }
-    if !dirty.is_empty()
-        && !confirmed.is_some_and(|(p, d)| p == want && d == dirty)
-    {
+    if !dirty.is_empty() && !confirmed.is_some_and(|(p, d)| p == want && d == dirty) {
         return Switch::Blocked(dirty.len());
     }
     Switch::Go
@@ -1638,7 +1636,11 @@ impl App {
             self.status = format!(
                 "reset: {} held {}",
                 pin_list(&pins),
-                if hold { "asserted — the design stays in reset" } else { "released" }
+                if hold {
+                    "asserted — the design stays in reset"
+                } else {
+                    "released"
+                }
             );
             return;
         }
@@ -1701,15 +1703,14 @@ impl App {
                     .color(th.dim),
             );
             ui.label(
-                egui::RichText::new("a 1-bit input named rst, reset,\nareset, rst_n, nrst, resetn …")
-                    .small()
-                    .color(th.dim),
+                egui::RichText::new(
+                    "a 1-bit input named rst, reset,\nareset, rst_n, nrst, resetn …",
+                )
+                .small()
+                .color(th.dim),
             );
         } else {
-            ui.label(
-                egui::RichText::new(format!("reset pins: {}", pin_list(pins)))
-                    .small(),
-            );
+            ui.label(egui::RichText::new(format!("reset pins: {}", pin_list(pins))).small());
         }
         ui.separator();
         let has = !pins.is_empty();
@@ -4850,9 +4851,7 @@ impl App {
         self.sel_name = format!("{}.{}", self.sim.scopes[p.scope].path, p.name);
         self.status = format!(
             "{} = {}  ({} — the pins of the scope on screen are 1 to 9 in order)",
-            self.sel_name,
-            shown,
-            p.name
+            self.sel_name, shown, p.name
         );
         true
     }
@@ -4886,7 +4885,12 @@ impl App {
         dirty.sort();
         let confirmed = self.confirm_switch.clone();
         self.confirm_switch = None;
-        match workspace_switch(self.project_root.as_deref(), &want, &dirty, confirmed.as_ref()) {
+        match workspace_switch(
+            self.project_root.as_deref(),
+            &want,
+            &dirty,
+            confirmed.as_ref(),
+        ) {
             Switch::Same => {
                 self.status = format!("{} is already the project folder", want.display());
                 return;
@@ -5530,8 +5534,7 @@ impl App {
 
     /// Is this row one of the ones the Explorer is holding?
     fn row_selected(&self, p: &std::path::Path) -> bool {
-        self.tree_sel.as_deref() == Some(p)
-            || self.tree_more.iter().any(|q| q.as_path() == p)
+        self.tree_sel.as_deref() == Some(p) || self.tree_more.iter().any(|q| q.as_path() == p)
     }
 
     /// Everything the Explorer is holding, in the order the tree shows it rather than
@@ -5597,8 +5600,14 @@ impl App {
                 self.tree_sel = Some(here);
                 return;
             };
-            let ai = rows.iter().position(|r| r.as_path() == anchor.as_path()).unwrap();
-            let bi = rows.iter().position(|r| r.as_path() == here.as_path()).unwrap();
+            let ai = rows
+                .iter()
+                .position(|r| r.as_path() == anchor.as_path())
+                .unwrap();
+            let bi = rows
+                .iter()
+                .position(|r| r.as_path() == here.as_path())
+                .unwrap();
             let (lo, hi) = if ai <= bi { (ai, bi) } else { (bi, ai) };
             self.tree_more = rows[lo..=hi]
                 .iter()
@@ -5697,12 +5706,7 @@ impl App {
     ///
     /// Ctrl held on the drop means copy, the way every file manager reads it: the same
     /// gesture, with a modifier asking for the other one of the two answers.
-    fn move_rows(
-        &mut self,
-        paths: &[std::path::PathBuf],
-        dest: &std::path::Path,
-        copy: bool,
-    ) {
+    fn move_rows(&mut self, paths: &[std::path::PathBuf], dest: &std::path::Path, copy: bool) {
         if paths.is_empty() {
             return;
         }
@@ -5849,7 +5853,11 @@ impl App {
                 *p = std::path::PathBuf::from(to);
             }
         }
-        for p in self.tree_rows.iter_mut().chain(self.tree_rows_now.iter_mut()) {
+        for p in self
+            .tree_rows
+            .iter_mut()
+            .chain(self.tree_rows_now.iter_mut())
+        {
             if let Some(to) = files::moved_to(&p.to_string_lossy(), old, new) {
                 *p = std::path::PathBuf::from(to);
             }
@@ -6726,10 +6734,7 @@ impl App {
     /// What the pointer is holding, modifier-wise, when a row is clicked. `command`
     /// counts as Ctrl, because on a Mac that is the key a Cmd+click arrives with.
     fn mod_keys(ctx: &Context) -> (bool, bool) {
-        ctx.input(|i| (
-            i.modifiers.ctrl || i.modifiers.command,
-            i.modifiers.shift,
-        ))
+        ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift))
     }
 
     /// The rows currently in the air, dragged out of the tree, if any.
@@ -6868,8 +6873,7 @@ impl App {
                 self.tree_rows_now.push(path.clone());
                 let ic = if open { Icon::FolderOpen } else { Icon::Folder };
                 let air = Self::carried_rows(ui.ctx());
-                let sel = self.browser_path == path.to_string_lossy()
-                    || self.row_selected(&path);
+                let sel = self.browser_path == path.to_string_lossy() || self.row_selected(&path);
                 let carrying = self.row_in_the_air(&path, &air);
                 let r = list_row_draggable(
                     ui,
@@ -9300,9 +9304,8 @@ impl App {
         if jumping {
             ui.ctx().request_repaint();
         }
-        let ring = |age: f64| {
-            1.0f32 - (age as f32 / INSPECTOR_JUMP_SECONDS as f32).clamp(0.0, 0.85)
-        };
+        let ring =
+            |age: f64| 1.0f32 - (age as f32 / INSPECTOR_JUMP_SECONDS as f32).clamp(0.0, 0.85);
         let block_top = ui.cursor().min;
         if let Some(loc) = self.selected.clone() {
             let v = self.sim.read(&loc);
@@ -9524,80 +9527,79 @@ impl App {
                 list = list.scroll_offset(egui::Vec2::new(0.0, want));
             }
             list.show_rows(ui, 22.0, shown, |ui, range| {
-                    let scpath = self.sim.scopes[sc].path.clone();
-                    let base = range.start;
-                    for (k, &(ref n, sid)) in vis[range.clone()].iter().enumerate() {
-                        let row = base + k;
-                        let w = self.sim.sigs[sid].w;
-                        let v = self.sim.read(&Loc {
+                let scpath = self.sim.scopes[sc].path.clone();
+                let base = range.start;
+                for (k, &(ref n, sid)) in vis[range.clone()].iter().enumerate() {
+                    let row = base + k;
+                    let w = self.sim.sigs[sid].w;
+                    let v = self.sim.read(&Loc {
+                        sig: sid,
+                        path: vec![],
+                        lo: 0,
+                        w,
+                    });
+                    let cur = self
+                        .selected
+                        .as_ref()
+                        .is_some_and(|l| l.sig == sid && l.path.is_empty());
+                    let watched = self.is_watched(sid);
+                    let r = list_row_scroll(
+                        ui,
+                        &th,
+                        if watched { Icon::Wave } else { Icon::Hdl },
+                        if watched {
+                            Some(th.warn)
+                        } else {
+                            Some(th.in_body)
+                        },
+                        &format!("{n} = {}", v.fmt_auto()),
+                        view_w,
+                        cur,
+                    );
+                    if r.double_clicked() && self.loaded {
+                        if watched {
+                            self.unwatch_signal(sid);
+                            self.status = format!("stopped watching {scpath}.{n}");
+                        } else if self.watchable(sid) {
+                            self.add_watch(
+                                Loc {
+                                    sig: sid,
+                                    path: vec![],
+                                    lo: 0,
+                                    w,
+                                },
+                                format!("{scpath}.{n}"),
+                            );
+                        } else {
+                            self.status =
+                                format!("{scpath}.{n} is not one packed value; pick an element");
+                        }
+                    }
+                    if r.clicked() {
+                        self.selected = Some(Loc {
                             sig: sid,
                             path: vec![],
                             lo: 0,
                             w,
                         });
-                        let cur = self
-                            .selected
-                            .as_ref()
-                            .is_some_and(|l| l.sig == sid && l.path.is_empty());
-                        let watched = self.is_watched(sid);
-                        let r = list_row_scroll(
-                            ui,
-                            &th,
-                            if watched { Icon::Wave } else { Icon::Hdl },
-                            if watched {
-                                Some(th.warn)
-                            } else {
-                                Some(th.in_body)
-                            },
-                            &format!("{n} = {}", v.fmt_auto()),
-                            view_w,
-                            cur,
-                        );
-                        if r.double_clicked() && self.loaded {
-                            if watched {
-                                self.unwatch_signal(sid);
-                                self.status = format!("stopped watching {scpath}.{n}");
-                            } else if self.watchable(sid) {
-                                self.add_watch(
-                                    Loc {
-                                        sig: sid,
-                                        path: vec![],
-                                        lo: 0,
-                                        w,
-                                    },
-                                    format!("{scpath}.{n}"),
-                                );
-                            } else {
-                                self.status = format!(
-                                    "{scpath}.{n} is not one packed value; pick an element"
-                                );
-                            }
-                        }
-                        if r.clicked() {
-                            self.selected = Some(Loc {
-                                sig: sid,
-                                path: vec![],
-                                lo: 0,
-                                w,
-                            });
-                            self.sel_name = format!("{scpath}.{n}");
-                            self.edit_buf.clear();
-                        }
-                        // the row the board clicked for keeps a ring while the click is
-                        // still fresh, so the eye can find it in a list of hundreds
-                        if jump_row == Some(row) && jumping {
-                            ui.painter_at(r.rect).rect_stroke(
-                                r.rect.expand(2.0),
-                                4.0,
-                                Stroke::new(
-                                    1.6,
-                                    th.accent.gamma_multiply(ring(jump_age.unwrap_or(0.0))),
-                                ),
-                                egui::StrokeKind::Middle,
-                            );
-                        }
+                        self.sel_name = format!("{scpath}.{n}");
+                        self.edit_buf.clear();
                     }
-                });
+                    // the row the board clicked for keeps a ring while the click is
+                    // still fresh, so the eye can find it in a list of hundreds
+                    if jump_row == Some(row) && jumping {
+                        ui.painter_at(r.rect).rect_stroke(
+                            r.rect.expand(2.0),
+                            4.0,
+                            Stroke::new(
+                                1.6,
+                                th.accent.gamma_multiply(ring(jump_age.unwrap_or(0.0))),
+                            ),
+                            egui::StrokeKind::Middle,
+                        );
+                    }
+                }
+            });
         } else {
             header(ui, &th, "SIGNALS IN SCOPE");
         }
@@ -13009,7 +13011,11 @@ impl App {
                 .iter()
                 .map(|l| painter.layout_no_wrap(l.clone(), font.clone(), th.text))
                 .collect();
-            w.wide = w.galleys.iter().map(|g| g.rect.width()).fold(0.0f32, f32::max);
+            w.wide = w
+                .galleys
+                .iter()
+                .map(|g| g.rect.width())
+                .fold(0.0f32, f32::max);
             w.tall = w.galleys.iter().map(|g| g.rect.height()).sum::<f32>()
                 + (w.galleys.len().saturating_sub(1) as f32) * 1.0;
         }
@@ -13126,7 +13132,8 @@ impl App {
         } else {
             Vec::new()
         };
-        let pill_boxes: Vec<(usize, [f32; 4])> = pills.iter().map(|pl| (pl.port, pl.world)).collect();
+        let pill_boxes: Vec<(usize, [f32; 4])> =
+            pills.iter().map(|pl| (pl.port, pl.world)).collect();
 
         // hover: ports, wires, gate symbols and module boxes — drives the
         // highlight plus the "what kind of thing is this" tooltip
@@ -13412,7 +13419,10 @@ impl App {
                 let mut clear_r = 0.0f32;
                 // The pills, measured once for the frame: the title has to get out of the
                 // way of the widest line of each one, which is what the click test used too.
-                for pl in pills.iter().filter(|pl| self.lay.ports[pl.port].scope == b.scope) {
+                for pl in pills
+                    .iter()
+                    .filter(|pl| self.lay.ports[pl.port].scope == b.scope)
+                {
                     // how far the label reaches in from each side edge, measured from the
                     // pill the board actually placed -- it may have slid deeper than the
                     // stand-off to get clear of a trace or a symbol
@@ -13781,9 +13791,12 @@ impl App {
         }
         // An ellipsis over a value is a promise the pointer can keep: while that pill is
         // hovered, the tooltip says the whole number.
-        let hover_hidden = self
-            .hover_port
-            .and_then(|pi| pills.iter().find(|pl| pl.port == pi).and_then(|pl| pl.hidden.clone()));
+        let hover_hidden = self.hover_port.and_then(|pi| {
+            pills
+                .iter()
+                .find(|pl| pl.port == pi)
+                .and_then(|pl| pl.hidden.clone())
+        });
         if let Some(hp) = resp.hover_pos() {
             if over_mark.is_some() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -13965,15 +13978,12 @@ impl App {
                 let p = &self.lay.ports[pi];
                 // The pill on the board had to shorten this value; the pointer is here to
                 // unshorten it, so the tooltip writes it whole, in groups of four.
-                let whole = hidden.map(|h| layout::group_value(h, 4)).unwrap_or_else(|| {
-                    self.sim.read(&p.loc).fmt_compact()
-                });
+                let whole = hidden
+                    .map(|h| layout::group_value(h, 4))
+                    .unwrap_or_else(|| self.sim.read(&p.loc).fmt_compact());
                 format!(
                     "{} — {}.{} · {}",
-                    p.dir,
-                    self.sim.scopes[p.scope].path,
-                    p.name,
-                    whole
+                    p.dir, self.sim.scopes[p.scope].path, p.name, whole
                 )
             } else {
                 {
@@ -14168,12 +14178,9 @@ impl App {
                 // say what is on screen: a panel showing someone
                 // else's file must not look like a live capture
                 ui.label(
-                    egui::RichText::new(format!(
-                        "reading {}",
-                        p.rsplit('/').next().unwrap_or(&p)
-                    ))
-                    .small()
-                    .color(th.warn),
+                    egui::RichText::new(format!("reading {}", p.rsplit('/').next().unwrap_or(&p)))
+                        .small()
+                        .color(th.warn),
                 )
                 .on_hover_text(
                     "These rows were read out of a file. They zoom, mark, search and \n\
@@ -14193,15 +14200,10 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icon_button(ui, &th, Icon::Close, "Hide Waveforms", 22.0, None)
-                    .clicked()
-                {
+                if icon_button(ui, &th, Icon::Close, "Hide Waveforms", 22.0, None).clicked() {
                     self.show_waves = false;
-                    self.cfg.set(
-                        true,
-                        "window.showWaveforms",
-                        Some(serde_json::json!(false)),
-                    );
+                    self.cfg
+                        .set(true, "window.showWaveforms", Some(serde_json::json!(false)));
                 }
                 // one panel, two addresses: the header carries it between the
                 // bottom dock and its own window without losing a row or a mark
@@ -14253,9 +14255,7 @@ impl App {
                 }
                 if ui
                     .small_button("follow")
-                    .on_hover_text(
-                        "keep the newest edge of every trace at the right edge",
-                    )
+                    .on_hover_text("keep the newest edge of every trace at the right edge")
                     .clicked()
                 {
                     let now = self.wave_now_fs;
@@ -14263,9 +14263,7 @@ impl App {
                 }
                 if ui
                     .small_button("now")
-                    .on_hover_text(
-                        "jump the window to the newest time the panel is showing",
-                    )
+                    .on_hover_text("jump the window to the newest time the panel is showing")
                     .clicked()
                 {
                     let now = self.wave_now_fs;
@@ -14273,9 +14271,7 @@ impl App {
                 }
                 if ui
                     .small_button("fit")
-                    .on_hover_text(
-                        "zoom so the whole recorded history of every trace fits",
-                    )
+                    .on_hover_text("zoom so the whole recorded history of every trace fits")
                     .clicked()
                 {
                     let w = ui.available_width();
@@ -14331,7 +14327,8 @@ impl App {
                         None => (
                             format!("measuring from {}", waves::fmt_t(r)),
                             "No marker yet: put one (m or right-click) to read the \n\
-                             duration from this bar to the marker.".to_string(),
+                             duration from this bar to the marker."
+                                .to_string(),
                         ),
                     };
                     ui.label(egui::RichText::new(txt).small().color(th.warn))
@@ -14381,8 +14378,7 @@ impl App {
                         .hint_text("value\u{2026}")
                         .font(egui::TextStyle::Monospace),
                 );
-                let sent =
-                    se.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let sent = se.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let marks = !self.wview.hits.is_empty();
                 if ui
                     .small_button("\u{25c0}")
@@ -14433,7 +14429,11 @@ impl App {
                     Icon::FileOpen,
                     "open a VCD into the panel (one this program wrote, or another tool's)",
                     22.0,
-                    if self.reading_file() { Some(th.warn) } else { None },
+                    if self.reading_file() {
+                        Some(th.warn)
+                    } else {
+                        None
+                    },
                 )
                 .clicked()
                 {
@@ -14452,20 +14452,12 @@ impl App {
                 {
                     self.export_waves_vcd();
                 }
-                if icon_button(ui, &th, Icon::ZoomIn, "Zoom in (Ctrl+wheel)", 22.0, None)
-                    .clicked()
+                if icon_button(ui, &th, Icon::ZoomIn, "Zoom in (Ctrl+wheel)", 22.0, None).clicked()
                 {
                     self.wview.zoom_by(2.0);
                 }
-                if icon_button(
-                    ui,
-                    &th,
-                    Icon::ZoomOut,
-                    "Zoom out (Ctrl+wheel)",
-                    22.0,
-                    None,
-                )
-                .clicked()
+                if icon_button(ui, &th, Icon::ZoomOut, "Zoom out (Ctrl+wheel)", 22.0, None)
+                    .clicked()
                 {
                     self.wview.zoom_by(0.5);
                 }
@@ -15879,14 +15871,26 @@ mod gate_detail_tests {
             .to_string();
         let mut app = App::blank();
         app.load_file(&path);
-        assert!(!app.load_error.as_ref().map(|(_, m)| m.clone()).unwrap_or_default().is_empty(),
-            "loading a file that is not there has to leave a reason behind");
+        assert!(
+            !app.load_error
+                .as_ref()
+                .map(|(_, m)| m.clone())
+                .unwrap_or_default()
+                .is_empty(),
+            "loading a file that is not there has to leave a reason behind"
+        );
         let elaborated = app.sim.top != usize::MAX && !app.sim.scopes.is_empty();
-        assert!(!elaborated, "a file that is not there cannot elaborate a design");
+        assert!(
+            !elaborated,
+            "a file that is not there cannot elaborate a design"
+        );
         let (code, why) = check_exit(&path, app.load_error.as_ref(), elaborated);
         assert_eq!(code, 1, "a check that read nothing did not check anything");
         let why = why.expect("a nonzero code comes with a line to print");
-        assert!(why.contains(&path), "{why} should name the path it could not read");
+        assert!(
+            why.contains(&path),
+            "{why} should name the path it could not read"
+        );
         assert!(
             !why.contains("no module"),
             "{why} blames the elaboration, but the file was never read"
@@ -15899,8 +15903,14 @@ mod gate_detail_tests {
         let (code, why) = check_exit("blank.sv", None, false);
         assert_eq!(code, 1);
         let why = why.expect("a nonzero code comes with a line to print");
-        assert!(why.contains("no module"), "{why} should say what was missing");
-        assert!(why.contains("blank.sv"), "{why} should say which file said it");
+        assert!(
+            why.contains("no module"),
+            "{why} should say what was missing"
+        );
+        assert!(
+            why.contains("blank.sv"),
+            "{why} should say which file said it"
+        );
     }
 
     #[test]
@@ -15941,7 +15951,10 @@ mod gate_detail_tests {
         slot.tick(1.0);
         assert_eq!(slot.sim.time_ns(), 25.0);
         slot.reset();
-        assert_eq!((slot.sim.cycles, slot.sim.time_ns(), slot.acc), (0, 0.0, 0.0));
+        assert_eq!(
+            (slot.sim.cycles, slot.sim.time_ns(), slot.acc),
+            (0, 0.0, 0.0)
+        );
         app.put_slot(slot);
         app.acc = 0.2;
         app.reset_sim();
@@ -16362,10 +16375,7 @@ mod gate_detail_tests {
             // state across frames and a test that pressed Ctrl two frames ago is still
             // "holding" it. A frame that wants a modifier announces its own.
             let mut events = events;
-            events.insert(
-                0,
-                egui::Event::ModifiersChanged(egui::Modifiers::default()),
-            );
+            events.insert(0, egui::Event::ModifiersChanged(egui::Modifiers::default()));
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 520.0))),
                 events,
@@ -16484,11 +16494,7 @@ mod gate_detail_tests {
     /// pointer events, because that is how a backend reports them: egui keeps the modifier
     /// state, and the widget asks the input state what is held rather than reading it off
     /// the click.
-    fn click_mods(
-        p: Pos2,
-        button: egui::PointerButton,
-        mods: egui::Modifiers,
-    ) -> Vec<egui::Event> {
+    fn click_mods(p: Pos2, button: egui::PointerButton, mods: egui::Modifiers) -> Vec<egui::Event> {
         vec![
             egui::Event::ModifiersChanged(mods),
             egui::Event::PointerMoved(p),
@@ -16511,7 +16517,10 @@ mod gate_detail_tests {
         click_mods(
             p,
             egui::PointerButton::Primary,
-            egui::Modifiers { shift: true, ..Default::default() },
+            egui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
         )
     }
 
@@ -16532,11 +16541,7 @@ mod gate_detail_tests {
     /// being dropped on only sees the payload on a frame after the payload was set. One
     /// frame per step, so a test that feeds these back gets a real drag and not a press and
     /// release that happen to be far apart.
-    fn drag_frames(
-        from: Pos2,
-        to: Pos2,
-        mods: egui::Modifiers,
-    ) -> Vec<Vec<egui::Event>> {
+    fn drag_frames(from: Pos2, to: Pos2, mods: egui::Modifiers) -> Vec<Vec<egui::Event>> {
         let mut frames = vec![vec![
             egui::Event::ModifiersChanged(mods),
             egui::Event::PointerButton {
@@ -17885,8 +17890,12 @@ mod gate_detail_tests {
         let a0 = App::blank();
         let th = a0.th;
         let red = theme::flag_tint(&th, diag::Flag::Bad).expect("an unreadable file is tinted");
-        let amber = theme::flag_tint(&th, diag::Flag::Warn).expect("an approximated file is tinted");
-        assert_ne!(red, amber, "the two states are told apart by eye, not by name");
+        let amber =
+            theme::flag_tint(&th, diag::Flag::Warn).expect("an approximated file is tinted");
+        assert_ne!(
+            red, amber,
+            "the two states are told apart by eye, not by name"
+        );
         for c in [red, amber] {
             assert!(
                 (c.a() as u32) < 96,
@@ -18362,7 +18371,8 @@ mod gate_detail_tests {
             .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
             .collect();
         assert_eq!(
-            got, ["a.v", "b.v", "c.v"],
+            got,
+            ["a.v", "b.v", "c.v"],
             "the row between the two clicked comes with them"
         );
         assert_eq!(
@@ -18464,7 +18474,8 @@ mod gate_detail_tests {
             .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
             .collect();
         assert_eq!(
-            got, ["rtl", "a.v", "b.v"],
+            got,
+            ["rtl", "a.v", "b.v"],
             "the closed folder is one row, not everything inside it"
         );
         std::fs::remove_dir_all(&dir).ok();
@@ -18491,8 +18502,12 @@ mod gate_detail_tests {
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
             .collect();
-        assert_eq!(got, ["rtl", "a.v", "b.v", "c.v"]); 
-        assert!(ex.app.status.contains("4 rows selected"), "{}", ex.app.status);
+        assert_eq!(got, ["rtl", "a.v", "b.v", "c.v"]);
+        assert!(
+            ex.app.status.contains("4 rows selected"),
+            "{}",
+            ex.app.status
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -18576,10 +18591,7 @@ mod gate_detail_tests {
         let again = ex.run(vec![]);
         let ren = spot(&again, "Rename…").expect("Rename… is in the menu");
         ex.run(left_click(ren));
-        assert!(
-            ex.app.entry.is_none(),
-            "no name box opened for a group"
-        );
+        assert!(ex.app.entry.is_none(), "no name box opened for a group");
         assert!(dir.join("a.v").exists() && dir.join("b.v").exists());
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -18640,7 +18652,10 @@ mod gate_detail_tests {
         );
         assert!(dir.join("c.v").exists(), "a row left out stays put");
         assert!(ex.app.status.contains("deleted 3"), "{}", ex.app.status);
-        assert!(ex.app.sel_rows().is_empty(), "rows that are gone are not selected");
+        assert!(
+            ex.app.sel_rows().is_empty(),
+            "rows that are gone are not selected"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -18705,8 +18720,14 @@ mod gate_detail_tests {
         }
 
         for n in ["a.v", "b.v", "c.v"] {
-            assert!(!dir.join(n).exists(), "{n} left the folder it was picked up from");
-            assert!(dir.join("out").join(n).exists(), "{n} is where it was dropped");
+            assert!(
+                !dir.join(n).exists(),
+                "{n} left the folder it was picked up from"
+            );
+            assert!(
+                dir.join("out").join(n).exists(),
+                "{n} is where it was dropped"
+            );
         }
         assert!(
             ex.app
@@ -18798,7 +18819,11 @@ mod gate_detail_tests {
             assert!(dir.join(n).exists(), "{n} was copied, not moved");
             assert!(dir.join("out").join(n).exists(), "{n} has a copy below");
         }
-        assert!(ex.app.status.contains("copied 2 items"), "{}", ex.app.status);
+        assert!(
+            ex.app.status.contains("copied 2 items"),
+            "{}",
+            ex.app.status
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -19419,7 +19444,9 @@ mod gate_detail_tests {
         // The other port on the chip is undriven and *is* shortened; the point here is
         // that this one — 32 hex digits, which four lines can hold — is not.
         assert!(
-            !said.iter().any(|w| w.starts_with("128'h") && w.ends_with('\u{2026}')),
+            !said
+                .iter()
+                .any(|w| w.starts_with("128'h") && w.ends_with('\u{2026}')),
             "32 hex digits fit in four lines, so nothing is hidden: {said:?}"
         );
         assert!(
@@ -19460,10 +19487,7 @@ mod gate_detail_tests {
             .iter()
             .position(|p| p.name == "data" && p.scope == a.sim.top)
             .expect("the top's data port is on the board");
-        let pin = a.to_screen(Pos2::new(
-            a.lay.ports[pi].pos.x,
-            a.lay.ports[pi].pos.y,
-        ));
+        let pin = a.to_screen(Pos2::new(a.lay.ports[pi].pos.x, a.lay.ports[pi].pos.y));
         paint_only_board(&mut a, &ctx, view);
         let out = paint_only_board(&mut a, &ctx, view);
         let said = words(&out);
@@ -19473,7 +19497,10 @@ mod gate_detail_tests {
         );
         // hover the written value, not the pin dot, and the whole value is said
         let over = pill_spot(&mut a, &ctx, view, pi);
-        assert_ne!(over, pin, "the value is written away from the pin dot itself");
+        assert_ne!(
+            over, pin,
+            "the value is written away from the pin dot itself"
+        );
         let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(view),
@@ -19510,8 +19537,10 @@ mod gate_detail_tests {
             .position(|p| p.name == "data" && p.scope == a.sim.top)
             .expect("the top's data port is on the board");
         let port = a.lay.ports[pi].clone();
-        a.sim
-            .set_val(&port.loc, Val::from_i128(0x0000_dead_beef_c0de_1234_i128, 128));
+        a.sim.set_val(
+            &port.loc,
+            Val::from_i128(0x0000_dead_beef_c0de_1234_i128, 128),
+        );
         a.sample_all();
         let before = a.sim.read(&port.loc).as_u64();
         let ctx = Context::default();
@@ -20984,7 +21013,10 @@ mod gate_detail_tests {
             .into_iter()
             .find(|(t, ..)| t.contains("Testbench Console"))
             .expect("the console tab is drawn");
-        one(&mut a, left_click(Pos2::new(lp.x + lw + 16.0, lp.y + lh * 0.5)));
+        one(
+            &mut a,
+            left_click(Pos2::new(lp.x + lw + 16.0, lp.y + lh * 0.5)),
+        );
         assert!(!a.show_console, "the console tab's ✕ closes that view");
         assert!(a.show_term, "and leaves the shell alone");
         assert_eq!(
@@ -21043,7 +21075,10 @@ mod gate_detail_tests {
             Center::Board,
             "the centre stays whatever it was: no board, or board, or both"
         );
-        assert!(a.show_console, "but the console that will show the run is up");
+        assert!(
+            a.show_console,
+            "but the console that will show the run is up"
+        );
         assert_eq!(
             a.bottom_sel,
             BottomSel::Console,
@@ -22092,9 +22127,17 @@ b11111111 \"
         a.center = Center::Board;
         assert_eq!(a.center, Center::Board, "the sub's board is up");
         a.open_file_tab(&top);
-        assert_eq!(a.center, Center::Source, "the top was left in code, so code comes back");
+        assert_eq!(
+            a.center,
+            Center::Source,
+            "the top was left in code, so code comes back"
+        );
         a.open_file_tab(&sub);
-        assert_eq!(a.center, Center::Board, "and the board comes back for the sub");
+        assert_eq!(
+            a.center,
+            Center::Board,
+            "and the board comes back for the sub"
+        );
         // a deliberate change follows the file it was made on, not every file
         a.center = Center::Both;
         a.open_file_tab(&top);
@@ -22112,7 +22155,11 @@ b11111111 \"
         a.open_file_tab(&top);
         a.center = Center::Source;
         a.open_file_tab(&sub);
-        assert_eq!(a.center, Center::Source, "a new file does not put a board up");
+        assert_eq!(
+            a.center,
+            Center::Source,
+            "a new file does not put a board up"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -22237,10 +22284,7 @@ b11111111 \"
         a.open_cli_args(&["svboard".to_string(), dir.to_string_lossy().to_string()]);
         assert!(a.loaded, "the folder's design came up: {}", a.status);
         assert_eq!(
-            a.watches
-                .iter()
-                .map(|w| w.name.clone())
-                .collect::<Vec<_>>(),
+            a.watches.iter().map(|w| w.name.clone()).collect::<Vec<_>>(),
             vec!["clk", "q"],
             "and the panel still holds the rows the session put in it"
         );
@@ -22288,7 +22332,11 @@ b11111111 \"
         assert_eq!(bus(&a, "q"), 0, "the counter came out of reset at 0");
 
         assert!(a.switch_input(2), "the third switch exists");
-        assert_eq!(pin(&a, "en"), 1, "and it is the enable the port list says it is");
+        assert_eq!(
+            pin(&a, "en"),
+            1,
+            "and it is the enable the port list says it is"
+        );
         a.step_cycle();
         a.step_cycle();
         assert_eq!(bus(&a, "q"), 2, "two clocks with en high: 0, 1, 2");
@@ -22444,10 +22492,7 @@ b11111111 \"
             "the design the session named comes back, not just the file that was on screen"
         );
         assert_eq!(
-            b.watches
-                .iter()
-                .map(|w| w.name.clone())
-                .collect::<Vec<_>>(),
+            b.watches.iter().map(|w| w.name.clone()).collect::<Vec<_>>(),
             vec![row],
             "and the waveform row comes back resolved against that design"
         );
@@ -22583,8 +22628,15 @@ b11111111 \"
         a.open_folder(bare.clone());
         assert_eq!(a.project_root.as_deref(), Some(bare.as_path()));
         assert!(!a.loaded, "no design: the folder has none of its own");
-        assert!(a.lay.boxes.is_empty(), "and no board left over from epsilon");
-        assert!(a.open_files.is_empty(), "no tabs either: {:?}", a.open_files);
+        assert!(
+            a.lay.boxes.is_empty(),
+            "and no board left over from epsilon"
+        );
+        assert!(
+            a.open_files.is_empty(),
+            "no tabs either: {:?}",
+            a.open_files
+        );
         assert!(a.watches.is_empty(), "nor the rows of the old project");
         assert!(a.term.tabs.is_empty(), "nor its shells");
         assert!(
@@ -22600,7 +22652,8 @@ b11111111 \"
     #[test]
     fn switching_projects_asks_before_discarding_unsaved_edits() {
         let (mut a, dir_a, tab_a) = project_with_session("dirty_a", "zeta");
-        a.src_cache.insert(tab_a.clone(), "edited but not saved".into());
+        a.src_cache
+            .insert(tab_a.clone(), "edited but not saved".into());
         a.dirty.insert(tab_a.clone());
         let (_, dir_b, tab_b) = project_with_session("dirty_b", "eta");
 
@@ -22622,7 +22675,10 @@ b11111111 \"
         assert_eq!(a.project_root.as_deref(), Some(dir_b.as_path()));
         assert_eq!(top_module(&a), "eta");
         assert_eq!(a.open_files, vec![tab_b]);
-        assert!(a.dirty.is_empty(), "the discarded edits are not left flagged");
+        assert!(
+            a.dirty.is_empty(),
+            "the discarded edits are not left flagged"
+        );
         assert!(!a.open_files.contains(&tab_a));
     }
 
@@ -23353,11 +23409,9 @@ mod wave_panel_tests {
         out.shapes
             .iter()
             .filter_map(|s| match &s.shape {
-                egui::Shape::Text(t) => Some((
-                    t.galley.text().to_string(),
-                    t.pos,
-                    t.galley.rect.width(),
-                )),
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_string(), t.pos, t.galley.rect.width()))
+                }
                 _ => None,
             })
             .collect()
@@ -23442,7 +23496,11 @@ mod wave_panel_tests {
             "0000",
             "the pin was driven low for the configured cycle and let go"
         );
-        assert_eq!(bits_of(&a, "nrst"), "1", "an active-low pin is released high");
+        assert_eq!(
+            bits_of(&a, "nrst"),
+            "1",
+            "an active-low pin is released high"
+        );
         assert!(
             a.status.contains("nrst low") && a.status.contains("released"),
             "the status says what was driven and for how long: {:?}",
@@ -23460,7 +23518,11 @@ mod wave_panel_tests {
     fn a_high_active_reset_is_the_pin_held_high() {
         let mut a = app_for(RST_HIGH, "top");
         a.apply_reset(ResetAct::Pulse);
-        assert_eq!(bits_of(&a, "count"), "0000", "`rst` without an n is held high");
+        assert_eq!(
+            bits_of(&a, "count"),
+            "0000",
+            "`rst` without an n is held high"
+        );
         assert_eq!(bits_of(&a, "rst"), "0", "and released back low");
         assert!(a.status.contains("rst high"), "{:?}", a.status);
     }
@@ -23512,7 +23574,11 @@ mod wave_panel_tests {
             "held in reset, the counter cannot count"
         );
         a.apply_reset(ResetAct::Release);
-        assert_eq!(bits_of(&a, "nrst"), "1", "released, the design is free to run");
+        assert_eq!(
+            bits_of(&a, "nrst"),
+            "1",
+            "released, the design is free to run"
+        );
         let up = loc_of(&a, "up").sig;
         a.sim.force_input(up, true);
         a.step_cycle();
@@ -23528,7 +23594,8 @@ mod wave_panel_tests {
         let out = m.run(vec![]);
         let w = words(&out);
         assert!(
-            w.iter().any(|t| t.contains("reset pins: nrst (active low)")),
+            w.iter()
+                .any(|t| t.contains("reset pins: nrst (active low)")),
             "the menu has to name the pin and its level: {w:?}"
         );
         for want in [
@@ -23538,7 +23605,10 @@ mod wave_panel_tests {
             "Release reset",
             "hold the pulse for",
         ] {
-            assert!(w.iter().any(|t| t == want), "{want} should be offered: {w:?}");
+            assert!(
+                w.iter().any(|t| t == want),
+                "{want} should be offered: {w:?}"
+            );
         }
         assert!(
             widest(&out) < 360.0,
@@ -23555,7 +23625,8 @@ mod wave_panel_tests {
         let out = m.run(vec![]);
         let w = words(&out);
         assert!(
-            w.iter().any(|t| t.contains("no reset pin at the top level")),
+            w.iter()
+                .any(|t| t.contains("no reset pin at the top level")),
             "{w:?}"
         );
         assert!(
@@ -23591,7 +23662,10 @@ mod wave_panel_tests {
     fn the_menu_picks_how_long_the_pulse_is_held() {
         let mut a = app_for(RST_LOW, "top");
         let dir = scratch_settings(&mut a, "hold");
-        assert_eq!(a.cfg.merged.reset_hold_cycles, 1, "the default is one cycle");
+        assert_eq!(
+            a.cfg.merged.reset_hold_cycles, 1,
+            "the default is one cycle"
+        );
         let mut m = Menu::new(&mut a);
         let out = m.run(vec![]);
         let pos = spot_in(&out, "5").expect("five cycles is offered as a hold length");
@@ -23729,7 +23803,9 @@ mod wave_panel_tests {
         // watched clock shows its edges, and a change is stamped when it happens
         assert_eq!(
             app.watches[0].last_t(),
-            Some(waves::t_fs(app.sim.time_ns() - app.sim.clk_period_ns() / 2.0))
+            Some(waves::t_fs(
+                app.sim.time_ns() - app.sim.clk_period_ns() / 2.0
+            ))
         );
         assert_eq!(app.watches[0].dropped, 0);
     }

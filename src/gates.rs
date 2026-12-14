@@ -351,7 +351,11 @@ fn lit_value(e: &Expr, p: &HashMap<String, i128>) -> Option<i128> {
         'o' | 'O' => (8, &rest[1..]),
         _ => return None,
     };
-    if digits.is_empty() || digits.chars().any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?')) {
+    if digits.is_empty()
+        || digits
+            .chars()
+            .any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?'))
+    {
         return None;
     }
     let mut v: i128 = 0;
@@ -1244,7 +1248,13 @@ impl Builder<'_> {
     /// it is drawn that way: the select and the label are both OR-ed with a mask that is 1 where
     /// the design wrote `x`, `z` or `?`, which makes those bit pairs agree by construction and
     /// leaves the rest to be compared.
-    fn arm_matches(&mut self, sel_expr: usize, labels: &[Expr], kind: CaseKind, env: &Env0) -> usize {
+    fn arm_matches(
+        &mut self,
+        sel_expr: usize,
+        labels: &[Expr],
+        kind: CaseKind,
+        env: &Env0,
+    ) -> usize {
         let mut acc: Option<usize> = None;
         for lab in labels {
             let eq = match Self::wild_label(lab, kind) {
@@ -1347,7 +1357,13 @@ impl Builder<'_> {
                     // mask, so the label side carries a 1 there too. Everywhere else the two
                     // strings say exactly what the design wrote.
                     Some(2) => '1',
-                    Some(1) => if mask_only { '0' } else { '1' },
+                    Some(1) => {
+                        if mask_only {
+                            '0'
+                        } else {
+                            '1'
+                        }
+                    }
                     _ => '0',
                 })
                 .collect::<String>()
@@ -1471,7 +1487,7 @@ impl Builder<'_> {
                 body,
             } => self.unroll(var, init, cond, step, *step_is_assign, body, env),
             Stmt::Empty | Stmt::Call(_, _) => {}
-            Stmt::Decl { vars } => {
+            Stmt::Decl { vars, .. } => {
                 // Block-level local variable; its initializer drives the name
                 // like an assignment would. Subsequent uses resolve through
                 // the env name table.
@@ -2052,8 +2068,7 @@ fn place_net(mut nodes: Vec<Node>) -> Placed {
     let cap = cols
         .iter()
         .map(|c| {
-            c.iter().map(|&i| nodes[i].h).sum::<f32>()
-                + VGAP * c.len().saturating_sub(1) as f32
+            c.iter().map(|&i| nodes[i].h).sum::<f32>() + VGAP * c.len().saturating_sub(1) as f32
         })
         .fold(0.0f32, f32::max);
     for c in &cols {
@@ -3129,7 +3144,10 @@ mod tests {
         let mut out = Node::new(Kind::Output, "q", vec![2]);
         out.sig = Some("q".into());
         let nodes = vec![input, boundary, ff, out];
-        let mut net = layout(summarize(&nodes, &HashMap::from([("source".into(), 16)])), 0.0);
+        let mut net = layout(
+            summarize(&nodes, &HashMap::from([("source".into(), 16)])),
+            0.0,
+        );
         net.detail_nodes = Some(nodes);
         let block = net
             .nodes
@@ -3200,8 +3218,10 @@ mod tests {
     /// per-level flow: the fold only happens when it honestly improves shape.
     #[test]
     fn an_already_square_schematic_keeps_its_plain_columns() {
-        let src = source("module m(input a, input b, output y, output z); \
-                          assign y = a & b; assign z = a | b; endmodule");
+        let src = source(
+            "module m(input a, input b, output y, output z); \
+                          assign y = a & b; assign z = a | b; endmodule",
+        );
         let plain = build_with(&src, true, 0.0).expect("logic");
         let aimed = build_with(&src, true, 1.4).expect("logic");
         assert_eq!((plain.w, plain.h), (aimed.w, aimed.h));
@@ -3876,11 +3896,9 @@ mod tests {
     }
 
     fn touches_a_wire(l: &Label, n: &Net) -> bool {
-        n.wires.iter().any(|w| {
-            w.pts
-                .windows(2)
-                .any(|pr| seg_hit(pr[0], pr[1], l.rect()))
-        })
+        n.wires
+            .iter()
+            .any(|w| w.pts.windows(2).any(|pr| seg_hit(pr[0], pr[1], l.rect())))
     }
 
     /// A value written on the trace it names reads as a wire that changed shape, and the
@@ -3895,7 +3913,10 @@ mod tests {
              endmodule",
         );
         let labels = labels_everywhere(&n);
-        assert!(!labels.is_empty(), "this schematic has wide nets to write on");
+        assert!(
+            !labels.is_empty(),
+            "this schematic has wide nets to write on"
+        );
         for l in &labels {
             assert!(
                 !touches_a_wire(l, &n),
@@ -4144,7 +4165,10 @@ mod board_render_tests {
             })
         });
         for l in &labels {
-            eprintln!("label {} node={} at ({:.0},{:.0})", l.text, l.node, l.x, l.y);
+            eprintln!(
+                "label {} node={} at ({:.0},{:.0})",
+                l.text, l.node, l.x, l.y
+            );
         }
     }
 

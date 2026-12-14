@@ -605,13 +605,7 @@ impl App {
                     .sim
                     .reset_pins()
                     .iter()
-                    .map(|p| {
-                        format!(
-                            "{}:{}",
-                            p.name,
-                            if p.active_low { "low" } else { "high" }
-                        )
-                    })
+                    .map(|p| format!("{}:{}", p.name, if p.active_low { "low" } else { "high" }))
                     .collect()),
                 "watch" => {
                     let name = arg(0)?.to_string();

@@ -289,7 +289,10 @@ mod tests {
             "and it names the version: {}",
             b.version_line()
         );
-        assert!(!b.release().is_empty(), "a release name even before any tag");
+        assert!(
+            !b.release().is_empty(),
+            "a release name even before any tag"
+        );
         assert!(BUILD.authors.contains("Dayo"));
         assert!(!BUILD.profile.is_empty() && !BUILD.target.is_empty());
     }

@@ -21,10 +21,13 @@ fn read_source(path: &Path) -> Result<Source, String> {
     let text = pp.run(&text, dir);
     let own_modules = preproc::declared_modules(&text, pp.included_ranges());
     let tokens = lexer::tokenize(&text);
-    let packages_used = tokens.windows(2).filter_map(|pair| match pair {
-        [lexer::Tok::Word(name), lexer::Tok::P("::")] => Some(name.clone()),
-        _ => None,
-    }).collect();
+    let packages_used = tokens
+        .windows(2)
+        .filter_map(|pair| match pair {
+            [lexer::Tok::Word(name), lexer::Tok::P("::")] => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
     let mut package_dependencies: HashMap<String, Vec<String>> = HashMap::new();
     let mut current_package = None;
     for pair in tokens.windows(2) {
@@ -38,7 +41,10 @@ fn read_source(path: &Path) -> Result<Source, String> {
             [lexer::Tok::Word(name), lexer::Tok::P("::")] => {
                 if let Some(package) = &current_package {
                     if name != package {
-                        package_dependencies.entry(package.clone()).or_default().push(name.clone());
+                        package_dependencies
+                            .entry(package.clone())
+                            .or_default()
+                            .push(name.clone());
                     }
                 }
             }
@@ -46,7 +52,13 @@ fn read_source(path: &Path) -> Result<Source, String> {
         }
     }
     let design = parser::Parser::new(tokens, &path.to_string_lossy()).parse_design();
-    Ok(Source { path: path.to_path_buf(), design, own_modules, packages_used, package_dependencies })
+    Ok(Source {
+        path: path.to_path_buf(),
+        design,
+        own_modules,
+        packages_used,
+        package_dependencies,
+    })
 }
 
 /// Verilog gate primitives, which are instantiated with module-like syntax
@@ -54,9 +66,28 @@ fn read_source(path: &Path) -> Result<Source, String> {
 pub fn is_primitive_gate(module: &str) -> bool {
     matches!(
         module,
-        "and" | "andif" | "buf" | "bufif0" | "bufif1" | "nand" | "nandif" | "nor"
-            | "norif" | "not" | "notif0" | "notif1" | "or" | "orif" | "tran"
-            | "tranif0" | "tranif1" | "trireg" | "xnor" | "xnorif" | "xor" | "xorif"
+        "and"
+            | "andif"
+            | "buf"
+            | "bufif0"
+            | "bufif1"
+            | "nand"
+            | "nandif"
+            | "nor"
+            | "norif"
+            | "not"
+            | "notif0"
+            | "notif1"
+            | "or"
+            | "orif"
+            | "tran"
+            | "tranif0"
+            | "tranif1"
+            | "trireg"
+            | "xnor"
+            | "xnorif"
+            | "xor"
+            | "xorif"
     )
 }
 
@@ -86,17 +117,32 @@ fn order_packages(
         return Ok(());
     }
     if !visiting.insert(name.to_string()) {
-        return Err(format!("cyclic package dependencies involving '{name}'; use a file list"));
+        return Err(format!(
+            "cyclic package dependencies involving '{name}'; use a file list"
+        ));
     }
     let index = selected[name];
-    for dependency in sources[index].package_dependencies.get(name).into_iter().flatten() {
+    for dependency in sources[index]
+        .package_dependencies
+        .get(name)
+        .into_iter()
+        .flatten()
+    {
         if selected.contains_key(dependency) {
             order_packages(dependency, selected, sources, visiting, done, result)?;
         }
     }
     visiting.remove(name);
     done.insert(name.to_string());
-    result.push(sources[index].design.packages.iter().find(|p| p.name == name).unwrap().clone());
+    result.push(
+        sources[index]
+            .design
+            .packages
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap()
+            .clone(),
+    );
     Ok(())
 }
 
@@ -107,12 +153,20 @@ pub fn resolve(path: &Path) -> Result<(ast::Design, String), String> {
         return Err(format!("no modules found in {}", path.display()));
     }
     let top = pick_own_top(&root);
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let mut siblings = Vec::new();
-    for entry in std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))? {
+    for entry in
+        std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+    {
         let entry = entry.map_err(|e| format!("cannot read entry in {}: {e}", dir.display()))?;
         let p = entry.path();
-        if p.file_name() != path.file_name() && matches!(p.extension().and_then(|s| s.to_str()), Some("sv" | "v")) && p.is_file() {
+        if p.file_name() != path.file_name()
+            && matches!(p.extension().and_then(|s| s.to_str()), Some("sv" | "v"))
+            && p.is_file()
+        {
             siblings.push(p);
         }
     }
@@ -125,37 +179,73 @@ pub fn resolve(path: &Path) -> Result<(ast::Design, String), String> {
     let mut package_sources: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, source) in sources.iter().enumerate() {
         for module in &source.design.modules {
-            module_sources.entry(module.name.clone()).or_default().push(i);
+            module_sources
+                .entry(module.name.clone())
+                .or_default()
+                .push(i);
         }
         for package in &source.design.packages {
-            package_sources.entry(package.name.clone()).or_default().push(i);
+            package_sources
+                .entry(package.name.clone())
+                .or_default()
+                .push(i);
         }
     }
     let body_of = |i: usize, name: &str| -> String {
-        sources[i].design.modules.iter().find(|m| m.name == name)
-            .map(|m| format!("{m:?}")).unwrap_or_default()
+        sources[i]
+            .design
+            .modules
+            .iter()
+            .find(|m| m.name == name)
+            .map(|m| format!("{m:?}"))
+            .unwrap_or_default()
     };
     let choose = |name: &str, candidates: &[usize], kind: &str| -> Result<usize, String> {
-        if candidates.contains(&0) { return Ok(0); }
-        if candidates.len() == 1 { return Ok(candidates[0]); }
+        if candidates.contains(&0) {
+            return Ok(0);
+        }
+        if candidates.len() == 1 {
+            return Ok(candidates[0]);
+        }
         // Most of the siblings may only *mention* this definition because they
         // `include the file that declares it; only declaring files can compete.
-        let owners: Vec<usize> = candidates.iter().copied().filter(|&i| sources[i].declares(name)).collect();
-        if owners.len() == 1 { return Ok(owners[0]); }
+        let owners: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&i| sources[i].declares(name))
+            .collect();
+        if owners.len() == 1 {
+            return Ok(owners[0]);
+        }
         if owners.is_empty() {
             // Nothing here declares it, so every candidate read the same
             // included file; matching copies leave nothing to choose.
-            if candidates.windows(2).all(|w| body_of(w[0], name) == body_of(w[1], name)) {
-                let home = candidates.iter().copied()
+            if candidates
+                .windows(2)
+                .all(|w| body_of(w[0], name) == body_of(w[1], name))
+            {
+                let home = candidates
+                    .iter()
+                    .copied()
                     .find(|&i| sources[i].path.file_stem().and_then(|s| s.to_str()) == Some(name))
                     .unwrap_or(candidates[0]);
                 return Ok(home);
             }
         }
-        Err(format!("ambiguous {kind} '{name}' in {}; use a file list to choose sources",
-            candidates.iter().map(|&i| sources[i].path.display().to_string()).collect::<Vec<_>>().join(", ")))
+        Err(format!(
+            "ambiguous {kind} '{name}' in {}; use a file list to choose sources",
+            candidates
+                .iter()
+                .map(|&i| sources[i].path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
     };
-    let mut design = ast::Design { modules: Vec::new(), packages: Vec::new(), typedefs: Vec::new() };
+    let mut design = ast::Design {
+        modules: Vec::new(),
+        packages: Vec::new(),
+        typedefs: Vec::new(),
+    };
     let mut queue = VecDeque::from([top.clone()]);
     let mut seen_modules = HashSet::new();
     let mut pending_packages: VecDeque<String> = VecDeque::new();
@@ -165,10 +255,19 @@ pub fn resolve(path: &Path) -> Result<(ast::Design, String), String> {
     let mut scanned_sources = HashSet::new();
     while !queue.is_empty() || !pending_packages.is_empty() {
         let index = if let Some(name) = queue.pop_front() {
-            if !seen_modules.insert(name.clone()) { continue; }
-            let Some(candidates) = module_sources.get(&name) else { continue };
+            if !seen_modules.insert(name.clone()) {
+                continue;
+            }
+            let Some(candidates) = module_sources.get(&name) else {
+                continue;
+            };
             let i = choose(&name, candidates, "module")?;
-            let module = sources[i].design.modules.iter().find(|m| m.name == name).unwrap();
+            let module = sources[i]
+                .design
+                .modules
+                .iter()
+                .find(|m| m.name == name)
+                .unwrap();
             let mut children = Vec::new();
             instances(&module.items, &mut children);
             queue.extend(children);
@@ -176,8 +275,12 @@ pub fn resolve(path: &Path) -> Result<(ast::Design, String), String> {
             i
         } else {
             let name = pending_packages.pop_front().unwrap();
-            if !seen_packages.insert(name.clone()) { continue; }
-            let Some(candidates) = package_sources.get(&name) else { continue };
+            if !seen_packages.insert(name.clone()) {
+                continue;
+            }
+            let Some(candidates) = package_sources.get(&name) else {
+                continue;
+            };
             let i = choose(&name, candidates, "package")?;
             selected_packages.insert(name.clone(), i);
             package_order.push(name);
@@ -190,7 +293,14 @@ pub fn resolve(path: &Path) -> Result<(ast::Design, String), String> {
     let mut visiting = HashSet::new();
     let mut done = HashSet::new();
     for name in package_order {
-        order_packages(&name, &selected_packages, &sources, &mut visiting, &mut done, &mut design.packages)?;
+        order_packages(
+            &name,
+            &selected_packages,
+            &sources,
+            &mut visiting,
+            &mut done,
+            &mut design.packages,
+        )?;
     }
     Ok((design, top))
 }
@@ -201,8 +311,13 @@ pub fn resolve(path: &Path) -> Result<(ast::Design, String), String> {
 /// board the reader asked to see.
 fn pick_own_top(root: &Source) -> String {
     let own = ast::Design {
-        modules: root.design.modules.iter()
-            .filter(|m| root.declares(&m.name)).cloned().collect(),
+        modules: root
+            .design
+            .modules
+            .iter()
+            .filter(|m| root.declares(&m.name))
+            .cloned()
+            .collect(),
         packages: Vec::new(),
         // file-scope typedefs travel with the files that declared them, so a
         // design narrowed to one source keeps the types that source defined.
@@ -212,7 +327,11 @@ fn pick_own_top(root: &Source) -> String {
             Vec::new()
         },
     };
-    if own.modules.is_empty() { crate::pick_top(&root.design) } else { crate::pick_top(&own) }
+    if own.modules.is_empty() {
+        crate::pick_top(&root.design)
+    } else {
+        crate::pick_top(&own)
+    }
 }
 
 impl Source {
@@ -233,7 +352,8 @@ mod tests {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let path = std::env::temp_dir().join(format!(
                 "svboard-resolve-{}-{}",
-                std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             std::fs::create_dir(&path).unwrap();
             Self(path)
@@ -254,10 +374,16 @@ mod tests {
     fn resolves_hierarchy_generate_and_package_without_selecting_testbench() {
         let f = Fixture::new();
         let top = f.write("root.sv", "module root(input config_pkg::word_t data, input logic [config_pkg::WIDTH-1:0] bus); branch b(); endmodule");
-        f.write("branch.sv", "module branch; if (1) begin: g leaf u(); end endmodule");
+        f.write(
+            "branch.sv",
+            "module branch; if (1) begin: g leaf u(); end endmodule",
+        );
         f.write("leaf.sv", "module leaf; endmodule");
         f.write("config.sv", "package config_pkg; parameter WIDTH = base_pkg::WIDTH; typedef struct packed { logic [7:0] bits; } word_t; endpackage");
-        f.write("base.sv", "package base_pkg; parameter WIDTH = 8; endpackage");
+        f.write(
+            "base.sv",
+            "package base_pkg; parameter WIDTH = 8; endpackage",
+        );
         f.write("tb.sv", "module tb_unrelated; endmodule");
         let (sim, chosen) = App::build_design(&[top.clone()], &top).unwrap();
         assert_eq!(chosen, "root");
@@ -284,7 +410,11 @@ mod tests {
         std::fs::remove_file(f.0.join("one.sv")).unwrap();
         std::fs::remove_file(f.0.join("two.sv")).unwrap();
         let (sim, _) = App::build_design(&[top.clone()], &top).unwrap();
-        assert!(sim.warnings.iter().any(|w| w.contains("leaf")), "{:?}", sim.warnings);
+        assert!(
+            sim.warnings.iter().any(|w| w.contains("leaf")),
+            "{:?}",
+            sim.warnings
+        );
     }
 
     #[test]
@@ -295,14 +425,24 @@ mod tests {
         let list = f.write("design.f", "root.sv\n");
         let (sim, _) = App::build_design(&[top], &list).unwrap();
         assert!(sim.warnings.iter().any(|w| w.contains("leaf")));
-        assert!(App::build_design(&[f.0.join("missing.sv").to_string_lossy().into_owned()], &list)
-            .err().unwrap().contains("cannot read"));
+        assert!(
+            App::build_design(
+                &[f.0.join("missing.sv").to_string_lossy().into_owned()],
+                &list
+            )
+            .err()
+            .unwrap()
+            .contains("cannot read")
+        );
     }
 
     #[test]
     fn picks_root_when_child_is_instantiated_in_generate() {
         let f = Fixture::new();
-        let top = f.write("root.sv", "module tb_leaf; endmodule\nmodule root; if (1) begin: g tb_leaf u(); end endmodule");
+        let top = f.write(
+            "root.sv",
+            "module tb_leaf; endmodule\nmodule root; if (1) begin: g tb_leaf u(); end endmodule",
+        );
         let (sim, chosen) = App::build_design(&[top.clone()], &top).unwrap();
         assert_eq!(chosen, "root");
         assert!(sim.scopes.iter().any(|scope| scope.module == "tb_leaf"));
@@ -334,7 +474,10 @@ mod tests {
     #[test]
     fn an_including_sibling_does_not_make_a_dependency_ambiguous() {
         let f = Fixture::new();
-        f.write("DFF.v", "module DFF(input clk, output q, output qBar); reg q; assign qBar = ~q; endmodule");
+        f.write(
+            "DFF.v",
+            "module DFF(input clk, output q, output qBar); reg q; assign qBar = ~q; endmodule",
+        );
         f.write("other.v", "`include \"DFF.v\"\nmodule other(input clk, output [1:0] bus); DFF a(.q(bus[0]), .qBar(), .clk(clk)); endmodule");
         let top = f.write("top.v", "module top(input clk, output [3:0] bus); DFF F1(.q(bus[0]), .qBar(), .clk(clk)); DFF F2(.q(bus[1]), .qBar(), .clk(clk)); DFF F3(.q(bus[2]), .qBar(), .clk(clk)); DFF F4(.q(bus[3]), .qBar(), .clk(clk)); endmodule");
         let (sim, chosen) = App::build_design(&[top.clone()], &top).unwrap();
@@ -349,8 +492,14 @@ mod tests {
     #[test]
     fn opened_file_keeps_its_own_top_over_an_included_helper() {
         let f = Fixture::new();
-        f.write("helper.v", "module helper(input a, output y); reg q; not n1 (y, q); not n2 (q, a); endmodule");
-        let thin = f.write("thin.v", "`include \"helper.v\"\nmodule thin(input a, output y); assign y = a; endmodule");
+        f.write(
+            "helper.v",
+            "module helper(input a, output y); reg q; not n1 (y, q); not n2 (q, a); endmodule",
+        );
+        let thin = f.write(
+            "thin.v",
+            "`include \"helper.v\"\nmodule thin(input a, output y); assign y = a; endmodule",
+        );
         let (sim, chosen) = App::build_design(&[thin.clone()], &thin).unwrap();
         assert_eq!(chosen, "thin");
         assert_eq!(sim.scopes[sim.top].module, "thin");
@@ -358,14 +507,25 @@ mod tests {
 
     #[test]
     fn bundled_single_file_examples_board_their_own_module() {
-        for (file, top, kids) in [("examples/verilog/Johnson.v", "Johnson", 0), ("examples/verilog/RippleUp.v", "RippleUp", 4)] {
+        for (file, top, kids) in [
+            ("examples/verilog/Johnson.v", "Johnson", 0),
+            ("examples/verilog/RippleUp.v", "RippleUp", 4),
+        ] {
             let (sim, chosen) = App::build_design(&[file.to_string()], file).unwrap();
             assert_eq!(chosen, top, "{file}");
             assert_eq!(sim.scopes[sim.top].module, top, "{file}");
             assert_eq!(sim.scopes[sim.top].children.len(), kids, "{file}");
-            assert!(sim.scopes[sim.top].signals.contains_key("outBus"), "{file} has no outBus");
+            assert!(
+                sim.scopes[sim.top].signals.contains_key("outBus"),
+                "{file} has no outBus"
+            );
             let lay = crate::layout::build_layout(&sim, &crate::layout::Params::default());
-            assert!(lay.boxes.iter().any(|b| b.scope == sim.top && b.module == top), "{file}");
+            assert!(
+                lay.boxes
+                    .iter()
+                    .any(|b| b.scope == sim.top && b.module == top),
+                "{file}"
+            );
         }
     }
 
@@ -375,10 +535,22 @@ mod tests {
     #[test]
     fn a_failed_load_keeps_the_running_board_and_records_the_reason() {
         let f = Fixture::new();
-        let good = f.write("good.sv", "module good(input a, output y); assign y = ~a; endmodule");
-        f.write("one.sv", "module leaf(input a, output y); assign y = ~a; endmodule");
-        f.write("two.sv", "module leaf(input a, output y); assign y = a & a; endmodule");
-        let bad = f.write("bad.sv", "module bad(input a, output y); leaf u(.a(a), .y(y)); endmodule");
+        let good = f.write(
+            "good.sv",
+            "module good(input a, output y); assign y = ~a; endmodule",
+        );
+        f.write(
+            "one.sv",
+            "module leaf(input a, output y); assign y = ~a; endmodule",
+        );
+        f.write(
+            "two.sv",
+            "module leaf(input a, output y); assign y = a & a; endmodule",
+        );
+        let bad = f.write(
+            "bad.sv",
+            "module bad(input a, output y); leaf u(.a(a), .y(y)); endmodule",
+        );
         let mut app = App::blank();
         app.load_file(&good);
         assert!(app.loaded && app.load_error.is_none());

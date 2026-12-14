@@ -141,7 +141,11 @@ pub(crate) fn expand(path: &str) -> Vec<String> {
 /// against each file's own directory (the same rule the capstone front end
 /// uses), so a multi-file design measures as one model.
 pub(crate) fn read_design(files: &[String]) -> Result<Design, String> {
-    let mut design = Design { modules: vec![], packages: vec![], typedefs: vec![] };
+    let mut design = Design {
+        modules: vec![],
+        packages: vec![],
+        typedefs: vec![],
+    };
     let mut pp = preproc::Preproc::new();
     for file in files {
         let path = PathBuf::from(file);
@@ -183,11 +187,7 @@ pub(crate) fn read_design(files: &[String]) -> Result<Design, String> {
 
 /// Measure one or more source files (a `.f` list is expanded).  `top` empty
 /// selects the usual top module.
-pub fn measure_files(
-    files: &[String],
-    top: &str,
-    cycles: usize,
-) -> Result<Stats, String> {
+pub fn measure_files(files: &[String], top: &str, cycles: usize) -> Result<Stats, String> {
     measure_files_scoped(files, top, "", cycles)
 }
 
@@ -203,7 +203,11 @@ fn measure_files_scoped(
     let label = files.join(" ");
     let t0 = Instant::now();
     let design = read_design(files)?;
-    let top = if top.is_empty() { crate::pick_top(&design) } else { top.to_string() };
+    let top = if top.is_empty() {
+        crate::pick_top(&design)
+    } else {
+        top.to_string()
+    };
     if !design.modules.iter().any(|m| m.name == top) {
         return Err(format!("{label}: no module named {top:?}"));
     }
@@ -417,7 +421,9 @@ mod tests {
     use super::*;
 
     fn dir(name: &str) -> PathBuf {
-        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/stats").join(name);
+        let d = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/stats")
+            .join(name);
         std::fs::create_dir_all(&d).unwrap();
         d
     }

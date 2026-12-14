@@ -26,15 +26,13 @@
 use crate::ast::Expr;
 use crate::sim::{Loc, Sim};
 use crate::{lexer, parser, stats, vcd};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 /// Parse `--param K=V` pairs the way --sim does: each value is a full
 /// SystemVerilog expression, evaluated in the (empty) top environment before
 /// any instance exists. Shared by every mode that elaborates a design, so
 /// `--dump-json` and `--signals` describe the same model `--sim` would run.
-pub fn parse_param_overrides(
-    params: &[(String, String)],
-) -> Result<Vec<(String, Expr)>, String> {
+pub fn parse_param_overrides(params: &[(String, String)]) -> Result<Vec<(String, Expr)>, String> {
     let mut ovr = Vec::new();
     for (name, text) in params {
         let mut p = parser::Parser::new(lexer::tokenize(text), "param");
@@ -115,7 +113,12 @@ pub fn resolve_probes(sim: &Sim, specs: &[String]) -> Result<Vec<Probe>, String>
             None => (spec.clone(), 'h'),
         };
         match vcd::resolve(sim, &name) {
-            vcd::Found::One(scope, sig) => out.push(Probe { name, radix, scope, sig }),
+            vcd::Found::One(scope, sig) => out.push(Probe {
+                name,
+                radix,
+                scope,
+                sig,
+            }),
             vcd::Found::Many(cands) => {
                 return Err(format!(
                     "--probe {name:?}: the name lives in several scopes; one of these:\n  {}",
@@ -146,7 +149,9 @@ pub fn format_probe(sim: &Sim, sig: usize, radix: char) -> String {
     // An unpacked array's root has no flat bit vector — probing one used to
     // index past an empty vec and panic the whole run. Say what it is instead.
     if bits.len() != w {
-        return format!("<{w}-bit signal is not a flat vector (an unpacked array?); probe one element>");
+        return format!(
+            "<{w}-bit signal is not a flat vector (an unpacked array?); probe one element>"
+        );
     }
     match radix {
         'b' => bits
@@ -165,7 +170,12 @@ pub fn format_probe(sim: &Sim, sig: usize, radix: char) -> String {
             if w > 128 {
                 return format!("<{w} bits: too wide for decimal, use :h or :b>");
             }
-            let v = sim.read(&Loc { sig, path: vec![], lo: 0, w });
+            let v = sim.read(&Loc {
+                sig,
+                path: vec![],
+                lo: 0,
+                w,
+            });
             format!("{}", v.to_int())
         }
         _ => {
@@ -180,7 +190,11 @@ pub fn format_probe(sim: &Sim, sig: usize, radix: char) -> String {
                 let mut nib = [crate::logic4::Bit::Zero; 4];
                 for (k, slot) in nib.iter_mut().enumerate() {
                     let pos = base + 3 - k;
-                    *slot = if pos < w { bits[pos] } else { crate::logic4::Bit::Zero };
+                    *slot = if pos < w {
+                        bits[pos]
+                    } else {
+                        crate::logic4::Bit::Zero
+                    };
                 }
                 chars.push(nibble_hex(&nib));
                 base += 4;
@@ -252,7 +266,9 @@ pub fn dump_json_cli(args: &[String]) -> i32 {
         i += 1;
     }
     let Some(design_file) = design_file else {
-        eprintln!("usage: svboard --dump-json <design.f|.sv> [--top T] [--out FILE] [--param K=V]...");
+        eprintln!(
+            "usage: svboard --dump-json <design.f|.sv> [--top T] [--out FILE] [--param K=V]..."
+        );
         return 2;
     };
     let (sim, _srcs) = match elaborate(&design_file, &top, &params) {
@@ -263,7 +279,8 @@ pub fn dump_json_cli(args: &[String]) -> i32 {
         }
     };
     let value = design_to_json(&sim);
-    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|e| format!("{{\"error\": {e:?}}}"));
+    let text =
+        serde_json::to_string_pretty(&value).unwrap_or_else(|e| format!("{{\"error\": {e:?}}}"));
     match out {
         Some(path) => {
             if let Err(e) = std::fs::write(&path, format!("{text}\n")) {
@@ -391,7 +408,9 @@ pub fn signals_cli(args: &[String]) -> i32 {
         i += 1;
     }
     let Some(design_file) = design_file else {
-        eprintln!("usage: svboard --signals <design.f|.sv> [--top T] [--filter SUBSTR] [--param K=V]...");
+        eprintln!(
+            "usage: svboard --signals <design.f|.sv> [--top T] [--filter SUBSTR] [--param K=V]..."
+        );
         return 2;
     };
     let (sim, _srcs) = match elaborate(&design_file, &top, &params) {
@@ -442,9 +461,7 @@ pub fn signals_cli(args: &[String]) -> i32 {
 
 /// Parse the probe-related `--sim` arguments. Kept apart from simrun's loop so
 /// the usage text has one home.
-pub fn parse_probe_args(
-    args: &[String],
-) -> Result<(Vec<String>, u64, Option<(u64, u64)>), String> {
+pub fn parse_probe_args(args: &[String]) -> Result<(Vec<String>, u64, Option<(u64, u64)>), String> {
     let mut probes: Vec<String> = Vec::new();
     let mut every: u64 = 1;
     let mut window: Option<(u64, u64)> = None;
@@ -468,9 +485,7 @@ pub fn parse_probe_args(
             }
             "--probe-window" => {
                 i += 1;
-                let spec = args
-                    .get(i)
-                    .ok_or("--probe-window wants START:END")?;
+                let spec = args.get(i).ok_or("--probe-window wants START:END")?;
                 let (a, b) = spec
                     .split_once(':')
                     .ok_or_else(|| format!("--probe-window wants START:END, got {spec:?}"))?;

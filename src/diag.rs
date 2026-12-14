@@ -222,21 +222,13 @@ impl Checker for VerilogChecker {
         let map = pp.line_map();
         let owner = |pl: usize| -> Option<usize> {
             let src = map.get(pl).copied()? as usize;
-            if in_include(pl) {
-                None
-            } else {
-                Some(src)
-            }
+            if in_include(pl) { None } else { Some(src) }
         };
 
         let mut out: Vec<Diag> = Vec::new();
         let mut unknown = 0usize;
         for (i, msg) in p.errors.iter().enumerate() {
-            let off = p
-                .error_spans
-                .get(i)
-                .map(|s| s.0)
-                .unwrap_or(usize::MAX);
+            let off = p.error_spans.get(i).map(|s| s.0).unwrap_or(usize::MAX);
             if off == usize::MAX {
                 // no span: the front end could not say where — guess from the
                 // first token it complained about, which is what "unexpected"
@@ -488,7 +480,12 @@ mod tests {
         // a trailing comma and a port list broken over lines are both legal:
         // squiggling them would teach people to distrust the squiggles
         let src = "module m(\n  input a,\n  input b\n);\n  wire w;\nendmodule\n";
-        assert_eq!(check("dut.v", src), vec![], "legal SV flagged: {:?}", check("dut.v", src));
+        assert_eq!(
+            check("dut.v", src),
+            vec![],
+            "legal SV flagged: {:?}",
+            check("dut.v", src)
+        );
         assert_eq!(check("dut.v", "module m(input a,);\nendmodule\n"), vec![]);
     }
 
@@ -507,7 +504,10 @@ mod tests {
             "module m(input clk);\n  reg q;\n  task sync;\n    @(negedge clk) q = 1'b1;\n  endtask\nendmodule\n",
         );
         assert!(approx.errors.is_empty(), "{:?}", approx.errors);
-        assert!(!approx.notes.is_empty(), "the event control should be noted");
+        assert!(
+            !approx.notes.is_empty(),
+            "the event control should be noted"
+        );
         assert_eq!(flag_of(&approx), Flag::Warn);
 
         // and a file with both is the one to hunt down first
@@ -546,7 +546,10 @@ mod tests {
     fn every_language_is_dispatched_or_declared_unsupported() {
         // implementing a Checker is not enough; it has to be reachable through
         // `checker()`, which is the only registration the UI ever consults
-        assert_eq!(checker(editor::Lang::Verilog).unwrap().language(), "verilog");
+        assert_eq!(
+            checker(editor::Lang::Verilog).unwrap().language(),
+            "verilog"
+        );
         assert_eq!(checker(editor::Lang::Python).unwrap().language(), "python");
         assert!(checker(editor::Lang::Plain).is_none());
         assert_eq!(supported(), vec!["verilog", "python"]);
@@ -568,10 +571,22 @@ mod tests {
     #[test]
     fn normalize_orders_and_clamps_any_language_report() {
         let mut d = vec![
-            Diag { line: 9, msg: "late".into() },
-            Diag { line: 2, msg: "early".into() },
-            Diag { line: 2, msg: "early".into() },
-            Diag { line: 5, msg: "middle".into() },
+            Diag {
+                line: 9,
+                msg: "late".into(),
+            },
+            Diag {
+                line: 2,
+                msg: "early".into(),
+            },
+            Diag {
+                line: 2,
+                msg: "early".into(),
+            },
+            Diag {
+                line: 5,
+                msg: "middle".into(),
+            },
         ];
         normalize(&mut d);
         assert_eq!(
@@ -579,7 +594,12 @@ mod tests {
             vec![2, 5, 9],
             "sorted, without the exact repeat"
         );
-        let mut many = (0..(MAX_DIAGS * 3)).map(|i| Diag { line: i, msg: i.to_string() }).collect();
+        let mut many = (0..(MAX_DIAGS * 3))
+            .map(|i| Diag {
+                line: i,
+                msg: i.to_string(),
+            })
+            .collect();
         normalize(&mut many);
         assert_eq!(many.len(), MAX_DIAGS, "a runaway file cannot flood the UI");
     }

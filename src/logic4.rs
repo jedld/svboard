@@ -78,11 +78,7 @@ impl Bit {
         // 11-1 is a little gentler and merges 0 against z to 0; the reference
         // simulator this suite is measured against does not, and the suite
         // follows the reference rather than inventing a third behaviour.
-        if self == other {
-            self
-        } else {
-            Self::X
-        }
+        if self == other { self } else { Self::X }
     }
 
     pub fn conditional(self, when_true: Self, when_false: Self) -> Self {
@@ -95,15 +91,17 @@ impl Bit {
     }
 
     pub fn posedge_to(self, next: Self) -> bool {
-        matches!((self, next),
-            (Self::Zero, Self::One | Self::X | Self::Z)
-            | (Self::X | Self::Z, Self::One))
+        matches!(
+            (self, next),
+            (Self::Zero, Self::One | Self::X | Self::Z) | (Self::X | Self::Z, Self::One)
+        )
     }
 
     pub fn negedge_to(self, next: Self) -> bool {
-        matches!((self, next),
-            (Self::One, Self::Zero | Self::X | Self::Z)
-            | (Self::X | Self::Z, Self::Zero))
+        matches!(
+            (self, next),
+            (Self::One, Self::Zero | Self::X | Self::Z) | (Self::X | Self::Z, Self::Zero)
+        )
     }
 }
 
@@ -134,7 +132,11 @@ impl LogicVec {
             return Err("four-state value must have at least one bit");
         }
         let mut bits = self.bits.clone();
-        let fill = if sign_extend { *bits.last().unwrap() } else { Bit::Zero };
+        let fill = if sign_extend {
+            *bits.last().unwrap()
+        } else {
+            Bit::Zero
+        };
         bits.resize(width, fill);
         Ok(Self { bits })
     }

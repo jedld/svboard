@@ -214,11 +214,18 @@ pub fn manifest_text(m: &Manifest) -> String {
     for (i, p) in m.probes.iter().enumerate() {
         out.push_str("    {\n");
         out.push_str(&format!("      \"file\": {},\n", json_str(&p.file)));
-        out.push_str(&format!("      \"construct\": {},\n", json_str(&p.construct)));
+        out.push_str(&format!(
+            "      \"construct\": {},\n",
+            json_str(&p.construct)
+        ));
         out.push_str(&format!("      \"claim\": \"{}\",\n", p.claim.key()));
         out.push_str(&format!("      \"max_errors\": {},\n", p.max_errors));
         out.push_str(&format!("      \"note\": {}\n", json_str(&p.note)));
-        out.push_str(if i + 1 == m.probes.len() { "    }\n" } else { "    },\n" });
+        out.push_str(if i + 1 == m.probes.len() {
+            "    }\n"
+        } else {
+            "    },\n"
+        });
     }
     out.push_str("  ]\n}\n");
     out
@@ -238,7 +245,8 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
     let mut probes = Vec::new();
     for (i, e) in list.iter().enumerate() {
         let get = |k: &str| e.get(k).and_then(|x| x.as_str()).unwrap_or("");
-        let claim = class_of(get("claim")).ok_or_else(|| format!("probe {i}: unknown claim {:?}", get("claim")))?;
+        let claim = class_of(get("claim"))
+            .ok_or_else(|| format!("probe {i}: unknown claim {:?}", get("claim")))?;
         probes.push(Probe {
             file: get("file").to_string(),
             construct: get("construct").to_string(),
@@ -254,8 +262,7 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
     let p = manifest_path(dir);
     let text = std::fs::read_to_string(&p)
         .map_err(|e| format!("{}: cannot read manifest: {e}", p.display()))?;
-    let m = parse_manifest(&text)
-        .map_err(|e| format!("{}: {e}", p.display()))?;
+    let m = parse_manifest(&text).map_err(|e| format!("{}: {e}", p.display()))?;
     if m.probes.is_empty() {
         return Err(format!("{}: no probes listed", p.display()));
     }
@@ -276,8 +283,7 @@ pub fn write_manifest(dir: &Path, m: &Manifest) -> Result<(), String> {
 /// worth reporting — so it is caught, recorded, and the sweep carries on to the next probe
 /// instead of losing the rest of the matrix with it.
 fn run_svboard(path: &Path) -> Side {
-    let caught =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_svboard_inner(path)));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_svboard_inner(path)));
     match caught {
         Ok(side) => side,
         Err(_) => Side {
@@ -305,7 +311,13 @@ fn run_svboard_inner(path: &Path) -> Side {
     warnings.sort();
     warnings.dedup();
     Side {
-        lines: marked(&app.sim.take_prints().into_iter().map(|p| p.text).collect::<Vec<_>>()),
+        lines: marked(
+            &app.sim
+                .take_prints()
+                .into_iter()
+                .map(|p| p.text)
+                .collect::<Vec<_>>(),
+        ),
         errors: app
             .load_diags
             .iter()
@@ -361,7 +373,11 @@ fn run_icarus(dir: &Path, file: &Path, image: &Path) -> Result<Side, String> {
         .map_err(|e| format!("iverilog: {e}"))?;
     if !build.status.success() {
         let err = String::from_utf8_lossy(&build.stderr);
-        let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
+        let first = err
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .to_string();
         return Err(format!("iverilog: {first}"));
     }
     let out = std::fs::File::create(&log).map_err(|e| e.to_string())?;
@@ -374,13 +390,18 @@ fn run_icarus(dir: &Path, file: &Path, image: &Path) -> Result<Side, String> {
         .stderr(std::process::Stdio::from(err))
         .spawn()
         .map_err(|e| format!("vvp: {e}"))?;
-    let status = wait_capped(&mut child, std::time::Instant::now() + std::time::Duration::from_secs(ORACLE_SECONDS));
+    let status = wait_capped(
+        &mut child,
+        std::time::Instant::now() + std::time::Duration::from_secs(ORACLE_SECONDS),
+    );
     let text = std::fs::read_to_string(&log).unwrap_or_default();
     let stderr_text = std::fs::read_to_string(image.with_extension("err")).unwrap_or_default();
     let _ = std::fs::remove_file(&log);
     let _ = std::fs::remove_file(image.with_extension("err"));
     match status {
-        Err(e) => Err(format!("vvp {e} (no probe may run the oracle for longer than {ORACLE_SECONDS}s)")),
+        Err(e) => Err(format!(
+            "vvp {e} (no probe may run the oracle for longer than {ORACLE_SECONDS}s)"
+        )),
         Ok(st) if !st.success() => {
             let first = stderr_text
                 .lines()
@@ -505,7 +526,12 @@ pub fn cli(args: &[String]) -> i32 {
             probe.file.trim_end_matches(".sv").replace('/', "_")
         ));
         let got = measure(probe, &dir, &image);
-        let (verdict, too_many) = verdict(probe.claim, got.class, got.mine.errors.len(), probe.max_errors);
+        let (verdict, too_many) = verdict(
+            probe.claim,
+            got.class,
+            got.mine.errors.len(),
+            probe.max_errors,
+        );
         reports.push(Report {
             probe: probe.clone(),
             got,
@@ -538,7 +564,12 @@ pub fn cli(args: &[String]) -> i32 {
             r.probe.claim.label(),
             r.got.mine.errors.len(),
             match r.verdict {
-                Verdict::AsClaimed => if r.too_many_errors > 0 { "cascaded" } else { "" }.to_string(),
+                Verdict::AsClaimed => if r.too_many_errors > 0 {
+                    "cascaded"
+                } else {
+                    ""
+                }
+                .to_string(),
                 Verdict::Improved => "improved: re-bless".to_string(),
                 Verdict::Regressed => "REGRESSED".to_string(),
             },
@@ -565,7 +596,10 @@ pub fn cli(args: &[String]) -> i32 {
         }
     }
 
-    let quiet: Vec<&Report> = reports.iter().filter(|r| r.got.class == Class::Quietly).collect();
+    let quiet: Vec<&Report> = reports
+        .iter()
+        .filter(|r| r.got.class == Class::Quietly)
+        .collect();
     if !quiet.is_empty() {
         println!("\naccepted with nothing said, and answered differently from Icarus:");
         for r in &quiet {
@@ -585,7 +619,10 @@ pub fn cli(args: &[String]) -> i32 {
         }
     }
 
-    let orphan: Vec<&Report> = reports.iter().filter(|r| r.got.class == Class::NoOracle).collect();
+    let orphan: Vec<&Report> = reports
+        .iter()
+        .filter(|r| r.got.class == Class::NoOracle)
+        .collect();
     if !orphan.is_empty() {
         println!("\nnothing could be judged in these — the reference tool did not run the probe:");
         for r in &orphan {
@@ -598,7 +635,9 @@ pub fn cli(args: &[String]) -> i32 {
 
     let cascaded: Vec<&Report> = reports.iter().filter(|r| r.too_many_errors > 0).collect();
     if !cascaded.is_empty() {
-        println!("\nrefusals that turned into more than one error (one note at the construct is the standard):");
+        println!(
+            "\nrefusals that turned into more than one error (one note at the construct is the standard):"
+        );
         for r in &cascaded {
             println!(
                 "  {}: {} errors, allowed {}",
@@ -612,7 +651,10 @@ pub fn cli(args: &[String]) -> i32 {
         }
     }
 
-    let regressed: Vec<&Report> = reports.iter().filter(|r| r.verdict == Verdict::Regressed).collect();
+    let regressed: Vec<&Report> = reports
+        .iter()
+        .filter(|r| r.verdict == Verdict::Regressed)
+        .collect();
     if !regressed.is_empty() {
         println!("\nmeasured worse than claimed:");
         for r in &regressed {
@@ -625,7 +667,10 @@ pub fn cli(args: &[String]) -> i32 {
         }
     }
 
-    let improved: Vec<&Report> = reports.iter().filter(|r| r.verdict == Verdict::Improved).collect();
+    let improved: Vec<&Report> = reports
+        .iter()
+        .filter(|r| r.verdict == Verdict::Improved)
+        .collect();
     if !improved.is_empty() {
         println!("\nmeasured better than claimed — the manifest is understating what works:");
         for r in &improved {
@@ -672,7 +717,10 @@ pub fn cli(args: &[String]) -> i32 {
             eprintln!("gap: cannot write manifest: {e}");
             return 2;
         }
-        println!("\nclaims rewritten from this measurement: {}", dir.join("gap.json").display());
+        println!(
+            "\nclaims rewritten from this measurement: {}",
+            dir.join("gap.json").display()
+        );
         return 0;
     }
 
@@ -681,7 +729,10 @@ pub fn cli(args: &[String]) -> i32 {
         eprintln!("gap: SVBOARD_GAP_REQUIRED is set but iverilog/vvp are missing");
         return 1;
     }
-    let crashed: Vec<&Report> = reports.iter().filter(|r| r.got.class == Class::Crashed).collect();
+    let crashed: Vec<&Report> = reports
+        .iter()
+        .filter(|r| r.got.class == Class::Crashed)
+        .collect();
     if !crashed.is_empty() {
         println!("\nthe engine crashed on these designs (a crash is a bug, not a gap):");
         for r in &crashed {
@@ -773,7 +824,10 @@ mod tests {
         let mine = side(&["GAP y=x"], &["queues are not modelled"], &[]);
         let oracle = side(&["GAP y=7"], &[], &[]);
         assert_eq!(classify(&mine, Some(&oracle)), Class::Refused);
-        assert!(Class::Refused < Class::Approximated, "the ordering is the ratchet");
+        assert!(
+            Class::Refused < Class::Approximated,
+            "the ordering is the ratchet"
+        );
         assert!(Class::Approximated < Class::Quietly);
     }
 
@@ -837,7 +891,10 @@ mod tests {
         };
         write_manifest(&dir, &m).unwrap();
         let back = read_manifest(&dir).unwrap();
-        assert_eq!(back.probes[0].file, "a.sv", "sorted so a diff reads as a change");
+        assert_eq!(
+            back.probes[0].file, "a.sv",
+            "sorted so a diff reads as a change"
+        );
         assert_eq!(back.probes[1].note, "dropped without a word");
         assert_eq!(back.probes[0].claim, Class::Refused);
         assert_eq!(back.probes[0].max_errors, 1);
@@ -850,7 +907,11 @@ mod tests {
         let m = read_manifest(&dir).expect("the committed manifest reads");
         assert!(m.probes.len() >= 40, "the first sweep lists them all");
         for p in &m.probes {
-            assert!(dir.join(&p.file).is_file(), "{} is listed but missing", p.file);
+            assert!(
+                dir.join(&p.file).is_file(),
+                "{} is listed but missing",
+                p.file
+            );
             assert!(!p.construct.is_empty(), "{} needs a construct name", p.file);
         }
         let mut names: Vec<&str> = m.probes.iter().map(|p| p.file.as_str()).collect();

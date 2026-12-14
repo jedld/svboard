@@ -134,7 +134,9 @@ pub fn write_traces<W: Write>(
         }
     }
     let set: HashMap<(usize, usize), ()> = want.iter().copied().map(|k| (k, ())).collect();
-    let mut d = Dump::begin(w.by_ref(), sim, time_unit(sim), &|sc, sid| set.contains_key(&(sc, sid)))?;
+    let mut d = Dump::begin(w.by_ref(), sim, time_unit(sim), &|sc, sid| {
+        set.contains_key(&(sc, sid))
+    })?;
     // Each trace's events are already in time order; merged and sorted once, the
     // stream comes out ordered for the whole capture.
     let mut evs: Vec<(i64, usize, usize, String)> = Vec::new();
@@ -144,12 +146,7 @@ pub fn write_traces<W: Write>(
             _ => continue,
         };
         for e in &t.ev {
-            evs.push((
-                e.t_fs,
-                sc,
-                t.loc.sig,
-                bits_of_snapshot(t.w, |i| e.v.bit(i)),
-            ));
+            evs.push((e.t_fs, sc, t.loc.sig, bits_of_snapshot(t.w, |i| e.v.bit(i))));
         }
     }
     evs.sort_by_key(|e| e.0);
@@ -207,11 +204,7 @@ impl<W: Write> Dump<W> {
             changes: 0,
         };
         writeln!(d.w, "$version svboard {} $end", crate::about::BUILD.version)?;
-        writeln!(
-            d.w,
-            "$timescale {} $end",
-            fmt_timescale(d.unit_fs.max(1))
-        )?;
+        writeln!(d.w, "$timescale {} $end", fmt_timescale(d.unit_fs.max(1)))?;
         writeln!(d.w, "$scope module {} $end", sim.scopes[sim.top].name)?;
         let mut vars: Vec<(String, usize)> = Vec::new();
         d.walk(sim, sim.top, include, &mut vars)?;
@@ -244,13 +237,7 @@ impl<W: Write> Dump<W> {
             if s.w == 1 {
                 writeln!(self.w, "$var wire 1 {} {} $end", id, s.name)?;
             } else {
-                writeln!(
-                    self.w,
-                    "$var wire [{}:0] {} {} $end",
-                    s.w - 1,
-                    id,
-                    s.name
-                )?;
+                writeln!(self.w, "$var wire [{}:0] {} {} $end", s.w - 1, id, s.name)?;
             }
             self.index.insert((sid, sig), self.vars.len());
             self.vars.push(Var {
@@ -403,9 +390,7 @@ pub fn resolve(sim: &Sim, name: &str) -> Found {
                 let sc_ = &sim.scopes[sc];
                 // a scope is spelled by its path, by its instance name, or by the
                 // tail of its path - all three are how people write them
-                sc_.path == pre
-                    || sc_.name == pre
-                    || sc_.path.ends_with(&format!(".{pre}"))
+                sc_.path == pre || sc_.name == pre || sc_.path.ends_with(&format!(".{pre}"))
             })
             .collect();
         // A prefix that matches no scope is not a license to fall back to an
@@ -792,7 +777,10 @@ pub fn read_str(text: &str) -> Result<FileWaves, String> {
 fn parse_range(text: &str) -> Option<(usize, usize)> {
     let inner = text.trim().trim_start_matches('[').trim_end_matches(']');
     let (a, b) = inner.split_once(':')?;
-    let (hi, lo) = (a.trim().parse::<usize>().ok()?, b.trim().parse::<usize>().ok()?);
+    let (hi, lo) = (
+        a.trim().parse::<usize>().ok()?,
+        b.trim().parse::<usize>().ok()?,
+    );
     Some(if hi >= lo { (hi, lo) } else { (lo, hi) })
 }
 
@@ -969,10 +957,7 @@ pub fn cli(args: &[String]) -> i32 {
                     if near.is_empty() {
                         eprintln!("✘ no signal {name:?} in {}", sim.scopes[sim.top].path);
                     } else {
-                        eprintln!(
-                            "✘ no signal {name:?}; nearest names: {}",
-                            near.join(", ")
-                        );
+                        eprintln!("✘ no signal {name:?}; nearest names: {}", near.join(", "));
                     }
                     return 1;
                 }
@@ -990,12 +975,9 @@ pub fn cli(args: &[String]) -> i32 {
         }
     };
     let unit = time_unit(sim);
-    let mut dump = match Dump::begin(
-        std::io::BufWriter::new(file),
-        sim,
-        unit,
-        &|sc, sid| set.contains_key(&(sc, sid)),
-    ) {
+    let mut dump = match Dump::begin(std::io::BufWriter::new(file), sim, unit, &|sc, sid| {
+        set.contains_key(&(sc, sid))
+    }) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("✘ cannot write {out}: {e}");
@@ -1003,18 +985,19 @@ pub fn cli(args: &[String]) -> i32 {
         }
     };
     let mut dl = Deltas::new();
-    let mut run = |sim: &mut Sim, dump: &mut Dump<std::io::BufWriter<std::fs::File>>| -> io::Result<()> {
-        // the starting state is written too: a reader with no initial values shows
-        // blank rows until the first change
-        dl.sample(sim, 0, &want, dump)?;
-        while sim.cycles < cycles as u64 && sim.clk_sig != usize::MAX {
-            sim.step_half();
-            dl.sample(sim, sim.time_fs_i64(), &want, dump)?;
-            sim.step_half();
-            dl.sample(sim, sim.time_fs_i64(), &want, dump)?;
-        }
-        Ok(())
-    };
+    let mut run =
+        |sim: &mut Sim, dump: &mut Dump<std::io::BufWriter<std::fs::File>>| -> io::Result<()> {
+            // the starting state is written too: a reader with no initial values shows
+            // blank rows until the first change
+            dl.sample(sim, 0, &want, dump)?;
+            while sim.cycles < cycles as u64 && sim.clk_sig != usize::MAX {
+                sim.step_half();
+                dl.sample(sim, sim.time_fs_i64(), &want, dump)?;
+                sim.step_half();
+                dl.sample(sim, sim.time_fs_i64(), &want, dump)?;
+            }
+            Ok(())
+        };
     if let Err(e) = run(sim, &mut dump) {
         eprintln!("✘ cannot write {out}: {e}");
         let _ = dump.finish();
@@ -1042,9 +1025,9 @@ pub fn cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lexer;
     use crate::parser;
     use crate::sim::Loc;
-    use crate::lexer;
 
     fn sim_of(src: &str, top: &str) -> Sim {
         let design = parser::Parser::new(lexer::tokenize(src), "v.sv").parse_design();
@@ -1105,7 +1088,11 @@ mod tests {
     #[test]
     fn the_header_declares_the_time_unit_that_the_numbers_use() {
         let sim = sim_of(COUNTER, "cnt");
-        assert_eq!(time_unit(&sim), 1_000_000, "no timescale means the engine's ns");
+        assert_eq!(
+            time_unit(&sim),
+            1_000_000,
+            "no timescale means the engine's ns"
+        );
         assert_eq!(fmt_timescale(1_000_000), "1 ns");
         assert_eq!(fmt_timescale(10_000), "10 ps");
         assert_eq!(fmt_timescale(1), "1 fs");
@@ -1161,7 +1148,10 @@ mod tests {
             stream(&text).into_iter().map(|(_, id)| id).collect();
         assert!(!used.is_empty(), "the run wrote nothing:\n{text}");
         for id in &used {
-            assert!(declared.contains(id), "{id} is in the stream but not declared:\n{text}");
+            assert!(
+                declared.contains(id),
+                "{id} is in the stream but not declared:\n{text}"
+            );
         }
     }
 
@@ -1175,8 +1165,14 @@ mod tests {
         assert!(text.contains("$enddefinitions $end"), "{text}");
         let q = var_ident(&text, "q");
         let clk = var_ident(&text, "clk");
-        assert!(text.contains(&format!("$var wire [7:0] {q} q $end")), "{text}");
-        assert!(text.contains(&format!("$var wire 1 {clk} clk $end")), "{text}");
+        assert!(
+            text.contains(&format!("$var wire [7:0] {q} q $end")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("$var wire 1 {clk} clk $end")),
+            "{text}"
+        );
         // a vector change is `b<bits> <ident>`; a scalar is the bare digit against
         // the ident with no space, which is the part readers get picky about
         let st = stream(&text);
@@ -1185,7 +1181,8 @@ mod tests {
             "no vector change for q: {st:?}"
         );
         assert!(
-            st.iter().any(|(v, id)| *id == clk && (v == "0" || v == "1")),
+            st.iter()
+                .any(|(v, id)| *id == clk && (v == "0" || v == "1")),
             "no scalar change for clk: {st:?}"
         );
         assert!(
@@ -1202,10 +1199,7 @@ mod tests {
         let text = dump_all(&mut sim, 2);
         let q = var_ident(&text, "q");
         let clk = var_ident(&text, "clk");
-        let q_lines = stream(&text)
-            .into_iter()
-            .filter(|(_, id)| *id == q)
-            .count();
+        let q_lines = stream(&text).into_iter().filter(|(_, id)| *id == q).count();
         // `q` here is an unassigned register, so it starts unknown and four-state
         // arithmetic keeps it unknown: it is written *once*, at the start, and not
         // again for the whole run. That is the claim this test exists for - a
@@ -1217,7 +1211,10 @@ mod tests {
             .into_iter()
             .filter(|(_, id)| *id == clk)
             .count();
-        assert_eq!(clk_lines, 5, "the clock is written once at the start, then twice a cycle for two cycles: {text}");
+        assert_eq!(
+            clk_lines, 5,
+            "the clock is written once at the start, then twice a cycle for two cycles: {text}"
+        );
         assert!(
             text.contains("bxxxxxxxx"),
             "an unassigned register is exported as unknown: {text}"
@@ -1273,7 +1270,9 @@ mod tests {
             "top",
         );
         // a fully qualified name is exact
-        assert!(matches!(resolve(&sim, "top.u_a.q"), Found::One(sc, _) if sim.scopes[sc].path == "top.u_a"));
+        assert!(
+            matches!(resolve(&sim, "top.u_a.q"), Found::One(sc, _) if sim.scopes[sc].path == "top.u_a")
+        );
         // a bare name inside one instance is what a user types, and means it
         assert!(matches!(resolve(&sim, "a"), Found::One(sc, _) if sc == sim.top));
         // a name in two instances is not guessed at: the caller gets the choices
@@ -1287,12 +1286,17 @@ mod tests {
         }
         // a scope may be spelled by path, by instance name, or by the tail of the
         // path - all three are how people write them, and all three are unambiguous
-        let core = (0..sim.scopes.len()).find(|&i| sim.scopes[i].name == "u_a").expect("u_a");
+        let core = (0..sim.scopes.len())
+            .find(|&i| sim.scopes[i].name == "u_a")
+            .expect("u_a");
         assert_eq!(
             resolve(&sim, &format!("{}.q", sim.scopes[core].path)),
             Found::One(core, sim.scopes[core].signals["q"])
         );
-        assert_eq!(resolve(&sim, "u_a.q"), Found::One(core, sim.scopes[core].signals["q"]));
+        assert_eq!(
+            resolve(&sim, "u_a.q"),
+            Found::One(core, sim.scopes[core].signals["q"])
+        );
         // a prefix that matches no scope answers with the spellings that do,
         // rather than quietly picking one of the hits
         match resolve(&sim, "no_such_scope.q") {
@@ -1420,11 +1424,7 @@ mod tests {
             .arg(&exe)
             .output()
             .expect("vvp runs");
-        assert!(
-            r.status.success(),
-            "{}",
-            String::from_utf8_lossy(&r.stderr)
-        );
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
         std::fs::read_to_string(&vvp_out).ok()
     }
 
@@ -1442,10 +1442,7 @@ mod tests {
 
         // svboard: the same design, the same number of clock cycles
         let mine = dir.join("svboard.vcd");
-        let mut sim = sim_of(
-            &std::fs::read_to_string(&dut).unwrap(),
-            "cnt",
-        );
+        let mut sim = sim_of(&std::fs::read_to_string(&dut).unwrap(), "cnt");
         let want: Vec<(usize, usize)> = (0..sim.scopes.len())
             .flat_map(|sc| {
                 sim.scopes[sc]
@@ -1487,10 +1484,16 @@ mod tests {
         // difference, so known values are compared as numbers
         for name in ["clk", "q"] {
             let (ta, tb) = (
-                a.get(name).unwrap_or_else(|| panic!("no {name} in Icarus's file:\n{icarus}")),
-                b.get(name).unwrap_or_else(|| panic!("no {name} in ours:\n{ours}")),
+                a.get(name)
+                    .unwrap_or_else(|| panic!("no {name} in Icarus's file:\n{icarus}")),
+                b.get(name)
+                    .unwrap_or_else(|| panic!("no {name} in ours:\n{ours}")),
             );
-            assert_eq!(ta.len(), tb.len(), "{name}: change counts differ\n{ta:?}\n{tb:?}");
+            assert_eq!(
+                ta.len(),
+                tb.len(),
+                "{name}: change counts differ\n{ta:?}\n{tb:?}"
+            );
             for (x, y) in ta.iter().zip(tb) {
                 // leading zeros are a formatting choice, not a value: `b00000001`
                 // and `b1` are the same number, and the two writers pad
@@ -1498,13 +1501,25 @@ mod tests {
                 let norm = |s: &str| -> String {
                     if s.chars().all(|c| c.is_ascii_digit()) {
                         let t = s.trim_start_matches('0');
-                        if t.is_empty() { "0".to_string() } else { t.to_string() }
+                        if t.is_empty() {
+                            "0".to_string()
+                        } else {
+                            t.to_string()
+                        }
                     } else {
                         s.to_string()
                     }
                 };
-                assert_eq!(x.0, y.0, "{name} changed at different times: {ta:?} vs {tb:?}");
-                assert_eq!(norm(&x.1), norm(&y.1), "{name} differs at t={}: {x:?} vs {y:?}", x.0);
+                assert_eq!(
+                    x.0, y.0,
+                    "{name} changed at different times: {ta:?} vs {tb:?}"
+                );
+                assert_eq!(
+                    norm(&x.1),
+                    norm(&y.1),
+                    "{name} differs at t={}: {x:?} vs {y:?}",
+                    x.0
+                );
             }
         }
     }
@@ -1538,7 +1553,9 @@ mod tests {
         // the row prints a value, not a level, from a file we did not write
         let shown = q.show_at(f.t1_fs).unwrap_or_default();
         assert!(
-            shown.starts_with("8'b") || shown.starts_with("8'h") || shown.chars().all(|c| c.is_ascii_digit()),
+            shown.starts_with("8'b")
+                || shown.starts_with("8'h")
+                || shown.chars().all(|c| c.is_ascii_digit()),
             "{shown:?} should be a value"
         );
         assert!(f.unit_fs > 0 && f.t1_fs > f.t0_fs, "times are real");
@@ -1557,7 +1574,12 @@ mod tests {
         let text = dump_all(&mut sim, 3);
         let f = read_str(&text).expect("reads back");
         assert_eq!(f.unit_fs, 1_000_000);
-        assert_eq!(f.traces.len(), 2, "{:?}", f.vars.iter().map(|v| v.name.as_str()).collect::<Vec<_>>());
+        assert_eq!(
+            f.traces.len(),
+            2,
+            "{:?}",
+            f.vars.iter().map(|v| v.name.as_str()).collect::<Vec<_>>()
+        );
         assert!(f.notes.is_empty(), "{:?}", f.notes);
         // what the reader found has to be what the raw text says
         let raw = read_vcd(&text);
@@ -1566,11 +1588,10 @@ mod tests {
             let want = raw
                 .get(&leaf)
                 .unwrap_or_else(|| panic!("{} missing from the raw parse", t.name));
-            let got: Vec<(i64, String)> = t
-                .ev
-                .iter()
-                .map(|e| (e.t_fs, bits_of_snapshot(t.w, |i| e.v.bit(i))))
-                .collect();
+            let got: Vec<(i64, String)> =
+                t.ev.iter()
+                    .map(|e| (e.t_fs, bits_of_snapshot(t.w, |i| e.v.bit(i))))
+                    .collect();
             let want: Vec<(i64, String)> = want
                 .iter()
                 .map(|(t, v)| (*t * f.unit_fs, v.clone()))
@@ -1615,16 +1636,23 @@ b00000101 #
 "#;
         let mut f = read_str(text).expect("parses");
         assert_eq!(
-            f.unit_fs,
-            1_000_000,
+            f.unit_fs, 1_000_000,
             "the finer of 1s / 1ns is the unit the numbers are in: {:?}",
             f.unit_fs
         );
         let names: Vec<&str> = f.traces.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, vec!["tb.clk", "tb.dut.q", "tb.dut.mem[3]"], "{names:?}");
+        assert_eq!(
+            names,
+            vec!["tb.clk", "tb.dut.q", "tb.dut.mem[3]"],
+            "{names:?}"
+        );
         assert_eq!(f.traces[1].w, 8);
         assert_eq!(f.t1_fs, crate::waves::t_fs(20.0));
-        assert_eq!(f.traces[2].ev.len(), 1, "an array element keeps its own row");
+        assert_eq!(
+            f.traces[2].ev.len(),
+            1,
+            "an array element keeps its own row"
+        );
         // A row read from a file carries a width and a value, so it prints a value
         // under exactly the panel's own base rules - Auto is decimal for a row this
         // wide - and asking for hex gets hex. It never degrades into the
@@ -1677,20 +1705,23 @@ b0000 "
             "a net left floating in the file is drawn as a float row, not a low one"
         );
         // and the row's last word, like any other row's
-        assert_eq!(fr.level_now(), Some(crate::waves::Level::High), "`1!` at #5");
+        assert_eq!(
+            fr.level_now(),
+            Some(crate::waves::Level::High),
+            "`1!` at #5"
+        );
         let n = &f.traces[1];
-        assert_eq!(n.show_at(crate::waves::t_fs(0.0)).as_deref(), Some("4'b10zx"));
+        assert_eq!(
+            n.show_at(crate::waves::t_fs(0.0)).as_deref(),
+            Some("4'b10zx")
+        );
         assert_eq!(n.level_now(), Some(crate::waves::Level::Low));
     }
 
     #[test]
     fn a_signal_that_is_not_declared_is_not_written() {
         let mut sim = sim_of(COUNTER, "cnt");
-        let q = sim.scopes[sim.top]
-            .signals
-            .get("q")
-            .copied()
-            .expect("q");
+        let q = sim.scopes[sim.top].signals.get("q").copied().expect("q");
         let clk = sim.scopes[sim.top]
             .signals
             .get("clk")
@@ -1703,9 +1734,19 @@ b0000 "
             assert_eq!(d.vars().len(), 1);
             // asking for an undeclared signal says no rather than corrupting the
             // stream with a name no reader knows
-            let clk_v = bits(&sim.read(&Loc { sig: clk, path: vec![], lo: 0, w: 1 }));
+            let clk_v = bits(&sim.read(&Loc {
+                sig: clk,
+                path: vec![],
+                lo: 0,
+                w: 1,
+            }));
             assert!(!d.change(0, sim.top, clk, &clk_v).unwrap());
-            let q_v = bits(&sim.read(&Loc { sig: q, path: vec![], lo: 0, w: 8 }));
+            let q_v = bits(&sim.read(&Loc {
+                sig: q,
+                path: vec![],
+                lo: 0,
+                w: 8,
+            }));
             assert!(d.change(0, sim.top, q, &q_v).unwrap());
             d.finish().unwrap();
         }
@@ -1719,5 +1760,4 @@ b0000 "
             "the one change names the ident the header declared: {text}"
         );
     }
-
 }

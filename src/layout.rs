@@ -35,7 +35,10 @@ pub fn value_text(v: &Val, cols: usize, lines: usize) -> ValueText {
     let full = v.fmt_auto();
     let cols = cols.clamp(4, 200);
     if v.bits.len() < VALUE_WRAP_FROM || lines < 1 {
-        return ValueText { lines: vec![full], hidden: None };
+        return ValueText {
+            lines: vec![full],
+            hidden: None,
+        };
     }
     let (head, digits) = split_radix(&full);
     let chars: Vec<char> = digits.chars().collect();
@@ -51,7 +54,11 @@ pub fn value_text(v: &Val, cols: usize, lines: usize) -> ValueText {
         let take = if out.is_empty() { first_cols } else { cols };
         let take = take.min(cols);
         let chunk: String = chars[i..(i + take).min(chars.len())].iter().collect();
-        out.push(if out.is_empty() { format!("{head}{chunk}") } else { chunk });
+        out.push(if out.is_empty() {
+            format!("{head}{chunk}")
+        } else {
+            chunk
+        });
         i += take;
     }
     if i < chars.len() {
@@ -60,9 +67,15 @@ pub fn value_text(v: &Val, cols: usize, lines: usize) -> ValueText {
         let last = out.len() - 1;
         let keep: String = out[last].chars().take(cols - 1).collect();
         out[last] = format!("{keep}…");
-        return ValueText { lines: out, hidden: Some(full) };
+        return ValueText {
+            lines: out,
+            hidden: Some(full),
+        };
     }
-    ValueText { lines: out, hidden: None }
+    ValueText {
+        lines: out,
+        hidden: None,
+    }
 }
 
 /// The `128'h` in front of a number, and the digits that follow it. A bare run of bits
@@ -342,9 +355,7 @@ pub fn place_pills(spec: &[PillSpec], field: &LabelField, sheet: [f32; 4]) -> Ve
 pub fn pill_at(pills: &[(usize, [f32; 4])], at: Pos) -> Option<usize> {
     pills
         .iter()
-        .find(|(_, r)| {
-            at.x >= r[0] && at.x <= r[2] && at.y >= r[1] && at.y <= r[3]
-        })
+        .find(|(_, r)| at.x >= r[0] && at.x <= r[2] && at.y >= r[1] && at.y <= r[3])
         .map(|(i, _)| *i)
 }
 
@@ -540,7 +551,8 @@ fn grid_box(sizes: &[(f32, f32)], cols: usize, gx: f32, edge: f32, p: &Params) -
         row_h[i / cols] = row_h[i / cols].max(ch);
     }
     let w = col_w.iter().sum::<f32>() + gx * (cols - 1) as f32 + gx.max(edge) + edge;
-    let h = row_h.iter().sum::<f32>() + p.gap * (rows - 1) as f32
+    let h = row_h.iter().sum::<f32>()
+        + p.gap * (rows - 1) as f32
         + HEADER
         + (p.inner_pad + 4.0)
         + (p.inner_pad + 4.0);
@@ -1428,10 +1440,7 @@ fn cross_wires(
                     (rx + lx) / 2.0,
                 )
             } else {
-                (
-                    vec![src, tgt],
-                    (src.x + tgt.x) / 2.0 + lane - 6.0,
-                )
+                (vec![src, tgt], (src.x + tgt.x) / 2.0 + lane - 6.0)
             };
             // A net that crosses scopes is drawn in the channels of the scope its target
             // sits in — and the mid-channel route above runs straight along them, which
@@ -1739,8 +1748,12 @@ impl Occ {
 /// something standing between two pins, and its children *are* in the way. So a chip
 /// inside a generate block is filed under the scope that owns the wiring instead.
 fn scope_blockers(sim: &Sim, lay: &Layout) -> HashMap<usize, Vec<[f32; 4]>> {
-    let gens: std::collections::HashSet<usize> =
-        lay.boxes.iter().filter(|b| b.is_gen).map(|b| b.scope).collect();
+    let gens: std::collections::HashSet<usize> = lay
+        .boxes
+        .iter()
+        .filter(|b| b.is_gen)
+        .map(|b| b.scope)
+        .collect();
     let mut out: HashMap<usize, Vec<[f32; 4]>> = HashMap::new();
     for b in &lay.boxes {
         if b.is_gen {
@@ -1876,7 +1889,10 @@ fn channels_x(obs: &[[f32; 4]], frame: &[f32; 4], want: f32, pitch: f32, lane: f
         }
     }
     out.sort_by(|a, b| {
-        (a - want).abs().total_cmp(&(b - want).abs()).then(a.total_cmp(b))
+        (a - want)
+            .abs()
+            .total_cmp(&(b - want).abs())
+            .then(a.total_cmp(b))
     });
     out.truncate(14);
     out
@@ -1909,7 +1925,10 @@ fn rails_y(obs: &[[f32; 4]], frame: &[f32; 4], mid: f32, pitch: f32, lane: f32) 
         }
     }
     out.sort_by(|a, b| {
-        (a - mid).abs().total_cmp(&(b - mid).abs()).then(a.total_cmp(b))
+        (a - mid)
+            .abs()
+            .total_cmp(&(b - mid).abs())
+            .then(a.total_cmp(b))
     });
     out.truncate(8);
     out
@@ -1985,12 +2004,7 @@ fn wire_path(src: Pos, tgt: Pos, want: f32, c: &Route<'_>) -> Vec<Pos> {
     let xs = channels_x(c.obs, c.frame, want, c.pitch, c.lane);
     for x in xs.iter().take(12) {
         offer(
-            vec![
-                src,
-                Pos { x: *x, y: src.y },
-                Pos { x: *x, y: tgt.y },
-                tgt,
-            ],
+            vec![src, Pos { x: *x, y: src.y }, Pos { x: *x, y: tgt.y }, tgt],
             &mut best,
         );
     }
@@ -2080,11 +2094,17 @@ fn junction_dots(lay: &mut Layout) {
     let mut seen: Vec<Pos> = lay.dots.iter().map(|d| d.pos).collect();
     let mut tried: Vec<Pos> = Vec::new();
     for (p, net, wi) in verts {
-        if tried.iter().any(|q| (q.x - p.x).abs() < 0.5 && (q.y - p.y).abs() < 0.5) {
+        if tried
+            .iter()
+            .any(|q| (q.x - p.x).abs() < 0.5 && (q.y - p.y).abs() < 0.5)
+        {
             continue;
         }
         tried.push(p);
-        if seen.iter().any(|q| (q.x - p.x).abs() < 2.0 && (q.y - p.y).abs() < 2.0) {
+        if seen
+            .iter()
+            .any(|q| (q.x - p.x).abs() < 2.0 && (q.y - p.y).abs() < 2.0)
+        {
             continue;
         }
         // How many directions this net leaves the point in, and how many of its traces
@@ -2209,7 +2229,10 @@ fn hash_color(k: &str) -> usize {
 /// manifest listed by mistake. A label is allowed to come out empty; the window is not
 /// allowed to die over it.
 fn pname_net(sim: &Sim, l: &Loc) -> String {
-    sim.sigs.get(l.sig).map(|s| s.name.clone()).unwrap_or_default()
+    sim.sigs
+        .get(l.sig)
+        .map(|s| s.name.clone())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -2229,10 +2252,19 @@ mod tests {
             "each line keeps its column budget: {:?}",
             t.lines
         );
-        assert_eq!(t.lines.len(), 3, "the digits fit in three short lines: {:?}", t.lines);
+        assert_eq!(
+            t.lines.len(),
+            3,
+            "the digits fit in three short lines: {:?}",
+            t.lines
+        );
         assert_eq!(t.hidden, None, "it fits, so nothing is hidden");
         // read the lines back together and they are still the same number
-        let joined: String = t.lines.iter().map(|l| l.split("'h").nth(1).unwrap_or(l)).collect();
+        let joined: String = t
+            .lines
+            .iter()
+            .map(|l| l.split("'h").nth(1).unwrap_or(l))
+            .collect();
         assert_eq!(
             joined,
             format!("{:016X}", 0xdead_beef_c0de_1234_i128),
@@ -2247,7 +2279,10 @@ mod tests {
     /// pointer — the board says "there is more", it does not pretend the bus is short.
     #[test]
     fn a_value_that_will_not_fit_elides_and_keeps_the_whole_text() {
-        let v = Val { bits: vec![crate::logic4::Bit::X; 128], signed: false };
+        let v = Val {
+            bits: vec![crate::logic4::Bit::X; 128],
+            signed: false,
+        };
         let t = value_text(&v, 12, 4);
         assert_eq!(t.lines.len(), 4, "{:?}", t.lines);
         assert!(
@@ -2270,7 +2305,12 @@ mod tests {
         // shortened, and what was left out is still available to the pointer
         let wide = Val::from_i128(0xdead_beef, 32);
         let one = value_text(&wide, 6, 1);
-        assert_eq!(one.lines.len(), 1, "one line was asked for: {:?}", one.lines);
+        assert_eq!(
+            one.lines.len(),
+            1,
+            "one line was asked for: {:?}",
+            one.lines
+        );
         assert!(one.lines[0].ends_with('…'), "{:?}", one.lines);
         assert_eq!(one.hidden.as_deref(), Some(wide.fmt_auto().as_str()));
     }
@@ -2444,12 +2484,28 @@ mod tests {
         let (sim, _) = layout(&Params::default());
         for sig in [usize::MAX, 999] {
             assert_eq!(
-                pname_net(&sim, &Loc { sig, path: vec![], lo: 0, w: 1 }),
+                pname_net(
+                    &sim,
+                    &Loc {
+                        sig,
+                        path: vec![],
+                        lo: 0,
+                        w: 1
+                    }
+                ),
                 "",
                 "signal index {sig}"
             );
         }
-        let name = pname_net(&sim, &Loc { sig: 0, path: vec![], lo: 0, w: 1 });
+        let name = pname_net(
+            &sim,
+            &Loc {
+                sig: 0,
+                path: vec![],
+                lo: 0,
+                w: 1,
+            },
+        );
         assert!(!name.is_empty(), "a real location still names its signal");
     }
 
@@ -2657,7 +2713,11 @@ endmodule
     #[test]
     fn the_grid_column_count_follows_the_target_aspect_not_just_the_child_count() {
         let p = Params::default(); // aspect 1.4 out of the box
-        assert_eq!(grid_cols(12), 4, "the count-only rule gives 12 four columns");
+        assert_eq!(
+            grid_cols(12),
+            4,
+            "the count-only rule gives 12 four columns"
+        );
         let tall = vec![(220.0f32, 900.0f32); 12];
         let wide = vec![(900.0, 220.0f32); 12];
         let c_tall = best_cols(&tall, 12, 60.0, 110.0, &p);
@@ -2737,7 +2797,9 @@ endmodule
         sim.build("simple_logic_unit");
         let lay = build_layout(&sim, &Params::default());
         assert!(
-            lay.wires.iter().any(|w| w.width == 8 && w.label == "input1"),
+            lay.wires
+                .iter()
+                .any(|w| w.width == 8 && w.label == "input1"),
             "the 8-bit input is drawn as if it were one wire: {:?}",
             lay.wires
                 .iter()
@@ -2798,7 +2860,11 @@ endmodule
             .expect("n is wired up")
             .net_sig;
         let traces: Vec<&WireNode> = lay.wires.iter().filter(|w| w.net_sig == n).collect();
-        assert_eq!(traces.len(), 3, "n feeds three cells, so three traces are drawn");
+        assert_eq!(
+            traces.len(),
+            3,
+            "n feeds three cells, so three traces are drawn"
+        );
         // All three leave the same pin: that point is where one net branches into three,
         // so it is a connection and carries a dot.
         let src = traces[0].pts[0];
@@ -3250,8 +3316,4 @@ endmodule
             left - inp.pos.x
         );
     }
-
-
-
-
 }

@@ -126,9 +126,9 @@ pub enum CaseKind {
 #[derive(Clone, Debug)]
 pub enum Stmt {
     Seq(Vec<Stmt>),
-    Assign(Expr, Expr, bool), // lhs, rhs, blocking
+    Assign(Expr, Expr, bool),              // lhs, rhs, blocking
     DelayedAssign(Expr, Expr, bool, Expr), // lhs, rhs, blocking, intra-assignment delay
-    Delay(Expr, Box<Stmt>), // statement delay
+    Delay(Expr, Box<Stmt>),                // statement delay
     If(Expr, Box<Stmt>, Option<Box<Stmt>>),
     Case {
         expr: Expr,
@@ -153,8 +153,12 @@ pub enum Stmt {
     Block(String, Vec<Stmt>),
     /// Block-level variable declaration (`begin int g; logic [3:0] v = 1; ...`
     /// end). Executed as a local-variable definition in the enclosing scope.
+    /// `dir` carries a non-ANSI port or function/task formal direction
+    /// (`input [39:0] data;` declared inside a function body): "input",
+    /// "output" or "inout"; `None` for a plain block local.
     Decl {
         vars: Vec<(String, Option<Expr>)>,
+        dir: Option<String>,
     },
     Call(String, Vec<Expr>),
     Empty,

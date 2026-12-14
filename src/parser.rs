@@ -71,6 +71,75 @@ fn refs_name(e: &Expr, name: &str) -> bool {
     }
 }
 
+/// True if the expression *calls* `name` as a function anywhere in it — the
+/// recursion check for a function body. A bare name reference is not a call:
+/// the clog2 idiom (`for (clog2 = 0; value > 0; clog2 = clog2 + 1)`) uses the
+/// function's own name as its loop variable without recursing, and `refs_name`
+/// would call that recursion — the body interpreter runs it fine.
+fn calls_name(e: &Expr, name: &str) -> bool {
+    match e {
+        Expr::Call(n, args) => n == name || args.iter().any(|a| calls_name(a, name)),
+        Expr::Field(a, _) | Expr::Unary(_, a) | Expr::PostOp(_, a) => calls_name(a, name),
+        Expr::Index(a, b)
+        | Expr::Bin(_, a, b)
+        | Expr::Part(a, b, _)
+        | Expr::Cast(a, b)
+        | Expr::Repeat(a, b) => calls_name(a, name) || calls_name(b, name),
+        Expr::Range(a, b, c) | Expr::Ternary(a, b, c) => {
+            calls_name(a, name) || calls_name(b, name) || calls_name(c, name)
+        }
+        Expr::Concat(v) => v.iter().any(|a| calls_name(a, name)),
+        Expr::Scoped(v) => v.iter().any(|p| p == name),
+        _ => false,
+    }
+}
+
+/// Statement-level [`calls_name`]: mirrors [`stmt_refs_name`], but only a call
+/// counts. The left-hand side of an assignment is not looked at, same as there:
+/// naming the function there is the return-value assignment, not a call.
+fn stmt_calls_name(s: &Stmt, name: &str) -> bool {
+    match s {
+        Stmt::Empty => false,
+        Stmt::Seq(v) | Stmt::Block(_, v) => v.iter().any(|s| stmt_calls_name(s, name)),
+        Stmt::Assign(_, r, _) => calls_name(r, name),
+        Stmt::DelayedAssign(_, r, _, d) => calls_name(r, name) || calls_name(d, name),
+        Stmt::Delay(d, s) => calls_name(d, name) || stmt_calls_name(s, name),
+        Stmt::If(c, t, e) => {
+            calls_name(c, name)
+                || stmt_calls_name(t, name)
+                || e.as_ref().is_some_and(|e| stmt_calls_name(e, name))
+        }
+        Stmt::Case {
+            expr,
+            items,
+            default,
+            ..
+        } => {
+            calls_name(expr, name)
+                || items.iter().any(|(vals, s)| {
+                    vals.iter().any(|v| calls_name(v, name)) || stmt_calls_name(s, name)
+                })
+                || default.as_ref().is_some_and(|d| stmt_calls_name(d, name))
+        }
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            init.as_ref().is_some_and(|i| calls_name(i, name))
+                || calls_name(cond, name)
+                || calls_name(step, name)
+                || stmt_calls_name(body, name)
+        }
+        Stmt::Decl { vars, .. } => vars
+            .iter()
+            .any(|(_, i)| i.as_ref().is_some_and(|i| calls_name(i, name))),
+        Stmt::Call(n, args) => n == name || args.iter().any(|a| calls_name(a, name)),
+    }
+}
+
 /// A statement shape the function-body interpreter can run: no delays, no event
 /// control, no call statements, and assignments only to plain names — the
 /// function's own return value, a formal or a local. Nested statements inherit
@@ -80,9 +149,7 @@ fn fn_body_stmt_ok(s: &Stmt) -> bool {
         Stmt::Empty => true,
         Stmt::Seq(v) | Stmt::Block(_, v) => v.iter().all(fn_body_stmt_ok),
         Stmt::Decl { .. } => true,
-        Stmt::If(_, t, e) => {
-            fn_body_stmt_ok(t) && e.as_ref().is_none_or(|e| fn_body_stmt_ok(e))
-        }
+        Stmt::If(_, t, e) => fn_body_stmt_ok(t) && e.as_ref().is_none_or(|e| fn_body_stmt_ok(e)),
         Stmt::Case { items, default, .. } => {
             items.iter().all(|(_, s)| fn_body_stmt_ok(s))
                 && default.as_ref().is_none_or(|d| fn_body_stmt_ok(d))
@@ -143,7 +210,7 @@ fn stmt_refs_name(s: &Stmt, name: &str) -> bool {
                 || refs_name(step, name)
                 || stmt_refs_name(body, name)
         }
-        Stmt::Decl { vars } => vars
+        Stmt::Decl { vars, .. } => vars
             .iter()
             .any(|(_, i)| i.as_ref().is_some_and(|i| refs_name(i, name))),
         Stmt::Call(n, args) => n == name || args.iter().any(|a| refs_name(a, name)),
@@ -283,9 +350,15 @@ fn parse_timescale(directive: &str) -> Result<TimeScale, String> {
             }
         }
     }
-    let scale = body.split_once('/').and_then(|(unit, precision)| {
-        Some(TimeScale { unit_fs: component(unit)?, precision_fs: component(precision)? })
-    }).filter(|scale| scale.precision_fs <= scale.unit_fs);
+    let scale = body
+        .split_once('/')
+        .and_then(|(unit, precision)| {
+            Some(TimeScale {
+                unit_fs: component(unit)?,
+                precision_fs: component(precision)?,
+            })
+        })
+        .filter(|scale| scale.precision_fs <= scale.unit_fs);
     scale.ok_or_else(|| format!("invalid `timescale directive: {directive}"))
 }
 
@@ -364,9 +437,7 @@ fn stmt_needs_time(st: &Stmt) -> bool {
         Stmt::Delay(d, _) => !is_zero_delay(d),
         Stmt::DelayedAssign(_, _, _, d) => !matches!(d, Expr::Num(t) if t == "0"),
         Stmt::Seq(v) | Stmt::Block(_, v) => v.iter().any(stmt_needs_time),
-        Stmt::If(_, t, e) => {
-            stmt_needs_time(t) || e.as_ref().is_some_and(|e| stmt_needs_time(e))
-        }
+        Stmt::If(_, t, e) => stmt_needs_time(t) || e.as_ref().is_some_and(|e| stmt_needs_time(e)),
         Stmt::Case { items, default, .. } => {
             items.iter().any(|(_, s)| stmt_needs_time(s))
                 || default.as_ref().is_some_and(|d| stmt_needs_time(d))
@@ -913,13 +984,16 @@ impl<'a> Parser<'a> {
             ));
         }
         let (items, typedefs) = self.extract_typedefs(raw_items);
-        let tasks: std::collections::HashMap<String, (Stmt, Vec<Formal>)> = items.iter().filter_map(|item| {
-            if let GenItem::Task(name, body, formals) = item {
-                Some((name.clone(), (body.clone(), formals.clone())))
-            } else {
-                None
-            }
-        }).collect();
+        let tasks: std::collections::HashMap<String, (Stmt, Vec<Formal>)> = items
+            .iter()
+            .filter_map(|item| {
+                if let GenItem::Task(name, body, formals) = item {
+                    Some((name.clone(), (body.clone(), formals.clone())))
+                } else {
+                    None
+                }
+            })
+            .collect();
         let mut items = items;
         for item in &mut items {
             self.expand_task_item(item, &tasks);
@@ -942,7 +1016,11 @@ impl<'a> Parser<'a> {
             .into_iter()
             .filter(|it| !matches!(it, GenItem::Decl { kind, .. } if kind.starts_with("port:")))
             .collect();
-        items.extend(self.simulation_warnings.drain(..).map(GenItem::SimulationWarning));
+        items.extend(
+            self.simulation_warnings
+                .drain(..)
+                .map(GenItem::SimulationWarning),
+        );
         ModuleDef {
             name,
             timescale,
@@ -1202,7 +1280,7 @@ impl<'a> Parser<'a> {
             self.eat_kw("automatic");
             self.eat_kw("static");
             let name = self.word_string().unwrap_or_default();
-            let formals = self.parse_formals();
+            let mut formals = self.parse_formals();
             self.eat(";");
             let mut body = Vec::new();
             while self.peek().is_some() && !self.is_kw("endtask") {
@@ -1213,6 +1291,25 @@ impl<'a> Parser<'a> {
                 }
             }
             self.eat_kw("endtask");
+            // Non-ANSI formals: the direction declarations in the body are the
+            // parameter list, the same way a function's are.
+            if formals.is_empty() {
+                for st in body.iter() {
+                    if let Stmt::Decl {
+                        vars: dv,
+                        dir: Some(d),
+                    } = st
+                    {
+                        for (n, _) in dv {
+                            formals.push(Formal {
+                                name: n.clone(),
+                                dir: d.clone(),
+                                ty: None,
+                            });
+                        }
+                    }
+                }
+            }
             return Some(GenItem::Task(name, Stmt::Seq(body), formals));
         }
         if self.is_kw("function") {
@@ -1226,7 +1323,7 @@ impl<'a> Parser<'a> {
                 Some(self.parse_type())
             };
             let name = self.word_string().unwrap_or_default();
-            let formals = self.parse_formals();
+            let mut formals = self.parse_formals();
             self.eat(";");
             let mut rets: Vec<Expr> = Vec::new();
             let mut stmts: Vec<Stmt> = Vec::new();
@@ -1249,6 +1346,28 @@ impl<'a> Parser<'a> {
                 }
             }
             self.eat_kw("endfunction");
+            // Non-ANSI formals: the `input [39:0] data;`-style declarations in
+            // the body are the parameter list. They stay in the body as well —
+            // the declaration re-runs per call and keeps a formal's binding (an
+            // initializer-less declaration uses entry-or-insert), while the
+            // plain locals (`integer i;`) still get theirs.
+            if formals.is_empty() {
+                for st in stmts.iter() {
+                    if let Stmt::Decl {
+                        vars: dv,
+                        dir: Some(d),
+                    } = st
+                    {
+                        for (n, _) in dv {
+                            formals.push(Formal {
+                                name: n.clone(),
+                                dir: d.clone(),
+                                ty: None,
+                            });
+                        }
+                    }
+                }
+            }
             // A function body of one `return <expr>;` can be put into the middle of the
             // caller's expression, which is where a function is called. A body of plain
             // statements — blocking assignments to locals and the function's own name,
@@ -1258,8 +1377,8 @@ impl<'a> Parser<'a> {
             // svboard does not have, and is refused at its declaration: the honest
             // version of what used to happen, where the whole body was skipped and every
             // call answered zero, silently.
-            let recursive = rets.iter().any(|e| refs_name(e, &name))
-                || stmts.iter().any(|s| stmt_refs_name(s, &name));
+            let recursive = rets.iter().any(|e| calls_name(e, &name))
+                || stmts.iter().any(|s| stmt_calls_name(s, &name));
             let inlineable = rets.len() == 1 && stmts.is_empty() && !recursive;
             let mut body = None;
             if !inlineable {
@@ -1288,7 +1407,11 @@ impl<'a> Parser<'a> {
                 name,
                 formals,
                 ret,
-                ret_expr: if inlineable { Some(rets.remove(0)) } else { None },
+                ret_expr: if inlineable {
+                    Some(rets.remove(0))
+                } else {
+                    None
+                },
                 body,
             }));
         }
@@ -1316,7 +1439,15 @@ impl<'a> Parser<'a> {
                     if self.eat(".") {
                         let pn = self.word_string().unwrap_or_default();
                         self.expect_p("(");
-                        let pv = self.parse_expr();
+                        // An empty `()` is a named override that names no value —
+                        // the parameter keeps its default, the way the port-list
+                        // form reads it (unisim's own generated instantiations
+                        // use `.CLKOUT5_DIVIDE ()` and `.CLKIN2_PERIOD ()`).
+                        let pv = if self.is_p(")") {
+                            Expr::Unconnected
+                        } else {
+                            self.parse_expr()
+                        };
                         self.expect_p(")");
                         params.push((pn, pv));
                         self.eat(",");
@@ -1506,7 +1637,11 @@ impl<'a> Parser<'a> {
         let bare_port = kind.starts_with("port:")
             && matches!(self.peek(), Some(Tok::Word(w)) if !KEYWORDS.contains(&w.as_str()))
             && matches!(self.toks.get(self.pos + 1), Some(Tok::P("," | ";")));
-        let mut ty = if bare_port { PType::new_logic() } else { self.parse_type() };
+        let mut ty = if bare_port {
+            PType::new_logic()
+        } else {
+            self.parse_type()
+        };
         if bare_port {
             // An untyped ANSI port is an implicit *net*, not a variable: LRM 23.2
             // makes it a 1-bit wire, so it starts at z rather than x.
@@ -1611,7 +1746,11 @@ impl<'a> Parser<'a> {
                             Box::new(a.clone()),
                             Box::new(b.clone()),
                         )),
-                        Box::new(Expr::Bin("-".into(), Box::new(a.clone()), Box::new(b.clone()))),
+                        Box::new(Expr::Bin(
+                            "-".into(),
+                            Box::new(a.clone()),
+                            Box::new(b.clone()),
+                        )),
                         Box::new(Expr::Bin("-".into(), Box::new(b), Box::new(a))),
                     )),
                     Box::new(Expr::Num("1".into())),
@@ -1944,9 +2083,9 @@ impl<'a> Parser<'a> {
         // `always @*` are re-evaluated whenever anything moves, which leaves nothing to suspend.
         let level = kind == "comb"
             || kind == "latch"
-            || !events
-                .iter()
-                .any(|e| e.starts_with("posedge") || e.starts_with("negedge") || e.starts_with("edge"));
+            || !events.iter().any(|e| {
+                e.starts_with("posedge") || e.starts_with("negedge") || e.starts_with("edge")
+            });
         let outer_level = std::mem::replace(&mut self.proc_level, level);
         let body = self.parse_stmt();
         self.proc_level = outer_level;
@@ -2200,7 +2339,11 @@ impl<'a> Parser<'a> {
             return Stmt::Empty;
         }
         if self.is_kw("wait") || self.is_kw("disable") {
-            let what = if self.is_kw("wait") { "wait" } else { "disable" };
+            let what = if self.is_kw("wait") {
+                "wait"
+            } else {
+                "disable"
+            };
             self.pos += 1;
             self.skip_to_semi();
             // Saying so matters more than emulating it here: a process that appears to wait
@@ -2242,15 +2385,62 @@ impl<'a> Parser<'a> {
         // A type keyword followed by an identifier (or packed dims then an
         // identifier) is a declaration, not an expression statement; without
         // this the type keyword degrades to `unsupported task call 'int'`.
+        // A direction keyword opens the same path for non-ANSI ports and
+        // function/task formals: `input [39:0] data;`, `output reg q;`,
+        // `input integer value;` — the type keyword, when there is one, sits
+        // between the direction and the name.
         if let Some(Tok::Word(w)) = self.peek().cloned() {
-            if matches!(
-                w.as_str(),
-                "int" | "integer" | "byte" | "shortint" | "longint"
-                    | "logic" | "reg" | "wire" | "bit" | "string" | "real" | "realtime"
-                    | "time" | "var"
-            ) {
-                let save = self.pos;
+            let mut dir: Option<String> = None;
+            let mut tykw: Option<String> = None;
+            let save = self.pos;
+            if matches!(w.as_str(), "input" | "output" | "inout") {
+                dir = Some(w.clone());
                 self.pos += 1;
+                if let Some(Tok::Word(w2)) = self.peek().cloned() {
+                    if matches!(
+                        w2.as_str(),
+                        "int"
+                            | "integer"
+                            | "byte"
+                            | "shortint"
+                            | "longint"
+                            | "logic"
+                            | "reg"
+                            | "wire"
+                            | "bit"
+                            | "string"
+                            | "real"
+                            | "realtime"
+                            | "time"
+                            | "var"
+                            | "signed"
+                            | "unsigned"
+                    ) {
+                        tykw = Some(w2);
+                        self.pos += 1;
+                    }
+                }
+            } else if matches!(
+                w.as_str(),
+                "int"
+                    | "integer"
+                    | "byte"
+                    | "shortint"
+                    | "longint"
+                    | "logic"
+                    | "reg"
+                    | "wire"
+                    | "bit"
+                    | "string"
+                    | "real"
+                    | "realtime"
+                    | "time"
+                    | "var"
+            ) {
+                tykw = Some(w);
+                self.pos += 1;
+            }
+            if tykw.is_some() || dir.is_some() {
                 // `signed`/`unsigned` may sit between the type keyword and the
                 // packed dims, or between the dims and the name; both orders
                 // are legal SV, and without consuming them the name below is
@@ -2286,7 +2476,11 @@ impl<'a> Parser<'a> {
                         Some(Tok::Word(nm)) if !KEYWORDS.contains(&nm.as_str()) => {
                             let name = nm.clone();
                             self.pos += 1;
-                            let init = if self.eat("=") { Some(self.parse_expr()) } else { None };
+                            let init = if self.eat("=") {
+                                Some(self.parse_expr())
+                            } else {
+                                None
+                            };
                             vars.push((name, init));
                         }
                         _ => break,
@@ -2297,16 +2491,17 @@ impl<'a> Parser<'a> {
                 }
                 if !vars.is_empty() && self.is_p(";") {
                     self.pos += 1;
-                    if w == "string" {
+                    let tyw = tykw.clone().unwrap_or_default();
+                    if tyw == "string" {
                         self.note_unmodelled(
                             "a procedural local holds 32 bits: a `string` local carries four characters, and its text is truncated",
                         );
-                    } else if w == "real" || w == "realtime" {
+                    } else if tyw == "real" || tyw == "realtime" {
                         self.note_unmodelled(
                             "a procedural local is an integer: a `real` local is held as a whole number",
                         );
                     }
-                    return Stmt::Decl { vars };
+                    return Stmt::Decl { vars, dir };
                 }
                 self.pos = save;
             }
@@ -2401,10 +2596,7 @@ impl<'a> Parser<'a> {
             // cannot be carried by one, and the task's copy-in/copy-out quietly drops that.
             let ty = if typed { Some(self.parse_type()) } else { None };
             if let Some(t) = &ty {
-                if t.is_string
-                    || t.is_real
-                    || !t.struct_fields.is_empty()
-                    || !t.unpacked.is_empty()
+                if t.is_string || t.is_real || !t.struct_fields.is_empty() || !t.unpacked.is_empty()
                 {
                     self.note_unmodelled(
                         "task and function arguments are two-state integers of at most 127 bits: a string, real, struct, enum or array argument loses what it was",
@@ -2426,7 +2618,11 @@ impl<'a> Parser<'a> {
         out
     }
 
-    fn expand_task_item(&mut self, item: &mut GenItem, tasks: &std::collections::HashMap<String, (Stmt, Vec<Formal>)>) {
+    fn expand_task_item(
+        &mut self,
+        item: &mut GenItem,
+        tasks: &std::collections::HashMap<String, (Stmt, Vec<Formal>)>,
+    ) {
         match item {
             GenItem::Always(a) => self.expand_task_stmt(&mut a.body, tasks, &mut Vec::new()),
             // A testbench calls its tasks from an `initial` block; leaving that block
@@ -2434,16 +2630,25 @@ impl<'a> Parser<'a> {
             // with "unsupported task call" while the task itself looked perfectly fine.
             GenItem::Initial(b) => self.expand_task_stmt(b, tasks, &mut Vec::new()),
             GenItem::ForGen { items, .. } => {
-                for item in items { self.expand_task_item(item, tasks); }
+                for item in items {
+                    self.expand_task_item(item, tasks);
+                }
             }
             GenItem::IfGen { t, e, .. } => {
-                for item in t.iter_mut().chain(e.iter_mut()) { self.expand_task_item(item, tasks); }
+                for item in t.iter_mut().chain(e.iter_mut()) {
+                    self.expand_task_item(item, tasks);
+                }
             }
             _ => {}
         }
     }
 
-    fn expand_task_stmt(&mut self, stmt: &mut Stmt, tasks: &std::collections::HashMap<String, (Stmt, Vec<Formal>)>, stack: &mut Vec<String>) {
+    fn expand_task_stmt(
+        &mut self,
+        stmt: &mut Stmt,
+        tasks: &std::collections::HashMap<String, (Stmt, Vec<Formal>)>,
+        stack: &mut Vec<String>,
+    ) {
         match stmt {
             Stmt::Call(name, args) => {
                 // A `$`-led call is a system task, not one of the module's own: there is
@@ -2496,6 +2701,7 @@ impl<'a> Parser<'a> {
                         .zip(args.iter())
                         .map(|(f, a)| (f.name.clone(), Some(a.clone())))
                         .collect(),
+                    dir: None,
                 });
                 out.push(body);
                 for (f, a) in formals.iter().zip(args.iter()) {
@@ -2506,15 +2712,23 @@ impl<'a> Parser<'a> {
                 *stmt = Stmt::Seq(out);
             }
             Stmt::Seq(stmts) | Stmt::Block(_, stmts) => {
-                for stmt in stmts { self.expand_task_stmt(stmt, tasks, stack); }
+                for stmt in stmts {
+                    self.expand_task_stmt(stmt, tasks, stack);
+                }
             }
             Stmt::If(_, t, e) => {
                 self.expand_task_stmt(t, tasks, stack);
-                if let Some(e) = e { self.expand_task_stmt(e, tasks, stack); }
+                if let Some(e) = e {
+                    self.expand_task_stmt(e, tasks, stack);
+                }
             }
             Stmt::Case { items, default, .. } => {
-                for (_, stmt) in items { self.expand_task_stmt(stmt, tasks, stack); }
-                if let Some(stmt) = default { self.expand_task_stmt(stmt, tasks, stack); }
+                for (_, stmt) in items {
+                    self.expand_task_stmt(stmt, tasks, stack);
+                }
+                if let Some(stmt) = default {
+                    self.expand_task_stmt(stmt, tasks, stack);
+                }
             }
             Stmt::For { body, .. } => self.expand_task_stmt(body, tasks, stack),
             Stmt::Delay(_, body) => self.expand_task_stmt(body, tasks, stack),
@@ -2551,6 +2765,7 @@ impl<'a> Parser<'a> {
             "<<" | ">>" | ">>>" => 8,
             "+" | "-" => 9,
             "*" | "/" | "%" => 10,
+            "**" => 11,
             _ => return None,
         })
     }
@@ -2570,7 +2785,14 @@ impl<'a> Parser<'a> {
                 break;
             }
             self.pos += 1;
-            let rhs = self.parse_binary(prec + 1);
+            // IEEE 1364-2005 11.4.1: `**` is right-associative — `2**3**2` is
+            // `2**(3**2)` = 512, not `(2**3)**2` = 64. Every other operator
+            // stays left-associative.
+            let rhs = if op == "**" {
+                self.parse_binary(prec)
+            } else {
+                self.parse_binary(prec + 1)
+            };
             lhs = Expr::Bin(op, Box::new(lhs), Box::new(rhs));
         }
         lhs
@@ -2812,7 +3034,9 @@ mod tests {
     #[test]
     fn a_case_inside_says_which_half_of_it_is_missing() {
         let mut p = Parser::new(
-            tokenize("module m(input [3:0] s, output reg y); always @(*) case (s) inside 4'b0011, 4'b0101: y = 1'b1; default: y = 1'b0; endcase endmodule"),
+            tokenize(
+                "module m(input [3:0] s, output reg y); always @(*) case (s) inside 4'b0011, 4'b0101: y = 1'b1; default: y = 1'b0; endcase endmodule",
+            ),
             "t.sv",
         );
         let d = p.parse_design();
@@ -2838,16 +3062,22 @@ mod tests {
     #[test]
     fn a_wait_and_a_named_event_say_what_they_do_not_do() {
         let mut p = Parser::new(
-            tokenize("module m; reg a; event go; initial begin wait (a); $display(\"x\"); -> go; end endmodule"),
+            tokenize(
+                "module m; reg a; event go; initial begin wait (a); $display(\"x\"); -> go; end endmodule",
+            ),
             "t.sv",
         );
         let d = p.parse_design();
-        assert!(p.errors.is_empty(), "neither is a syntax error: {:?}", p.errors);
+        assert!(
+            p.errors.is_empty(),
+            "neither is a syntax error: {:?}",
+            p.errors
+        );
         let m = d.modules.first().expect("one module");
         let says = |what: &str| {
-            m.items.iter().any(|item| {
-                matches!(item, GenItem::SimulationWarning(w) if w.contains(what))
-            })
+            m.items
+                .iter()
+                .any(|item| matches!(item, GenItem::SimulationWarning(w) if w.contains(what)))
         };
         assert!(
             says("'wait") && says("not modelled"),
@@ -2892,7 +3122,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(names, ["A", "B"], "the item-level list keeps both declarators");
+        assert_eq!(
+            names,
+            ["A", "B"],
+            "the item-level list keeps both declarators"
+        );
 
         // The instantiation's override references the second declarator: it
         // must have resolved to a value, not to a dropped name.
@@ -2908,15 +3142,25 @@ mod tests {
     /// a real gap and still says so where it is written.
     #[test]
     fn a_zero_delay_leaves_an_initial_block_initialization() {
-        let mut p = Parser::new(tokenize("module m; initial begin #0 $display(\"x\"); end endmodule"), "t.sv");
+        let mut p = Parser::new(
+            tokenize("module m; initial begin #0 $display(\"x\"); end endmodule"),
+            "t.sv",
+        );
         p.parse_design();
-        assert!(p.errors.is_empty(), "a flush is not a trip through time: {:?}", p.errors);
+        assert!(
+            p.errors.is_empty(),
+            "a flush is not a trip through time: {:?}",
+            p.errors
+        );
         assert!(
             p.simulation_warnings.is_empty(),
             "and it is not a gap worth a note either: {:?}",
             p.simulation_warnings
         );
-        let mut p = Parser::new(tokenize("module m; initial begin #4 $display(\"x\"); end endmodule"), "t.sv");
+        let mut p = Parser::new(
+            tokenize("module m; initial begin #4 $display(\"x\"); end endmodule"),
+            "t.sv",
+        );
         p.parse_design();
         assert_eq!(
             p.errors,
@@ -2926,9 +3170,16 @@ mod tests {
         // The same thing written without the block: here the `#0` sits at the head of the
         // initial, where an older version of this parser swallowed it and left the print with
         // no flush to wait for.
-        let mut p = Parser::new(tokenize("module m; initial #0 $display(\"x\"); endmodule"), "t.sv");
+        let mut p = Parser::new(
+            tokenize("module m; initial #0 $display(\"x\"); endmodule"),
+            "t.sv",
+        );
         let d = p.parse_design();
-        assert!(p.errors.is_empty(), "a flush is not a trip through time: {:?}", p.errors);
+        assert!(
+            p.errors.is_empty(),
+            "a flush is not a trip through time: {:?}",
+            p.errors
+        );
         let m = d.modules.first().expect("one module");
         assert!(
             m.items.iter().any(|i| matches!(
@@ -2946,7 +3197,8 @@ mod tests {
         // cleanly and never become expression statements or "unsupported
         // task call" errors (picorv32 uses these before case statements).
         let mut p = Parser::new(
-            tokenize("module m(input clk);\n\
+            tokenize(
+                "module m(input clk);\n\
                       reg [1:0] s;\n\
                       reg [3:0] y;\n\
                       always @* begin\n\
@@ -2956,7 +3208,8 @@ mod tests {
                           default: y = 4'd0;\n\
                         endcase\n\
                       end\n\
-                      endmodule"),
+                      endmodule",
+            ),
             "attrs.sv",
         );
         p.parse_design();
@@ -2977,22 +3230,58 @@ mod tests {
         let mut parser = Parser::new(tokenize(&processed), "first.sv");
         let design = parser.parse_design();
         assert!(parser.errors.is_empty(), "{:?}", parser.errors);
-        let scales: Vec<_> = design.modules.iter().map(|m| (m.name.as_str(), m.timescale)).collect();
-        assert_eq!(scales, vec![
-            ("unspecified", None),
-            ("first", Some(TimeScale { unit_fs: 1_000_000, precision_fs: 1_000 })),
-            ("included", Some(TimeScale { unit_fs: 10_000_000, precision_fs: 1_000_000 })),
-            ("after_include", Some(TimeScale { unit_fs: 100_000, precision_fs: 10_000 })),
-        ]);
-        let second = pp.run("module inherited; endmodule\n`resetall\nmodule reset; endmodule\n", &dir);
+        let scales: Vec<_> = design
+            .modules
+            .iter()
+            .map(|m| (m.name.as_str(), m.timescale))
+            .collect();
+        assert_eq!(
+            scales,
+            vec![
+                ("unspecified", None),
+                (
+                    "first",
+                    Some(TimeScale {
+                        unit_fs: 1_000_000,
+                        precision_fs: 1_000
+                    })
+                ),
+                (
+                    "included",
+                    Some(TimeScale {
+                        unit_fs: 10_000_000,
+                        precision_fs: 1_000_000
+                    })
+                ),
+                (
+                    "after_include",
+                    Some(TimeScale {
+                        unit_fs: 100_000,
+                        precision_fs: 10_000
+                    })
+                ),
+            ]
+        );
+        let second = pp.run(
+            "module inherited; endmodule\n`resetall\nmodule reset; endmodule\n",
+            &dir,
+        );
         let mut parser = Parser::new(tokenize(&second), "second.sv");
         let modules = parser.parse_design().modules;
         assert_eq!(modules[0].timescale, design.modules[3].timescale);
         assert_eq!(modules[1].timescale, None);
         let third = pp.run("module fresh; endmodule\n", &dir);
-        assert_eq!(Parser::new(tokenize(&third), "third.sv").parse_design().modules[0].timescale, None);
-        assert_eq!(crate::preproc::Preproc::new().run("module independent; endmodule\n", &dir),
-            "module independent; endmodule\n");
+        assert_eq!(
+            Parser::new(tokenize(&third), "third.sv")
+                .parse_design()
+                .modules[0]
+                .timescale,
+            None
+        );
+        assert_eq!(
+            crate::preproc::Preproc::new().run("module independent; endmodule\n", &dir),
+            "module independent; endmodule\n"
+        );
     }
 
     #[test]
@@ -3010,10 +3299,16 @@ mod tests {
             let module = parser.parse_design().modules.remove(0);
             assert_eq!(module.timescale, None, "{directive}");
             assert_eq!(parser.errors.len(), 1, "{directive}");
-            assert!(module.items.iter().any(|item| matches!(item,
-                GenItem::SimulationWarning(message) if message.contains("invalid `timescale"))), "{directive}");
+            assert!(
+                module.items.iter().any(|item| matches!(item,
+                GenItem::SimulationWarning(message) if message.contains("invalid `timescale"))),
+                "{directive}"
+            );
         }
-        let mut parser = Parser::new(tokenize("module m;\n`timescale 1ns/1ps\nendmodule"), "invalid.sv");
+        let mut parser = Parser::new(
+            tokenize("module m;\n`timescale 1ns/1ps\nendmodule"),
+            "invalid.sv",
+        );
         let module = parser.parse_design().modules.remove(0);
         assert_eq!(module.timescale, None);
         assert_eq!(parser.errors.len(), 1);
@@ -3024,12 +3319,30 @@ mod tests {
     #[test]
     fn timescale_valid_units_and_comments() {
         for (text, unit_fs, precision_fs) in [
-            ("`timescale 100s / 10ms // comment", 100_000_000_000_000_000, 10_000_000_000_000),
-            ("`timescale 1us / 100ps /* comment */", 1_000_000_000, 100_000),
-            ("`timescale 1ns /* // */ / /* divider */ 1ps", 1_000_000, 1_000),
+            (
+                "`timescale 100s / 10ms // comment",
+                100_000_000_000_000_000,
+                10_000_000_000_000,
+            ),
+            (
+                "`timescale 1us / 100ps /* comment */",
+                1_000_000_000,
+                100_000,
+            ),
+            (
+                "`timescale 1ns /* // */ / /* divider */ 1ps",
+                1_000_000,
+                1_000,
+            ),
             ("`timescale 10fs/1fs", 10, 1),
         ] {
-            assert_eq!(parse_timescale(text), Ok(TimeScale { unit_fs, precision_fs }));
+            assert_eq!(
+                parse_timescale(text),
+                Ok(TimeScale {
+                    unit_fs,
+                    precision_fs
+                })
+            );
         }
     }
 
@@ -3054,7 +3367,13 @@ mod tests {
         assert!(parser.errors.is_empty(), "{:?}", parser.errors);
         assert_eq!(modules.len(), 2);
         for module in modules {
-            assert_eq!(module.timescale, Some(TimeScale { unit_fs: 1_000_000, precision_fs: 1_000 }));
+            assert_eq!(
+                module.timescale,
+                Some(TimeScale {
+                    unit_fs: 1_000_000,
+                    precision_fs: 1_000
+                })
+            );
         }
     }
 
@@ -3098,11 +3417,17 @@ mod tests {
         let design = p.parse_design();
         assert!(p.errors.is_empty(), "{:?}", p.errors);
         let m = &design.modules[0];
-        let body = m.items.iter().find_map(|item| match item {
-            GenItem::Always(a) => Some(&a.body),
-            _ => None,
-        }).unwrap();
-        let Stmt::Block(_, stmts) = body else { panic!("expected block") };
+        let body = m
+            .items
+            .iter()
+            .find_map(|item| match item {
+                GenItem::Always(a) => Some(&a.body),
+                _ => None,
+            })
+            .unwrap();
+        let Stmt::Block(_, stmts) = body else {
+            panic!("expected block")
+        };
         assert_eq!(stmts.len(), 3);
         assert!(matches!(&stmts[0],
             Stmt::Delay(Expr::Id(n), body)
@@ -3129,9 +3454,12 @@ mod tests {
         let mut p = Parser::new(tokenize(src), "level.sv");
         let design = p.parse_design();
         assert!(p.errors.is_empty(), "{:?}", p.errors);
-        assert!(design.modules[0].items.iter().any(|item| matches!(item,
+        assert!(
+            design.modules[0].items.iter().any(|item| matches!(item,
             GenItem::SimulationWarning(w) if w.contains("level-sensitive process"))),
-            "{:?}", design.modules[0].items);
+            "{:?}",
+            design.modules[0].items
+        );
     }
 
     /// A loop body runs in sequence, so a `#` inside one is not a wait either — and the note says
@@ -3143,9 +3471,12 @@ mod tests {
         let mut p = Parser::new(tokenize(src), "loop.sv");
         let design = p.parse_design();
         assert!(p.errors.is_empty(), "{:?}", p.errors);
-        assert!(design.modules[0].items.iter().any(|item| matches!(item,
+        assert!(
+            design.modules[0].items.iter().any(|item| matches!(item,
             GenItem::SimulationWarning(w) if w.contains("inside a loop"))),
-            "{:?}", design.modules[0].items);
+            "{:?}",
+            design.modules[0].items
+        );
     }
 
     #[test]
@@ -3157,10 +3488,14 @@ mod tests {
         let mut p = Parser::new(tokenize(src), "delay-task.sv");
         let design = p.parse_design();
         assert!(p.errors.is_empty(), "{:?}", p.errors);
-        let body = design.modules[0].items.iter().find_map(|item| match item {
-            GenItem::Always(a) => Some(&a.body),
-            _ => None,
-        }).unwrap();
+        let body = design.modules[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                GenItem::Always(a) => Some(&a.body),
+                _ => None,
+            })
+            .unwrap();
         assert!(matches!(body, Stmt::Delay(Expr::Num(n), body)
             if n == "1" && matches!(body.as_ref(), Stmt::Seq(_))));
     }
@@ -3169,26 +3504,44 @@ mod tests {
     fn missing_delay_value_reports_error() {
         let mut p = Parser::new(tokenize("module m; always #; endmodule"), "bad-delay.sv");
         p.parse_design();
-        assert!(p.errors.iter().any(|e| e.contains("expected delay value")), "{:?}", p.errors);
+        assert!(
+            p.errors.iter().any(|e| e.contains("expected delay value")),
+            "{:?}",
+            p.errors
+        );
     }
 
     #[test]
     fn real_and_unit_delays_remain_whole_and_preserve_following_statements() {
         for delay in ["1.5", "(1.5)", "1ns", "(1.5ns)", "1e-3", "(1e+3)"] {
-            let src = format!("module m(input clk, output reg q, r); \
-                always @(posedge clk) begin q <= #{delay} 1; r <= 1; end endmodule");
+            let src = format!(
+                "module m(input clk, output reg q, r); \
+                always @(posedge clk) begin q <= #{delay} 1; r <= 1; end endmodule"
+            );
             let mut parser = Parser::new(tokenize(&src), "real-delay.sv");
             let design = parser.parse_design();
             assert!(parser.errors.is_empty(), "{delay}: {:?}", parser.errors);
-            let body = design.modules[0].items.iter().find_map(|item| match item {
-                GenItem::Always(a) => Some(&a.body),
-                _ => None,
-            }).unwrap();
-            let Stmt::Block(_, stmts) = body else { panic!("expected block") };
+            let body = design.modules[0]
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    GenItem::Always(a) => Some(&a.body),
+                    _ => None,
+                })
+                .unwrap();
+            let Stmt::Block(_, stmts) = body else {
+                panic!("expected block")
+            };
             assert_eq!(stmts.len(), 2, "{delay}");
             let expected = delay.trim_start_matches('(').trim_end_matches(')');
-            assert!(matches!(&stmts[0], Stmt::DelayedAssign(_, Expr::Num(value), false, Expr::Num(actual)) if value == "1" && actual == expected), "{delay}");
-            assert!(matches!(&stmts[1], Stmt::Assign(Expr::Id(name), _, false) if name == "r"), "{delay}");
+            assert!(
+                matches!(&stmts[0], Stmt::DelayedAssign(_, Expr::Num(value), false, Expr::Num(actual)) if value == "1" && actual == expected),
+                "{delay}"
+            );
+            assert!(
+                matches!(&stmts[1], Stmt::Assign(Expr::Id(name), _, false) if name == "r"),
+                "{delay}"
+            );
         }
     }
 
@@ -3196,11 +3549,17 @@ mod tests {
     fn numeric_token_spans_preserve_real_literals_and_digit_led_identifiers() {
         let src = "1.5ns 1e-3 42ns 000_start 1ns_extra 8'hff";
         let tokens = crate::lexer::tokenize_spans(src);
-        assert_eq!(tokens.iter().map(|token| &token.tok).collect::<Vec<_>>(), vec![
-            &Tok::Num("1.5ns".into()), &Tok::Num("1e-3".into()),
-            &Tok::Num("42ns".into()), &Tok::Word("000_start".into()),
-            &Tok::Word("1ns_extra".into()), &Tok::Num("8'hff".into()),
-        ]);
+        assert_eq!(
+            tokens.iter().map(|token| &token.tok).collect::<Vec<_>>(),
+            vec![
+                &Tok::Num("1.5ns".into()),
+                &Tok::Num("1e-3".into()),
+                &Tok::Num("42ns".into()),
+                &Tok::Word("000_start".into()),
+                &Tok::Word("1ns_extra".into()),
+                &Tok::Num("8'hff".into()),
+            ]
+        );
         let chars: Vec<char> = src.chars().collect();
         for token in &tokens {
             let actual: String = chars[token.start..token.end].iter().collect();

@@ -46,7 +46,7 @@
       "file": "class_object.sv",
       "construct": "class object",
       "claim": "refused",
-      "max_errors": 2,
+      "max_errors": 1,
       "note": "classes are refused, and the two errors do not say what a person wrote wrong. Whether classes belong in the language at all is the open decision in M5."
     },
     {
@@ -94,9 +94,9 @@
     {
       "file": "function_locals.sv",
       "construct": "function locals",
-      "claim": "refused",
-      "max_errors": 1,
-      "note": "refused honestly at the declaration: a function body that is not one `return <expr>;` is named where it is written, and the call reads x."
+      "claim": "modelled",
+      "max_errors": 0,
+      "note": "modelled: a function body of plain statements runs per call through the body interpreter — non-ANSI `input`/`output` declarations in the body are the formals, initializer-less locals start x, and the clog2 idiom (the function's own name as its loop variable) reads its value back from the name's cell."
     },
     {
       "file": "generate_if.sv",

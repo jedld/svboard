@@ -25,9 +25,9 @@ pub struct Spanned {
 
 const POPS: &[&str] = &[
     "<<=", ">>=", ">>>", "===", "!==", "==", "!=", "&&", "||", "<<", ">>", "~^", "^~", "+:", "-:",
-    "::", "++", "--", "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "<=", ">=", "~&", "~|", "->", "{", "}",
-    "(", ")", "[", "]", ",", ";", ":", ".", "+", "-", "*", "/", "%", "&", "|", "^", "~", "!", "?",
-    "=", "<", ">", "#", "@", "'",
+    "::", "++", "--", "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "<=", ">=", "~&", "~|", "->",
+    "{", "}", "(", ")", "[", "]", ",", ";", ":", ".", "+", "-", "**", "*", "/", "%", "&", "|", "^",
+    "~", "!", "?", "=", "<", ">", "#", "@", "'",
 ];
 
 fn is_word_start(c: char) -> bool {
@@ -74,10 +74,16 @@ pub fn tokenize_spans(src: &str) -> Vec<Spanned> {
                 i += 1;
             }
             let directive: String = b[start..i].iter().collect();
-            let name = directive[1..].split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .next().unwrap_or("");
+            let name = directive[1..]
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or("");
             if name == "timescale" || name == "resetall" {
-                out.push(Spanned { tok: Tok::Directive(directive), start, end: i });
+                out.push(Spanned {
+                    tok: Tok::Directive(directive),
+                    start,
+                    end: i,
+                });
             }
             continue;
         }
@@ -111,7 +117,11 @@ pub fn tokenize_spans(src: &str) -> Vec<Spanned> {
             if i < b.len() {
                 i += 1; // the closing quote is part of the literal, not of its text
             }
-            out.push(Spanned { tok: Tok::Str(text), start: s, end: i });
+            out.push(Spanned {
+                tok: Tok::Str(text),
+                start: s,
+                end: i,
+            });
             continue;
         }
         if is_word_start(c) {
@@ -195,11 +205,7 @@ pub fn tokenize_spans(src: &str) -> Vec<Spanned> {
             if i < b.len() && b[i] == '\'' {
                 let nb = if i + 1 < b.len() { b[i + 1] } else { ' ' };
                 let sgn = matches!(nb, 's' | 'S');
-                let radix_char = if sgn && i + 2 < b.len() {
-                    b[i + 2]
-                } else {
-                    nb
-                };
+                let radix_char = if sgn && i + 2 < b.len() { b[i + 2] } else { nb };
                 if matches!(radix_char, 'b' | 'B' | 'o' | 'O' | 'h' | 'H' | 'd' | 'D') {
                     i += if sgn { 3 } else { 2 };
                     // IEEE 1364 allows whitespace between the base specifier
@@ -229,7 +235,10 @@ pub fn tokenize_spans(src: &str) -> Vec<Spanned> {
             // The only whitespace inside this slice is the separator that was
             // deliberately swallowed above; the literal text keeps none of it.
             let text: String = if b[s..i].iter().any(|c| matches!(c, ' ' | '\t')) {
-                b[s..i].iter().filter(|c| !matches!(c, ' ' | '\t')).collect()
+                b[s..i]
+                    .iter()
+                    .filter(|c| !matches!(c, ' ' | '\t'))
+                    .collect()
             } else {
                 b[s..i].iter().collect()
             };
@@ -381,9 +390,33 @@ mod tests {
     fn unsized_based_literals_keep_their_digits() {
         // The base letter is part of the literal, not a digit: `'hFF` must not
         // lex as `'hh` followed by `FF`.
-        assert_eq!(toks("x = 'hFF;"), vec![Tok::Word("x".into()), Tok::P("="), Tok::Num("'hFF".into()), Tok::P(";")]);
-        assert_eq!(toks("x = 'b01xz;"), vec![Tok::Word("x".into()), Tok::P("="), Tok::Num("'b01xz".into()), Tok::P(";")]);
-        assert_eq!(toks("x = 'd42;"), vec![Tok::Word("x".into()), Tok::P("="), Tok::Num("'d42".into()), Tok::P(";")]);
+        assert_eq!(
+            toks("x = 'hFF;"),
+            vec![
+                Tok::Word("x".into()),
+                Tok::P("="),
+                Tok::Num("'hFF".into()),
+                Tok::P(";")
+            ]
+        );
+        assert_eq!(
+            toks("x = 'b01xz;"),
+            vec![
+                Tok::Word("x".into()),
+                Tok::P("="),
+                Tok::Num("'b01xz".into()),
+                Tok::P(";")
+            ]
+        );
+        assert_eq!(
+            toks("x = 'd42;"),
+            vec![
+                Tok::Word("x".into()),
+                Tok::P("="),
+                Tok::Num("'d42".into()),
+                Tok::P(";")
+            ]
+        );
     }
 
     #[test]

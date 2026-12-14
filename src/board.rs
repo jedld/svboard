@@ -916,7 +916,11 @@ mod tests {
             );
             assert_eq!(&steps[2][..], [".venv/bin/apio", "packages", "install"]);
         } else {
-            assert_eq!(steps.len(), 1, "either a bootstrap plan or a package install");
+            assert_eq!(
+                steps.len(),
+                1,
+                "either a bootstrap plan or a package install"
+            );
             assert_eq!(&steps[0][1..], ["packages", "install"]);
             assert!(
                 !b.toolchain.needs_setup(&dir),
@@ -935,10 +939,8 @@ mod tests {
     /// ancestor's, and that ordering is worth having its own assertion.
     #[test]
     fn a_venv_beside_the_project_is_not_this_projects_toolchain() {
-        let base = std::env::temp_dir().join(format!(
-            "svboard-venv-siblings-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("svboard-venv-siblings-{}", std::process::id()));
         let fresh = |name: &str| {
             let proj = base.join(name).join("proj");
             std::fs::create_dir_all(&proj).unwrap();

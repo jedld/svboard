@@ -147,7 +147,8 @@ impl Preproc {
                         stack.pop();
                     }
                     "timescale" if active(&stack) => {
-                        let directive = format!("`timescale{}", self.expand(&t["`timescale".len()..]));
+                        let directive =
+                            format!("`timescale{}", self.expand(&t["`timescale".len()..]));
                         self.timescale = Some(directive.clone());
                         out.push_str(&directive);
                     }
@@ -156,8 +157,7 @@ impl Preproc {
                         out.push_str(raw);
                     }
                     // ignored-but-valid directives
-                    "default_nettype" | "celldefine"
-                    | "endcelldefine" | "ifdef_unused" => {}
+                    "default_nettype" | "celldefine" | "endcelldefine" | "ifdef_unused" => {}
                     _ => {
                         if active(&stack) && self.macros.contains_key(&word) {
                             out.push_str(&self.expand(raw));
@@ -316,7 +316,9 @@ pub fn declared_modules(text: &str, included: &[(usize, usize)]) -> Vec<String> 
             continue;
         }
         // the name is the next word, whatever line it landed on
-        let Some((name, _)) = words.get(k + 1) else { continue };
+        let Some((name, _)) = words.get(k + 1) else {
+            continue;
+        };
         if name != "module" && !names.contains(name) {
             names.push(name.clone());
         }
@@ -437,7 +439,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("svboard-pp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("leaf.v"), "module leaf();\nendmodule\n").unwrap();
-        std::fs::write(dir.join("mid.v"), "`include \"leaf.v\"\nmodule mid();\nendmodule\n").unwrap();
+        std::fs::write(
+            dir.join("mid.v"),
+            "`include \"leaf.v\"\nmodule mid();\nendmodule\n",
+        )
+        .unwrap();
         let mut pp = Preproc::new();
         let text = pp.run("`include \"mid.v\"\nmodule opener();\nendmodule\n", &dir);
         let names = declared_modules(&text, pp.included_ranges());

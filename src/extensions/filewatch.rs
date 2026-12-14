@@ -103,7 +103,8 @@ mod tests {
     /// Force a distinct mtime so coarse filesystem timestamps can't hide an edit.
     fn bump_mtime(p: &str, secs: u64) {
         let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
-        f.set_modified(SystemTime::now() + Duration::from_secs(secs)).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(secs))
+            .unwrap();
     }
 
     #[test]

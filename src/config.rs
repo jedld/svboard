@@ -812,7 +812,10 @@ pub const DEFS: &[Def] = &[
         category: "Simulation",
         label: "Reset Hold Cycles",
         desc: "Clock cycles the Reset button holds a detected reset pin at its active level, then releases it. The pin is read from its name: `nrst`/`rst_n`/`resetn` are driven low, `rst`/`reset`/`areset` high. One cycle is what a board does coming out of power-up; 0 asserts and releases without stepping the clock.",
-        kind: Kind::Num { min: 0.0, max: 1024.0 },
+        kind: Kind::Num {
+            min: 0.0,
+            max: 1024.0,
+        },
         default_json: "1",
     },
     Def {
@@ -820,7 +823,10 @@ pub const DEFS: &[Def] = &[
         category: "Board",
         label: "Value Line Width",
         desc: "Characters of a value per line on the circuit board before it is broken onto the next line.",
-        kind: Kind::Num { min: 4.0, max: 60.0 },
+        kind: Kind::Num {
+            min: 4.0,
+            max: 60.0,
+        },
         default_json: "14",
     },
 ];
@@ -980,7 +986,10 @@ mod tests {
         let s = Settings::from_json(&json!({"layout.aspectRatio": 2.5}));
         assert_eq!(s.layout_aspect, 2.5, "a deliberately wide board");
         let s = Settings::from_json(&json!({"layout.aspectRatio": 0.0}));
-        assert_eq!(s.layout_aspect, 0.0, "zero switches the old count-only rule back on");
+        assert_eq!(
+            s.layout_aspect, 0.0,
+            "zero switches the old count-only rule back on"
+        );
         let s = Settings::from_json(&json!({"layout.aspectRatio": -3.0}));
         assert_eq!(s.layout_aspect, 0.0);
         let s = Settings::from_json(&json!({"layout.aspectRatio": 99.0}));

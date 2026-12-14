@@ -26,8 +26,8 @@ use crate::{
     ast::Design,
     lexer,
     logic4::Bit,
-    parser, preproc,
     parity_harness::{self as ph, Obs, Scratch, Status},
+    parser, preproc,
     sim::{Loc, Sim, Val},
 };
 use serde_json::Value;
@@ -247,7 +247,11 @@ impl CapFixture {
         for p in self.input_pulses.iter().rev().filter(|p| p.signal == name) {
             // Parenthesise the nested conditional instead of leaning on Verilog's
             // right-associative `?:`, so the generated line reads like the fixture.
-            let nested = if expr == idle { idle.clone() } else { format!("({expr})") };
+            let nested = if expr == idle {
+                idle.clone()
+            } else {
+                format!("({expr})")
+            };
             expr = format!(
                 "((c >= {}) && (c < {})) ? {width}'d{} : {nested}",
                 p.start,
@@ -280,7 +284,11 @@ fn str_list(doc: &Value, key: &str, default: Vec<String>) -> Result<Vec<String>,
         None => Ok(default),
         Some(Value::Array(items)) => items
             .iter()
-            .map(|v| v.as_str().map(str::to_string).ok_or_else(|| format!("{key} entries must be strings")))
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("{key} entries must be strings"))
+            })
             .collect(),
         Some(_) => Err(format!("{key} must be an array")),
     }
@@ -297,18 +305,29 @@ fn sorted_unique(mut v: Vec<String>) -> Vec<String> {
 /// so it doubles as the gap inventory for the pinned RTL.
 pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let doc: Value = serde_json::from_str(&text).map_err(|e| format!("{}: invalid JSON: {e}", path.display()))?;
+    let doc: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("{}: invalid JSON: {e}", path.display()))?;
     if doc.get("schema").and_then(Value::as_str) != Some(CAP_SCHEMA) {
-        return Err(format!("{}: unsupported schema {:?}", path.display(), doc.get("schema")));
+        return Err(format!(
+            "{}: unsupported schema {:?}",
+            path.display(),
+            doc.get("schema")
+        ));
     }
     let id = doc
         .get("id")
         .and_then(Value::as_str)
         .ok_or_else(|| format!("{}: missing id", path.display()))?
         .to_string();
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
     if id != stem {
-        return Err(format!("fixture id {id:?} does not match file stem {stem:?}"));
+        return Err(format!(
+            "fixture id {id:?} does not match file stem {stem:?}"
+        ));
     }
     let top = doc
         .get("top")
@@ -341,19 +360,30 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
         Some(_) => return Err(format!("{id}: params must be an object")),
     };
     let clock = doc.get("clock");
-    let high_ns = clock.and_then(|c| c.get("high_ns")).and_then(Value::as_f64).unwrap_or(5.0);
-    let low_ns = clock.and_then(|c| c.get("low_ns")).and_then(Value::as_f64).unwrap_or(5.0);
+    let high_ns = clock
+        .and_then(|c| c.get("high_ns"))
+        .and_then(Value::as_f64)
+        .unwrap_or(5.0);
+    let low_ns = clock
+        .and_then(|c| c.get("low_ns"))
+        .and_then(Value::as_f64)
+        .unwrap_or(5.0);
     for (what, v) in [("high_ns", high_ns), ("low_ns", low_ns)] {
         let ticks = (v * 1000.0).round();
         if ticks < 2.0 || (v * 1000.0 - ticks).abs() > 1e-6 {
-            return Err(format!("{id}: clock {what} must be a multiple of 1 ps and at least 2 ps (got {v})"));
+            return Err(format!(
+                "{id}: clock {what} must be a multiple of 1 ps and at least 2 ps (got {v})"
+            ));
         }
     }
     let reset_cycles = doc.get("reset_cycles").and_then(Value::as_u64).unwrap_or(1) as usize;
     if reset_cycles == 0 {
         return Err(format!("{id}: reset_cycles must be at least 1"));
     }
-    let timeout_cycles = doc.get("timeout_cycles").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let timeout_cycles = doc
+        .get("timeout_cycles")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
     // Reset pulses during the run: (start, length).  Validated to be ordered,
     // disjoint, inside the run window, and clear of the initial reset.
     let mut reset_pulses: Vec<(usize, usize)> = Vec::new();
@@ -410,7 +440,7 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
         None => None,
         Some(Value::String(t)) if !t.trim().is_empty() => Some(t.trim().to_string()),
         Some(Value::String(_)) => {
-            return Err(format!("{id}: oracle_skip needs a non-empty reason"))
+            return Err(format!("{id}: oracle_skip needs a non-empty reason"));
         }
         Some(_) => return Err(format!("{id}: oracle_skip must be a string")),
     };
@@ -418,7 +448,9 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
     // Declaring both an oracle and a non-applicable oracle is ambiguous: the
     // reader cannot tell which layer was meant to run.
     if oracle_skip.is_some() && doc.get("oracle").is_some() {
-        return Err(format!("{id}: a fixture may declare either oracle or oracle_skip, not both"));
+        return Err(format!(
+            "{id}: a fixture may declare either oracle or oracle_skip, not both"
+        ));
     }
 
     if timeout_cycles <= reset_cycles {
@@ -426,7 +458,9 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
     }
     let mut width_seen = |name: &str, width: usize, key: &str| -> Result<(), String> {
         if width == 0 || width > 1024 {
-            return Err(format!("{id}: {key} {name:?} width {width} out of range 1..=1024"));
+            return Err(format!(
+                "{id}: {key} {name:?} width {width} out of range 1..=1024"
+            ));
         }
         Ok(())
     };
@@ -445,7 +479,8 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
             let width = item
                 .get("width")
                 .and_then(Value::as_u64)
-                .ok_or_else(|| format!("{id}: inputs entry needs a width"))? as usize;
+                .ok_or_else(|| format!("{id}: inputs entry needs a width"))?
+                as usize;
             width_seen(&name, width, "inputs")?;
             if out.iter().any(|s| s.0 == name) {
                 return Err(format!("{id}: duplicate inputs entry {name:?}"));
@@ -469,10 +504,15 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
             let width = item
                 .get("width")
                 .and_then(Value::as_u64)
-                .ok_or_else(|| format!("{id}: observation entry needs a width"))? as usize;
+                .ok_or_else(|| format!("{id}: observation entry needs a width"))?
+                as usize;
             width_seen(&name, width, "observations")?;
             let has_path = item.get("path").and_then(Value::as_str).is_some();
-            let path = item.get("path").and_then(Value::as_str).unwrap_or(&name).to_string();
+            let path = item
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or(&name)
+                .to_string();
             // `port` defaults to true only for an observation that names no path at all -
             // that is what a top-level port looks like.  The moment a fixture writes a
             // path, it must also say whether that path is a port or an internal signal:
@@ -492,7 +532,12 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
             if out.iter().any(|o| o.name == name) {
                 return Err(format!("{id}: duplicate observation {name:?}"));
             }
-            out.push(Observation { name, width, path, port });
+            out.push(Observation {
+                name,
+                width,
+                path,
+                port,
+            });
         }
         if out.is_empty() {
             return Err(format!("{id}: nothing to observe"));
@@ -505,7 +550,9 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
         .ok_or_else(|| format!("{id}: missing halt_signal"))?
         .to_string();
     if !observations.iter().any(|o| o.name == halt_signal) {
-        return Err(format!("{id}: halt_signal {halt_signal:?} is not an observation"));
+        return Err(format!(
+            "{id}: halt_signal {halt_signal:?} is not an observation"
+        ));
     }
     let commit_asserts = |key: &str| -> Result<Vec<CommitAssert>, String> {
         let empty = Value::Array(Vec::new());
@@ -523,7 +570,10 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
                 Value::String(t) => {
                     let t = t.replace('_', "");
                     let t = t.trim();
-                    let digits = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+                    let digits = t
+                        .strip_prefix("0x")
+                        .or_else(|| t.strip_prefix("0X"))
+                        .unwrap_or(t);
                     u64::from_str_radix(digits, 16).ok()
                 }
                 Value::Number(n) => n.as_u64(),
@@ -539,7 +589,8 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
                 .ok_or_else(|| format!("{id}: {key} entry needs a hex `data` value"))?;
             let addr = match obj.get("addr") {
                 Some(v) => Some(
-                    parse(v).ok_or_else(|| format!("{id}: {key} entry has an unparseable `addr`"))?,
+                    parse(v)
+                        .ok_or_else(|| format!("{id}: {key} entry has an unparseable `addr`"))?,
                 ),
                 None => None,
             };
@@ -583,16 +634,21 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
                 .ok_or_else(|| format!("{id}: input_pulses entries must be objects"))?;
             let getf = |k: &str| obj.get(k).and_then(Value::as_str).map(|x| x.to_string());
             let getu = |k: &str| obj.get(k).and_then(Value::as_u64);
-            let signal = getf("signal").ok_or_else(|| format!("{id}: input_pulses entry needs a signal"))?;
-            let start = getu("start_cycle").ok_or_else(|| format!("{id}: input_pulses entry needs a start_cycle"))? as usize;
-            let cycles = getu("cycles").ok_or_else(|| format!("{id}: input_pulses entry needs a cycle count"))? as usize;
+            let signal =
+                getf("signal").ok_or_else(|| format!("{id}: input_pulses entry needs a signal"))?;
+            let start = getu("start_cycle")
+                .ok_or_else(|| format!("{id}: input_pulses entry needs a start_cycle"))?
+                as usize;
+            let cycles = getu("cycles")
+                .ok_or_else(|| format!("{id}: input_pulses entry needs a cycle count"))?
+                as usize;
             let value = getu("value").unwrap_or(1);
             let width = match inputs.iter().find(|(n, _)| *n == signal) {
                 Some((_, w)) => *w,
                 None => {
                     return Err(format!(
                         "{id}: input_pulses drives {signal:?} which is not a declared input; declare it in `inputs` first"
-                    ))
+                    ));
                 }
             };
             if signal == reset_port {
@@ -601,7 +657,9 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
                 ));
             }
             if cycles == 0 {
-                return Err(format!("{id}: input_pulses entry for {signal:?} at cycle {start} has a zero length"));
+                return Err(format!(
+                    "{id}: input_pulses entry for {signal:?} at cycle {start} has a zero length"
+                ));
             }
             if width >= 64 || value >= (1u64 << width) {
                 return Err(format!(
@@ -618,7 +676,12 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
                     "{id}: input_pulses entry for {signal:?} at cycle {start} runs past timeout_cycles ({timeout_cycles})"
                 ));
             }
-            v.push(InputPulse { signal, start, cycles, value });
+            v.push(InputPulse {
+                signal,
+                start,
+                cycles,
+                value,
+            });
         }
         v.sort_by_key(|p| (p.signal.clone(), p.start));
         for w in v.windows(2) {
@@ -631,13 +694,22 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
         }
         v
     };
-    if inputs.iter().any(|(n, _)| observations.iter().any(|o| &o.name == n)) {
-        return Err(format!("{id}: a signal cannot be both an input and an observation"));
+    if inputs
+        .iter()
+        .any(|(n, _)| observations.iter().any(|o| &o.name == n))
+    {
+        return Err(format!(
+            "{id}: a signal cannot be both an input and an observation"
+        ));
     }
     let memsig = match doc.get("memory_signature") {
         None => None,
         Some(v) => Some(MemSig {
-            scope: v.get("scope_path").and_then(Value::as_str).unwrap_or("").to_string(),
+            scope: v
+                .get("scope_path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
             signal: v
                 .get("signal")
                 .and_then(Value::as_str)
@@ -650,16 +722,26 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
     };
     if let Some(m) = &memsig {
         if m.last < m.first {
-            return Err(format!("{id}: memory_signature window {}..{} is empty or reversed", m.first, m.last));
+            return Err(format!(
+                "{id}: memory_signature window {}..{} is empty or reversed",
+                m.first, m.last
+            ));
         }
         if m.last - m.first >= 4096 {
-            return Err(format!("{id}: memory_signature window is too large ({} words)", m.last - m.first + 1));
+            return Err(format!(
+                "{id}: memory_signature window is too large ({} words)",
+                m.last - m.first + 1
+            ));
         }
     }
     let oracle = match doc.get("oracle") {
         None => None,
         Some(v) => Some(Oracle {
-            tool: v.get("tool").and_then(Value::as_str).unwrap_or("python3").to_string(),
+            tool: v
+                .get("tool")
+                .and_then(Value::as_str)
+                .unwrap_or("python3")
+                .to_string(),
             script: v
                 .get("script")
                 .and_then(Value::as_str)
@@ -685,11 +767,15 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
                         .to_string();
                     let until_cycle = match item.get("until_cycle") {
                         None => None,
-                        Some(v) => Some(v.as_u64().ok_or_else(|| format!("{id}: allow_unknown.until_cycle must be a number"))? as usize),
+                        Some(v) => Some(v.as_u64().ok_or_else(|| {
+                            format!("{id}: allow_unknown.until_cycle must be a number")
+                        })? as usize),
                     };
                     let from_cycle = match item.get("from_cycle") {
                         None => None,
-                        Some(v) => Some(v.as_u64().ok_or_else(|| format!("{id}: allow_unknown.from_cycle must be a number"))? as usize),
+                        Some(v) => Some(v.as_u64().ok_or_else(|| {
+                            format!("{id}: allow_unknown.from_cycle must be a number")
+                        })? as usize),
                     };
                     if let (Some(a), Some(b)) = (from_cycle, until_cycle) {
                         if a > b {
@@ -704,23 +790,40 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
                         .ok_or_else(|| format!("{id}: allow_unknown entry {signal:?} needs a note (exclusions are never silent)"))?
                         .to_string();
                     if !observations.iter().any(|o| o.name == signal) {
-                        return Err(format!("{id}: allow_unknown {signal:?} is not an observed signal"));
+                        return Err(format!(
+                            "{id}: allow_unknown {signal:?} is not an observed signal"
+                        ));
                     }
-                    out.push(UnknownExclusion { signal, from_cycle, until_cycle, note });
+                    out.push(UnknownExclusion {
+                        signal,
+                        from_cycle,
+                        until_cycle,
+                        note,
+                    });
                 }
                 out
             }
             Some(_) => return Err(format!("{id}: allow_unknown must be an array of objects")),
         }
-    
     };
-    let tier = doc.get("tier").and_then(Value::as_str).unwrap_or("extended").to_string();
+    let tier = doc
+        .get("tier")
+        .and_then(Value::as_str)
+        .unwrap_or("extended")
+        .to_string();
     if !matches!(tier.as_str(), "fast" | "extended" | "scheduled") {
-        return Err(format!("{id}: unknown tier {tier:?} (expected fast|extended|scheduled)"));
+        return Err(format!(
+            "{id}: unknown tier {tier:?} (expected fast|extended|scheduled)"
+        ));
     }
-    let observe_from_cycle = doc.get("observe_from_cycle").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let observe_from_cycle = doc
+        .get("observe_from_cycle")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
     if observe_from_cycle >= timeout_cycles {
-        return Err(format!("{id}: observe_from_cycle ({observe_from_cycle}) must be below timeout_cycles ({timeout_cycles})"));
+        return Err(format!(
+            "{id}: observe_from_cycle ({observe_from_cycle}) must be below timeout_cycles ({timeout_cycles})"
+        ));
     }
     Ok(CapFixture {
         path: path.to_path_buf(),
@@ -731,8 +834,16 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
         params,
         high_ns,
         low_ns,
-        clock_port: doc.get("clock_port").and_then(Value::as_str).unwrap_or("clk").to_string(),
-        reset_port: doc.get("reset_port").and_then(Value::as_str).unwrap_or("rst").to_string(),
+        clock_port: doc
+            .get("clock_port")
+            .and_then(Value::as_str)
+            .unwrap_or("clk")
+            .to_string(),
+        reset_port: doc
+            .get("reset_port")
+            .and_then(Value::as_str)
+            .unwrap_or("rst")
+            .to_string(),
         observe_from_cycle,
         reset_cycles,
         timeout_cycles,
@@ -752,14 +863,19 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
         expected_warnings: sorted_unique(str_list(&doc, "expected_warnings", vec![])?),
         parser_errors: sorted_unique(str_list(&doc, "parser_errors", vec![])?),
         allow_unknown,
-        expected_fail: doc.get("expected_fail").and_then(Value::as_str).map(str::to_string),
+        expected_fail: doc
+            .get("expected_fail")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
 pub fn discover_cap(root: &Path, tier_filter: &str) -> Vec<CapFixture> {
     let dir = root.join(CAP_FIXTURE_DIR);
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(&dir) else { return out };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return out;
+    };
     let mut paths: Vec<_> = entries
         .flatten()
         .map(|e| e.path())
@@ -772,7 +888,11 @@ pub fn discover_cap(root: &Path, tier_filter: &str) -> Vec<CapFixture> {
             Ok(_) => {}
             Err(e) => {
                 eprintln!("ERROR {p:?}: {e}");
-                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("manifest").to_string();
+                let stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("manifest")
+                    .to_string();
                 let mut f = blank_fixture();
                 f.id = format!("INVALID:{stem}");
                 f.path = p;
@@ -834,7 +954,11 @@ fn blank_fixture() -> CapFixture {
 /// named by the fixture rather than silently swallowed.
 pub fn elaborate(f: &CapFixture) -> Result<Sim, String> {
     let root = ph::crate_root();
-    let mut design = Design { modules: vec![], packages: vec![] , typedefs: Vec::new()};
+    let mut design = Design {
+        modules: vec![],
+        packages: vec![],
+        typedefs: Vec::new(),
+    };
     let mut pp = preproc::Preproc::new();
     for extra in &f.include_dirs {
         pp.add_include_dir(&root.join(extra));
@@ -879,14 +1003,20 @@ pub fn elaborate(f: &CapFixture) -> Result<Sim, String> {
             let mut p = parser::Parser::new(lexer::tokenize(text), "param");
             let e = p.parse_expr();
             if !p.errors.is_empty() {
-                return Err(format!("{}: cannot parse parameter {name} = {text:?}: {:?}", f.id, p.errors));
+                return Err(format!(
+                    "{}: cannot parse parameter {name} = {text:?}: {:?}",
+                    f.id, p.errors
+                ));
             }
             ovr.push((name.clone(), e));
         }
         sim.build_params(&f.top, &ovr);
     }
     if sim.top == usize::MAX {
-        return Err(format!("{}: top module {:?} did not elaborate", f.id, f.top));
+        return Err(format!(
+            "{}: top module {:?} did not elaborate",
+            f.id, f.top
+        ));
     }
     let got = sorted_unique(sim.warnings.clone());
     if got != f.expected_warnings {
@@ -917,12 +1047,22 @@ fn resolve(sim: &Sim, path: &str) -> Result<Loc, String> {
     let Some(n) = index else { return Ok(loc) };
     let children = &sim.sigs[loc.sig].children;
     if children.is_empty() {
-        return Err(format!("{path} is not an unpacked array in the elaborated design"));
+        return Err(format!(
+            "{path} is not an unpacked array in the elaborated design"
+        ));
     }
-    let elem = *children
-        .get(n)
-        .ok_or_else(|| format!("{path} is out of range (array has {} elements)", children.len()))?;
-    Ok(Loc { sig: elem, path: vec![], lo: 0, w: sim.sigs[elem].w })
+    let elem = *children.get(n).ok_or_else(|| {
+        format!(
+            "{path} is out of range (array has {} elements)",
+            children.len()
+        )
+    })?;
+    Ok(Loc {
+        sig: elem,
+        path: vec![],
+        lo: 0,
+        w: sim.sigs[elem].w,
+    })
 }
 
 fn resolve_scope(sim: &Sim, path: &str) -> Result<Loc, String> {
@@ -936,22 +1076,32 @@ fn resolve_scope(sim: &Sim, path: &str) -> Result<Loc, String> {
                     .children
                     .iter()
                     .find(|c| sim.scopes[**c].name == *name)
-                    .ok_or_else(|| format!("no child scope {name:?} in {:?}", sim.scopes[scope].name))?;
+                    .ok_or_else(|| {
+                        format!("no child scope {name:?} in {:?}", sim.scopes[scope].name)
+                    })?;
             }
             (parts[n - 1], scope)
         }
     };
-    let sig = *sim
-        .scopes[scope]
+    let sig = *sim.scopes[scope]
         .signals
         .get(signal_name)
         .ok_or_else(|| format!("signal {path:?} not found in the elaborated design"))?;
-    Ok(Loc { sig, path: vec![], lo: 0, w: sim.sigs[sig].w })
+    Ok(Loc {
+        sig,
+        path: vec![],
+        lo: 0,
+        w: sim.sigs[sig].w,
+    })
 }
 
 /// One element of an unpacked memory, e.g. `mem[7]` in the top scope.
 fn resolve_mem(sim: &Sim, scope_path: &str, signal: &str, index: usize) -> Result<Loc, String> {
-    let path = if scope_path.is_empty() { signal.to_string() } else { format!("{scope_path}.{signal}") };
+    let path = if scope_path.is_empty() {
+        signal.to_string()
+    } else {
+        format!("{scope_path}.{signal}")
+    };
     resolve(sim, &format!("{path}[{index}]"))
 }
 
@@ -990,7 +1140,10 @@ pub fn run_cap_svboard(f: &CapFixture) -> Result<(Vec<Obs>, bool), String> {
         in_locs.push(loc);
     }
     if !sim.scopes[sim.top].signals.contains_key(&f.clock_port) {
-        return Err(format!("{}: clock port {:?} is not a top-level signal", f.id, f.clock_port));
+        return Err(format!(
+            "{}: clock port {:?} is not a top-level signal",
+            f.id, f.clock_port
+        ));
     }
     sim.set_clock_rate_mhz(1000.0 / f.period_ns())
         .map_err(|e| format!("{}: clock rate: {e}", f.id))?;
@@ -1010,9 +1163,21 @@ pub fn run_cap_svboard(f: &CapFixture) -> Result<(Vec<Obs>, bool), String> {
             // bench, so a level is asserted on the same run cycles in both engines.
             let level = f.input_level(name, cycle);
             let bits = (0..*width)
-                .map(|i| if (level >> i) & 1 == 1 { Bit::One } else { Bit::Zero })
+                .map(|i| {
+                    if (level >> i) & 1 == 1 {
+                        Bit::One
+                    } else {
+                        Bit::Zero
+                    }
+                })
                 .collect();
-            sim.set_val(loc, Val { bits, signed: false });
+            sim.set_val(
+                loc,
+                Val {
+                    bits,
+                    signed: false,
+                },
+            );
         }
         let observed = cycle >= f.observe_from_cycle;
         for (i, o) in f.observations.iter().enumerate() {
@@ -1028,7 +1193,11 @@ pub fn run_cap_svboard(f: &CapFixture) -> Result<(Vec<Obs>, bool), String> {
             });
         }
         if !sim.step_half() {
-            return Err(format!("{}: rising edge {} was not detected", f.id, cycle + 1));
+            return Err(format!(
+                "{}: rising edge {} was not detected",
+                f.id,
+                cycle + 1
+            ));
         }
         for (i, o) in f.observations.iter().enumerate() {
             if !observed {
@@ -1062,7 +1231,12 @@ pub fn run_cap_svboard(f: &CapFixture) -> Result<(Vec<Obs>, bool), String> {
     Ok((trace, halted))
 }
 
-fn push_mem_sig_svboard(f: &CapFixture, sim: &Sim, cycle: usize, trace: &mut Vec<Obs>) -> Result<(), String> {
+fn push_mem_sig_svboard(
+    f: &CapFixture,
+    sim: &Sim,
+    cycle: usize,
+    trace: &mut Vec<Obs>,
+) -> Result<(), String> {
     let Some(m) = &f.memsig else { return Ok(()) };
     for k in m.first..=m.last {
         let loc = resolve_mem(sim, &m.scope, &m.signal, k)?;
@@ -1110,11 +1284,23 @@ pub fn gen_cap_bench(f: &CapFixture) -> String {
     }
     let mut conns: Vec<String> = vec![format!(".{}({})", f.clock_port, f.clock_port)];
     conns.extend(f.inputs.iter().map(|(n, _)| format!(".{n}({n})")));
-    conns.extend(f.observations.iter().filter(|o| o.port).map(|o| format!(".{}({})", o.name, o.name)));
+    conns.extend(
+        f.observations
+            .iter()
+            .filter(|o| o.port)
+            .map(|o| format!(".{}({})", o.name, o.name)),
+    );
     let pfx = if f.params.is_empty() {
         String::new()
     } else {
-        format!(" #({})", f.params.iter().map(|(n, e)| format!(".{n}({e})")).collect::<Vec<_>>().join(", "))
+        format!(
+            " #({})",
+            f.params
+                .iter()
+                .map(|(n, e)| format!(".{n}({e})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     };
     tb.push_str(&format!("  {}{pfx} u_dut({});\n", f.top, conns.join(", ")));
     // Verilog-2001 strict mode forbids declarations inside unnamed blocks, so
@@ -1125,8 +1311,13 @@ pub fn gen_cap_bench(f: &CapFixture) -> String {
     }
     let period = f.period_ns();
     let watchdog = (f.timeout_cycles as f64 + 1.0) * period;
-    tb.push_str(&format!("  initial begin #{watchdog}; $display(\"TRACE TIMEOUT\"); $finish(0); end\n"));
-    tb.push_str(&format!("  initial begin\n    for (c = 0; c < {}; c = c + 1) begin\n", f.timeout_cycles));
+    tb.push_str(&format!(
+        "  initial begin #{watchdog}; $display(\"TRACE TIMEOUT\"); $finish(0); end\n"
+    ));
+    tb.push_str(&format!(
+        "  initial begin\n    for (c = 0; c < {}; c = c + 1) begin\n",
+        f.timeout_cycles
+    ));
     for (name, width) in &f.inputs {
         tb.push_str(&format!(
             "      {name} = {};\n",
@@ -1148,18 +1339,28 @@ pub fn gen_cap_bench(f: &CapFixture) -> String {
     };
     open_win(&mut tb);
     for o in &f.observations {
-        tb.push_str(&format!("        $display(\"TRACE %0d pre {} {} %b\", c, {});\n", o.name, o.width, o.name));
+        tb.push_str(&format!(
+            "        $display(\"TRACE %0d pre {} {} %b\", c, {});\n",
+            o.name, o.width, o.name
+        ));
     }
     close_win(&mut tb);
     tb.push_str("      clk = 1'b1;\n      #0.001;\n");
     open_win(&mut tb);
     for o in &f.observations {
-        tb.push_str(&format!("        $display(\"TRACE %0d post {} {} %b\", c, {});\n", o.name, o.width, o.name));
+        tb.push_str(&format!(
+            "        $display(\"TRACE %0d post {} {} %b\", c, {});\n",
+            o.name, o.width, o.name
+        ));
     }
     close_win(&mut tb);
     tb.push_str(&format!("      if ({}) begin\n", f.halt_signal));
     if let Some(m) = &f.memsig {
-        let hier = if m.scope.is_empty() { m.signal.clone() } else { format!("{}.{}", m.scope, m.signal) };
+        let hier = if m.scope.is_empty() {
+            m.signal.clone()
+        } else {
+            format!("{}.{}", m.scope, m.signal)
+        };
         tb.push_str(&format!(
             "        for (k = {}; k <= {}; k = k + 1) begin\n          $display(\"TRACE %0d post {}[%0d] {} %0{}b\", c, k, u_dut.{hier}[k]);\n        end\n",
             m.first, m.last, m.signal, m.width, m.width
@@ -1181,27 +1382,47 @@ pub fn run_cap_icarus(f: &CapFixture, scratch: &Path) -> Result<Vec<Obs>, String
     fs::write(&bench, gen_cap_bench(f)).map_err(|e| format!("write bench: {e}"))?;
     let image = scratch.join("cap.vvp");
     let mut compile = Command::new(&iverilog);
-    compile.args(["-g2005", "-s", "cap_tb", "-o"]).arg(&image).arg(&bench);
+    compile
+        .args(["-g2005", "-s", "cap_tb", "-o"])
+        .arg(&image)
+        .arg(&bench);
     for file in &f.files {
         let path = root.join(file);
-        compile.arg("-I").arg(path.parent().unwrap_or(&root)).arg(&path);
+        compile
+            .arg("-I")
+            .arg(path.parent().unwrap_or(&root))
+            .arg(&path);
     }
     for dir in &f.include_dirs {
         compile.arg("-I").arg(root.join(dir));
     }
-    let out = compile.output().map_err(|e| format!("cannot run iverilog: {e}"))?;
+    let out = compile
+        .output()
+        .map_err(|e| format!("cannot run iverilog: {e}"))?;
     ph::write_best_effort(
         &scratch.join("icarus-compile.log"),
-        &format!("status: {}\nstderr:\n{}", out.status, String::from_utf8_lossy(&out.stderr)),
+        &format!(
+            "status: {}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ),
     );
     if !out.status.success() {
-        return Err(format!("Icarus compile failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!(
+            "Icarus compile failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
     let cwarn = String::from_utf8_lossy(&out.stderr).trim().to_string();
     if !cwarn.is_empty() {
-        return Err(format!("Icarus emitted compile diagnostics (refused as unexpected): {cwarn}"));
+        return Err(format!(
+            "Icarus emitted compile diagnostics (refused as unexpected): {cwarn}"
+        ));
     }
-    let run = Command::new(&vvp).arg(&image).output().map_err(|e| format!("cannot run vvp: {e}"))?;
+    let run = Command::new(&vvp)
+        .arg(&image)
+        .output()
+        .map_err(|e| format!("cannot run vvp: {e}"))?;
     ph::write_best_effort(
         &scratch.join("icarus-run.log"),
         &format!(
@@ -1212,14 +1433,21 @@ pub fn run_cap_icarus(f: &CapFixture, scratch: &Path) -> Result<Vec<Obs>, String
         ),
     );
     if !run.status.success() {
-        return Err(format!("vvp exited {}: stderr: {}", run.status, String::from_utf8_lossy(&run.stderr).trim()));
+        return Err(format!(
+            "vvp exited {}: stderr: {}",
+            run.status,
+            String::from_utf8_lossy(&run.stderr).trim()
+        ));
     }
     let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
     if !stderr.is_empty() {
-        return Err(format!("vvp emitted diagnostics (refused as unexpected): {stderr}"));
+        return Err(format!(
+            "vvp emitted diagnostics (refused as unexpected): {stderr}"
+        ));
     }
     let stdout = String::from_utf8_lossy(&run.stdout).to_string();
-    ph::parse_trace(&stdout).map_err(|e| format!("Icarus trace invalid: {e}\nstdout was:\n{}", stdout.trim()))
+    ph::parse_trace(&stdout)
+        .map_err(|e| format!("Icarus trace invalid: {e}\nstdout was:\n{}", stdout.trim()))
 }
 
 // ---------------------------------------------------------------- oracle
@@ -1236,11 +1464,17 @@ pub fn commits_from_trace(f: &CapFixture, trace: &[Obs]) -> Result<Vec<Commit>, 
     const NEED: [&str; 4] = ["o_store", "o_waddr", "o_wdata", "o_wstrb"];
     for w in NEED {
         if !f.observations.iter().any(|o| o.name == w) {
-            return Err(format!("{}: commit extraction needs observation {w:?}", f.id));
+            return Err(format!(
+                "{}: commit extraction needs observation {w:?}",
+                f.id
+            ));
         }
     }
     let mut grouped: Vec<(u64, [Option<&Obs>; 4])> = Vec::new();
-    for o in trace.iter().filter(|o| o.phase == "post" && NEED.contains(&o.signal.as_str())) {
+    for o in trace
+        .iter()
+        .filter(|o| o.phase == "post" && NEED.contains(&o.signal.as_str()))
+    {
         let idx = NEED.iter().position(|w| *w == o.signal).unwrap();
         match grouped.last_mut() {
             Some((c, slots)) if *c == o.cycle => slots[idx] = Some(o),
@@ -1258,28 +1492,43 @@ pub fn commits_from_trace(f: &CapFixture, trace: &[Obs]) -> Result<Vec<Commit>, 
         };
         let (store, addr, data, strb) = (pick(0)?, pick(1)?, pick(2)?, pick(3)?);
         if store.width != 1 || store.bits.len() != 1 {
-            return Err(format!("o_store at cycle {cycle} is {} bits, expected 1", store.bits.len()));
+            return Err(format!(
+                "o_store at cycle {cycle} is {} bits, expected 1",
+                store.bits.len()
+            ));
         }
         if store.bits.contains('x') || store.bits.contains('z') {
-            return Err(format!("o_store at cycle {cycle} is unknown ({})", store.bits));
+            return Err(format!(
+                "o_store at cycle {cycle} is unknown ({})",
+                store.bits
+            ));
         }
         if all_ones(&store.bits) {
             for s in [addr, data, strb] {
                 if s.bits.contains('x') || s.bits.contains('z') {
-                    return Err(format!("{} at cycle {cycle} is unknown ({}) on a committed store", s.signal, s.bits));
+                    return Err(format!(
+                        "{} at cycle {cycle} is unknown ({}) on a committed store",
+                        s.signal, s.bits
+                    ));
                 }
             }
-            out.push(Commit { addr: bits_to_u64(&addr.bits), data: bits_to_u64(&data.bits), strb: bits_to_u32(&strb.bits) });
+            out.push(Commit {
+                addr: bits_to_u64(&addr.bits),
+                data: bits_to_u64(&data.bits),
+                strb: bits_to_u32(&strb.bits),
+            });
         }
     }
     Ok(out)
 }
 
 fn bits_to_u64(bits: &str) -> u64 {
-    bits.chars().fold(0u64, |acc, c| (acc << 1) | u64::from(c == '1'))
+    bits.chars()
+        .fold(0u64, |acc, c| (acc << 1) | u64::from(c == '1'))
 }
 fn bits_to_u32(bits: &str) -> u32 {
-    bits.chars().fold(0u32, |acc, c| (acc << 1) | u32::from(c == '1'))
+    bits.chars()
+        .fold(0u32, |acc, c| (acc << 1) | u32::from(c == '1'))
 }
 
 #[derive(Debug, Default)]
@@ -1307,9 +1556,16 @@ pub fn run_oracle(f: &CapFixture) -> Result<OracleReport, String> {
         return Err(format!("ORACLE-MISSING: {} is not installed", oracle.tool));
     }
     if !script.exists() || !image.exists() {
-        return Err(format!("oracle inputs missing: {} or {}", script.display(), image.display()));
+        return Err(format!(
+            "oracle inputs missing: {} or {}",
+            script.display(),
+            image.display()
+        ));
     }
-    let mut args = vec![script.to_string_lossy().to_string(), image.to_string_lossy().to_string()];
+    let mut args = vec![
+        script.to_string_lossy().to_string(),
+        image.to_string_lossy().to_string(),
+    ];
     if let Some(m) = &f.memsig {
         args.push(format!("--ram-window={}:{}", m.first, m.last - m.first + 1));
     }
@@ -1325,8 +1581,12 @@ pub fn run_oracle(f: &CapFixture) -> Result<OracleReport, String> {
         let mut it = line.split_whitespace();
         match it.next().unwrap_or("") {
             "COMMIT" => {
-                let field = |it: &mut std::str::SplitWhitespace<'_>, what: &str| -> Result<u64, String> {
-                    let v = it.next().ok_or_else(|| format!("COMMIT line is truncated: {line}"))?;
+                let field = |it: &mut std::str::SplitWhitespace<'_>,
+                             what: &str|
+                 -> Result<u64, String> {
+                    let v = it
+                        .next()
+                        .ok_or_else(|| format!("COMMIT line is truncated: {line}"))?;
                     u64::from_str_radix(v, 16).map_err(|e| format!("bad COMMIT {what} {v:?}: {e}"))
                 };
                 rep.commits.push(Commit {
@@ -1338,8 +1598,10 @@ pub fn run_oracle(f: &CapFixture) -> Result<OracleReport, String> {
             "RAM" => {
                 let a = it.next().ok_or("RAM line is truncated")?;
                 let v = it.next().ok_or("RAM line is truncated")?;
-                let a = u64::from_str_radix(a, 16).map_err(|e| format!("bad RAM address {a:?}: {e}"))?;
-                let v = u64::from_str_radix(v, 16).map_err(|e| format!("bad RAM value {v:?}: {e}"))?;
+                let a = u64::from_str_radix(a, 16)
+                    .map_err(|e| format!("bad RAM address {a:?}: {e}"))?;
+                let v =
+                    u64::from_str_radix(v, 16).map_err(|e| format!("bad RAM value {v:?}: {e}"))?;
                 rep.ram.push(((a / 4) as usize, v));
             }
             "HALTED" => {
@@ -1394,7 +1656,10 @@ fn check_commit_asserts(who: &str, f: &CapFixture, commits: &[Commit]) -> Result
                 .collect();
             return Err(format!(
                 "{}: expected commit {} never appeared after {} earlier commit(s); the program committed [{}]",
-                who, show(want), at, seen.join(" ")
+                who,
+                show(want),
+                at,
+                seen.join(" ")
             ));
         };
         at += off + 1;
@@ -1406,7 +1671,10 @@ fn check_commit_asserts(who: &str, f: &CapFixture, commits: &[Commit]) -> Result
         {
             return Err(format!(
                 "{}: forbidden commit {} appeared (address {:08x}, data {:08x}) - the fixture declares this commit must never happen",
-                who, show(bad), c.addr, c.data
+                who,
+                show(bad),
+                c.addr,
+                c.data
             ));
         }
     }
@@ -1468,7 +1736,12 @@ fn compare_ram(observed: &[(usize, u64)], oracle: &[(usize, u64)]) -> (Option<St
             Some((_, vv)) => {
                 if vv != v {
                     return (
-                        Some(format!("RAM[{k}] (byte {:#x}): engine {}, oracle {:#010x}", k * 4, vv, v)),
+                        Some(format!(
+                            "RAM[{k}] (byte {:#x}): engine {}, oracle {:#010x}",
+                            k * 4,
+                            vv,
+                            v
+                        )),
                         vec![],
                     );
                 }
@@ -1586,7 +1859,11 @@ pub fn run_cap_fixture(f: &CapFixture) -> CapReport {
     let (ica, (svt, sv_halted)) = match (icarus, svboard) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), Ok(_)) | (Ok(_), Err(e)) | (Err(e), Err(_)) => {
-            rep.parity = if f.expected_fail.is_some() { Status::ExpectedFail } else { Status::Fail };
+            rep.parity = if f.expected_fail.is_some() {
+                Status::ExpectedFail
+            } else {
+                Status::Fail
+            };
             rep.parity_detail = Some(e);
             if rep.parity == Status::Fail {
                 rep.artifact = Some(keep_cap_artifacts(f, &scratch));
@@ -1608,7 +1885,11 @@ pub fn run_cap_fixture(f: &CapFixture) -> CapReport {
         errs.extend(e2);
         if !errs.is_empty() {
             let shown = errs.iter().take(3).cloned().collect::<Vec<_>>().join(" | ");
-            let more = if errs.len() > 3 { format!(" (+{} more)", errs.len() - 3) } else { String::new() };
+            let more = if errs.len() > 3 {
+                format!(" (+{} more)", errs.len() - 3)
+            } else {
+                String::new()
+            };
             return Err(format!(
                 "{who}: {n} unknown value(s) not covered by a declared exclusion: {shown}{more}",
                 who = f.id,
@@ -1656,7 +1937,11 @@ pub fn run_cap_fixture(f: &CapFixture) -> CapReport {
             }
         }
         Err(e) => {
-            rep.parity = if f.expected_fail.is_some() { Status::ExpectedFail } else { Status::Fail };
+            rep.parity = if f.expected_fail.is_some() {
+                Status::ExpectedFail
+            } else {
+                Status::Fail
+            };
             rep.parity_detail = Some(e);
         }
     }
@@ -1703,7 +1988,8 @@ pub fn run_cap_fixture(f: &CapFixture) -> CapReport {
         Ok(o) => {
             rep.commits = o.commits.len();
             let detail = (|| -> Result<String, String> {
-                let n_icarus = compare_commits("Icarus", &o.commits, &commits_from_trace(f, &ica)?)?;
+                let n_icarus =
+                    compare_commits("Icarus", &o.commits, &commits_from_trace(f, &ica)?)?;
                 let n_svb = compare_commits("svboard", &o.commits, &commits_from_trace(f, &svt)?)?;
                 if n_icarus != n_svb {
                     return Err("commit counts disagree between engines".into());
@@ -1774,7 +2060,11 @@ fn blank_unknowns(f: &CapFixture, a: &[Obs], b: &[Obs]) -> (Vec<Obs>, Vec<Obs>) 
         if !(o.bits.contains('x') || o.bits.contains('z')) {
             continue;
         }
-        if let Some(ex) = f.allow_unknown.iter().find(|e| e.signal == o.signal && exclusion_covers(e, o.cycle)) {
+        if let Some(ex) = f
+            .allow_unknown
+            .iter()
+            .find(|e| e.signal == o.signal && exclusion_covers(e, o.cycle))
+        {
             let _ = ex; // the covering entry is what justifies dropping the sample
             drop.insert(key(o));
         }
@@ -1808,7 +2098,11 @@ fn audit_unknowns(f: &CapFixture, who: &str, trace: &[Obs]) -> (Vec<String>, Vec
         // A sample is excused only by a declaration that names its signal *and*
         // covers its cycle.  Anything else is an error, and the message says
         // which windows were declared so the gap is visible.
-        let Some(ex) = f.allow_unknown.iter().find(|e| e.signal == o.signal && exclusion_covers(e, o.cycle)) else {
+        let Some(ex) = f
+            .allow_unknown
+            .iter()
+            .find(|e| e.signal == o.signal && exclusion_covers(e, o.cycle))
+        else {
             errs.push(format!(
                 "{who}: unknown value for {} at cycle {} is outside every declared window (declared: {}) = {}",
                 o.signal,
@@ -1856,7 +2150,12 @@ fn write_cap_traces(dir: &Path, a: &[Obs], b: &[Obs]) {
     for (name, t) in [("icarus-trace.txt", a), ("svboard-trace.txt", b)] {
         let body: String = t
             .iter()
-            .map(|o| format!("TRACE {} {} {} {} {}", o.cycle, o.phase, o.signal, o.width, o.bits))
+            .map(|o| {
+                format!(
+                    "TRACE {} {} {} {} {}",
+                    o.cycle, o.phase, o.signal, o.width, o.bits
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n");
         let _ = fs::write(dir.join(name), body + "\n");
@@ -1864,7 +2163,9 @@ fn write_cap_traces(dir: &Path, a: &[Obs], b: &[Obs]) {
 }
 
 fn keep_cap_artifacts(f: &CapFixture, scratch: &Scratch) -> PathBuf {
-    let dir = ph::crate_root().join("target/capstone-failures").join(&f.id);
+    let dir = ph::crate_root()
+        .join("target/capstone-failures")
+        .join(&f.id);
     let _ = fs::create_dir_all(&dir);
     for name in ["bench.v", "icarus-compile.log", "icarus-run.log"] {
         let _ = fs::copy(scratch.0.join(name), dir.join(name));
@@ -1886,7 +2187,11 @@ fn keep_cap_artifacts(f: &CapFixture, scratch: &Scratch) -> PathBuf {
         .map(|d| format!("-I {}", root.join(d).display()))
         .collect::<Vec<_>>()
         .join(" ");
-    let oracle = f.oracle.clone().unwrap_or(Oracle { tool: "python3".into(), script: String::new(), image: String::new() });
+    let oracle = f.oracle.clone().unwrap_or(Oracle {
+        tool: "python3".into(),
+        script: String::new(),
+        image: String::new(),
+    });
     let replay = format!(
         "# svboard capstone replay - fixture {}\n\
          # svboard source revision: {}\n\
@@ -1962,7 +2267,10 @@ pub fn cap_cli(args: &[String]) -> i32 {
         }
         out
     };
-    println!("capstone: {} fixture(s), tier filter {tier:?}", fixtures.len());
+    println!(
+        "capstone: {} fixture(s), tier filter {tier:?}",
+        fixtures.len()
+    );
     println!(
         "tools: {} | {} | svboard {}",
         ph::tool_version("iverilog"),
@@ -1989,7 +2297,11 @@ pub fn cap_cli(args: &[String]) -> i32 {
                 if !ok {
                     missing += 1;
                 }
-                println!("  source: {} [{}]", file, if ok { "present" } else { "MISSING" });
+                println!(
+                    "  source: {} [{}]",
+                    file,
+                    if ok { "present" } else { "MISSING" }
+                );
             }
             if !f.reset_pulses.is_empty() {
                 println!(
@@ -2038,14 +2350,22 @@ pub fn cap_cli(args: &[String]) -> i32 {
             );
             println!(
                 "  halt: {}  memory window: {}  unknown exclusions: {}",
-                if f.halt_signal.is_empty() { "none".into() } else { f.halt_signal.clone() },
+                if f.halt_signal.is_empty() {
+                    "none".into()
+                } else {
+                    f.halt_signal.clone()
+                },
                 f.memsig
                     .as_ref()
                     .map(|m| format!("{}.{}[{}:{}]", m.scope, m.signal, m.first, m.last))
                     .unwrap_or_else(|| "none".into()),
                 f.allow_unknown.len()
             );
-            let bounded = f.allow_unknown.iter().filter(|u| u.until_cycle.is_some()).count();
+            let bounded = f
+                .allow_unknown
+                .iter()
+                .filter(|u| u.until_cycle.is_some())
+                .count();
             println!(
                 "    ({} bounded to a cycle window, {} for the whole run; the run fails on any other unknown)",
                 bounded,
@@ -2060,15 +2380,17 @@ pub fn cap_cli(args: &[String]) -> i32 {
                         .map(|c| c.to_string())
                         .unwrap_or_else(|| "always".into()),
                     note,
-                    if u.note.chars().count() > 88 { "…" } else { "" }
+                    if u.note.chars().count() > 88 {
+                        "…"
+                    } else {
+                        ""
+                    }
                 );
             }
             match &f.oracle {
                 Some(o) => println!(
                     "  oracle: {} (script={} image={})",
-                    o.tool,
-                    o.script,
-                    o.image
+                    o.tool, o.script, o.image
                 ),
                 None => println!("  oracle: none (RTL parity only)"),
             }
@@ -2099,8 +2421,7 @@ pub fn cap_cli(args: &[String]) -> i32 {
                 println!("provenance: {}", p.display());
                 if let Ok(text) = fs::read_to_string(&p) {
                     for line in text.lines().filter(|l| {
-                        l.trim_start().starts_with("- ")
-                            && l.to_lowercase().contains("license")
+                        l.trim_start().starts_with("- ") && l.to_lowercase().contains("license")
                             || l.to_lowercase().contains("commit")
                             || l.to_lowercase().contains("upstream")
                     }) {
@@ -2189,16 +2510,36 @@ pub fn cap_cli(args: &[String]) -> i32 {
 pub fn run_image_oracle(root: &Path) -> (Status, Option<String>) {
     let script = root.join("tests/capstone/harness/verify_image.py");
     if ph::tool("python3").is_none() || !script.exists() {
-        return (Status::Skip, Some("python3 or tests/capstone/harness/verify_image.py unavailable".into()));
+        return (
+            Status::Skip,
+            Some("python3 or tests/capstone/harness/verify_image.py unavailable".into()),
+        );
     }
-    match Command::new("python3").arg(&script).current_dir(script.parent().unwrap()).output() {
-        Ok(o) if o.status.code() == Some(0) => (Status::Pass, Some(String::from_utf8_lossy(&o.stdout).trim().to_string())),
-        Ok(o) if o.status.code() == Some(3) => (Status::Skip, Some(String::from_utf8_lossy(&o.stdout).trim().to_string())),
+    match Command::new("python3")
+        .arg(&script)
+        .current_dir(script.parent().unwrap())
+        .output()
+    {
+        Ok(o) if o.status.code() == Some(0) => (
+            Status::Pass,
+            Some(String::from_utf8_lossy(&o.stdout).trim().to_string()),
+        ),
+        Ok(o) if o.status.code() == Some(3) => (
+            Status::Skip,
+            Some(String::from_utf8_lossy(&o.stdout).trim().to_string()),
+        ),
         Ok(o) => (
             Status::Fail,
-            Some(format!("exit {}\n{}", o.status, String::from_utf8_lossy(&o.stdout).trim())),
+            Some(format!(
+                "exit {}\n{}",
+                o.status,
+                String::from_utf8_lossy(&o.stdout).trim()
+            )),
         ),
-        Err(e) => (Status::Fail, Some(format!("cannot run verify_image.py: {e}"))),
+        Err(e) => (
+            Status::Fail,
+            Some(format!("cannot run verify_image.py: {e}")),
+        ),
     }
 }
 
@@ -2209,11 +2550,19 @@ mod tests {
     use super::*;
 
     fn obs(cycle: u64, phase: &str, signal: &str, width: usize, bits: &str) -> Obs {
-        Obs { cycle, phase: phase.into(), signal: signal.into(), width, bits: bits.into() }
+        Obs {
+            cycle,
+            phase: phase.into(),
+            signal: signal.into(),
+            width,
+            bits: bits.into(),
+        }
     }
 
     fn hex32(v: u32) -> String {
-        (0..32).map(|i| if (v >> (31 - i)) & 1 == 1 { '1' } else { '0' }).collect()
+        (0..32)
+            .map(|i| if (v >> (31 - i)) & 1 == 1 { '1' } else { '0' })
+            .collect()
     }
 
     fn fixture() -> CapFixture {
@@ -2232,9 +2581,20 @@ mod tests {
             ("mem_valid", 1, false),
         ]
         .iter()
-        .map(|(n, w, p)| Observation { name: (*n).into(), width: *w, path: (*n).into(), port: *p })
+        .map(|(n, w, p)| Observation {
+            name: (*n).into(),
+            width: *w,
+            path: (*n).into(),
+            port: *p,
+        })
         .collect();
-        f.memsig = Some(MemSig { scope: "".into(), signal: "mem".into(), first: 0, last: 1, width: 32 });
+        f.memsig = Some(MemSig {
+            scope: "".into(),
+            signal: "mem".into(),
+            first: 0,
+            last: 1,
+            width: 32,
+        });
         f
     }
 
@@ -2252,8 +2612,19 @@ mod tests {
             obs(1, "post", "o_wstrb", 4, "0100"),
         ];
         let c = commits_from_trace(&f, &trace).unwrap();
-        assert_eq!(c.len(), 1, "exactly one commit: only one cycle pulsed o_store");
-        assert_eq!(c[0], Commit { addr: 0x802, data: 0xFFFF_FFFF, strb: 0b0100 });
+        assert_eq!(
+            c.len(),
+            1,
+            "exactly one commit: only one cycle pulsed o_store"
+        );
+        assert_eq!(
+            c[0],
+            Commit {
+                addr: 0x802,
+                data: 0xFFFF_FFFF,
+                strb: 0b0100
+            }
+        );
         // and a second pulse in a later cycle is appended in trace order
         let mut twice = trace.clone();
         twice.extend_from_slice(&[
@@ -2280,16 +2651,32 @@ mod tests {
         assert_eq!(commits_from_trace(&f, &base).unwrap().len(), 1);
         let mut unknown_data = base.clone();
         unknown_data[2].bits = "00000000xxxx00000000000000000000".into();
-        assert!(commits_from_trace(&f, &unknown_data).unwrap_err().contains("o_wdata at cycle 1 is unknown"));
+        assert!(
+            commits_from_trace(&f, &unknown_data)
+                .unwrap_err()
+                .contains("o_wdata at cycle 1 is unknown")
+        );
         let mut unknown_store = base.clone();
         unknown_store[0].bits = "x".into();
-        assert!(commits_from_trace(&f, &unknown_store).unwrap_err().contains("o_store at cycle 1 is unknown"));
+        assert!(
+            commits_from_trace(&f, &unknown_store)
+                .unwrap_err()
+                .contains("o_store at cycle 1 is unknown")
+        );
         let mut missing = base.clone();
         missing.remove(3);
-        assert!(commits_from_trace(&f, &missing).unwrap_err().contains("missing the o_wstrb record"));
+        assert!(
+            commits_from_trace(&f, &missing)
+                .unwrap_err()
+                .contains("missing the o_wstrb record")
+        );
         let mut g = fixture();
         g.observations.retain(|o| o.name != "o_wstrb");
-        assert!(commits_from_trace(&g, &base).unwrap_err().contains("needs observation \"o_wstrb\""));
+        assert!(
+            commits_from_trace(&g, &base)
+                .unwrap_err()
+                .contains("needs observation \"o_wstrb\"")
+        );
     }
 
     #[test]
@@ -2297,32 +2684,68 @@ mod tests {
         // Bus-convention commits: word-aligned address, byte lanes expressed
         // by the strobe, each written byte sitting in its own lane.
         let c1 = vec![
-            Commit { addr: 0x4000_0000, data: 0x1234_5678, strb: 0xF },
-            Commit { addr: 0x0800, data: 0x0002_0000, strb: 4 },
+            Commit {
+                addr: 0x4000_0000,
+                data: 0x1234_5678,
+                strb: 0xF,
+            },
+            Commit {
+                addr: 0x0800,
+                data: 0x0002_0000,
+                strb: 4,
+            },
         ];
         assert_eq!(compare_commits("engine", &c1, &c1.clone()).unwrap(), 2);
         let mut swapped = c1.clone();
         swapped.reverse();
-        assert!(compare_commits("engine", &c1, &swapped).unwrap_err().contains("commit 0"));
+        assert!(
+            compare_commits("engine", &c1, &swapped)
+                .unwrap_err()
+                .contains("commit 0")
+        );
         let mut wrong_strobe = c1.clone();
         wrong_strobe[1].strb = 8;
-        assert!(compare_commits("engine", &c1, &wrong_strobe).unwrap_err().contains("strobe"));
+        assert!(
+            compare_commits("engine", &c1, &wrong_strobe)
+                .unwrap_err()
+                .contains("strobe")
+        );
         let mut wrong_addr = c1.clone();
         wrong_addr[1].addr = 0x0802;
-        assert!(compare_commits("engine", &c1, &wrong_addr).unwrap_err().contains("commit 1"));
+        assert!(
+            compare_commits("engine", &c1, &wrong_addr)
+                .unwrap_err()
+                .contains("commit 1")
+        );
         // Data is compared on the enabled byte lanes only: the pinned core
         // replicates a sub-word value across the word, so the masked-off lanes
         // carry no information and must not create a false mismatch.
         let replicated = vec![
-            Commit { addr: 0x4000_0000, data: 0x1234_5678, strb: 0xF },
-            Commit { addr: 0x0800, data: 0x0202_0202, strb: 4 },
+            Commit {
+                addr: 0x4000_0000,
+                data: 0x1234_5678,
+                strb: 0xF,
+            },
+            Commit {
+                addr: 0x0800,
+                data: 0x0202_0202,
+                strb: 4,
+            },
         ];
         assert_eq!(compare_commits("engine", &c1, &replicated).unwrap(), 2);
         let mut wrong_data = c1.clone();
         wrong_data[1].data = 0x0003_0000; // lane 2 is enabled: a real difference
-        assert!(compare_commits("engine", &c1, &wrong_data).unwrap_err().contains("<="));
+        assert!(
+            compare_commits("engine", &c1, &wrong_data)
+                .unwrap_err()
+                .contains("<=")
+        );
         let short = vec![c1[0].clone()];
-        assert!(compare_commits("engine", &c1, &short).unwrap_err().contains("commit count differs"));
+        assert!(
+            compare_commits("engine", &c1, &short)
+                .unwrap_err()
+                .contains("commit count differs")
+        );
     }
 
     #[test]
@@ -2334,7 +2757,13 @@ mod tests {
         assert!(e.unwrap().contains("RAM[512]"));
         let (e, miss) = compare_ram(&observed, &[(600, 1)]);
         assert!(e.is_none() && miss == vec![600]);
-        let m = MemSig { scope: "".into(), signal: "mem".into(), first: 0, last: 9, width: 32 };
+        let m = MemSig {
+            scope: "".into(),
+            signal: "mem".into(),
+            first: 0,
+            last: 9,
+            width: 32,
+        };
         let trace = vec![obs(3, "post", "mem[4]", 32, &hex32(0xABCD_1234))];
         assert_eq!(ram_window_from_trace(&m, &trace), vec![(4, 0xABCD_1234)]);
     }
@@ -2385,7 +2814,12 @@ mod tests {
             load_cap_fixture(&p)
         };
 
-        let with = |tail: &str| base.replace("\"timeout_cycles\":50", &format!("\"timeout_cycles\":50,{tail}"));
+        let with = |tail: &str| {
+            base.replace(
+                "\"timeout_cycles\":50",
+                &format!("\"timeout_cycles\":50,{tail}"),
+            )
+        };
         let ok = load(&with(
             r#""reset_pulses":[{"start_cycle":10,"cycles":2},{"start_cycle":30,"cycles":4}]"#,
         ))
@@ -2397,7 +2831,10 @@ mod tests {
         assert!(ok.reset_active(0) && ok.reset_active(1), "initial reset");
         assert!(!ok.reset_active(2) && !ok.reset_active(9));
         assert!(ok.reset_active(10) && ok.reset_active(11));
-        assert!(!ok.reset_active(12), "a pulse must end when its length says so");
+        assert!(
+            !ok.reset_active(12),
+            "a pulse must end when its length says so"
+        );
         assert!(ok.reset_active(30) && ok.reset_active(33));
         assert!(!ok.reset_active(34));
         assert_eq!(
@@ -2406,7 +2843,9 @@ mod tests {
         );
         let tb = gen_cap_bench(&ok);
         assert!(
-            tb.contains("rst = (c < 2) || ((c >= 10) && (c < 12)) || ((c >= 30) && (c < 34)) ? 1'd1 : 1'd0;"),
+            tb.contains(
+                "rst = (c < 2) || ((c >= 10) && (c < 12)) || ((c >= 30) && (c < 34)) ? 1'd1 : 1'd0;"
+            ),
             "the bench must drive reset from the same definition:\n{tb}"
         );
 
@@ -2454,9 +2893,11 @@ mod tests {
         // The order is the assertion: the verdict marker only means "the checks
         // agreed" if it appears where the program says it should.
         f.expect_commits = vec![ca(0x3f, None), ca(0x11, None)];
-        assert!(check_commit_asserts("engine", &f, &stream)
-            .unwrap_err()
-            .contains("never appeared"));
+        assert!(
+            check_commit_asserts("engine", &f, &stream)
+                .unwrap_err()
+                .contains("never appeared")
+        );
 
         // An address turns a value match into a specific-commit match: data 0 does
         // appear, but only at the halt port.
@@ -2468,9 +2909,11 @@ mod tests {
         // The failure marker must never be seen at all.
         f.expect_commits = vec![];
         f.forbid_commits = vec![ca(0x11, None)];
-        assert!(check_commit_asserts("engine", &f, &stream)
-            .unwrap_err()
-            .contains("forbidden commit"));
+        assert!(
+            check_commit_asserts("engine", &f, &stream)
+                .unwrap_err()
+                .contains("forbidden commit")
+        );
     }
 
     #[test]
@@ -2494,7 +2937,10 @@ mod tests {
         assert_eq!(f.expect_commits.len(), 2);
         assert_eq!(f.expect_commits[0].data, 0x5a);
         assert_eq!(f.expect_commits[0].addr, Some(0x4000_0000));
-        assert_eq!(f.expect_commits[1].addr, None, "unqualified means any address");
+        assert_eq!(
+            f.expect_commits[1].addr, None,
+            "unqualified means any address"
+        );
         assert_eq!(f.forbid_commits[0].data, 0xa5);
         // Declaring the layer with nothing in it is a manifest mistake: it would
         // otherwise read as if the fixture asserted something.
@@ -2550,14 +2996,19 @@ mod tests {
             r#"{"name":"q","width":8},{"name":"nib_p","path":"nib","width":3,"port":false}"#,
             r#"{"name":"clk","width":1},{"name":"rst","width":1}"#,
         );
-        let e = run_cap_svboard(&wrong_probe).expect_err("a six-bit signal declared as five must not pass");
-        assert!(e.contains("metadata mismatch") && e.contains("elaborated width 4, fixture declares 3"), "{e}");
+        let e = run_cap_svboard(&wrong_probe)
+            .expect_err("a six-bit signal declared as five must not pass");
+        assert!(
+            e.contains("metadata mismatch") && e.contains("elaborated width 4, fixture declares 3"),
+            "{e}"
+        );
 
         let wrong_input = load(
             r#"{"name":"q","width":8}"#,
             r#"{"name":"clk","width":1},{"name":"rst","width":2}"#,
         );
-        let e = run_cap_svboard(&wrong_input).expect_err("an input wider than the port must not pass");
+        let e =
+            run_cap_svboard(&wrong_input).expect_err("an input wider than the port must not pass");
         assert!(e.contains("elaborated width 1, fixture declares 2"), "{e}");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2616,8 +3067,12 @@ mod tests {
             fs::write(&p, text).unwrap();
             load_cap_fixture(&p)
         };
-        let with = |tail: &str| base.replace(
-            "\"timeout_cycles\":50", &format!("\"timeout_cycles\":50,{tail}"));
+        let with = |tail: &str| {
+            base.replace(
+                "\"timeout_cycles\":50",
+                &format!("\"timeout_cycles\":50,{tail}"),
+            )
+        };
 
         let f = load(&with(
             r#""input_pulses":[{"signal":"irq_i","start_cycle":10,"cycles":4,"value":1},
@@ -2627,8 +3082,17 @@ mod tests {
         // Windows are half-open, in the same cycle numbering that indexes the
         // observations, so "asserted for 4 cycles" means exactly four run cycles.
         assert_eq!(f.input_level("irq_i", 9), 0);
-        assert_eq!((10..14).map(|c| f.input_level("irq_i", c)).collect::<Vec<_>>(), vec![1; 4]);
-        assert_eq!(f.input_level("irq_i", 14), 0, "a pulse ends when its length says so");
+        assert_eq!(
+            (10..14)
+                .map(|c| f.input_level("irq_i", c))
+                .collect::<Vec<_>>(),
+            vec![1; 4]
+        );
+        assert_eq!(
+            f.input_level("irq_i", 14),
+            0,
+            "a pulse ends when its length says so"
+        );
         assert_eq!(f.input_level("irq_i", 30), 5);
         assert_eq!(f.input_level("irq_i", 31), 5);
         assert_eq!(f.input_level("irq_i", 32), 0);
@@ -2648,11 +3112,13 @@ mod tests {
         );
 
         // Two different signals may overlap; the same signal may not.
-        assert!(load(&with(
-            r#""input_pulses":[{"signal":"irq_i","start_cycle":10,"cycles":4},
+        assert!(
+            load(&with(
+                r#""input_pulses":[{"signal":"irq_i","start_cycle":10,"cycles":4},
                               {"signal":"irq_i","start_cycle":12,"cycles":2}]"#
-        ))
-        .is_err());
+            ))
+            .is_err()
+        );
 
         for bad in [
             // not a declared input
@@ -2662,7 +3128,9 @@ mod tests {
             // zero length
             with(r#""input_pulses":[{"signal":"irq_i","start_cycle":10,"cycles":0}]"#),
             // value wider than the declared input (32 bits here: 1<<32 does not fit)
-            with(r#""input_pulses":[{"signal":"irq_i","start_cycle":10,"cycles":2,"value":4294967296}]"#),
+            with(
+                r#""input_pulses":[{"signal":"irq_i","start_cycle":10,"cycles":2,"value":4294967296}]"#,
+            ),
             // inside the initial reset window
             with(r#""input_pulses":[{"signal":"irq_i","start_cycle":1,"cycles":4}]"#),
             // past the run window
@@ -2678,7 +3146,8 @@ mod tests {
 
     #[test]
     fn a_fixture_with_no_applicable_oracle_says_so_with_a_reason() {
-        let dir = std::env::temp_dir().join(format!("svboard-cap-oracleskip-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("svboard-cap-oracleskip-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let base = r#"{"schema":"svboard-capstone/1","id":"m","top":"t","files":["a.v"],
             "inputs":[{"name":"rst","width":1}],
@@ -2689,11 +3158,21 @@ mod tests {
             fs::write(&p, text).unwrap();
             load_cap_fixture(&p)
         };
-        let with = |tail: &str| base.replace("\"timeout_cycles\":50", &format!("\"timeout_cycles\":50,{tail}"));
+        let with = |tail: &str| {
+            base.replace(
+                "\"timeout_cycles\":50",
+                &format!("\"timeout_cycles\":50,{tail}"),
+            )
+        };
 
-        let f = load(&with(r#""oracle_skip":"the ISS models one uninterrupted run""#))
-            .expect("a declared non-applicable oracle should load");
-        assert_eq!(f.oracle_skip.as_deref(), Some("the ISS models one uninterrupted run"));
+        let f = load(&with(
+            r#""oracle_skip":"the ISS models one uninterrupted run""#,
+        ))
+        .expect("a declared non-applicable oracle should load");
+        assert_eq!(
+            f.oracle_skip.as_deref(),
+            Some("the ISS models one uninterrupted run")
+        );
         // The marker keeps run_cap_fixture from treating it as a missing oracle.
         assert_eq!(
             run_oracle(&f).unwrap_err(),
@@ -2709,7 +3188,11 @@ mod tests {
         }
         // A fixture that declares neither still says why the oracle is missing.
         let plain = load(base).unwrap();
-        assert!(run_oracle(&plain).unwrap_err().contains("no architectural oracle declared"));
+        assert!(
+            run_oracle(&plain)
+                .unwrap_err()
+                .contains("no architectural oracle declared")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2737,26 +3220,55 @@ mod tests {
         let (notes, errs) = audit_unknowns(
             &f,
             "Icarus",
-            &[sample(12, &unknown), sample(30, &unknown), sample(42, &resolved)],
+            &[
+                sample(12, &unknown),
+                sample(30, &unknown),
+                sample(42, &resolved),
+            ],
         );
-        assert_eq!(errs.len(), 1, "only the sample between the windows is unexcused: {errs:?}");
+        assert_eq!(
+            errs.len(),
+            1,
+            "only the sample between the windows is unexcused: {errs:?}"
+        );
         assert!(
             errs[0].contains("cycle 30") && errs[0].contains("10..=20, 40..=45"),
-            "the error must name the offending cycle and the windows that missed it: {}", &errs[0]
+            "the error must name the offending cycle and the windows that missed it: {}",
+            &errs[0]
         );
-        assert_eq!(notes.len(), 1, "one aggregate line for the covered window: {notes:?}");
+        assert_eq!(
+            notes.len(),
+            1,
+            "one aggregate line for the covered window: {notes:?}"
+        );
 
         let (ka, kb) = blank_unknowns(
             &f,
-            &[sample(12, &unknown), sample(15, &resolved), sample(42, &resolved)],
-            &[sample(12, &resolved), sample(15, &resolved), sample(42, &resolved)],
+            &[
+                sample(12, &unknown),
+                sample(15, &resolved),
+                sample(42, &resolved),
+            ],
+            &[
+                sample(12, &resolved),
+                sample(15, &resolved),
+                sample(42, &resolved),
+            ],
         );
-        assert_eq!(ka.len(), 2, "the unknown sample inside a window is dropped: {ka:?}");
+        assert_eq!(
+            ka.len(),
+            2,
+            "the unknown sample inside a window is dropped: {ka:?}"
+        );
         // The paired sample at the same cycle is dropped from the other engine
         // too - a comparison would otherwise be comparing a resolved value
         // against nothing - but a sample both engines resolve is never dropped,
         // even when its cycle sits inside a window.
-        assert_eq!(kb.len(), 2, "the paired unknown is dropped from the other side too: {kb:?}");
+        assert_eq!(
+            kb.len(),
+            2,
+            "the paired unknown is dropped from the other side too: {kb:?}"
+        );
         for t in [&ka, &kb] {
             assert!(
                 t.iter().any(|o| o.cycle == 15) && t.iter().any(|o| o.cycle == 42),
@@ -2771,20 +3283,47 @@ mod tests {
         let tb = gen_cap_bench(&f);
         assert!(tb.contains("t_top u_dut("), "{tb}");
         assert!(tb.contains("assign mem_valid = u_dut.mem_valid;"), "{tb}");
-        assert!(!tb.contains(".mem_valid(mem_valid)"), "internal signals must be aliased, not connected as ports:\n{tb}");
+        assert!(
+            !tb.contains(".mem_valid(mem_valid)"),
+            "internal signals must be aliased, not connected as ports:\n{tb}"
+        );
         assert!(tb.contains("TRACE %0d post o_store 1 %b"), "{tb}");
-        assert!(tb.contains("$display(\"TRACE %0d post o_store 1 %b\", c, o_store);"), "every record must pass the cycle as an argument: {tb}");
+        assert!(
+            tb.contains("$display(\"TRACE %0d post o_store 1 %b\", c, o_store);"),
+            "every record must pass the cycle as an argument: {tb}"
+        );
         assert!(tb.contains("#4.999"), "{tb}");
         assert!(tb.contains("clk = 1'b1;\n      #0.001;"), "{tb}");
         // the clock edge is never inside the observation window: skipping
         // observations must never skip an edge
-        assert!(tb.contains("\n      clk = 1'b1;\n"), "clock edge must be unconditional:\n{tb}");
-        assert!(tb.contains("\n      clk = 1'b0;\n"), "falling edge must be unconditional:\n{tb}");
+        assert!(
+            tb.contains("\n      clk = 1'b1;\n"),
+            "clock edge must be unconditional:\n{tb}"
+        );
+        assert!(
+            tb.contains("\n      clk = 1'b0;\n"),
+            "falling edge must be unconditional:\n{tb}"
+        );
         assert!(tb.contains("mem[%0d] 32 %032b"), "{tb}");
         assert!(tb.contains("c < 2) ? 1'd1 : 1'd0"), "{tb}");
-        for name in ["o_store", "o_waddr", "o_wdata", "o_wstrb", "o_done", "mem_valid"] {
-            assert_eq!(tb.matches(&format!("TRACE %0d pre {name} ")).count(), 1, "{name} pre once");
-            assert_eq!(tb.matches(&format!("TRACE %0d post {name} ")).count(), 1, "{name} post once");
+        for name in [
+            "o_store",
+            "o_waddr",
+            "o_wdata",
+            "o_wstrb",
+            "o_done",
+            "mem_valid",
+        ] {
+            assert_eq!(
+                tb.matches(&format!("TRACE %0d pre {name} ")).count(),
+                1,
+                "{name} pre once"
+            );
+            assert_eq!(
+                tb.matches(&format!("TRACE %0d post {name} ")).count(),
+                1,
+                "{name} post once"
+            );
         }
     }
 
@@ -2792,12 +3331,25 @@ mod tests {
     fn discovered_pinned_fixture_is_declared_and_parses() {
         let root = ph::crate_root();
         let all = discover_cap(&root, "all");
-        assert!(all.iter().any(|f| f.id == "cpu_rv32i"), "the pinned CPU fixture must exist");
+        assert!(
+            all.iter().any(|f| f.id == "cpu_rv32i"),
+            "the pinned CPU fixture must exist"
+        );
         let f = all.iter().find(|f| f.id == "cpu_rv32i").unwrap();
         assert_eq!(f.top, "picorv32_ez_top");
-        assert!(f.files.iter().any(|p| p.ends_with("picorv32/picorv32.v")), "the pinned RTL is used unmodified");
-        assert!(f.files.iter().all(|p| root.join(p).exists()), "every referenced source must exist");
-        assert!(f.observations.iter().any(|o| o.name == "mem_valid" && !o.port));
+        assert!(
+            f.files.iter().any(|p| p.ends_with("picorv32/picorv32.v")),
+            "the pinned RTL is used unmodified"
+        );
+        assert!(
+            f.files.iter().all(|p| root.join(p).exists()),
+            "every referenced source must exist"
+        );
+        assert!(
+            f.observations
+                .iter()
+                .any(|o| o.name == "mem_valid" && !o.port)
+        );
         assert!(!f.profile.is_empty() && !f.tags.is_empty());
     }
 }

@@ -1083,7 +1083,10 @@ mod tests {
             }
             t += 0.1;
         }
-        assert!(on > 0 && off > 0, "the cursor is up and down, not one or the other");
+        assert!(
+            on > 0 && off > 0,
+            "the cursor is up and down, not one or the other"
+        );
         // ...and it changes on a human scale, not per frame: a 100 ms sample of a second
         // sees both halves of the pulse.
         let secs = [0.0, 0.3, 0.6, 0.9, 1.2, 1.5];
