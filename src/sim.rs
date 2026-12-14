@@ -585,6 +585,79 @@ pub struct Sim {
     /// Pending top-level parameter overrides consumed by `build` (see
     /// `build_params`); always empty outside an active build call.
     top_params: Vec<(String, Expr)>,
+    /// Fan-out tables for the settle loop (task 3.1). Each continuous
+    /// assign / port connection / comb process that can be filtered gets a
+    /// global index; `fan_*_readers[net_root]` lists the globals that read
+    /// that root. Items that must run every pass (unknown read set, or a
+    /// non-filterable resolved-net driver) live in `fan_always_*`.
+    fan_assign_readers: Vec<Vec<u32>>,
+    fan_conn_readers: Vec<Vec<u32>>,
+    fan_comb_readers: Vec<Vec<u32>>,
+    fan_assign_loc: Vec<(u32, u32)>,
+    fan_conn_loc: Vec<(u32, u32)>,
+    fan_comb_loc: Vec<(u32, u32)>,
+    fan_always_assign: Vec<(u32, u32, u32)>,
+    fan_always_conn: Vec<(u32, u32, u32)>,
+    fan_always_comb: Vec<(u32, u32, u32)>,
+    due_assign: Vec<u64>,
+    due_conn: Vec<u64>,
+    due_comb: Vec<u64>,
+}
+
+#[inline]
+fn bitset_words(n: usize) -> usize {
+    n.div_ceil(64)
+}
+
+#[inline]
+fn bitset_set(bits: &mut [u64], i: usize) {
+    if i / 64 < bits.len() {
+        bits[i / 64] |= 1u64 << (i % 64);
+    }
+}
+
+#[inline]
+fn bitset_clear(bits: &mut [u64], i: usize) {
+    if i / 64 < bits.len() {
+        bits[i / 64] &= !(1u64 << (i % 64));
+    }
+}
+
+#[inline]
+fn bitset_test(bits: &[u64], i: usize) -> bool {
+    bits.get(i / 64).copied().unwrap_or(0) & (1u64 << (i % 64)) != 0
+}
+
+fn bitset_fill(bits: &mut [u64], n: usize) {
+    bits.fill(0);
+    if n == 0 {
+        return;
+    }
+    let full = n / 64;
+    for w in bits.iter_mut().take(full) {
+        *w = u64::MAX;
+    }
+    let rem = n % 64;
+    if rem != 0 {
+        if let Some(w) = bits.get_mut(full) {
+            *w = (1u64 << rem) - 1;
+        }
+    }
+}
+
+fn bitset_next(bits: &[u64], from: usize, n: usize) -> Option<usize> {
+    let mut i = from;
+    while i < n {
+        let word = i / 64;
+        let bit = i % 64;
+        let mut w = bits.get(word).copied().unwrap_or(0) >> bit;
+        if w != 0 {
+            let at = i + w.trailing_zeros() as usize;
+            return if at < n { Some(at) } else { None };
+        }
+        i = (word + 1) * 64;
+    }
+    None
 }
 
 /// A dotted name as a path of words: `u.inner.z` becomes `["u", "inner", "z"]`. `None` when the
@@ -665,6 +738,7 @@ impl Sim {
         if let Some(v) = self.sig_ver.get_mut(sig) {
             *v = self.change_seq;
         }
+        self.fan_mark_readers(sig);
         true
     }
 
@@ -674,11 +748,10 @@ impl Sim {
     fn expr_is_static(e: &Expr) -> bool {
         match e {
             Expr::Num(_) | Expr::SizedNum(_, _) | Expr::Lit(_) => true,
-            Expr::Unary(_, a) => Self::expr_is_static(a),
-            Expr::PostOp(_, a) => Self::expr_is_static(a),
-            Expr::Bin(_, a, b) => Self::expr_is_static(a) && Self::expr_is_static(b),
-            Expr::Cast(a, b) => Self::expr_is_static(a) && Self::expr_is_static(b),
-            Expr::Repeat(a, b) => Self::expr_is_static(a) && Self::expr_is_static(b),
+            Expr::Unary(_, a) | Expr::UnOp(_, a) | Expr::PostOp(_, a) => Self::expr_is_static(a),
+            Expr::Bin(_, a, b) | Expr::BinOp(_, a, b) | Expr::Cast(a, b) | Expr::Repeat(a, b) => {
+                Self::expr_is_static(a) && Self::expr_is_static(b)
+            }
             Expr::Ternary(a, b, c) => {
                 Self::expr_is_static(a) && Self::expr_is_static(b) && Self::expr_is_static(c)
             }
@@ -837,9 +910,12 @@ fn collect_scoped(e: &Expr, out: &mut Vec<Vec<String>>) {
     }
     match e {
         Expr::Scoped(p) => out.push(p.clone()),
-        Expr::Field(a, _) | Expr::Unary(_, a) | Expr::PostOp(_, a) => collect_scoped(a, out),
+        Expr::Field(a, _) | Expr::Unary(_, a) | Expr::UnOp(_, a) | Expr::PostOp(_, a) => {
+            collect_scoped(a, out)
+        }
         Expr::Index(a, b)
         | Expr::Bin(_, a, b)
+        | Expr::BinOp(_, a, b)
         | Expr::Part(a, b, _, _)
         | Expr::Cast(a, b)
         | Expr::Repeat(a, b) => {
@@ -1057,6 +1133,18 @@ impl Sim {
             settle_logging: false,
             settle_start: HashMap::new(),
             settle_prev_start: HashMap::new(),
+            fan_assign_readers: Vec::new(),
+            fan_conn_readers: Vec::new(),
+            fan_comb_readers: Vec::new(),
+            fan_assign_loc: Vec::new(),
+            fan_conn_loc: Vec::new(),
+            fan_comb_loc: Vec::new(),
+            fan_always_assign: Vec::new(),
+            fan_always_conn: Vec::new(),
+            fan_always_comb: Vec::new(),
+            due_assign: Vec::new(),
+            due_conn: Vec::new(),
+            due_comb: Vec::new(),
         }
     }
 
@@ -1980,7 +2068,275 @@ impl Sim {
         self.build_conn_reads();
         self.collect_const_ports();
         self.build_runtime_bodies();
+        self.build_fanout();
         self.settle();
+    }
+
+    /// Build the per-signal reader lists and the always-run item lists that
+    /// `settle_combinational` walks. Global indices follow today's visit order
+    /// (assigns of scope 0, scope 1, …; then conns; then combs) so a race
+    /// still resolves the same way a full scan would.
+    fn build_fanout(&mut self) {
+        let nsig = self.sigs.len();
+        self.fan_assign_readers = vec![Vec::new(); nsig];
+        self.fan_conn_readers = vec![Vec::new(); nsig];
+        self.fan_comb_readers = vec![Vec::new(); nsig];
+        self.fan_assign_loc.clear();
+        self.fan_conn_loc.clear();
+        self.fan_comb_loc.clear();
+        self.fan_always_assign.clear();
+        self.fan_always_conn.clear();
+        self.fan_always_comb.clear();
+
+        let mut g = 0u32;
+        for sid in 0..self.scopes.len() {
+            for i in 0..self.scopes[sid].assigns.len() {
+                self.fan_assign_loc.push((sid as u32, i as u32));
+                let filterable = self.scopes[sid]
+                    .assign_filterable
+                    .get(i)
+                    .copied()
+                    .unwrap_or(false);
+                match (
+                    filterable,
+                    self.scopes[sid].assign_sens.get(i).and_then(|s| s.as_ref()),
+                ) {
+                    (true, Some(sigs)) => {
+                        for &sig in sigs {
+                            let root = self.net_root(sig);
+                            if root < self.fan_assign_readers.len() {
+                                self.fan_assign_readers[root].push(g);
+                            }
+                        }
+                    }
+                    _ => self.fan_always_assign.push((sid as u32, i as u32, g)),
+                }
+                g += 1;
+            }
+        }
+        let n_assign = g as usize;
+        self.due_assign = vec![0u64; bitset_words(n_assign)];
+
+        g = 0;
+        for sid in 0..self.scopes.len() {
+            for i in 0..self.scopes[sid].conns.len() {
+                self.fan_conn_loc.push((sid as u32, i as u32));
+                let filterable = self.scopes[sid]
+                    .conn_filterable
+                    .get(i)
+                    .copied()
+                    .unwrap_or(false);
+                match (
+                    filterable,
+                    self.scopes[sid].conn_sens.get(i).and_then(|s| s.as_ref()),
+                ) {
+                    (true, Some(sigs)) => {
+                        for &sig in sigs {
+                            let root = self.net_root(sig);
+                            if root < self.fan_conn_readers.len() {
+                                self.fan_conn_readers[root].push(g);
+                            }
+                        }
+                    }
+                    _ => self.fan_always_conn.push((sid as u32, i as u32, g)),
+                }
+                g += 1;
+            }
+        }
+        let n_conn = g as usize;
+        self.due_conn = vec![0u64; bitset_words(n_conn)];
+
+        g = 0;
+        for sid in 0..self.scopes.len() {
+            for i in 0..self.scopes[sid].combs.len() {
+                self.fan_comb_loc.push((sid as u32, i as u32));
+                match self.scopes[sid].comb_sens.get(i).and_then(|s| s.as_ref()) {
+                    Some(sigs) => {
+                        for &sig in sigs {
+                            let root = self.net_root(sig);
+                            if root < self.fan_comb_readers.len() {
+                                self.fan_comb_readers[root].push(g);
+                            }
+                        }
+                    }
+                    None => self.fan_always_comb.push((sid as u32, i as u32, g)),
+                }
+                g += 1;
+            }
+        }
+        let n_comb = g as usize;
+        self.due_comb = vec![0u64; bitset_words(n_comb)];
+        self.fan_mark_all_due();
+    }
+
+    fn fan_mark_all_due(&mut self) {
+        // Mark every filterable item. Always-run items are visited every pass
+        // from `fan_always_*` and must not also appear in the bitset, or they
+        // would be evaluated twice.
+        bitset_fill(&mut self.due_assign, self.fan_assign_loc.len());
+        for &(_, _, g) in &self.fan_always_assign {
+            bitset_clear(&mut self.due_assign, g as usize);
+        }
+        bitset_fill(&mut self.due_conn, self.fan_conn_loc.len());
+        for &(_, _, g) in &self.fan_always_conn {
+            bitset_clear(&mut self.due_conn, g as usize);
+        }
+        bitset_fill(&mut self.due_comb, self.fan_comb_loc.len());
+        for &(_, _, g) in &self.fan_always_comb {
+            bitset_clear(&mut self.due_comb, g as usize);
+        }
+    }
+
+    /// Evaluate one continuous assignment for the current settle pass, if it
+    /// is due (version-stamp filter). Appends to `all_updates`.
+    fn eval_due_assign(&mut self, s: usize, i: usize, all_updates: &mut Vec<(Loc, Val)>) {
+        let filtered = self.scopes[s]
+            .assign_filterable
+            .get(i)
+            .copied()
+            .unwrap_or(false);
+        if filtered && !self.assign_is_due(s, i) {
+            return;
+        }
+        let assigns = std::mem::take(&mut self.scopes[s].assigns_rt);
+        let Some((l, r)) = assigns.get(i) else {
+            self.scopes[s].assigns_rt = assigns;
+            return;
+        };
+        self.assign_evals += 1;
+        let env = self.mk_env(s);
+        let lo = self.try_resolve(l, &env);
+        let ctx_w = lo.as_ref().map(|lc| lc.w);
+        let v = self.eval_ctx(r, &env, ctx_w).unwrap_or(Val::zero(1));
+        if let Some(lo) = lo {
+            all_updates.push((lo, v));
+        }
+        self.scopes[s].assigns_rt = assigns;
+        if filtered {
+            self.assign_note_ran(s, i);
+        }
+    }
+
+    fn eval_due_conn(&mut self, s: usize, ci: usize) {
+        let filtered = self.scopes[s]
+            .conn_filterable
+            .get(ci)
+            .copied()
+            .unwrap_or(false);
+        if filtered && !self.conn_is_due(s, ci) {
+            return;
+        }
+        let conns = std::mem::take(&mut self.scopes[s].conns);
+        let Some(c) = conns.get(ci) else {
+            self.scopes[s].conns = conns;
+            return;
+        };
+        if c.dir == "const" {
+            self.scopes[s].conns = conns;
+            return;
+        }
+        match c.dir.as_str() {
+            "input" => {
+                let lw = self.sigs[c.child_sig].w;
+                let child = c.child_sig;
+                let v = if let Some(e) = &c.expr {
+                    let env = self.mk_env(c.pscope);
+                    self.eval_ctx(e, &env, Some(lw))
+                        .unwrap_or_else(|_| Val::zero(lw))
+                } else {
+                    self.read_loc(&c.loc)
+                };
+                self.write_loc(
+                    &Loc {
+                        sig: child,
+                        path: vec![],
+                        lo: 0,
+                        w: lw,
+                    },
+                    v,
+                );
+            }
+            "inout" => {
+                if self.net_root(c.child_sig) == self.net_root(c.loc.sig) {
+                    self.scopes[s].conns = conns;
+                    return;
+                }
+                let v = self.read_loc(&c.loc);
+                let lw = self.sigs[c.child_sig].w;
+                let child = c.child_sig;
+                self.write_loc(
+                    &Loc {
+                        sig: child,
+                        path: vec![],
+                        lo: 0,
+                        w: lw,
+                    },
+                    v,
+                );
+            }
+            "output" => {
+                let v = self.read_loc(&Loc {
+                    sig: c.child_sig,
+                    path: vec![],
+                    lo: 0,
+                    w: self.sigs[c.child_sig].w,
+                });
+                if c.parts.is_empty() {
+                    self.write_loc(&c.loc, v);
+                } else {
+                    let total: usize = c.parts.iter().map(|(_, w)| w).sum();
+                    let vv = v.resize(total, false);
+                    let mut off = 0usize;
+                    for (pl, w) in c.parts.iter().rev() {
+                        let sv = Val {
+                            bits: vv.bits[off..off + *w].to_vec(),
+                            signed: false,
+                        };
+                        self.write_loc(pl, sv);
+                        off += *w;
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.scopes[s].conns = conns;
+        if filtered {
+            self.conn_note_ran(s, ci);
+        }
+    }
+
+    fn eval_due_comb(&mut self, s: usize, i: usize) {
+        self.comb_considered += 1;
+        if !self.comb_is_due(s, i) {
+            return;
+        }
+        let body = match self.scopes[s].comb_bodies_rt.get(i) {
+            Some(b) => std::rc::Rc::clone(b),
+            None => return,
+        };
+        self.comb_runs += 1;
+        self.comb_note_ran(s, i);
+        let mut env = self.mk_env(s);
+        self.exec(&mut env, &body, None);
+    }
+
+    fn fan_mark_readers(&mut self, sig: usize) {
+        let root = self.net_root(sig);
+        if let Some(list) = self.fan_assign_readers.get(root) {
+            for &g in list {
+                bitset_set(&mut self.due_assign, g as usize);
+            }
+        }
+        if let Some(list) = self.fan_conn_readers.get(root) {
+            for &g in list {
+                bitset_set(&mut self.due_conn, g as usize);
+            }
+        }
+        if let Some(list) = self.fan_comb_readers.get(root) {
+            for &g in list {
+                bitset_set(&mut self.due_comb, g as usize);
+            }
+        }
     }
 
     /// Copy each scope's continuous assigns and comb bodies into the runtime
@@ -2083,8 +2439,23 @@ impl Sim {
                 Box::new(self.lower_expr(n, sid, locals)),
                 Box::new(self.lower_expr(x, sid, locals)),
             ),
-            Expr::Unary(op, a) => Expr::Unary(*op, Box::new(self.lower_expr(a, sid, locals))),
-            Expr::Bin(op, a, b) => Expr::Bin(
+            Expr::Unary(op, a) => {
+                let a2 = Box::new(self.lower_expr(a, sid, locals));
+                match crate::ast::UnOp::from_str(op) {
+                    Some(u) => Expr::UnOp(u, a2),
+                    None => Expr::Unary(*op, a2),
+                }
+            }
+            Expr::Bin(op, a, b) => {
+                let a2 = Box::new(self.lower_expr(a, sid, locals));
+                let b2 = Box::new(self.lower_expr(b, sid, locals));
+                match crate::ast::BinOp::from_str(op) {
+                    Some(o) => Expr::BinOp(o, a2, b2),
+                    None => Expr::Bin(*op, a2, b2),
+                }
+            }
+            Expr::UnOp(op, a) => Expr::UnOp(*op, Box::new(self.lower_expr(a, sid, locals))),
+            Expr::BinOp(op, a, b) => Expr::BinOp(
                 *op,
                 Box::new(self.lower_expr(a, sid, locals)),
                 Box::new(self.lower_expr(b, sid, locals)),
@@ -2606,8 +2977,10 @@ impl Sim {
                 self.walk_expr_reads(sid, v, locals, out, ok);
                 self.walk_expr_reads(sid, n, locals, out, ok);
             }
-            Expr::Unary(_, a) | Expr::PostOp(_, a) => self.walk_expr_reads(sid, a, locals, out, ok),
-            Expr::Bin(_, a, b) => {
+            Expr::Unary(_, a) | Expr::UnOp(_, a) | Expr::PostOp(_, a) => {
+                self.walk_expr_reads(sid, a, locals, out, ok)
+            }
+            Expr::Bin(_, a, b) | Expr::BinOp(_, a, b) => {
                 self.walk_expr_reads(sid, a, locals, out, ok);
                 self.walk_expr_reads(sid, b, locals, out, ok);
             }
@@ -3984,92 +4357,16 @@ impl Sim {
                     signed: false,
                 })
             }
-            Expr::Unary(op, a) => {
-                // Unary + and - propagate the assignment context to the
-                // operand (LRM 11.4.1); reductions and logical `!` are
-                // self-determined.
-                // LRM 11.4.1: unary `~`, `+` and `-` are context-determined —
-                // the operand takes the context width (extended by its own
-                // signedness) and the context type, so `(-ua)` assigned to an
-                // 8-bit wire is 8'hff for ua=1, not 4'hf widened to 8'h01.
-                // Reductions and `!` are self-determined.
-                let propagate = matches!(op.as_ref(), "+" | "-" | "~");
-                let mut v = self.eval_typed(
-                    a,
-                    env,
-                    if propagate { ctx } else { None },
-                    if propagate { sty } else { None },
-                )?;
-                if let (true, Some(cw)) = (propagate, ctx) {
-                    if cw > v.width() {
-                        v = v.resize(cw, v.signed);
-                    }
-                }
-                let op: &str = op.as_ref();
-                Ok(match op {
-                    "!" => bit_to_val(bit_reduce(v.bits.clone(), Bit::Zero, |a, b| a.or(b)).not()),
-                    // `~` keeps its operand's type (Table 11-2): `~sa` for a
-                    // signed sa is signed, so it sign-fills a wider destination.
-                    "~" => Val {
-                        bits: v.bits.iter().map(|b| b.not()).collect(),
-                        signed: v.signed,
-                    },
-                    "&" => bit_to_val(bit_reduce(v.bits.clone(), Bit::One, |a, b| a.and(b))),
-                    "|" => bit_to_val(bit_reduce(v.bits.clone(), Bit::Zero, |a, b| a.or(b))),
-                    "^" => bit_to_val(bit_xor_reduce(&v.bits)),
-                    "~&" => bit_to_val(bit_reduce(v.bits.clone(), Bit::One, |a, b| a.and(b)).not()),
-                    "~|" => bit_to_val(bit_reduce(v.bits.clone(), Bit::Zero, |a, b| a.or(b)).not()),
-                    "~^" | "^~" => bit_to_val(bit_xor_reduce(&v.bits).not()),
-                    "+" => v,
-                    "-" => {
-                        let w = v.width();
-                        // LRM 11.4.5: an arithmetic operator with an unknown operand
-                        // yields an unknown result - which is also how the binary
-                        // arithmetic path in this engine behaves.  Carrying the
-                        // negate bit by bit and dropping the carry at the first
-                        // unknown left the bits above it reading as plain complements,
-                        // so `-4'b01xz` came out 10xx where Icarus says xxxx.
-                        if v.has_unknown() {
-                            Val {
-                                bits: vec![Bit::X; w],
-                                signed: v.signed,
-                            }
-                        } else {
-                            let inv: Vec<Bit> = v.bits.iter().map(|b| b.not()).collect();
-                            let mut iv = Val {
-                                bits: inv,
-                                signed: false,
-                            };
-                            // +1 (two's complement). Unknown inverted bits absorb
-                            // the carry, which then stops propagating.
-                            let mut carry = true;
-                            for b in &mut iv.bits {
-                                if matches!(*b, Bit::X | Bit::Z) {
-                                    carry = false;
-                                    continue;
-                                }
-                                if carry {
-                                    if *b == Bit::One {
-                                        // inverted 1 (original 0) + 1 = 0, carry on
-                                        *b = Bit::Zero;
-                                    } else {
-                                        // inverted 0 (original 1) + 1 = 1, carry ends
-                                        *b = Bit::One;
-                                        carry = false;
-                                    }
-                                }
-                            }
-                            // Unary minus keeps its operand's type (Table 11-2):
-                            // `-ua` of an unsigned ua is unsigned, `-sa` signed.
-                            iv.signed = v.signed;
-                            let _ = w;
-                            iv
-                        }
-                    }
-                    _ => Val::zero(1),
-                })
-            }
-            Expr::Bin(op, a, b) => self.eval_bin(op, a, b, env, ctx, sty),
+            Expr::Unary(op, a) => match UnOp::from_str(op) {
+                Some(op) => self.eval_unop(op, a, env, ctx, sty),
+                None => Ok(Val::zero(1)),
+            },
+            Expr::UnOp(op, a) => self.eval_unop(*op, a, env, ctx, sty),
+            Expr::Bin(op, a, b) => match BinOp::from_str(op) {
+                Some(op) => self.eval_bin(op, a, b, env, ctx, sty),
+                None => Ok(Val::zero(1)),
+            },
+            Expr::BinOp(op, a, b) => self.eval_bin(*op, a, b, env, ctx, sty),
             Expr::Ternary(c, t, f) => {
                 let cv = self.eval_expr(c, env)?;
                 let t0 = self.eval_typed(t, env, ctx, sty)?;
@@ -4395,13 +4692,108 @@ impl Sim {
             {
                 Self::context_free(a) && Self::context_free(b)
             }
+            Expr::BinOp(op, a, b) if op.is_self_determined() => {
+                Self::context_free(a) && Self::context_free(b)
+            }
             _ => false,
         }
     }
 
+    fn eval_unop(
+        &self,
+        op: UnOp,
+        a: &Expr,
+        env: &Env,
+        ctx: Option<usize>,
+        sty: Option<bool>,
+    ) -> Result<Val, String> {
+        // LRM 11.4.1: unary `~`, `+` and `-` are context-determined —
+        // the operand takes the context width (extended by its own
+        // signedness) and the context type, so `(-ua)` assigned to an
+        // 8-bit wire is 8'hff for ua=1, not 4'hf widened to 8'h01.
+        // Reductions and `!` are self-determined.
+        let propagate = op.propagates_context();
+        let mut v = self.eval_typed(
+            a,
+            env,
+            if propagate { ctx } else { None },
+            if propagate { sty } else { None },
+        )?;
+        if let (true, Some(cw)) = (propagate, ctx) {
+            if cw > v.width() {
+                v = v.resize(cw, v.signed);
+            }
+        }
+        Ok(match op {
+            UnOp::LogNot => bit_to_val(bit_reduce(v.bits.clone(), Bit::Zero, |a, b| a.or(b)).not()),
+            // `~` keeps its operand's type (Table 11-2): `~sa` for a
+            // signed sa is signed, so it sign-fills a wider destination.
+            UnOp::BitNot => Val {
+                bits: v.bits.iter().map(|b| b.not()).collect(),
+                signed: v.signed,
+            },
+            UnOp::RedAnd => bit_to_val(bit_reduce(v.bits.clone(), Bit::One, |a, b| a.and(b))),
+            UnOp::RedOr => bit_to_val(bit_reduce(v.bits.clone(), Bit::Zero, |a, b| a.or(b))),
+            UnOp::RedXor => bit_to_val(bit_xor_reduce(&v.bits)),
+            UnOp::RedNand => {
+                bit_to_val(bit_reduce(v.bits.clone(), Bit::One, |a, b| a.and(b)).not())
+            }
+            UnOp::RedNor => {
+                bit_to_val(bit_reduce(v.bits.clone(), Bit::Zero, |a, b| a.or(b)).not())
+            }
+            UnOp::RedXnor => bit_to_val(bit_xor_reduce(&v.bits).not()),
+            UnOp::Plus => v,
+            UnOp::Neg => {
+                let w = v.width();
+                // LRM 11.4.5: an arithmetic operator with an unknown operand
+                // yields an unknown result - which is also how the binary
+                // arithmetic path in this engine behaves.  Carrying the
+                // negate bit by bit and dropping the carry at the first
+                // unknown left the bits above it reading as plain complements,
+                // so `-4'b01xz` came out 10xx where Icarus says xxxx.
+                if v.has_unknown() {
+                    Val {
+                        bits: vec![Bit::X; w],
+                        signed: v.signed,
+                    }
+                } else {
+                    let inv: Vec<Bit> = v.bits.iter().map(|b| b.not()).collect();
+                    let mut iv = Val {
+                        bits: inv,
+                        signed: false,
+                    };
+                    // +1 (two's complement). Unknown inverted bits absorb
+                    // the carry, which then stops propagating.
+                    let mut carry = true;
+                    for b in &mut iv.bits {
+                        if matches!(*b, Bit::X | Bit::Z) {
+                            carry = false;
+                            continue;
+                        }
+                        if carry {
+                            if *b == Bit::One {
+                                // inverted 1 (original 0) + 1 = 0, carry on
+                                *b = Bit::Zero;
+                            } else {
+                                // inverted 0 (original 1) + 1 = 1, carry ends
+                                *b = Bit::One;
+                                carry = false;
+                            }
+                        }
+                    }
+                    // Unary minus keeps its operand's type (Table 11-2):
+                    // `-ua` of an unsigned ua is unsigned, `-sa` signed.
+                    iv.signed = v.signed;
+                    let _ = w;
+                    iv
+                }
+            }
+        })
+    }
+
     fn eval_bin(
         &self,
-        op: &str,
+        op: BinOp,
         a: &Expr,
         b: &Expr,
         env: &Env,
@@ -4413,10 +4805,7 @@ impl Sim {
         // so a narrow intermediate cannot silently discard bits the
         // assignment would keep (e.g. 8-bit signed `$signed(a)-$signed(b)`
         // assigned to a 16-bit wire).
-        let self_determined = matches!(
-            op,
-            "==" | "!=" | "===" | "!==" | "<" | "<=" | ">" | ">=" | "&&" | "||"
-        );
+        let self_determined = op.is_self_determined();
         let octx = if self_determined { None } else { ctx };
         // A self-determined operator also ignores an enclosing *type* context:
         // `X & ($signed(a) >= $signed(b))` converts the comparison's finished
@@ -4425,7 +4814,7 @@ impl Sim {
         // with the outer type and flipped the comparison's operand signedness.
         let sty = if self_determined { None } else { sty };
         let ctx_w = ctx.unwrap_or(0);
-        if op == "&&" {
+        if op == BinOp::LogAnd {
             let x = self.eval_ctx(a, env, None)?;
             let y = self.eval_ctx(b, env, None)?;
             // LRM 11.4.8: a logical operator yields 1'b0/1'b1/1'bx, always
@@ -4441,7 +4830,7 @@ impl Sim {
                 },
             ));
         }
-        if op == "||" {
+        if op == BinOp::LogOr {
             let x = self.eval_ctx(a, env, None)?;
             let y = self.eval_ctx(b, env, None)?;
             return Ok(bit_to_val(
@@ -4454,7 +4843,7 @@ impl Sim {
                 },
             ));
         }
-        let shift = matches!(op, "<<" | ">>" | ">>>" | "<<<");
+        let shift = op.is_shift();
         let x0 = self.eval_typed(a, env, octx, None)?;
         // LRM 11.4.10: the shift amount is self-determined and always treated
         // as unsigned — `$signed(2'b10)` shifts by 2, not by a sign-extended 14.
@@ -4578,7 +4967,7 @@ impl Sim {
             signed,
         };
         Ok(match op {
-            "==" | "===" => {
+            BinOp::Eq | BinOp::CaseEq => {
                 // `===` compares the two four-state vectors exactly, x and z
                 // included.  `==` follows LRM 11.4.5 and Icarus: one definite
                 // 0-against-1 bit answers 0 whatever the remaining bits hold, so
@@ -4588,7 +4977,7 @@ impl Sim {
                     xs.bits.iter().zip(ys.bits.iter()).any(|(a, b)| {
                         matches!((a, b), (Bit::Zero, Bit::One) | (Bit::One, Bit::Zero))
                     });
-                if op == "===" {
+                if op == BinOp::CaseEq {
                     cmp_val(xs.bits == ys.bits, false)
                 } else if settled {
                     cmp_val(false, false)
@@ -4596,12 +4985,12 @@ impl Sim {
                     cmp_val(!ux_unknown && !uy_unknown, ux_unknown || uy_unknown)
                 }
             }
-            "!=" | "!==" => {
+            BinOp::Ne | BinOp::CaseNe => {
                 let settled =
                     xs.bits.iter().zip(ys.bits.iter()).any(|(a, b)| {
                         matches!((a, b), (Bit::Zero, Bit::One) | (Bit::One, Bit::Zero))
                     });
-                if op == "!==" {
+                if op == BinOp::CaseNe {
                     cmp_val(xs.bits != ys.bits, false)
                 } else if settled {
                     cmp_val(true, false)
@@ -4611,38 +5000,38 @@ impl Sim {
                     cmp_val(false, ux_unknown || uy_unknown)
                 }
             }
-            "<" => cmp_val(
+            BinOp::Lt => cmp_val(
                 if signed { sx < sy } else { ux < uy },
                 ux_unknown || uy_unknown,
             ),
-            "<=" => cmp_val(
+            BinOp::Le => cmp_val(
                 if signed { sx <= sy } else { ux <= uy },
                 ux_unknown || uy_unknown,
             ),
-            ">" => cmp_val(
+            BinOp::Gt => cmp_val(
                 if signed { sx > sy } else { ux > uy },
                 ux_unknown || uy_unknown,
             ),
-            ">=" => cmp_val(
+            BinOp::Ge => cmp_val(
                 if signed { sx >= sy } else { ux >= uy },
                 ux_unknown || uy_unknown,
             ),
             // Arithmetic with unknowns: propagate as all-unknown, matching how
             // the two-state engine treats division by zero (documented limits).
-            "+" if ux_unknown || uy_unknown => Val {
+            BinOp::Add if ux_unknown || uy_unknown => Val {
                 bits: vec![Bit::X; w],
                 signed,
             },
-            "-" if ux_unknown || uy_unknown => Val {
+            BinOp::Sub if ux_unknown || uy_unknown => Val {
                 bits: vec![Bit::X; w],
                 signed,
             },
-            "*" if ux_unknown || uy_unknown => Val {
+            BinOp::Mul if ux_unknown || uy_unknown => Val {
                 bits: vec![Bit::X; w],
                 signed,
             },
-            "+" => Val::from_i128(sx.wrapping_add(sy), w).with_signed(signed),
-            "-" => Val::from_i128(sx.wrapping_sub(sy), w).with_signed(signed),
+            BinOp::Add => Val::from_i128(sx.wrapping_add(sy), w).with_signed(signed),
+            BinOp::Sub => Val::from_i128(sx.wrapping_sub(sy), w).with_signed(signed),
             // IEEE 1364-2005 11.4.1/11.6.3: the *operands* of a multiplication
             // are extended to the operation width (which is the enclosing
             // context, or the larger operand in a self-determined one); the
@@ -4652,12 +5041,12 @@ impl Sim {
             // Keeping the extra bits here was what made `$unsigned(4'hF * 4'h3)`
             // read as 8'h2D where Icarus says 8'h0D — the cast legitimately cuts
             // the context, so the product has to truncate with it.
-            "*" => Val::from_i128(sx.wrapping_mul(sy), w).with_signed(signed),
+            BinOp::Mul => Val::from_i128(sx.wrapping_mul(sy), w).with_signed(signed),
             // Exponentiation by squaring, wrapping at the operation width —
             // `2 ** C_FIFO_DEPTH_LOG` and friends are how the MIG declares its
             // FIFO depths. A negative exponent reads as its unsigned pattern;
             // the loop still converges, halving the exponent each round.
-            "**" => {
+            BinOp::Pow => {
                 if ux_unknown || uy_unknown {
                     Val {
                         bits: vec![Bit::X; w],
@@ -4677,7 +5066,7 @@ impl Sim {
                     Val::from_i128(acc as i128, w).with_signed(signed)
                 }
             }
-            "/" => {
+            BinOp::Div => {
                 if uy == 0 || ux_unknown || uy_unknown {
                     Val {
                         bits: vec![Bit::X; w],
@@ -4689,7 +5078,7 @@ impl Sim {
                     Val::from_i128((ux / uy) as i128, w).with_signed(false)
                 }
             }
-            "%" => {
+            BinOp::Rem => {
                 if uy == 0 || ux_unknown || uy_unknown {
                     Val {
                         bits: vec![Bit::X; w],
@@ -4702,10 +5091,12 @@ impl Sim {
                 }
             }
             // Bitwise ops take the operands' common signedness (LRM 11.4.1).
-            "&" => bit_op(|a, b| a.and(b)).with_signed(signed),
-            "|" => bit_op(|a, b| a.or(b)).with_signed(signed),
-            "^" => bit_op(|a, b| a.xor(b)).with_signed(signed),
-            "<<" => {
+            BinOp::BitAnd => bit_op(|a, b| a.and(b)).with_signed(signed),
+            BinOp::BitOr => bit_op(|a, b| a.or(b)).with_signed(signed),
+            BinOp::BitXor => bit_op(|a, b| a.xor(b)).with_signed(signed),
+            // Matches the previous string-form fall-through (known gap).
+            BinOp::BitXnor => Val::zero(w),
+            BinOp::Shl => {
                 if sh_unknown {
                     Val {
                         bits: vec![Bit::X; w],
@@ -4726,7 +5117,7 @@ impl Sim {
                     Val { bits, signed }
                 }
             }
-            ">>" | ">>>" => {
+            BinOp::Shr | BinOp::Ashr => {
                 if sh_unknown {
                     Val {
                         bits: vec![Bit::X; w],
@@ -4739,7 +5130,7 @@ impl Sim {
                     // `>>>` is the arithmetic form and fills with the sign of the
                     // shifted value, which also makes it a logical shift for an
                     // unsigned operand — `4'h9 >>> 2'b01` is 4'b0100, not 4'b1100.
-                    let fill = if op == ">>>" && signed {
+                    let fill = if op == BinOp::Ashr && signed {
                         xs.bits.last().copied().unwrap_or(Bit::Zero)
                     } else {
                         Bit::Zero
@@ -4753,7 +5144,7 @@ impl Sim {
                     Val { bits, signed }
                 }
             }
-            _ => Val::zero(w),
+            BinOp::LogAnd | BinOp::LogOr => unreachable!("handled above"),
         })
     }
 
@@ -5919,8 +6310,12 @@ impl Sim {
                     }
                     Ok(())
                 }
-                Expr::Unary("+" | "-" | "~" | "!", operand) => validate(sim, operand, env),
-                Expr::Bin("+" | "-", left, right) => {
+                Expr::Unary("+" | "-" | "~" | "!", operand)
+                | Expr::UnOp(UnOp::Plus | UnOp::Neg | UnOp::BitNot | UnOp::LogNot, operand) => {
+                    validate(sim, operand, env)
+                }
+                Expr::Bin("+" | "-", left, right)
+                | Expr::BinOp(BinOp::Add | BinOp::Sub, left, right) => {
                     validate(sim, left, env)?;
                     validate(sim, right, env)
                 }
@@ -5945,6 +6340,28 @@ impl Sim {
                             signed: value.signed,
                         }),
                         "!" => {
+                            let mut result = Val::from_i128((value.as_u64() == 0) as i128, 1);
+                            result.signed = false;
+                            Ok(result)
+                        }
+                        _ => unreachable!("validated unary delay operator"),
+                    }
+                }
+                Expr::UnOp(op, operand) => {
+                    let value = evaluate(sim, operand, env)?;
+                    match op {
+                        UnOp::Plus => Ok(value),
+                        UnOp::Neg => {
+                            let mut result =
+                                Val::from_i128(value.to_int().wrapping_neg(), value.width());
+                            result.signed = value.signed;
+                            Ok(result)
+                        }
+                        UnOp::BitNot => Ok(Val {
+                            bits: value.bits.iter().map(|bit| bit.not()).collect(),
+                            signed: value.signed,
+                        }),
+                        UnOp::LogNot => {
                             let mut result = Val::from_i128((value.as_u64() == 0) as i128, 1);
                             result.signed = false;
                             Ok(result)
@@ -5978,6 +6395,32 @@ impl Sim {
                     result.signed = signed;
                     Ok(result)
                 }
+                Expr::BinOp(op, left, right) => {
+                    let left = evaluate(sim, left, env)?;
+                    let right = evaluate(sim, right, env)?;
+                    let width = left.width().max(right.width());
+                    let signed = left.signed && right.signed;
+                    let left = left.resize(width, signed);
+                    let right = right.resize(width, signed);
+                    let left = if signed {
+                        left.as_i128()
+                    } else {
+                        left.as_u64() as i128
+                    };
+                    let right = if signed {
+                        right.as_i128()
+                    } else {
+                        right.as_u64() as i128
+                    };
+                    let value = match op {
+                        BinOp::Add => left.wrapping_add(right),
+                        BinOp::Sub => left.wrapping_sub(right),
+                        _ => unreachable!("validated binary delay operator"),
+                    };
+                    let mut result = Val::from_i128(value, width);
+                    result.signed = signed;
+                    Ok(result)
+                }
                 _ => sim.eval_expr(expr, env),
             }
         }
@@ -6002,11 +6445,26 @@ impl Sim {
                 Expr::Unary(
                     "+" | "-" | "~" | "!" | "&" | "|" | "^" | "~&" | "~|" | "~^",
                     operand,
+                )
+                | Expr::UnOp(
+                    UnOp::Plus
+                        | UnOp::Neg
+                        | UnOp::BitNot
+                        | UnOp::LogNot
+                        | UnOp::RedAnd
+                        | UnOp::RedOr
+                        | UnOp::RedXor
+                        | UnOp::RedNand
+                        | UnOp::RedNor
+                        | UnOp::RedXnor,
+                    operand,
                 ) => {
                     validate(sim, operand, env)?;
-                    if matches!(expr, Expr::Unary("!", _))
-                        && sim.eval_expr(operand, env)?.width() > 64
-                    {
+                    let is_log_not = matches!(
+                        expr,
+                        Expr::Unary("!", _) | Expr::UnOp(UnOp::LogNot, _)
+                    );
+                    if is_log_not && sim.eval_expr(operand, env)?.width() > 64 {
                         return Err(
                             "delayed assignment logical operand wider than 64 bits is unsupported"
                                 .into(),
@@ -6046,6 +6504,46 @@ impl Sim {
                         );
                     }
                     if matches!(*op, "/" | "%") && right_value.as_u64() == 0 {
+                        return Err("division by zero in delayed assignment".into());
+                    }
+                }
+                Expr::BinOp(op, left, right) => {
+                    if !matches!(
+                        *op,
+                        BinOp::Add
+                            | BinOp::Sub
+                            | BinOp::BitAnd
+                            | BinOp::BitOr
+                            | BinOp::BitXor
+                            | BinOp::Eq
+                            | BinOp::Ne
+                            | BinOp::CaseEq
+                            | BinOp::CaseNe
+                            | BinOp::Lt
+                            | BinOp::Le
+                            | BinOp::Gt
+                            | BinOp::Ge
+                            | BinOp::LogAnd
+                            | BinOp::LogOr
+                            | BinOp::Div
+                            | BinOp::Rem
+                    ) {
+                        return Err(format!(
+                            "unsupported delayed assignment operator: {}",
+                            op.as_str()
+                        ));
+                    }
+                    validate(sim, left, env)?;
+                    validate(sim, right, env)?;
+                    let left_value = sim.eval_expr(left, env)?;
+                    let right_value = sim.eval_expr(right, env)?;
+                    if left_value.width() > 64 || right_value.width() > 64 {
+                        return Err(
+                            "delayed assignment binary operands wider than 64 bits are unsupported"
+                                .into(),
+                        );
+                    }
+                    if matches!(*op, BinOp::Div | BinOp::Rem) && right_value.as_u64() == 0 {
                         return Err("division by zero in delayed assignment".into());
                     }
                 }
@@ -6135,144 +6633,65 @@ impl Sim {
             // "did the end state move?" instead of "did any bit ever move?".
             self.settle_log.clear();
             self.settle_logging = true;
-            let nsc = self.scopes.len();
             // All continuous assignments are concurrent: evaluate every
-            // scope's drivers first, then apply them together so resolved
-            // nets see their complete driver set in one pass.
+            // due driver first, then apply them together so resolved
+            // nets see their complete driver set in one pass. Visit order
+            // is the global assign index (scope 0's assigns, then scope 1,
+            // …), merging fan-out due bits with the always-run list.
             let mut all_updates: Vec<(Loc, Val)> = Vec::new();
             let t_assigns = self.prof.then(std::time::Instant::now);
-            for s in 0..nsc {
-                let assigns = std::mem::take(&mut self.scopes[s].assigns_rt);
-                let env = self.mk_env(s);
-                for (i, (l, r)) in assigns.iter().enumerate() {
-                    // A filterable assignment whose read set has not moved
-                    // since it last ran would compute the value it already
-                    // drives: skip it, and the pass stops costing the whole
-                    // design every time it settles.
-                    let filtered = self.scopes[s]
-                        .assign_filterable
-                        .get(i)
-                        .copied()
-                        .unwrap_or(false);
-                    if filtered && !self.assign_is_due(s, i) {
-                        continue;
+            {
+                let n = self.fan_assign_loc.len();
+                let always = self.fan_always_assign.clone();
+                let mut ai = 0usize;
+                let mut cursor = 0usize;
+                while let Some(g) = bitset_next(&self.due_assign, cursor, n) {
+                    while ai < always.len() && (always[ai].2 as usize) < g {
+                        let (s, i, _) = always[ai];
+                        self.eval_due_assign(s as usize, i as usize, &mut all_updates);
+                        ai += 1;
                     }
-                    // Assignment context width (LRM 11.4.1.2): the LHS drives
-                    // operand extension for context-determined RHS operators.
-                    self.assign_evals += 1;
-                    let lo = self.try_resolve(l, &env);
-                    let ctx_w = lo.as_ref().map(|lc| lc.w);
-                    let v = self.eval_ctx(r, &env, ctx_w).unwrap_or(Val::zero(1));
-                    if let Some(lo) = lo {
-                        all_updates.push((lo, v));
-                    }
-                    if filtered {
-                        self.assign_note_ran(s, i);
-                    }
+                    bitset_clear(&mut self.due_assign, g);
+                    let (s, i) = self.fan_assign_loc[g];
+                    self.eval_due_assign(s as usize, i as usize, &mut all_updates);
+                    cursor = g + 1;
                 }
-                self.scopes[s].assigns_rt = assigns;
+                while ai < always.len() {
+                    let (s, i, _) = always[ai];
+                    self.eval_due_assign(s as usize, i as usize, &mut all_updates);
+                    ai += 1;
+                }
             }
             if let Some(t) = t_assigns {
                 self.prof_assigns_ns += t.elapsed().as_nanos() as u64;
             }
             self.apply_net_updates(all_updates);
-            let nsc = self.scopes.len();
             let t_conns = self.prof.then(std::time::Instant::now);
             // Const ports are independent of the connection copies below: nothing
             // in that loop writes a const port's child_sig, so one apply per pass
             // is enough (and used to run once per scope).
             self.apply_const_ports();
-            for s in 0..nsc {
-                let conns = std::mem::take(&mut self.scopes[s].conns);
-                for (ci, c) in conns.iter().enumerate() {
-                    if c.dir == "const" {
-                        continue;
+            {
+                let n = self.fan_conn_loc.len();
+                let always = self.fan_always_conn.clone();
+                let mut ai = 0usize;
+                let mut cursor = 0usize;
+                while let Some(g) = bitset_next(&self.due_conn, cursor, n) {
+                    while ai < always.len() && (always[ai].2 as usize) < g {
+                        let (s, i, _) = always[ai];
+                        self.eval_due_conn(s as usize, i as usize);
+                        ai += 1;
                     }
-                    // A copy whose source has not moved since it last ran
-                    // would write the value the far side already holds.
-                    let filtered = self.scopes[s]
-                        .conn_filterable
-                        .get(ci)
-                        .copied()
-                        .unwrap_or(false);
-                    if filtered && !self.conn_is_due(s, ci) {
-                        continue;
-                    }
-                    match c.dir.as_str() {
-                        "input" => {
-                            let lw = self.sigs[c.child_sig].w;
-                            let v = if let Some(e) = &c.expr {
-                                let env = self.mk_env(c.pscope);
-                                self.eval_ctx(e, &env, Some(lw))
-                                    .unwrap_or_else(|_| Val::zero(lw))
-                            } else {
-                                self.read_loc(&c.loc)
-                            };
-                            self.write_loc(
-                                &Loc {
-                                    sig: c.child_sig,
-                                    path: vec![],
-                                    lo: 0,
-                                    w: lw,
-                                },
-                                v,
-                            );
-                        }
-                        // An inout port shares one storage group with the
-                        // parent net (see build_net_groups); the value flows
-                        // through the group, not by copying.
-                        "inout" => {
-                            if self.net_root(c.child_sig) == self.net_root(c.loc.sig) {
-                                continue;
-                            }
-                            let v = self.read_loc(&c.loc);
-                            let lw = self.sigs[c.child_sig].w;
-                            self.write_loc(
-                                &Loc {
-                                    sig: c.child_sig,
-                                    path: vec![],
-                                    lo: 0,
-                                    w: lw,
-                                },
-                                v,
-                            );
-                        }
-                        "output" => {
-                            let v = self.read_loc(&Loc {
-                                sig: c.child_sig,
-                                path: vec![],
-                                lo: 0,
-                                w: self.sigs[c.child_sig].w,
-                            });
-                            if c.parts.is_empty() {
-                                self.write_loc(&c.loc, v);
-                            } else {
-                                // A concatenation actual: the port value is
-                                // distributed over the destination nets,
-                                // LSB-justified like an assignment to the
-                                // concatenation lvalue — a narrower port is
-                                // zero-extended, a wider one loses its top
-                                // bits.
-                                let total: usize = c.parts.iter().map(|(_, w)| w).sum();
-                                let vv = v.resize(total, false);
-                                let mut off = 0usize;
-                                for (pl, w) in c.parts.iter().rev() {
-                                    let sv = Val {
-                                        bits: vv.bits[off..off + *w].to_vec(),
-                                        signed: false,
-                                    };
-                                    self.write_loc(pl, sv);
-                                    off += *w;
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                    if filtered {
-                        self.conn_note_ran(s, ci);
-                    }
+                    bitset_clear(&mut self.due_conn, g);
+                    let (s, i) = self.fan_conn_loc[g];
+                    self.eval_due_conn(s as usize, i as usize);
+                    cursor = g + 1;
                 }
-                self.scopes[s].conns = conns;
+                while ai < always.len() {
+                    let (s, i, _) = always[ai];
+                    self.eval_due_conn(s as usize, i as usize);
+                    ai += 1;
+                }
             }
             if let Some(t) = t_conns {
                 self.prof_conns_ns += t.elapsed().as_nanos() as u64;
@@ -6294,21 +6713,28 @@ impl Sim {
                     );
                 }
             }
-            let nsc = self.scopes.len();
             let t_combs = self.prof.then(std::time::Instant::now);
-            for s in 0..nsc {
-                let bodies = std::mem::take(&mut self.scopes[s].comb_bodies_rt);
-                for (i, body) in bodies.iter().enumerate() {
-                    self.comb_considered += 1;
-                    if !self.comb_is_due(s, i) {
-                        continue;
+            {
+                let n = self.fan_comb_loc.len();
+                let always = self.fan_always_comb.clone();
+                let mut ai = 0usize;
+                let mut cursor = 0usize;
+                while let Some(g) = bitset_next(&self.due_comb, cursor, n) {
+                    while ai < always.len() && (always[ai].2 as usize) < g {
+                        let (s, i, _) = always[ai];
+                        self.eval_due_comb(s as usize, i as usize);
+                        ai += 1;
                     }
-                    self.comb_runs += 1;
-                    self.comb_note_ran(s, i);
-                    let mut env = self.mk_env(s);
-                    self.exec(&mut env, body, None);
+                    bitset_clear(&mut self.due_comb, g);
+                    let (s, i) = self.fan_comb_loc[g];
+                    self.eval_due_comb(s as usize, i as usize);
+                    cursor = g + 1;
                 }
-                self.scopes[s].comb_bodies_rt = bodies;
+                while ai < always.len() {
+                    let (s, i, _) = always[ai];
+                    self.eval_due_comb(s as usize, i as usize);
+                    ai += 1;
+                }
             }
             if let Some(t) = t_combs {
                 self.prof_combs_ns += t.elapsed().as_nanos() as u64;
@@ -6907,6 +7333,8 @@ impl Sim {
             sc.assign_ran_at = vec![None; sc.assigns.len()];
             sc.conn_ran_at = vec![None; sc.conns.len()];
         }
+        // Fan-out bitsets: everything is due after a wipe (task 3.1).
+        self.fan_mark_all_due();
         // A reset starts the telling-over again: the lines the old run printed belong
         // to that run, and a `$finish` that has already happened must not hold the new
         // one still.
@@ -8348,6 +8776,28 @@ mod tests {
             assert_eq!(rd(&s, y), value);
         }
         assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+    }
+
+    /// Two `always @*` blocks race on the same reg. Fan-out visit order must
+    /// still match the full-scan order (scope index, then process index), so
+    /// the last writer in that order wins — here `b` overwrites `a`'s write.
+    #[test]
+    fn a_combinational_race_keeps_full_scan_order_under_fanout() {
+        let mut s = sim_for(
+            "module main(input wire en, output reg [1:0] q);\n\
+             always @* if (en) q = 2'd1;\n\
+             always @* if (en) q = 2'd2;\n\
+             endmodule",
+        );
+        let en = sig_id(&s, "en");
+        let q = sig_id(&s, "q");
+        set(&mut s, en, 1, 1);
+        assert_eq!(rd(&s, q), 2, "second always @* must win the race");
+        set(&mut s, en, 0, 1);
+        // Neither process writes when en is low; q holds.
+        assert_eq!(rd(&s, q), 2);
+        set(&mut s, en, 1, 1);
+        assert_eq!(rd(&s, q), 2);
     }
 
     #[test]
@@ -10838,6 +11288,10 @@ fn subst(e: &Expr, map: &HashMap<String, Expr>) -> Expr {
         Expr::Repeat(n, x) => Expr::Repeat(Box::new(subst(n, map)), Box::new(subst(x, map))),
         Expr::Unary(op, x) => Expr::Unary(op, Box::new(subst(x, map))),
         Expr::Bin(op, a, b) => Expr::Bin(op, Box::new(subst(a, map)), Box::new(subst(b, map))),
+        Expr::UnOp(op, x) => Expr::UnOp(*op, Box::new(subst(x, map))),
+        Expr::BinOp(op, a, b) => {
+            Expr::BinOp(*op, Box::new(subst(a, map)), Box::new(subst(b, map)))
+        }
         Expr::Ternary(c, t, f) => Expr::Ternary(
             Box::new(subst(c, map)),
             Box::new(subst(t, map)),

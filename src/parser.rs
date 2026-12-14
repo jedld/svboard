@@ -56,9 +56,12 @@ fn refs_name(e: &Expr, name: &str) -> bool {
     match e {
         Expr::Id(n) => n == name,
         Expr::Call(n, args) => n == name || args.iter().any(|a| refs_name(a, name)),
-        Expr::Field(a, _) | Expr::Unary(_, a) | Expr::PostOp(_, a) => refs_name(a, name),
+        Expr::Field(a, _) | Expr::Unary(_, a) | Expr::UnOp(_, a) | Expr::PostOp(_, a) => {
+            refs_name(a, name)
+        }
         Expr::Index(a, b)
         | Expr::Bin(_, a, b)
+        | Expr::BinOp(_, a, b)
         | Expr::Part(a, b, _, _)
         | Expr::Cast(a, b)
         | Expr::Repeat(a, b) => refs_name(a, name) || refs_name(b, name),
@@ -79,9 +82,12 @@ fn refs_name(e: &Expr, name: &str) -> bool {
 fn calls_name(e: &Expr, name: &str) -> bool {
     match e {
         Expr::Call(n, args) => n == name || args.iter().any(|a| calls_name(a, name)),
-        Expr::Field(a, _) | Expr::Unary(_, a) | Expr::PostOp(_, a) => calls_name(a, name),
+        Expr::Field(a, _) | Expr::Unary(_, a) | Expr::UnOp(_, a) | Expr::PostOp(_, a) => {
+            calls_name(a, name)
+        }
         Expr::Index(a, b)
         | Expr::Bin(_, a, b)
+        | Expr::BinOp(_, a, b)
         | Expr::Part(a, b, _, _)
         | Expr::Cast(a, b)
         | Expr::Repeat(a, b) => calls_name(a, name) || calls_name(b, name),

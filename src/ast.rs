@@ -41,6 +41,178 @@ impl PType {
     }
 }
 
+/// Binary operators as an enum. The parse tree keeps `Expr::Bin` with the
+/// spelling; the simulator's lowering pass rewrites those to `Expr::BinOp`
+/// so evaluation matches on a discriminant instead of comparing `&str`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    LogAnd,
+    LogOr,
+    Eq,
+    CaseEq,
+    Ne,
+    CaseNe,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    Pow,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    /// `~^` / `^~`. Kept as its own variant so lowering is total; the
+    /// evaluator currently returns the same zero it used to for the string
+    /// fall-through (a known gap, not introduced here).
+    BitXnor,
+    Shl,
+    Shr,
+    Ashr,
+}
+
+impl BinOp {
+    pub fn from_str(op: &str) -> Option<Self> {
+        Some(match op {
+            "&&" => Self::LogAnd,
+            "||" => Self::LogOr,
+            "==" => Self::Eq,
+            "===" => Self::CaseEq,
+            "!=" => Self::Ne,
+            "!==" => Self::CaseNe,
+            "<" => Self::Lt,
+            "<=" => Self::Le,
+            ">" => Self::Gt,
+            ">=" => Self::Ge,
+            "+" => Self::Add,
+            "-" => Self::Sub,
+            "*" => Self::Mul,
+            "**" => Self::Pow,
+            "/" => Self::Div,
+            "%" => Self::Rem,
+            "&" => Self::BitAnd,
+            "|" => Self::BitOr,
+            "^" => Self::BitXor,
+            "~^" | "^~" => Self::BitXnor,
+            "<<" => Self::Shl,
+            ">>" => Self::Shr,
+            ">>>" => Self::Ashr,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LogAnd => "&&",
+            Self::LogOr => "||",
+            Self::Eq => "==",
+            Self::CaseEq => "===",
+            Self::Ne => "!=",
+            Self::CaseNe => "!==",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+            Self::Add => "+",
+            Self::Sub => "-",
+            Self::Mul => "*",
+            Self::Pow => "**",
+            Self::Div => "/",
+            Self::Rem => "%",
+            Self::BitAnd => "&",
+            Self::BitOr => "|",
+            Self::BitXor => "^",
+            Self::BitXnor => "~^",
+            Self::Shl => "<<",
+            Self::Shr => ">>",
+            Self::Ashr => ">>>",
+        }
+    }
+
+    pub fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Eq
+                | Self::CaseEq
+                | Self::Ne
+                | Self::CaseNe
+                | Self::Lt
+                | Self::Le
+                | Self::Gt
+                | Self::Ge
+        )
+    }
+
+    pub fn is_logical(self) -> bool {
+        matches!(self, Self::LogAnd | Self::LogOr)
+    }
+
+    pub fn is_self_determined(self) -> bool {
+        self.is_comparison() || self.is_logical()
+    }
+
+    pub fn is_shift(self) -> bool {
+        matches!(self, Self::Shl | Self::Shr | Self::Ashr)
+    }
+}
+
+/// Unary operators as an enum. Same contract as `BinOp`: parse tree keeps
+/// the string form; lowering rewrites it for the evaluator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnOp {
+    LogNot,
+    BitNot,
+    RedAnd,
+    RedOr,
+    RedXor,
+    RedNand,
+    RedNor,
+    RedXnor,
+    Plus,
+    Neg,
+}
+
+impl UnOp {
+    pub fn from_str(op: &str) -> Option<Self> {
+        Some(match op {
+            "!" => Self::LogNot,
+            "~" => Self::BitNot,
+            "&" => Self::RedAnd,
+            "|" => Self::RedOr,
+            "^" => Self::RedXor,
+            "~&" => Self::RedNand,
+            "~|" => Self::RedNor,
+            "~^" | "^~" => Self::RedXnor,
+            "+" => Self::Plus,
+            "-" => Self::Neg,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LogNot => "!",
+            Self::BitNot => "~",
+            Self::RedAnd => "&",
+            Self::RedOr => "|",
+            Self::RedXor => "^",
+            Self::RedNand => "~&",
+            Self::RedNor => "~|",
+            Self::RedXnor => "~^",
+            Self::Plus => "+",
+            Self::Neg => "-",
+        }
+    }
+
+    /// Unary `+`, `-` and `~` propagate the assignment context (LRM 11.4.1).
+    pub fn propagates_context(self) -> bool {
+        matches!(self, Self::Plus | Self::Neg | Self::BitNot)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Expr {
     Unconnected,
@@ -60,6 +232,10 @@ pub enum Expr {
     Repeat(Box<Expr>, Box<Expr>), // { N{ x } }
     Unary(&'static str, Box<Expr>),
     Bin(&'static str, Box<Expr>, Box<Expr>),
+    /// Lowered form of `Unary` — see `UnOp`.
+    UnOp(UnOp, Box<Expr>),
+    /// Lowered form of `Bin` — see `BinOp`.
+    BinOp(BinOp, Box<Expr>, Box<Expr>),
     Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
     Cast(Box<Expr>, Box<Expr>), // SIZE'(expr): width-expr, value
     Call(String, Vec<Expr>),

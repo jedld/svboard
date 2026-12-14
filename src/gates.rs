@@ -595,11 +595,13 @@ fn bind_index(e: &Expr, params: &HashMap<String, i128>) -> Expr {
         Expr::Index(a, i) => Expr::Index(b(a), Box::new(idx(i))),
         Expr::Field(a, f) => Expr::Field(b(a), f.clone()),
         Expr::Range(a, m, l) => Expr::Range(b(a), b(m), b(l)),
-        Expr::Part(a, x, w) => Expr::Part(b(a), b(x), b(w)),
+        Expr::Part(a, x, w, d) => Expr::Part(b(a), b(x), b(w), *d),
         Expr::Concat(v) => Expr::Concat(v.iter().map(|x| bind_index(x, params)).collect()),
         Expr::Repeat(n, x) => Expr::Repeat(b(n), b(x)),
         Expr::Unary(o, x) => Expr::Unary(o, b(x)),
         Expr::Bin(o, x, y) => Expr::Bin(o, b(x), b(y)),
+        Expr::UnOp(o, x) => Expr::UnOp(*o, b(x)),
+        Expr::BinOp(o, x, y) => Expr::BinOp(*o, b(x), b(y)),
         Expr::Ternary(c, t, f) => Expr::Ternary(b(c), b(t), b(f)),
         Expr::Cast(w, v) => Expr::Cast(b(w), b(v)),
         Expr::Call(n, a) => {
@@ -855,7 +857,7 @@ fn piece_suffix(e: &Expr) -> String {
         Expr::Id(_) => String::new(),
         Expr::Index(a, i) => format!("{}[{}]", piece_suffix(a), expr_str(i)),
         Expr::Range(a, m, l) => format!("{}[{}:{}]", piece_suffix(a), expr_str(m), expr_str(l)),
-        Expr::Part(a, b, w) => format!("{}[{}+:{}]", piece_suffix(a), expr_str(b), expr_str(w)),
+        Expr::Part(a, b, w, d) => format!("{}[{}{}{}]", piece_suffix(a), expr_str(b), if *d { "-:" } else { "+:" }, expr_str(w)),
         Expr::Field(a, f) => format!("{}.{f}", piece_suffix(a)),
         _ => expr_str(e),
     }
@@ -865,7 +867,7 @@ fn piece_suffix(e: &Expr) -> String {
 fn base_name(e: &Expr) -> Option<String> {
     match e {
         Expr::Id(n) => Some(n.clone()),
-        Expr::Index(a, _) | Expr::Range(a, _, _) | Expr::Part(a, _, _) | Expr::Field(a, _) => {
+        Expr::Index(a, _) | Expr::Range(a, _, _) | Expr::Part(a, _, _, _) | Expr::Field(a, _) => {
             base_name(a)
         }
         _ => None,
@@ -884,7 +886,7 @@ pub fn expr_str(e: &Expr) -> String {
         Expr::Field(a, f) => format!("{}.{f}", expr_str(a)),
         Expr::Index(a, i) => format!("{}[{}]", expr_str(a), expr_str(i)),
         Expr::Range(a, m, l) => format!("{}[{}:{}]", expr_str(a), expr_str(m), expr_str(l)),
-        Expr::Part(a, b, w) => format!("{}[{}+:{}]", expr_str(a), expr_str(b), expr_str(w)),
+        Expr::Part(a, b, w, d) => format!("{}[{}{}{}]", expr_str(a), expr_str(b), if *d { "-:" } else { "+:" }, expr_str(w)),
         Expr::Concat(v) => format!(
             "{{{}}}",
             v.iter().map(expr_str).collect::<Vec<_>>().join(",")
@@ -892,6 +894,8 @@ pub fn expr_str(e: &Expr) -> String {
         Expr::Repeat(n, x) => format!("{{{}{{{}}}}}", expr_str(n), expr_str(x)),
         Expr::Unary(op, x) => format!("{op}{}", expr_str(x)),
         Expr::Bin(op, a, b) => format!("({} {op} {})", expr_str(a), expr_str(b)),
+        Expr::UnOp(op, x) => format!("{}{}", op.as_str(), expr_str(x)),
+        Expr::BinOp(op, a, b) => format!("({} {} {})", expr_str(a), op.as_str(), expr_str(b)),
         Expr::Ternary(c, t, f) => format!("{}?{}:{}", expr_str(c), expr_str(t), expr_str(f)),
         Expr::Cast(_, v) => expr_str(v),
         Expr::Call(n, _) => format!("{n}()"),
@@ -969,6 +973,10 @@ impl Builder<'_> {
                 Self::flatten(op, a, out);
                 Self::flatten(op, b, out);
             }
+            Expr::BinOp(o, a, b) if o.as_str() == op => {
+                Self::flatten(op, a, out);
+                Self::flatten(op, b, out);
+            }
             _ => out.push(e),
         }
     }
@@ -992,6 +1000,7 @@ impl Builder<'_> {
                 }
             }
             Expr::Unary(op, x) => self.unary(op, x, e, env),
+            Expr::UnOp(op, x) => self.unary(op.as_str(), x, e, env),
             Expr::Bin(op, a, b) => {
                 if let Some(kind) = gate_for(op) {
                     let mut leaves = Vec::new();
@@ -1002,6 +1011,19 @@ impl Builder<'_> {
                 } else {
                     let ins = vec![self.expr(a, env), self.expr(b, env)];
                     self.add(Node::new(Kind::Block, *op, ins), Some(e))
+                }
+            }
+            Expr::BinOp(op, a, b) => {
+                let s = op.as_str();
+                if let Some(kind) = gate_for(s) {
+                    let mut leaves = Vec::new();
+                    Self::flatten(s, a, &mut leaves);
+                    Self::flatten(s, b, &mut leaves);
+                    let ins: Vec<usize> = leaves.iter().map(|l| self.expr(l, env)).collect();
+                    self.add(Node::new(kind, "", ins), Some(e))
+                } else {
+                    let ins = vec![self.expr(a, env), self.expr(b, env)];
+                    self.add(Node::new(Kind::Block, s, ins), Some(e))
                 }
             }
             Expr::Ternary(c, t, f) => {
@@ -1018,8 +1040,9 @@ impl Builder<'_> {
             Expr::Range(a, m, l) => {
                 self.tap(a, format!("[{}:{}]", expr_str(m), expr_str(l)), e, env)
             }
-            Expr::Part(a, b, w) => {
-                self.tap(a, format!("[{}+:{}]", expr_str(b), expr_str(w)), e, env)
+            Expr::Part(a, b, w, d) => {
+                let op = if *d { "-:" } else { "+:" };
+                self.tap(a, format!("[{}{op}{}]", expr_str(b), expr_str(w)), e, env)
             }
             Expr::Field(a, f) => self.tap(a, format!(".{f}"), e, env),
             Expr::Concat(v) if v.len() == 1 => self.expr(&v[0], env),
@@ -1477,7 +1500,7 @@ impl Builder<'_> {
                 body,
             } => self.unroll(var, init, cond, step, *step_is_assign, body, env),
             Stmt::Empty | Stmt::Call(_, _) => {}
-            Stmt::Decl { vars } => {
+            Stmt::Decl { vars, dir: _ } => {
                 // Block-level local variable; its initializer drives the name
                 // like an assignment would. Subsequent uses resolve through
                 // the env name table.
