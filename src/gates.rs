@@ -2706,9 +2706,21 @@ impl Buckets {
     }
 }
 
-/// The labels a schematic writes: a value on every wide node with something on it, and the
-/// name of every intermediate signal. Each one is placed where it covers the least.
-pub fn place_labels(net: &Net, live: &dyn Fn(usize) -> Option<Live>) -> Vec<Label> {
+/// One label the schematic wants to write: node index, character count (for
+/// width), and whether it is a live value or a signal name.
+pub type LabelWant = (usize, usize, bool);
+
+/// Geometry of a placed label — independent of the characters once width is known.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LabelSlot {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Collect value and signal-name labels, longest first (fewest clean places).
+pub fn label_wants(net: &Net, live: &dyn Fn(usize) -> Option<Live>) -> Vec<(usize, String, bool)> {
     let mut want: Vec<(usize, String, bool)> = Vec::new();
     for (i, n) in net.nodes.iter().enumerate() {
         let drawn = !matches!(n.kind, Kind::Dummy);
@@ -2730,11 +2742,20 @@ pub fn place_labels(net: &Net, live: &dyn Fn(usize) -> Option<Live>) -> Vec<Labe
     // The longest first: a long label has the fewest clean places to go, so it should get
     // first pick of them rather than be squeezed by its shorter neighbours.
     want.sort_by(|a, b| {
-        b.1.len()
-            .cmp(&a.1.len())
+        b.1.chars()
+            .count()
+            .cmp(&a.1.chars().count())
             .then(a.0.cmp(&b.0))
             .then(a.2.cmp(&b.2))
     });
+    want
+}
+
+/// Geometry-only placement: width is `chars × 4.6 + 6`, so digit-count-stable
+/// values keep the same slots across frames. Each entry of `want` is
+/// `(node, chars, is_value)`; successfully placed items return as
+/// `(want_index, slot)`.
+pub fn place_label_slots(net: &Net, want: &[LabelWant]) -> Vec<(usize, LabelSlot)> {
     // Everything a candidate label could lie on, filed into a grid so each
     // candidate is scored against what lies near it, not against the whole net.
     let mut wg = Buckets::new(64.0);
@@ -2749,9 +2770,9 @@ pub fn place_labels(net: &Net, live: &dyn Fn(usize) -> Option<Live>) -> Vec<Labe
         ng.push(node_rect(m));
     }
     let mut lg = Buckets::new(64.0);
-    let mut out: Vec<Label> = Vec::new();
-    for (node, text, value) in want {
-        let (w, h) = (text_w(&text), 11.0);
+    let mut out: Vec<(usize, LabelSlot)> = Vec::new();
+    for (wi, &(node, chars, _value)) in want.iter().enumerate() {
+        let (w, h) = (chars as f32 * 4.6 + 6.0, 11.0);
         let o = net.nodes[node].out_pin();
         let mut best: Option<(f32, f32, f32)> = None;
         for (cx, cy) in label_places(net, node, w, h) {
@@ -2796,20 +2817,57 @@ pub fn place_labels(net: &Net, live: &dyn Fn(usize) -> Option<Live>) -> Vec<Labe
                 best = Some((cost, cx, cy));
             }
         }
-        let Some((_, x, y)) = best else { continue };
-        let label = Label {
-            text,
-            x,
-            y,
-            w,
-            h,
-            node,
-            value,
+        let Some((_, x, y)) = best else {
+            continue;
         };
-        lg.push(label.rect());
-        out.push(label);
+        let slot = LabelSlot { x, y, w, h };
+        lg.push((
+            slot.x - slot.w / 2.0,
+            slot.y - slot.h / 2.0,
+            slot.x + slot.w / 2.0,
+            slot.y + slot.h / 2.0,
+        ));
+        out.push((wi, slot));
     }
     out
+}
+
+/// Attach the collected texts to geometry slots from [`place_label_slots`].
+pub fn attach_labels(want: &[(usize, String, bool)], slots: &[(usize, LabelSlot)]) -> Vec<Label> {
+    slots
+        .iter()
+        .filter_map(|&(wi, slot)| {
+            let (node, text, value) = want.get(wi)?;
+            Some(Label {
+                text: text.clone(),
+                x: slot.x,
+                y: slot.y,
+                w: slot.w,
+                h: slot.h,
+                node: *node,
+                value: *value,
+            })
+        })
+        .collect()
+}
+
+/// The labels a schematic writes: a value on every wide node with something on it, and the
+/// name of every intermediate signal. Each one is placed where it covers the least.
+pub fn place_labels(net: &Net, live: &dyn Fn(usize) -> Option<Live>) -> Vec<Label> {
+    let want = label_wants(net, live);
+    let key: Vec<LabelWant> = want
+        .iter()
+        .map(|(n, t, v)| (*n, t.chars().count(), *v))
+        .collect();
+    let slots = place_label_slots(net, &key);
+    attach_labels(&want, &slots)
+}
+
+/// Fingerprint of a want list for the per-scope label-slot cache.
+pub fn label_want_key(want: &[(usize, String, bool)]) -> Vec<LabelWant> {
+    want.iter()
+        .map(|(n, t, v)| (*n, t.chars().count(), *v))
+        .collect()
 }
 
 pub fn draw(
@@ -2818,6 +2876,7 @@ pub fn draw(
     th: &Theme,
     bg: Color32,
     live: &dyn Fn(usize) -> Option<Live>,
+    labels: &[Label],
 ) {
     let wire_col = |src: usize, bits: usize| -> Color32 {
         match live(src).and_then(|l| l.high) {
@@ -2997,11 +3056,11 @@ pub fn draw(
             }
         }
     }
-    // Values and signal names last, at the places `place_labels` worked out. Written at
+    // Values and signal names last, at the places the caller worked out. Written at
     // the pin they come out of, a value sits on the trace it explains and on whatever else
     // crosses that corner -- another net, the outline of the symbol it belongs to, the
     // label of its neighbour. The reader takes that as a wire that changed shape.
-    for l in place_labels(net, live) {
+    for l in labels {
         c.text(
             (l.x, l.y),
             &l.text,
@@ -3016,6 +3075,17 @@ pub fn draw(
 mod tests {
     use super::*;
     use crate::{ast::GenItem, lexer, parser};
+
+    fn paint(
+        net: &Net,
+        c: &mut dyn Canvas,
+        th: &Theme,
+        bg: Color32,
+        live: &dyn Fn(usize) -> Option<Live>,
+    ) {
+        let labels = place_labels(net, live);
+        draw(net, c, th, bg, live, &labels);
+    }
 
     fn source(sv: &str) -> Source {
         let mut p = parser::Parser::new(lexer::tokenize(sv), "test.sv");
@@ -3882,7 +3952,7 @@ mod tests {
     fn drawing_emits_symbols_and_labels() {
         let n = net("module m(input a, input b, output y); assign y = ~(a & b); endmodule");
         let mut rec = Rec::default();
-        draw(&n, &mut rec, &Theme::dark(), Color32::BLACK, &|_| None);
+        paint(&n, &mut rec, &Theme::dark(), Color32::BLACK, &|_| None);
         assert!(rec.polys >= 3, "two terminals + gate body");
         assert_eq!(rec.circles, 1, "NAND bubble");
         assert!(rec.texts.iter().any(|t| t == "a") && rec.texts.iter().any(|t| t == "y"));
@@ -3922,7 +3992,7 @@ mod tests {
 
         let long = "26'h04c4b20";
         let mut rec = Rec::default();
-        draw(&n, &mut rec, &Theme::dark(), Color32::BLACK, &|_| {
+        paint(&n, &mut rec, &Theme::dark(), Color32::BLACK, &|_| {
             Some(Live {
                 high: None,
                 text: long.to_string(),
@@ -4116,7 +4186,7 @@ mod tests {
         }
         let th = Theme::dark();
         let mut hi = Cols(vec![]);
-        draw(&n, &mut hi, &th, Color32::BLACK, &|_| {
+        paint(&n, &mut hi, &th, Color32::BLACK, &|_| {
             Some(Live {
                 high: Some(true),
                 text: "1".into(),
@@ -4124,13 +4194,54 @@ mod tests {
         });
         assert!(hi.0.iter().all(|&c| c == th.pin_on));
         let mut lo = Cols(vec![]);
-        draw(&n, &mut lo, &th, Color32::BLACK, &|_| {
+        paint(&n, &mut lo, &th, Color32::BLACK, &|_| {
             Some(Live {
                 high: Some(false),
                 text: "0".into(),
             })
         });
         assert!(lo.0.iter().all(|&c| c == th.dim));
+    }
+
+    #[test]
+    fn place_label_slots_stable_for_same_lengths() {
+        // Elaborated so bus widths are known and value labels are requested.
+        let n = net_of(
+            "module counter_with_reset(input clk, input reset, output reg [3:0] count); \
+             always @(posedge clk) if (reset) count <= 4'b0000; else count <= count + 1; \
+             endmodule",
+            "counter_with_reset",
+        );
+        let live = |_: usize| {
+            Some(Live {
+                high: Some(true),
+                text: "4'b0000".into(),
+            })
+        };
+        let want = label_wants(&n, &live);
+        assert!(
+            want.iter().any(|(_, _, is_val)| *is_val),
+            "wide nets should ask for value labels"
+        );
+        let key = label_want_key(&want);
+        let a = place_label_slots(&n, &key);
+        let b = place_label_slots(&n, &key);
+        assert_eq!(a, b, "same character counts must re-place identically");
+        let labels = attach_labels(&want, &a);
+        assert_eq!(place_labels(&n, &live), labels);
+
+        // Stretch one value's digit count: geometry must move.
+        let mut longer = key.clone();
+        let entry = longer
+            .iter_mut()
+            .find(|(_, _, is_val)| *is_val)
+            .expect("value label");
+        entry.1 += 4;
+        let c = place_label_slots(&n, &longer);
+        assert_ne!(
+            a, c,
+            "a longer value must re-score placement against the sheet"
+        );
     }
 }
 

@@ -287,7 +287,9 @@ fn measure_files_scoped(
         let th = crate::theme::Theme::by_name(false);
         let mut c = CountingCanvas::default();
         let t3 = Instant::now();
-        gates::draw(net, &mut c, &th, th.box_leaf, &|_| None);
+        let live = |_: usize| None;
+        let labels = gates::place_labels(net, &live);
+        gates::draw(net, &mut c, &th, th.box_leaf, &live, &labels);
         st.draw_ms = t3.elapsed().as_millis();
         st.draw_ops = c.lines + c.polys + c.circles + c.texts;
     }

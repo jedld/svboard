@@ -470,6 +470,39 @@ impl LiveCache {
     }
 }
 
+/// Label geometry depends only on net shape and each label's character count.
+/// Cache slots per scope until the layout or the want fingerprint changes.
+#[derive(Default)]
+struct LabelCache {
+    lay_id: u64,
+    entries:
+        std::collections::HashMap<usize, (Vec<gates::LabelWant>, Vec<(usize, gates::LabelSlot)>)>,
+}
+
+impl LabelCache {
+    fn slots(
+        &mut self,
+        lay_id: u64,
+        sid: usize,
+        net: &gates::Net,
+        key: &[gates::LabelWant],
+    ) -> &[(usize, gates::LabelSlot)] {
+        if self.lay_id != lay_id {
+            self.lay_id = lay_id;
+            self.entries.clear();
+        }
+        let hit = self
+            .entries
+            .get(&sid)
+            .is_some_and(|(k, _)| k.as_slice() == key);
+        if !hit {
+            let slots = gates::place_label_slots(net, key);
+            self.entries.insert(sid, (key.to_vec(), slots));
+        }
+        &self.entries.get(&sid).expect("just inserted").1
+    }
+}
+
 /// Staged edits for the "Edit values" modal: signal id -> (value when first
 /// shown, edited text). A row is "changed" while the two differ.
 #[derive(Default)]
@@ -771,6 +804,8 @@ struct App {
     node_blink: std::collections::HashMap<(usize, usize), Instant>,
     /// Live gate values for the current sim generation + layout id.
     live_cache: LiveCache,
+    /// Placed label slots for the current layout id + want fingerprint.
+    label_cache: LabelCache,
     focus: usize,
     path_chain: Vec<usize>,
     hover_port: Option<usize>,
@@ -1117,6 +1152,7 @@ impl App {
             node_val: Default::default(),
             node_blink: Default::default(),
             live_cache: LiveCache::default(),
+            label_cache: LabelCache::default(),
             warnings_open: false,
             settings_open: false,
             help: about::HelpWindow::None,
@@ -1491,6 +1527,7 @@ impl App {
             zoom: self.zoom,
         };
         self.live_cache = LiveCache::default();
+        self.label_cache = LabelCache::default();
         Some(slot)
     }
 
@@ -1515,6 +1552,7 @@ impl App {
         self.node_val.clear();
         self.node_blink.clear();
         self.live_cache = LiveCache::default();
+        self.label_cache = LabelCache::default();
         self.focus = s.focus;
         self.path_chain = s.path_chain;
         self.cam = s.cam;
@@ -1674,6 +1712,7 @@ impl App {
         self.node_val.clear();
         self.node_blink.clear();
         self.live_cache = LiveCache::default();
+        self.label_cache = LabelCache::default();
         if self.focus != usize::MAX
             && self.focus != self.sim.top
             && self.focus < self.sim.scopes.len()
@@ -1868,6 +1907,7 @@ impl App {
         self.node_val.clear();
         self.node_blink.clear();
         self.live_cache = LiveCache::default();
+        self.label_cache = LabelCache::default();
     }
 
     // ---------- the state of the design: take it, and come back to it ----------
@@ -1959,6 +1999,7 @@ impl App {
         self.node_val.clear();
         self.node_blink.clear();
         self.live_cache = LiveCache::default();
+        self.label_cache = LabelCache::default();
         for w in &mut self.watches {
             w.rewind_to(rep.time_fs);
         }
@@ -4134,6 +4175,7 @@ impl App {
         self.node_val.clear();
         self.node_blink.clear();
         self.live_cache = LiveCache::default();
+        self.label_cache = LabelCache::default();
         if file.is_some() {
             self.restore_waveforms(&live);
         } else {
@@ -13687,6 +13729,14 @@ impl App {
                         .to_vec()
                 };
                 let net = self.lay.gates.get(&sid).expect("gate net");
+                let live = |i: usize| lives.get(i).cloned().flatten();
+                let want = gates::label_wants(net, &live);
+                let key = gates::label_want_key(&want);
+                let labels = {
+                    let slots = self.label_cache.slots(lay_id, sid, net, &key);
+                    gates::attach_labels(&want, slots)
+                };
+                let net = self.lay.gates.get(&sid).expect("gate net");
                 let bg = if self.lay.gate_on_leaf(sid) {
                     th.box_leaf
                 } else {
@@ -13697,9 +13747,7 @@ impl App {
                     origin: r.min,
                     k: zoom,
                 };
-                gates::draw(net, &mut canvas, &th, bg, &|i| {
-                    lives.get(i).cloned().flatten()
-                });
+                gates::draw(net, &mut canvas, &th, bg, &live, &labels);
                 // change flash: a ring around state symbols (FFs) that lights
                 // at full brightness the instant their stored value changes and
                 // fades out over the next sim cycle. No free-running
@@ -15584,9 +15632,9 @@ fn gate_detail_canvas(
         k: zoom,
     };
     let lives = gates::live_values(sim, scope, net);
-    gates::draw(net, &mut canvas, th, th.box_leaf, &|i| {
-        lives.get(i).cloned().flatten()
-    });
+    let live = |i: usize| lives.get(i).cloned().flatten();
+    let labels = gates::place_labels(net, &live);
+    gates::draw(net, &mut canvas, th, th.box_leaf, &live, &labels);
     let hover = resp
         .hover_pos()
         .filter(|pos| ui.clip_rect().contains(*pos))
@@ -21408,6 +21456,43 @@ mod gate_detail_tests {
             .to_vec();
         assert_eq!(d, zero);
         assert_eq!(fills, 3);
+    }
+
+    /// Label slots reuse while the want fingerprint (node, chars, is_value) stays
+    /// put; a longer value or a new layout id forces a re-place.
+    #[test]
+    fn label_cache_reuses_slots_until_want_or_layout_changes() {
+        let sv = "module counter_with_reset(input clk, input reset, output reg [3:0] count); \
+             always @(posedge clk) if (reset) count <= 4'b0000; else count <= count + 1; \
+             endmodule";
+        let mut p = crate::parser::Parser::new(crate::lexer::tokenize(sv), "t.sv");
+        let design = p.parse_design();
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        let mut sim = Sim::new(design);
+        sim.build("counter_with_reset");
+        let net = gates::from_scope(&sim, sim.top, true, 0.0).expect("schematic");
+        let live = |_: usize| {
+            Some(gates::Live {
+                high: Some(true),
+                text: "4'b0000".into(),
+            })
+        };
+        let want = gates::label_wants(&net, &live);
+        assert!(
+            !want.is_empty(),
+            "counter schematic must request at least one label"
+        );
+        let key = gates::label_want_key(&want);
+        let mut cache = LabelCache::default();
+        let a = cache.slots(1, sim.top, &net, &key).to_vec();
+        let b = cache.slots(1, sim.top, &net, &key).to_vec();
+        assert_eq!(a, b);
+        let mut longer = key.clone();
+        longer[0].1 += 3;
+        let c = cache.slots(1, sim.top, &net, &longer).to_vec();
+        assert_ne!(a, c);
+        let d = cache.slots(2, sim.top, &net, &key).to_vec();
+        assert_eq!(d, a, "fresh layout id rebuilds from the same want");
     }
 
     /// The half-cycle step of the simulation controls: the clock stops on one

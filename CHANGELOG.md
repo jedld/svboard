@@ -114,6 +114,11 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Changed
 
+- **Gate label placement is cached by digit count.** Scoring every value and
+  signal-name label against wires and symbols used to run on every frame (and
+  dominated `--export`). Placement now depends only on net geometry and each
+  label's character count, so a value that keeps its width reuses its slot
+  until the layout or the fingerprint changes.
 - **Gate schematics cache live values per sim change.** Drawing a logic net
   used to look up and format every node's value by name on every paint call
   (and again for wires and labels), and D flip-flop blink detection compared

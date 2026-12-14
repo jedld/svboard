@@ -162,9 +162,9 @@ impl App {
             } else {
                 th.box_node
             };
-            gates::draw(net, &mut canvas, &th, bg, &|i| {
-                gates::live_value(&self.sim, *sid, &net.nodes[i])
-            });
+            let live = |i| gates::live_value(&self.sim, *sid, &net.nodes[i]);
+            let labels = gates::place_labels(net, &live);
+            gates::draw(net, &mut canvas, &th, bg, &live, &labels);
         }
         for w in &self.lay.wires {
             if w.pts.len() < 2 {
