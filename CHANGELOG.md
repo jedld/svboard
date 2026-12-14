@@ -13,6 +13,14 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **State machines draw as state diagrams.** A recognisable FSM (clocked state
+  register plus a `case` on that state with constant next-states — one-process
+  or two-process) paints as bubbles and arcs, with the live state highlighted,
+  instead of a nest of multiplexers. **Layout → State Diagrams** (default on)
+  and the board-bar **FSM / Gates** button switch to the circuit view of the
+  same leaf without reloading. `svboard --export … --circuit` forces the gate
+  view for screenshots. Detection is strict: counters and plain muxes stay
+  gates. Example: `examples/fsm_light.sv`.
 - **Zoomed-out boards become block diagrams.** When child instances are too
   small on screen to name, the parent paints as a solid chip (`instance :
   module`) instead of a field of disappearing dots. Gate schematics and port
@@ -114,6 +122,14 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Changed
 
+- **Live simulation respects the window.** Running at a high clock rate used
+  to hard-cap at 50 half-steps per frame (~1.5 k cycles/s at 60 fps) and to
+  bank unbounded debt when the engine fell behind — so lowering the rate left
+  the design bursting for a long time, and **Run to Time…** took up to 20 000
+  half-steps in one frame (freezing on a large design). Stepping now spends at
+  most ~8 ms of wall time per frame, clamps lag to 0.25 s of simulated debt,
+  and says `running at N of M` in the status bar when the requested rate is
+  out of reach.
 - **The engine is faster on a running design.** A measured PicoRV32 bench
   (`tests/bench/picorv32_bench.f`, firmware driven out of reset) went from
   **6.4 k → 21.0 k cycles/s** on the development machine (**3.3×**); the tiny
