@@ -314,7 +314,7 @@ struct SimSlot {
     /// file view back into a live one, or leave a file label over other rows.
     wave_file: Option<String>,
     wave_live: Vec<waves::Trace>,
-    node_val: std::collections::HashMap<(usize, usize), String>,
+    node_val: std::collections::HashMap<(usize, usize), sim::Bits>,
     node_blink: std::collections::HashMap<(usize, usize), Instant>,
     focus: usize,
     path_chain: Vec<usize>,
@@ -403,26 +403,31 @@ fn fmt_clock_hz(hz: f64) -> String {
 /// its stored value last changed (counters, registers, blinky FFs). The canvas
 /// flashes a ring around those symbols from that instant, so the blink always
 /// coincides with the value changing instead of pulsing on a free-running clock.
+/// Compares raw bits (not formatted text) and walks only `lay.dff_nodes`.
 fn detect_ff_changes(
     sim: &Sim,
     lay: &Layout,
-    node_val: &mut std::collections::HashMap<(usize, usize), String>,
+    node_val: &mut std::collections::HashMap<(usize, usize), sim::Bits>,
     node_blink: &mut std::collections::HashMap<(usize, usize), Instant>,
 ) {
+    if lay.dff_nodes.is_empty() {
+        return;
+    }
     let mut changed: Vec<(usize, usize)> = Vec::new();
-    for (&sid, net) in &lay.gates {
-        for (ni, n) in net.nodes.iter().enumerate() {
-            if n.kind != gates::Kind::Dff {
-                continue;
-            }
-            let Some(lv) = gates::live_value(sim, sid, n) else {
-                continue;
-            };
-            let key = (sid, ni);
-            let prev = node_val.insert(key, lv.text.clone());
-            if prev.is_some_and(|p| p != lv.text) {
-                changed.push(key);
-            }
+    for &(sid, ni) in &lay.dff_nodes {
+        let Some(net) = lay.gates.get(&sid) else {
+            continue;
+        };
+        let Some(n) = net.nodes.get(ni) else {
+            continue;
+        };
+        let Some(bits) = gates::live_bits(sim, sid, n) else {
+            continue;
+        };
+        let key = (sid, ni);
+        let prev = node_val.insert(key, bits.clone());
+        if prev.is_some_and(|p| p != bits) {
+            changed.push(key);
         }
     }
     if changed.is_empty() {
@@ -431,6 +436,37 @@ fn detect_ff_changes(
     let now = Instant::now();
     for k in changed {
         node_blink.insert(k, now);
+    }
+}
+
+/// Per-frame live schematic values, keyed by sim generation and layout id so a
+/// quiet settle does not re-format every node on every redraw.
+#[derive(Default)]
+struct LiveCache {
+    sim_gen: u64,
+    lay_id: u64,
+    vals: std::collections::HashMap<usize, Vec<Option<gates::Live>>>,
+}
+
+impl LiveCache {
+    fn clear_if_stale(&mut self, sim_gen: u64, lay_id: u64) {
+        if self.sim_gen != sim_gen || self.lay_id != lay_id {
+            self.sim_gen = sim_gen;
+            self.lay_id = lay_id;
+            self.vals.clear();
+        }
+    }
+
+    /// Fill (or reuse) the live values for one scope. `fill` runs only on miss.
+    fn scope(
+        &mut self,
+        sim_gen: u64,
+        lay_id: u64,
+        sid: usize,
+        fill: impl FnOnce() -> Vec<Option<gates::Live>>,
+    ) -> &[Option<gates::Live>] {
+        self.clear_if_stale(sim_gen, lay_id);
+        self.vals.entry(sid).or_insert_with(fill)
     }
 }
 
@@ -725,14 +761,16 @@ struct App {
     /// A row whose short label is being typed (`Some(index)`), and the text box.
     wave_alias_for: Option<usize>,
     wave_alias_buf: String,
-    /// Last sampled drawn value of every gate symbol on the canvas, keyed by
+    /// Last sampled bits of every D flip-flop on the canvas, keyed by
     /// (scope, node) — used to notice when a symbol's value just changed.
-    node_val: std::collections::HashMap<(usize, usize), String>,
+    node_val: std::collections::HashMap<(usize, usize), sim::Bits>,
     /// (scope, node) → when a state element's stored value last changed;
     /// drives the ring that flashes around state components (D flip-flops such
     /// as a counter's FF) right after they update. The timestamp is the moment
     /// of the change itself, so the flash always coincides with the value.
     node_blink: std::collections::HashMap<(usize, usize), Instant>,
+    /// Live gate values for the current sim generation + layout id.
+    live_cache: LiveCache,
     focus: usize,
     path_chain: Vec<usize>,
     hover_port: Option<usize>,
@@ -1078,6 +1116,7 @@ impl App {
             board_follow: None,
             node_val: Default::default(),
             node_blink: Default::default(),
+            live_cache: LiveCache::default(),
             warnings_open: false,
             settings_open: false,
             help: about::HelpWindow::None,
@@ -1430,7 +1469,7 @@ impl App {
             self.stop_script();
         }
         self.loaded = false;
-        Some(SimSlot {
+        let slot = SimSlot {
             stamp: self.cur_stamp.take(),
             key,
             sim: std::mem::replace(&mut self.sim, Self::blank_sim()),
@@ -1450,7 +1489,9 @@ impl App {
             path_chain: std::mem::take(&mut self.path_chain),
             cam: self.cam,
             zoom: self.zoom,
-        })
+        };
+        self.live_cache = LiveCache::default();
+        Some(slot)
     }
 
     fn put_slot(&mut self, s: SimSlot) {
@@ -1473,6 +1514,7 @@ impl App {
         // makes the ring flash on the *next* real change, not on a long-past one
         self.node_val.clear();
         self.node_blink.clear();
+        self.live_cache = LiveCache::default();
         self.focus = s.focus;
         self.path_chain = s.path_chain;
         self.cam = s.cam;
@@ -1631,6 +1673,7 @@ impl App {
         // change ring can't be stamped onto the wrong symbol after a rebuild
         self.node_val.clear();
         self.node_blink.clear();
+        self.live_cache = LiveCache::default();
         if self.focus != usize::MAX
             && self.focus != self.sim.top
             && self.focus < self.sim.scopes.len()
@@ -1824,6 +1867,7 @@ impl App {
         self.wview.hits.clear();
         self.node_val.clear();
         self.node_blink.clear();
+        self.live_cache = LiveCache::default();
     }
 
     // ---------- the state of the design: take it, and come back to it ----------
@@ -1914,6 +1958,7 @@ impl App {
         self.acc = 0.0;
         self.node_val.clear();
         self.node_blink.clear();
+        self.live_cache = LiveCache::default();
         for w in &mut self.watches {
             w.rewind_to(rep.time_fs);
         }
@@ -4088,6 +4133,7 @@ impl App {
         // would flash a ring for a change that happened in a design no longer here
         self.node_val.clear();
         self.node_blink.clear();
+        self.live_cache = LiveCache::default();
         if file.is_some() {
             self.restore_waveforms(&live);
         } else {
@@ -13613,20 +13659,34 @@ impl App {
         // large enough on screen; collapsed parents keep their guts hidden
         if !lod.gates.is_empty() {
             let scopes: Vec<usize> = lod.gates.iter().copied().collect();
+            let sim_gen = self.sim.generation();
+            let lay_id = self.lay.id();
             for sid in scopes {
-                let (Some(net), Some(o)) =
-                    (self.lay.gates.get(&sid), self.lay.gate_origin.get(&sid))
-                else {
-                    continue;
+                let (nw, nh, ox, oy) = {
+                    let (Some(net), Some(o)) =
+                        (self.lay.gates.get(&sid), self.lay.gate_origin.get(&sid))
+                    else {
+                        continue;
+                    };
+                    (net.w, net.h, o[0], o[1])
                 };
                 let r = Rect::from_min_max(
-                    self.to_screen(Pos2::new(o[0], o[1])),
-                    self.to_screen(Pos2::new(o[0] + net.w, o[1] + net.h)),
+                    self.to_screen(Pos2::new(ox, oy)),
+                    self.to_screen(Pos2::new(ox + nw, oy + nh)),
                 );
                 if !r.intersects(rect) {
                     continue;
                 }
-                let sim = &self.sim;
+                // One live readout per node per (generation, layout), not per
+                // draw call — `draw` asks for the same node many times.
+                let lives = {
+                    let sim = &self.sim;
+                    let net = self.lay.gates.get(&sid).expect("gate net");
+                    self.live_cache
+                        .scope(sim_gen, lay_id, sid, || gates::live_values(sim, sid, net))
+                        .to_vec()
+                };
+                let net = self.lay.gates.get(&sid).expect("gate net");
                 let bg = if self.lay.gate_on_leaf(sid) {
                     th.box_leaf
                 } else {
@@ -13638,7 +13698,7 @@ impl App {
                     k: zoom,
                 };
                 gates::draw(net, &mut canvas, &th, bg, &|i| {
-                    gates::live_value(sim, sid, &net.nodes[i])
+                    lives.get(i).cloned().flatten()
                 });
                 // change flash: a ring around state symbols (FFs) that lights
                 // at full brightness the instant their stored value changes and
@@ -13662,8 +13722,8 @@ impl App {
                     let a = (1.0 - age / dur).powf(1.6);
                     let col = th.good.gamma_multiply(0.25 + 0.75 * a);
                     let rr = Rect::from_min_max(
-                        self.to_screen(Pos2::new(o[0] + n.x - 4.0, o[1] + n.y - 4.0)),
-                        self.to_screen(Pos2::new(o[0] + n.x + n.w + 4.0, o[1] + n.y + n.h + 4.0)),
+                        self.to_screen(Pos2::new(ox + n.x - 4.0, oy + n.y - 4.0)),
+                        self.to_screen(Pos2::new(ox + n.x + n.w + 4.0, oy + n.y + n.h + 4.0)),
                     );
                     let wdt = 1.5 + 1.5 * a;
                     painter.rect_stroke(rr, 4.0, Stroke::new(wdt, col), egui::StrokeKind::Middle);
@@ -15523,8 +15583,9 @@ fn gate_detail_canvas(
         origin: resp.rect.min + Vec2::splat(pad * zoom),
         k: zoom,
     };
+    let lives = gates::live_values(sim, scope, net);
     gates::draw(net, &mut canvas, th, th.box_leaf, &|i| {
-        gates::live_value(sim, scope, &net.nodes[i])
+        lives.get(i).cloned().flatten()
     });
     let hover = resp
         .hover_pos()
@@ -15572,7 +15633,7 @@ fn gate_detail_canvas(
         Some(DetailHover::Node(i)) => {
             let node = &net.nodes[i];
             let (name, description) = node.kind.describe();
-            let value = gates::live_value(sim, scope, node);
+            let value = lives.get(i).cloned().flatten();
             resp.on_hover_text(format!(
                 "{}{}\n{}{}",
                 name,
@@ -21301,6 +21362,52 @@ mod gate_detail_tests {
         let mut acc = 1.0;
         assert!(!steps_due(&mut acc, 0.0, Duration::ZERO, budget, 10.0));
         assert!(!steps_due(&mut acc, -1.0, Duration::ZERO, budget, 10.0));
+    }
+
+    /// Live schematic cache: same generation reuses the fill; a new generation
+    /// (or layout id) drops the old values and asks again.
+    #[test]
+    fn live_cache_invalidates_on_generation() {
+        let mut cache = LiveCache::default();
+        let zero = vec![Some(gates::Live {
+            high: Some(false),
+            text: "0".into(),
+        })];
+        let one = vec![Some(gates::Live {
+            high: Some(true),
+            text: "1".into(),
+        })];
+        let mut fills = 0;
+        let a = cache
+            .scope(1, 10, 0, || {
+                fills += 1;
+                zero.clone()
+            })
+            .to_vec();
+        let b = cache
+            .scope(1, 10, 0, || {
+                fills += 1;
+                panic!("must not refill on the same generation")
+            })
+            .to_vec();
+        assert_eq!(a, b);
+        assert_eq!(fills, 1);
+        let c = cache
+            .scope(2, 10, 0, || {
+                fills += 1;
+                one.clone()
+            })
+            .to_vec();
+        assert_eq!(c, one);
+        assert_eq!(fills, 2);
+        let d = cache
+            .scope(2, 11, 0, || {
+                fills += 1;
+                zero.clone()
+            })
+            .to_vec();
+        assert_eq!(d, zero);
+        assert_eq!(fills, 3);
     }
 
     /// The half-cycle step of the simulation controls: the clock stops on one

@@ -4757,12 +4757,8 @@ impl Sim {
             UnOp::RedAnd => bit_to_val(bit_reduce(&v.bits, Bit::One, |a, b| a.and(b))),
             UnOp::RedOr => bit_to_val(bit_reduce(&v.bits, Bit::Zero, |a, b| a.or(b))),
             UnOp::RedXor => bit_to_val(bit_xor_reduce(&v.bits)),
-            UnOp::RedNand => {
-                bit_to_val(bit_reduce(&v.bits, Bit::One, |a, b| a.and(b)).not())
-            }
-            UnOp::RedNor => {
-                bit_to_val(bit_reduce(&v.bits, Bit::Zero, |a, b| a.or(b)).not())
-            }
+            UnOp::RedNand => bit_to_val(bit_reduce(&v.bits, Bit::One, |a, b| a.and(b)).not()),
+            UnOp::RedNor => bit_to_val(bit_reduce(&v.bits, Bit::Zero, |a, b| a.or(b)).not()),
             UnOp::RedXnor => bit_to_val(bit_xor_reduce(&v.bits).not()),
             UnOp::Plus => v,
             UnOp::Neg => {
@@ -6470,22 +6466,20 @@ impl Sim {
                 )
                 | Expr::UnOp(
                     UnOp::Plus
-                        | UnOp::Neg
-                        | UnOp::BitNot
-                        | UnOp::LogNot
-                        | UnOp::RedAnd
-                        | UnOp::RedOr
-                        | UnOp::RedXor
-                        | UnOp::RedNand
-                        | UnOp::RedNor
-                        | UnOp::RedXnor,
+                    | UnOp::Neg
+                    | UnOp::BitNot
+                    | UnOp::LogNot
+                    | UnOp::RedAnd
+                    | UnOp::RedOr
+                    | UnOp::RedXor
+                    | UnOp::RedNand
+                    | UnOp::RedNor
+                    | UnOp::RedXnor,
                     operand,
                 ) => {
                     validate(sim, operand, env)?;
-                    let is_log_not = matches!(
-                        expr,
-                        Expr::Unary("!", _) | Expr::UnOp(UnOp::LogNot, _)
-                    );
+                    let is_log_not =
+                        matches!(expr, Expr::Unary("!", _) | Expr::UnOp(UnOp::LogNot, _));
                     if is_log_not && sim.eval_expr(operand, env)?.width() > 64 {
                         return Err(
                             "delayed assignment logical operand wider than 64 bits is unsupported"
@@ -7320,6 +7314,13 @@ impl Sim {
             }
         });
         ready
+    }
+
+    /// Monotonic stamp bumped whenever a stored bit changes (and on `reset`).
+    /// Live schematic caches key on this so a redraw after a quiet settle does
+    /// not re-evaluate every node.
+    pub fn generation(&self) -> u64 {
+        self.change_seq
     }
 
     pub fn reset(&mut self) {
@@ -11311,9 +11312,7 @@ fn subst(e: &Expr, map: &HashMap<String, Expr>) -> Expr {
         Expr::Unary(op, x) => Expr::Unary(op, Box::new(subst(x, map))),
         Expr::Bin(op, a, b) => Expr::Bin(op, Box::new(subst(a, map)), Box::new(subst(b, map))),
         Expr::UnOp(op, x) => Expr::UnOp(*op, Box::new(subst(x, map))),
-        Expr::BinOp(op, a, b) => {
-            Expr::BinOp(*op, Box::new(subst(a, map)), Box::new(subst(b, map)))
-        }
+        Expr::BinOp(op, a, b) => Expr::BinOp(*op, Box::new(subst(a, map)), Box::new(subst(b, map))),
         Expr::Ternary(c, t, f) => Expr::Ternary(
             Box::new(subst(c, map)),
             Box::new(subst(t, map)),

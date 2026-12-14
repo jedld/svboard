@@ -107,6 +107,9 @@ pub struct Node {
     pub expr: Option<Expr>,
     /// Name of the signal this node drives or reads (for live values).
     pub sig: Option<String>,
+    /// Arena index of `sig` in the owning scope, filled by [`bind_signals`].
+    /// Live readout prefers this over hashing the name every frame.
+    pub sig_id: Option<usize>,
     pub bits: usize,
     pub level: usize,
     pub x: f32,
@@ -126,6 +129,7 @@ impl Node {
             ins,
             expr: None,
             sig: None,
+            sig_id: None,
             bits: 1,
             level: 0,
             x: 0.0,
@@ -351,7 +355,11 @@ fn lit_value(e: &Expr, p: &HashMap<String, i128>) -> Option<i128> {
         'o' | 'O' => (8, &rest[1..]),
         _ => return None,
     };
-    if digits.is_empty() || digits.chars().any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?')) {
+    if digits.is_empty()
+        || digits
+            .chars()
+            .any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?'))
+    {
         return None;
     }
     let mut v: i128 = 0;
@@ -618,7 +626,34 @@ fn bind_index(e: &Expr, params: &HashMap<String, i128>) -> Expr {
 /// that get split into several, so a wide module's schematic ends up a near-square grid
 /// rather than one enormous column. `0.0` keeps one column per logic level.
 pub fn from_scope(sim: &Sim, sid: usize, fold: bool, aspect: f32) -> Option<Net> {
-    build_with(&Source::from_scope(sim, sid), fold, aspect)
+    let mut net = build_with(&Source::from_scope(sim, sid), fold, aspect)?;
+    bind_signals(&mut net, sim, sid);
+    Some(net)
+}
+
+/// Resolve each node's signal name to an arena id once, so live readout does
+/// not hash names every frame. Safe to call more than once; unknown names stay
+/// `None` and fall back to the name map / expression path.
+pub fn bind_signals(net: &mut Net, sim: &Sim, sid: usize) {
+    let Some(sc) = sim.scopes.get(sid) else {
+        return;
+    };
+    let bind = |n: &mut Node| {
+        if n.sig_id.is_some() {
+            return;
+        }
+        if let Some(name) = n.sig.as_ref() {
+            n.sig_id = sc.signals.get(name).copied();
+        }
+    };
+    for n in &mut net.nodes {
+        bind(n);
+    }
+    if let Some(detail) = net.detail_nodes.as_mut() {
+        for n in detail {
+            bind(n);
+        }
+    }
 }
 
 /// The fold-on, aspect-off default, kept for the tests that build a schematic by hand.
@@ -716,6 +751,7 @@ fn summarize(nodes: &[Node], widths: &HashMap<String, usize>) -> Vec<Node> {
                     let mut terminal =
                         Node::new(Kind::Input, n.sig.as_deref().unwrap_or(&n.label), vec![]);
                     terminal.sig = n.sig.clone();
+                    terminal.sig_id = n.sig_id;
                     terminal.bits = n
                         .sig
                         .as_ref()
@@ -741,6 +777,7 @@ fn summarize(nodes: &[Node], widths: &HashMap<String, usize>) -> Vec<Node> {
             .unwrap_or(if is_register { "register" } else { "logic" }.to_string());
         let mut block = Node::new(Kind::Block, short(&name, 15), ins);
         block.sig = output.sig.clone();
+        block.sig_id = output.sig_id;
         block.bits = output.bits;
         block.summary_target = Some(output_id);
         let block_id = result.len();
@@ -786,6 +823,7 @@ pub fn summary_detail(net: &Net, node_index: usize) -> Option<Net> {
         if boundary[i] {
             let mut input = Node::new(Kind::Input, n.sig.as_deref().unwrap_or(&n.label), vec![]);
             input.sig = n.sig.clone();
+            input.sig_id = n.sig_id;
             input.bits = net
                 .nodes
                 .iter()
@@ -857,7 +895,13 @@ fn piece_suffix(e: &Expr) -> String {
         Expr::Id(_) => String::new(),
         Expr::Index(a, i) => format!("{}[{}]", piece_suffix(a), expr_str(i)),
         Expr::Range(a, m, l) => format!("{}[{}:{}]", piece_suffix(a), expr_str(m), expr_str(l)),
-        Expr::Part(a, b, w, d) => format!("{}[{}{}{}]", piece_suffix(a), expr_str(b), if *d { "-:" } else { "+:" }, expr_str(w)),
+        Expr::Part(a, b, w, d) => format!(
+            "{}[{}{}{}]",
+            piece_suffix(a),
+            expr_str(b),
+            if *d { "-:" } else { "+:" },
+            expr_str(w)
+        ),
         Expr::Field(a, f) => format!("{}.{f}", piece_suffix(a)),
         _ => expr_str(e),
     }
@@ -886,7 +930,13 @@ pub fn expr_str(e: &Expr) -> String {
         Expr::Field(a, f) => format!("{}.{f}", expr_str(a)),
         Expr::Index(a, i) => format!("{}[{}]", expr_str(a), expr_str(i)),
         Expr::Range(a, m, l) => format!("{}[{}:{}]", expr_str(a), expr_str(m), expr_str(l)),
-        Expr::Part(a, b, w, d) => format!("{}[{}{}{}]", expr_str(a), expr_str(b), if *d { "-:" } else { "+:" }, expr_str(w)),
+        Expr::Part(a, b, w, d) => format!(
+            "{}[{}{}{}]",
+            expr_str(a),
+            expr_str(b),
+            if *d { "-:" } else { "+:" },
+            expr_str(w)
+        ),
         Expr::Concat(v) => format!(
             "{{{}}}",
             v.iter().map(expr_str).collect::<Vec<_>>().join(",")
@@ -1273,7 +1323,13 @@ impl Builder<'_> {
     /// it is drawn that way: the select and the label are both OR-ed with a mask that is 1 where
     /// the design wrote `x`, `z` or `?`, which makes those bit pairs agree by construction and
     /// leaves the rest to be compared.
-    fn arm_matches(&mut self, sel_expr: usize, labels: &[Expr], kind: CaseKind, env: &Env0) -> usize {
+    fn arm_matches(
+        &mut self,
+        sel_expr: usize,
+        labels: &[Expr],
+        kind: CaseKind,
+        env: &Env0,
+    ) -> usize {
         let mut acc: Option<usize> = None;
         for lab in labels {
             let eq = match Self::wild_label(lab, kind) {
@@ -1376,7 +1432,13 @@ impl Builder<'_> {
                     // mask, so the label side carries a 1 there too. Everywhere else the two
                     // strings say exactly what the design wrote.
                     Some(2) => '1',
-                    Some(1) => if mask_only { '0' } else { '1' },
+                    Some(1) => {
+                        if mask_only {
+                            '0'
+                        } else {
+                            '1'
+                        }
+                    }
                     _ => '0',
                 })
                 .collect::<String>()
@@ -2329,16 +2391,44 @@ pub struct Live {
     pub text: String,
 }
 
+/// Raw bits `n` currently carries in scope `sid` (for change detection without
+/// formatting).
+pub fn live_bits(sim: &Sim, sid: usize, n: &Node) -> Option<crate::sim::Bits> {
+    live_val(sim, sid, n).map(|v| v.bits)
+}
+
 /// Evaluate what `n` currently carries in scope `sid`.
 pub fn live_value(sim: &Sim, sid: usize, n: &Node) -> Option<Live> {
-    let sc = sim.scopes.get(sid)?;
-    let val = if let Some(&s) = n.sig.as_ref().and_then(|name| sc.signals.get(name)) {
-        sim.read(&Loc {
+    let val = live_val(sim, sid, n)?;
+    let high = (val.width() == 1).then(|| val.top());
+    Some(Live {
+        high,
+        text: val.fmt_compact(),
+    })
+}
+
+/// One live readout per node — used to fill a per-scope cache before `draw`.
+pub fn live_values(sim: &Sim, sid: usize, net: &Net) -> Vec<Option<Live>> {
+    net.nodes.iter().map(|n| live_value(sim, sid, n)).collect()
+}
+
+fn live_val(sim: &Sim, sid: usize, n: &Node) -> Option<crate::sim::Val> {
+    if let Some(s) = n.sig_id {
+        return Some(sim.read(&Loc {
             sig: s,
             path: vec![],
             lo: 0,
             w: sim.sigs[s].w,
-        })
+        }));
+    }
+    let sc = sim.scopes.get(sid)?;
+    if let Some(&s) = n.sig.as_ref().and_then(|name| sc.signals.get(name)) {
+        Some(sim.read(&Loc {
+            sig: s,
+            path: vec![],
+            lo: 0,
+            w: sim.sigs[s].w,
+        }))
     } else {
         let e = n.expr.as_ref()?;
         sim.eval_expr(
@@ -2348,13 +2438,8 @@ pub fn live_value(sim: &Sim, sid: usize, n: &Node) -> Option<Live> {
                 locals: HashMap::new(),
             },
         )
-        .ok()?
-    };
-    let high = (val.width() == 1).then(|| val.top());
-    Some(Live {
-        high,
-        text: val.fmt_compact(),
-    })
+        .ok()
+    }
 }
 
 fn quad(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), steps: usize) -> Vec<(f32, f32)> {
@@ -3866,11 +3951,9 @@ mod tests {
     }
 
     fn touches_a_wire(l: &Label, n: &Net) -> bool {
-        n.wires.iter().any(|w| {
-            w.pts
-                .windows(2)
-                .any(|pr| seg_hit(pr[0], pr[1], l.rect()))
-        })
+        n.wires
+            .iter()
+            .any(|w| w.pts.windows(2).any(|pr| seg_hit(pr[0], pr[1], l.rect())))
     }
 
     /// A value written on the trace it names reads as a wire that changed shape, and the
@@ -3885,7 +3968,10 @@ mod tests {
              endmodule",
         );
         let labels = labels_everywhere(&n);
-        assert!(!labels.is_empty(), "this schematic has wide nets to write on");
+        assert!(
+            !labels.is_empty(),
+            "this schematic has wide nets to write on"
+        );
         for l in &labels {
             assert!(
                 !touches_a_wire(l, &n),
@@ -4245,5 +4331,56 @@ mod board_render_tests {
                 .any(|n| n.kind == Kind::Or && n.label == "|" && n.ins.len() == 1),
             "a wide condition feeding a mux must show its reduction"
         );
+    }
+
+    #[test]
+    fn bind_signals_resolves_ids_and_live_tracks_generation() {
+        let sv = "module t(input wire a, output wire y);\n  assign y = a;\nendmodule\n";
+        let dir = std::env::temp_dir().join(format!("svb-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.sv");
+        std::fs::write(&path, sv).unwrap();
+        let mut sim = sim_of(&[path.to_str().unwrap()], "t", dir.to_str().unwrap());
+        let net = from_scope(&sim, sim.top, true, 0.0).expect("schematic");
+        assert!(
+            net.nodes
+                .iter()
+                .filter(|n| n.sig.is_some())
+                .all(|n| n.sig_id.is_some()),
+            "every named node should resolve to an arena id"
+        );
+        let before = sim.generation();
+        let lives0 = live_values(&sim, sim.top, &net);
+        let a = sim.scopes[sim.top].signals["a"];
+        sim.set_val(
+            &Loc {
+                sig: a,
+                path: vec![],
+                lo: 0,
+                w: 1,
+            },
+            crate::sim::Val::from_i128(1, 1),
+        );
+        sim.settle();
+        assert_ne!(
+            sim.generation(),
+            before,
+            "a bit write must bump Sim::generation"
+        );
+        let lives1 = live_values(&sim, sim.top, &net);
+        assert_ne!(
+            lives0, lives1,
+            "live values must change after the driven input flips"
+        );
+        let mut unbound = net.clone();
+        for n in &mut unbound.nodes {
+            n.sig_id = None;
+        }
+        assert_eq!(
+            live_values(&sim, sim.top, &unbound),
+            lives1,
+            "sig_id and name lookup must agree"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

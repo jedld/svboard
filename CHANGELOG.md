@@ -114,6 +114,13 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Changed
 
+- **Gate schematics cache live values per sim change.** Drawing a logic net
+  used to look up and format every node's value by name on every paint call
+  (and again for wires and labels), and D flip-flop blink detection compared
+  formatted strings after every half-step while scanning every gate kind.
+  Live values are now filled once per `(Sim::generation, layout id, scope)`,
+  signal ids are resolved when the net is built, and FF change detection
+  walks a precomputed list and compares raw bits.
 - **Live simulation respects the window.** Running at a high clock rate used
   to hard-cap at 50 half-steps per frame (~1.5 k cycles/s at 60 fps) and to
   bank unbounded debt when the engine fell behind — so lowering the rate left
