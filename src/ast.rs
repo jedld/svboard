@@ -50,7 +50,12 @@ pub enum Expr {
     Field(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     Range(Box<Expr>, Box<Expr>, Box<Expr>), // [msb:lsb]
-    Part(Box<Expr>, Box<Expr>, Box<Expr>),  // [base +: width]
+    /// [base +: width] — the bool marks the descending `-:` form. The base
+    /// stays exactly as written; the span arithmetic (base-w+1 .. base) is
+    /// done on the evaluated value, so a narrow base such as `~bit_cnt`
+    /// keeps its own width instead of being re-evaluated at the width of
+    /// the width literal.
+    Part(Box<Expr>, Box<Expr>, Box<Expr>, bool),
     Concat(Vec<Expr>),
     Repeat(Box<Expr>, Box<Expr>), // { N{ x } }
     Unary(&'static str, Box<Expr>),

@@ -59,7 +59,7 @@ fn refs_name(e: &Expr, name: &str) -> bool {
         Expr::Field(a, _) | Expr::Unary(_, a) | Expr::PostOp(_, a) => refs_name(a, name),
         Expr::Index(a, b)
         | Expr::Bin(_, a, b)
-        | Expr::Part(a, b, _)
+        | Expr::Part(a, b, _, _)
         | Expr::Cast(a, b)
         | Expr::Repeat(a, b) => refs_name(a, name) || refs_name(b, name),
         Expr::Range(a, b, c) | Expr::Ternary(a, b, c) => {
@@ -82,7 +82,7 @@ fn calls_name(e: &Expr, name: &str) -> bool {
         Expr::Field(a, _) | Expr::Unary(_, a) | Expr::PostOp(_, a) => calls_name(a, name),
         Expr::Index(a, b)
         | Expr::Bin(_, a, b)
-        | Expr::Part(a, b, _)
+        | Expr::Part(a, b, _, _)
         | Expr::Cast(a, b)
         | Expr::Repeat(a, b) => calls_name(a, name) || calls_name(b, name),
         Expr::Range(a, b, c) | Expr::Ternary(a, b, c) => {
@@ -3192,24 +3192,18 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     let w = self.parse_expr();
                     self.expect_p("]");
-                    e = Expr::Part(Box::new(e), Box::new(a), Box::new(w));
+                    e = Expr::Part(Box::new(e), Box::new(a), Box::new(w), false);
                 } else if self.is_p("-:") {
                     self.pos += 1;
                     let w = self.parse_expr();
                     self.expect_p("]");
-                    // x[base -: w] spans bits base downto base-w+1; fold the
-                    // descending form into the ascending base form so part
-                    // resolution reads the correct span (LRM 11.5.1).
-                    let base = Expr::Bin(
-                        "+".into(),
-                        Box::new(Expr::Bin(
-                            "-".into(),
-                            Box::new(a.clone()),
-                            Box::new(w.clone()),
-                        )),
-                        Box::new(Expr::Num("1".into())),
-                    );
-                    e = Expr::Part(Box::new(e), Box::new(base), Box::new(w));
+                    // x[base -: w] spans bits base downto base-w+1 (LRM
+                    // 11.5.1). The base stays exactly as written and the
+                    // span offset is computed on its value at resolution
+                    // time, so a narrow base like `~bit_cnt` keeps its own
+                    // width instead of being re-evaluated at the width of
+                    // the width literal.
+                    e = Expr::Part(Box::new(e), Box::new(a), Box::new(w), true);
                 } else {
                     self.expect_p("]");
                     e = Expr::Index(Box::new(e), Box::new(a));

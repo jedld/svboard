@@ -599,7 +599,7 @@ fn bind_index(e: &Expr, params: &HashMap<String, i128>) -> Expr {
         Expr::Index(a, i) => Expr::Index(b(a), Box::new(idx(i))),
         Expr::Field(a, f) => Expr::Field(b(a), f.clone()),
         Expr::Range(a, m, l) => Expr::Range(b(a), b(m), b(l)),
-        Expr::Part(a, x, w) => Expr::Part(b(a), b(x), b(w)),
+        Expr::Part(a, x, w, d) => Expr::Part(b(a), b(x), b(w), *d),
         Expr::Concat(v) => Expr::Concat(v.iter().map(|x| bind_index(x, params)).collect()),
         Expr::Repeat(n, x) => Expr::Repeat(b(n), b(x)),
         Expr::Unary(o, x) => Expr::Unary(o, b(x)),
@@ -859,8 +859,14 @@ fn piece_suffix(e: &Expr) -> String {
         Expr::Id(_) => String::new(),
         Expr::Index(a, i) => format!("{}[{}]", piece_suffix(a), expr_str(i)),
         Expr::Range(a, m, l) => format!("{}[{}:{}]", piece_suffix(a), expr_str(m), expr_str(l)),
-        Expr::Part(a, b, w) => format!("{}[{}+:{}]", piece_suffix(a), expr_str(b), expr_str(w)),
-        Expr::Field(a, f) => format!("{}.{f}", piece_suffix(a)),
+        Expr::Part(a, b, w, d) => format!(
+            "{}[{}{}:{}]",
+            piece_suffix(a),
+            expr_str(b),
+            if *d { "-" } else { "+" },
+            expr_str(w)
+        ),
+        Expr::Field(a, f) => format!("{}.{}", piece_suffix(a), f),
         _ => expr_str(e),
     }
 }
@@ -869,7 +875,7 @@ fn piece_suffix(e: &Expr) -> String {
 fn base_name(e: &Expr) -> Option<String> {
     match e {
         Expr::Id(n) => Some(n.clone()),
-        Expr::Index(a, _) | Expr::Range(a, _, _) | Expr::Part(a, _, _) | Expr::Field(a, _) => {
+        Expr::Index(a, _) | Expr::Range(a, _, _) | Expr::Part(a, _, _, _) | Expr::Field(a, _) => {
             base_name(a)
         }
         _ => None,
@@ -888,7 +894,13 @@ pub fn expr_str(e: &Expr) -> String {
         Expr::Field(a, f) => format!("{}.{f}", expr_str(a)),
         Expr::Index(a, i) => format!("{}[{}]", expr_str(a), expr_str(i)),
         Expr::Range(a, m, l) => format!("{}[{}:{}]", expr_str(a), expr_str(m), expr_str(l)),
-        Expr::Part(a, b, w) => format!("{}[{}+:{}]", expr_str(a), expr_str(b), expr_str(w)),
+        Expr::Part(a, b, w, d) => format!(
+            "{}[{}{}:{}]",
+            expr_str(a),
+            expr_str(b),
+            if *d { "-" } else { "+" },
+            expr_str(w)
+        ),
         Expr::Concat(v) => format!(
             "{{{}}}",
             v.iter().map(expr_str).collect::<Vec<_>>().join(",")
@@ -1019,9 +1031,17 @@ impl Builder<'_> {
             Expr::Range(a, m, l) => {
                 self.tap(a, format!("[{}:{}]", expr_str(m), expr_str(l)), e, env)
             }
-            Expr::Part(a, b, w) => {
-                self.tap(a, format!("[{}+:{}]", expr_str(b), expr_str(w)), e, env)
-            }
+            Expr::Part(a, b, w, d) => self.tap(
+                a,
+                format!(
+                    "[{}{}:{}]",
+                    expr_str(b),
+                    if *d { "-" } else { "+" },
+                    expr_str(w)
+                ),
+                e,
+                env,
+            ),
             Expr::Field(a, f) => self.tap(a, format!(".{f}"), e, env),
             Expr::Concat(v) if v.len() == 1 => self.expr(&v[0], env),
             Expr::Concat(v) => {

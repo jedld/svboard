@@ -791,7 +791,7 @@ fn collect_scoped(e: &Expr, out: &mut Vec<Vec<String>>) {
         Expr::Field(a, _) | Expr::Unary(_, a) | Expr::PostOp(_, a) => collect_scoped(a, out),
         Expr::Index(a, b)
         | Expr::Bin(_, a, b)
-        | Expr::Part(a, b, _)
+        | Expr::Part(a, b, _, _)
         | Expr::Cast(a, b)
         | Expr::Repeat(a, b) => {
             collect_scoped(a, out);
@@ -1666,11 +1666,14 @@ impl Sim {
                                 }
                             }
                         }
-                        TSel::Part(a, w) => {
-                            let lo = self.eval_fn_expr(a, vars, env)?.to_int().max(0) as usize;
-                            let width = self.eval_fn_expr(w, vars, env)?.to_int().max(1) as usize;
-                            let vv = v.resize(width, v.signed);
-                            for k in 0..width {
+                        TSel::Part(a, w, desc) => {
+                            let b = self.eval_fn_expr(a, vars, env)?.to_int();
+                            let width = self.eval_fn_expr(w, vars, env)?.to_int().max(1);
+                            // `-:` spans base downto base-w+1.
+                            let lo = if *desc { b - width + 1 } else { b };
+                            let lo = lo.max(0) as usize;
+                            let vv = v.resize(width as usize, v.signed);
+                            for k in 0..width as usize {
                                 let pos = lo + k;
                                 if pos < cur.width() {
                                     cur.bits[pos] = vv.bits[k];
@@ -2263,7 +2266,7 @@ impl Sim {
                 self.walk_select_addr(sid, b, locals, out, ok);
                 self.walk_expr_reads(sid, i, locals, out, ok);
             }
-            Expr::Range(b, hi, lo) | Expr::Part(b, hi, lo) => {
+            Expr::Range(b, hi, lo) | Expr::Part(b, hi, lo, _) => {
                 self.walk_select_addr(sid, b, locals, out, ok);
                 self.walk_expr_reads(sid, hi, locals, out, ok);
                 self.walk_expr_reads(sid, lo, locals, out, ok);
@@ -2300,7 +2303,7 @@ impl Sim {
                 self.walk_expr_reads(sid, b, locals, out, ok);
                 self.walk_expr_reads(sid, i, locals, out, ok);
             }
-            Expr::Range(b, hi, lo) | Expr::Part(b, hi, lo) => {
+            Expr::Range(b, hi, lo) | Expr::Part(b, hi, lo, _) => {
                 self.walk_expr_reads(sid, b, locals, out, ok);
                 self.walk_expr_reads(sid, hi, locals, out, ok);
                 self.walk_expr_reads(sid, lo, locals, out, ok);
@@ -3282,12 +3285,15 @@ impl Sim {
                 l.w = ((hi - lo).max(0) as usize) + 1;
                 Some(l)
             }
-            Expr::Part(inner, base, w) => {
+            Expr::Part(inner, base, w, desc) => {
                 let mut l = self.try_resolve(inner, env)?;
-                let b = self.eval_expr(base, env).ok()?.to_int().max(0) as usize;
-                let ww = self.eval_expr(w, env).ok()?.to_int().max(0) as usize;
-                l.lo += b;
-                l.w = ww.max(1);
+                let b = self.eval_expr(base, env).ok()?.to_int();
+                let ww = self.eval_expr(w, env).ok()?.to_int().max(1);
+                // `-:` spans base downto base-w+1: the field's LSB sits at
+                // base-w+1, so the ascending offset starts there.
+                let lo = if *desc { b - ww + 1 } else { b };
+                l.lo += lo.max(0) as usize;
+                l.w = ww.max(1) as usize;
                 Some(l)
             }
             _ => None,
@@ -3622,17 +3628,21 @@ impl Sim {
                                 signed: false,
                             })
                         }
-                        Expr::Part(inner, base, w) => {
+                        Expr::Part(inner, base, w, desc) => {
                             let v = self.eval_expr(inner, env)?;
-                            let b = self.eval_expr(base, env)?.to_int().max(0) as usize;
-                            let ww = self.eval_expr(w, env)?.to_int().max(1) as usize;
+                            let b = self.eval_expr(base, env)?.to_int();
+                            let ww = self.eval_expr(w, env)?.to_int().max(1);
+                            // `-:` spans base downto base-w+1: the field's
+                            // LSB sits at base-w+1.
+                            let lo = if *desc { b - ww + 1 } else { b };
+                            let lo = lo.max(0) as usize;
                             // LRM 11.5.1: `xa[1 +: 4]` on a four-bit vector selects
                             // bits 4 downto 1; bit 4 does not exist and reads x, but
                             // bits 3..1 are still real.  Refusing the whole select
                             // with a zero vector turned x01x into 001x.
-                            let bits: Vec<Bit> = (0..ww)
+                            let bits: Vec<Bit> = (0..ww as usize)
                                 .map(|i| {
-                                    let k = b + i;
+                                    let k = lo + i;
                                     if k < v.bits.len() { v.bits[k] } else { Bit::X }
                                 })
                                 .collect();
@@ -10350,10 +10360,11 @@ fn subst(e: &Expr, map: &HashMap<String, Expr>) -> Expr {
             Box::new(subst(m, map)),
             Box::new(subst(l, map)),
         ),
-        Expr::Part(a, b, w) => Expr::Part(
+        Expr::Part(a, b, w, d) => Expr::Part(
             Box::new(subst(a, map)),
             Box::new(subst(b, map)),
             Box::new(subst(w, map)),
+            *d,
         ),
         Expr::Concat(v) => Expr::Concat(v.iter().map(|a| subst(a, map)).collect()),
         Expr::Repeat(n, x) => Expr::Repeat(Box::new(subst(n, map)), Box::new(subst(x, map))),
@@ -10383,7 +10394,7 @@ fn subst(e: &Expr, map: &HashMap<String, Expr>) -> Expr {
 enum TSel {
     Idx(Expr),
     Rng(Expr, Expr),
-    Part(Expr, Expr),
+    Part(Expr, Expr, bool),
     Field(String),
 }
 
@@ -10403,8 +10414,8 @@ fn split_target(l: &Expr) -> (String, Vec<TSel>) {
                 sels.push(TSel::Rng((**b).clone(), (**c).clone()));
                 cur = a;
             }
-            Expr::Part(a, b, c) => {
-                sels.push(TSel::Part((**b).clone(), (**c).clone()));
+            Expr::Part(a, b, c, d) => {
+                sels.push(TSel::Part((**b).clone(), (**c).clone(), *d));
                 cur = a;
             }
             Expr::Field(a, f) => {
