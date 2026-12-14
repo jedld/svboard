@@ -8,19 +8,24 @@
 
 use crate::ast::*;
 use crate::logic4::Bit;
+use smallvec::smallvec;
 use std::collections::HashMap;
 
 // ---------------- values ----------------
+/// Bit vector for intermediate values. Up to 64 bits live inline (nearly
+/// every literal and operator result); wider values spill to the heap.
+pub type Bits = smallvec::SmallVec<[Bit; 64]>;
+
 #[derive(Clone, Debug)]
 pub struct Val {
-    pub bits: Vec<Bit>, // index 0 = LSB
+    pub bits: Bits, // index 0 = LSB
     pub signed: bool,
 }
 
 impl Val {
     pub fn zero(n: usize) -> Val {
         Val {
-            bits: vec![Bit::Zero; n.max(1)],
+            bits: Bits::from_elem(Bit::Zero, n.max(1)),
             signed: false,
         }
     }
@@ -1021,16 +1026,16 @@ fn collect_scoped_stmt(st: &Stmt, out: &mut Vec<Vec<String>>) {
 /// A single-bit result value (logical/reduction operations return width 1).
 fn bit_to_val(b: Bit) -> Val {
     Val {
-        bits: vec![b],
+        bits: smallvec![b],
         signed: false,
     }
 }
 
 /// Fold bits with a known-biased accumulator; unknowns make the result unknown
 /// (AND: a 0 forces 0; OR: a 1 forces 1).
-fn bit_reduce(bits: Vec<Bit>, ident: Bit, combine: impl Fn(Bit, Bit) -> Bit) -> Bit {
+fn bit_reduce(bits: &[Bit], ident: Bit, combine: impl Fn(Bit, Bit) -> Bit) -> Bit {
     let mut acc = ident;
-    for b in bits {
+    for &b in bits {
         acc = combine(acc, b);
     }
     acc
@@ -1629,7 +1634,7 @@ impl Sim {
                         }
                         None => {
                             vars.entry(name.clone()).or_insert_with(|| Val {
-                                bits: vec![Bit::X; 32],
+                                bits: Bits::from_elem(Bit::X, 32),
                                 signed: false,
                             });
                         }
@@ -2289,7 +2294,7 @@ impl Sim {
                     let mut off = 0usize;
                     for (pl, w) in c.parts.iter().rev() {
                         let sv = Val {
-                            bits: vv.bits[off..off + *w].to_vec(),
+                            bits: Bits::from_slice(&vv.bits[off..off + *w]),
                             signed: false,
                         };
                         self.write_loc(pl, sv);
@@ -4021,7 +4026,7 @@ impl Sim {
         let sig = &self.sigs[leaf];
         if !sig.children.is_empty() && l.path.is_empty() && l.lo == 0 && l.w == sig.w {
             // full unpacked array: element 0 is the first written; LSB side = index 0
-            let mut bits: Vec<Bit> = Vec::new();
+            let mut bits = Bits::new();
             for c in sig.children.iter() {
                 let cv = self.read_loc(&Loc {
                     sig: *c,
@@ -4029,11 +4034,11 @@ impl Sim {
                     lo: 0,
                     w: self.sigs[*c].w,
                 });
-                bits.extend(cv.bits);
+                bits.extend(cv.bits.iter().copied());
             }
             return Val {
                 bits: if bits.is_empty() {
-                    vec![Bit::Zero]
+                    smallvec![Bit::Zero]
                 } else {
                     bits
                 },
@@ -4045,17 +4050,26 @@ impl Sim {
         let (_, used) = self.walk_loc(l.sig, &l.path).unwrap_or((leaf, 0));
         let off = self.bit_off(leaf, &l.path[used..]);
         let base = off + l.lo;
+        let w = l.w.max(1);
+        let whole = l.path.is_empty() && l.lo == 0 && l.w == sig.w;
+        // Fast path: the Loc is entirely inside the signal — copy the slice
+        // in one go (inline for ≤64 bits). Bits past the end stay unknown.
+        if base + w <= sig.bits.len() {
+            return Val {
+                bits: Bits::from_slice(&sig.bits[base..base + w]),
+                signed: whole && sig.signed,
+            };
+        }
         // Bits the Loc asks for but the signal does not have are unknown, not
         // zero: `wire [3:0] xa; ... xa[1 +: 4]` selects bit 4 as well, and Icarus
         // reads that as x.  Zero-filling here quietly made an out-of-range select
         // look like a defined value.
-        let mut bits = vec![Bit::X; l.w.max(1)];
+        let mut bits = Bits::from_elem(Bit::X, w);
         for k in 0..l.w {
             if base + k < sig.bits.len() {
                 bits[k] = sig.bits[base + k];
             }
         }
-        let whole = l.path.is_empty() && l.lo == 0 && l.w == sig.w;
         Val {
             bits,
             signed: whole && sig.signed,
@@ -4091,7 +4105,7 @@ impl Sim {
             let children = self.sigs[leaf].children.clone();
             for c in children {
                 let cw2 = self.sigs[c].w;
-                let mut slice = vec![Bit::Zero; cw2];
+                let mut slice = Bits::from_elem(Bit::Zero, cw2);
                 for k in 0..cw2 {
                     if pos + k < v.bits.len() {
                         slice[k] = v.bits[pos + k];
@@ -4119,7 +4133,15 @@ impl Sim {
         // `reg [31:0] imm; imm = $signed(insn[31:20]);` must yield
         // 32'hffff_ff00, not 32'h0000_0f00: the unsigned destination does not
         // reinterpret a signed source.
-        let rv = v.resize(l.w.max(1), v.signed);
+        let want = l.w.max(1);
+        // Skip the resize clone when the value already has the destination width.
+        let rv;
+        let bits = if v.width() == want {
+            &v.bits
+        } else {
+            rv = v.resize(want, v.signed);
+            &rv.bits
+        };
         let (_, used) = match self.walk_loc(l.sig, &l.path) {
             Some(t) => t,
             None => return false,
@@ -4131,8 +4153,8 @@ impl Sim {
         // of the hundreds of thousands of writes a capstone run performs.  The
         // return value keeps its previous meaning (the write was applied), while
         // `change_seq` records the strictly narrower fact that a bit changed.
-        for k in 0..rv.width() {
-            self.store_bit(leaf, base + k, rv.bits[k]);
+        for k in 0..bits.len() {
+            self.store_bit(leaf, base + k, bits[k]);
         }
         true
     }
@@ -4218,7 +4240,7 @@ impl Sim {
                         // number nobody drove. `note_broken_hier` says which name it was.
                         let w = ctx.unwrap_or(32).max(1);
                         Ok(Val {
-                            bits: vec![Bit::X; w],
+                            bits: Bits::from_elem(Bit::X, w),
                             signed: false,
                         })
                     }
@@ -4239,7 +4261,7 @@ impl Sim {
                             None => {
                                 let w = ctx.unwrap_or(32).max(1);
                                 return Ok(Val {
-                                    bits: vec![Bit::X; w],
+                                    bits: Bits::from_elem(Bit::X, w),
                                     signed: false,
                                 });
                             }
@@ -4258,7 +4280,7 @@ impl Sim {
                             let k = self.eval_expr(idx, env)?.to_int().max(0) as usize;
                             if k < v.bits.len() {
                                 Ok(Val {
-                                    bits: vec![v.bits[k]],
+                                    bits: smallvec![v.bits[k]],
                                     signed: false,
                                 })
                             } else {
@@ -4266,7 +4288,7 @@ impl Sim {
                                 // 5.9, and Icarus): returning the whole value made
                                 // an out-of-range read look like a defined result.
                                 Ok(Val {
-                                    bits: vec![Bit::X],
+                                    bits: smallvec![Bit::X],
                                     signed: false,
                                 })
                             }
@@ -4279,7 +4301,7 @@ impl Sim {
                             // Bits of the requested range that fall outside the
                             // vector are unknown, the rest still come from it; a
                             // whole-vector zero answer was both too wide and wrong.
-                            let bits: Vec<Bit> = (lo..=hi)
+                            let bits: Bits = (lo..=hi)
                                 .map(|j| {
                                     if j >= 0 && (j as usize) < v.bits.len() {
                                         v.bits[j as usize]
@@ -4305,7 +4327,7 @@ impl Sim {
                             // bits 4 downto 1; bit 4 does not exist and reads x, but
                             // bits 3..1 are still real.  Refusing the whole select
                             // with a zero vector turned x01x into 001x.
-                            let bits: Vec<Bit> = (0..ww as usize)
+                            let bits: Bits = (0..ww as usize)
                                 .map(|i| {
                                     let k = lo + i;
                                     if k < v.bits.len() { v.bits[k] } else { Bit::X }
@@ -4328,13 +4350,13 @@ impl Sim {
                     vals.push(self.eval_expr(it, env)?);
                 }
                 let signed = items.len() == 1 && vals.first().map(|v| v.signed).unwrap_or(false);
-                let mut bits: Vec<Bit> = Vec::new();
+                let mut bits = Bits::new();
                 for v in vals {
-                    bits.extend(v.bits);
+                    bits.extend(v.bits.iter().copied());
                 }
                 Ok(Val {
                     bits: if bits.is_empty() {
-                        vec![Bit::Zero]
+                        smallvec![Bit::Zero]
                     } else {
                         bits
                     },
@@ -4344,13 +4366,13 @@ impl Sim {
             Expr::Repeat(n, inner) => {
                 let cnt = self.eval_expr(n, env)?.to_int().max(0) as usize;
                 let v = self.eval_expr(inner, env)?;
-                let mut bits = Vec::with_capacity(cnt * v.width());
+                let mut bits = Bits::with_capacity(cnt * v.width());
                 for _ in 0..cnt {
                     bits.extend(v.bits.iter().copied());
                 }
                 Ok(Val {
                     bits: if bits.is_empty() {
-                        vec![Bit::Zero]
+                        smallvec![Bit::Zero]
                     } else {
                         bits
                     },
@@ -4512,20 +4534,20 @@ impl Sim {
                             // an expression: unknown, which spreads through the design,
                             // rather than the zero that nods along with every check.
                             Some(_) if def.body.is_none() => Ok(Val {
-                                bits: vec![Bit::X; 32],
+                                bits: Bits::from_elem(Bit::X, 32),
                                 signed: false,
                             }),
                             None | Some(_) => {
                                 if def.formals.len() != args.len() {
                                     return Ok(Val {
-                                        bits: vec![Bit::X; 32],
+                                        bits: Bits::from_elem(Bit::X, 32),
                                         signed: false,
                                     });
                                 }
                                 match &def.body {
                                     Some(body) => self.eval_function_call(def, body, args, env),
                                     None => Ok(Val {
-                                        bits: vec![Bit::X; 32],
+                                        bits: Bits::from_elem(Bit::X, 32),
                                         signed: false,
                                     }),
                                 }
@@ -4535,7 +4557,7 @@ impl Sim {
                         // how a typo, a helper left out of the filelist, and a function
                         // svboard refuses to run all came to look like a passing check.
                         None => Ok(Val {
-                            bits: vec![Bit::X; 32],
+                            bits: Bits::from_elem(Bit::X, 32),
                             signed: false,
                         }),
                     };
@@ -4561,7 +4583,7 @@ impl Sim {
                             .into_iter()
                             .next()
                             .map(|v| v.bits)
-                            .unwrap_or_else(|| vec![Bit::Zero]),
+                            .unwrap_or_else(|| smallvec![Bit::Zero]),
                         signed: true,
                     }),
                     "$unsigned" => Ok(Val {
@@ -4569,7 +4591,7 @@ impl Sim {
                             .into_iter()
                             .next()
                             .map(|v| v.bits)
-                            .unwrap_or_else(|| vec![Bit::Zero]),
+                            .unwrap_or_else(|| smallvec![Bit::Zero]),
                         signed: false,
                     }),
                     "$clog2" => {
@@ -4654,7 +4676,7 @@ impl Sim {
                     // what turns a missing feature into a passing check. The parser names it
                     // where it is written (`note_unmodelled_system_fn`).
                     _ => Ok(Val {
-                        bits: vec![Bit::X; 32],
+                        bits: Bits::from_elem(Bit::X, 32),
                         signed: false,
                     }),
                 }
@@ -4725,21 +4747,21 @@ impl Sim {
             }
         }
         Ok(match op {
-            UnOp::LogNot => bit_to_val(bit_reduce(v.bits.clone(), Bit::Zero, |a, b| a.or(b)).not()),
+            UnOp::LogNot => bit_to_val(bit_reduce(&v.bits, Bit::Zero, |a, b| a.or(b)).not()),
             // `~` keeps its operand's type (Table 11-2): `~sa` for a
             // signed sa is signed, so it sign-fills a wider destination.
             UnOp::BitNot => Val {
                 bits: v.bits.iter().map(|b| b.not()).collect(),
                 signed: v.signed,
             },
-            UnOp::RedAnd => bit_to_val(bit_reduce(v.bits.clone(), Bit::One, |a, b| a.and(b))),
-            UnOp::RedOr => bit_to_val(bit_reduce(v.bits.clone(), Bit::Zero, |a, b| a.or(b))),
+            UnOp::RedAnd => bit_to_val(bit_reduce(&v.bits, Bit::One, |a, b| a.and(b))),
+            UnOp::RedOr => bit_to_val(bit_reduce(&v.bits, Bit::Zero, |a, b| a.or(b))),
             UnOp::RedXor => bit_to_val(bit_xor_reduce(&v.bits)),
             UnOp::RedNand => {
-                bit_to_val(bit_reduce(v.bits.clone(), Bit::One, |a, b| a.and(b)).not())
+                bit_to_val(bit_reduce(&v.bits, Bit::One, |a, b| a.and(b)).not())
             }
             UnOp::RedNor => {
-                bit_to_val(bit_reduce(v.bits.clone(), Bit::Zero, |a, b| a.or(b)).not())
+                bit_to_val(bit_reduce(&v.bits, Bit::Zero, |a, b| a.or(b)).not())
             }
             UnOp::RedXnor => bit_to_val(bit_xor_reduce(&v.bits).not()),
             UnOp::Plus => v,
@@ -4753,11 +4775,11 @@ impl Sim {
                 // so `-4'b01xz` came out 10xx where Icarus says xxxx.
                 if v.has_unknown() {
                     Val {
-                        bits: vec![Bit::X; w],
+                        bits: Bits::from_elem(Bit::X, w),
                         signed: v.signed,
                     }
                 } else {
-                    let inv: Vec<Bit> = v.bits.iter().map(|b| b.not()).collect();
+                    let inv: Bits = v.bits.iter().map(|b| b.not()).collect();
                     let mut iv = Val {
                         bits: inv,
                         signed: false,
@@ -5019,15 +5041,15 @@ impl Sim {
             // Arithmetic with unknowns: propagate as all-unknown, matching how
             // the two-state engine treats division by zero (documented limits).
             BinOp::Add if ux_unknown || uy_unknown => Val {
-                bits: vec![Bit::X; w],
+                bits: Bits::from_elem(Bit::X, w),
                 signed,
             },
             BinOp::Sub if ux_unknown || uy_unknown => Val {
-                bits: vec![Bit::X; w],
+                bits: Bits::from_elem(Bit::X, w),
                 signed,
             },
             BinOp::Mul if ux_unknown || uy_unknown => Val {
-                bits: vec![Bit::X; w],
+                bits: Bits::from_elem(Bit::X, w),
                 signed,
             },
             BinOp::Add => Val::from_i128(sx.wrapping_add(sy), w).with_signed(signed),
@@ -5049,7 +5071,7 @@ impl Sim {
             BinOp::Pow => {
                 if ux_unknown || uy_unknown {
                     Val {
-                        bits: vec![Bit::X; w],
+                        bits: Bits::from_elem(Bit::X, w),
                         signed,
                     }
                 } else {
@@ -5069,7 +5091,7 @@ impl Sim {
             BinOp::Div => {
                 if uy == 0 || ux_unknown || uy_unknown {
                     Val {
-                        bits: vec![Bit::X; w],
+                        bits: Bits::from_elem(Bit::X, w),
                         signed,
                     }
                 } else if signed {
@@ -5081,7 +5103,7 @@ impl Sim {
             BinOp::Rem => {
                 if uy == 0 || ux_unknown || uy_unknown {
                     Val {
-                        bits: vec![Bit::X; w],
+                        bits: Bits::from_elem(Bit::X, w),
                         signed,
                     }
                 } else if signed {
@@ -5099,7 +5121,7 @@ impl Sim {
             BinOp::Shl => {
                 if sh_unknown {
                     Val {
-                        bits: vec![Bit::X; w],
+                        bits: Bits::from_elem(Bit::X, w),
                         signed,
                     }
                 } else {
@@ -5108,7 +5130,7 @@ impl Sim {
                     // to the result, and clamp — any amount at or beyond the width
                     // shifts everything out.
                     let sh = (y.as_u64().min(w as u64)) as usize;
-                    let mut bits = vec![Bit::Zero; w];
+                    let mut bits = Bits::from_elem(Bit::Zero, w);
                     for i in 0..w {
                         if i >= sh && i - sh < xs.width() {
                             bits[i] = xs.bits[i - sh];
@@ -5120,7 +5142,7 @@ impl Sim {
             BinOp::Shr | BinOp::Ashr => {
                 if sh_unknown {
                     Val {
-                        bits: vec![Bit::X; w],
+                        bits: Bits::from_elem(Bit::X, w),
                         signed,
                     }
                 } else {
@@ -5135,7 +5157,7 @@ impl Sim {
                     } else {
                         Bit::Zero
                     };
-                    let mut bits = vec![fill; w];
+                    let mut bits = Bits::from_elem(fill, w);
                     for i in 0..w {
                         if i + sh < xs.width() {
                             bits[i] = xs.bits[i + sh];
@@ -5182,7 +5204,7 @@ impl Sim {
             // all, so the whole value is unknown rather than partly digit-shaped.
             let b = if has_x { Bit::X } else { Bit::Z };
             return Val {
-                bits: vec![b; w],
+                bits: Bits::from_elem(b, w),
                 signed,
             };
         }
@@ -5191,7 +5213,7 @@ impl Sim {
             8 => 3,
             _ => 4,
         };
-        let mut bits: Vec<Bit> = Vec::new();
+        let mut bits = Bits::new();
         for c in digits.chars().rev() {
             match c {
                 'x' | 'X' => bits.extend(std::iter::repeat_n(Bit::X, per)),
@@ -5629,7 +5651,7 @@ impl Sim {
                     Bit::Z
                 };
                 return Val {
-                    bits: vec![b; 32],
+                    bits: Bits::from_elem(b, 32),
                     signed: false,
                 };
             }
@@ -5923,7 +5945,7 @@ impl Sim {
                         writes.push((
                             pc.clone(),
                             Val {
-                                bits: v.bits[pos..pos + pc.w].to_vec(),
+                                bits: Bits::from_slice(&v.bits[pos..pos + pc.w]),
                                 signed: false,
                             },
                         ));
@@ -7043,7 +7065,7 @@ impl Sim {
                 w: 1,
             },
             Val {
-                bits: vec![if level { Bit::One } else { Bit::Zero }],
+                bits: smallvec![if level { Bit::One } else { Bit::Zero }],
                 signed: false,
             },
         );
@@ -11537,7 +11559,7 @@ fn pack_str(s: &str) -> Val {
     // Storage is LSB-first, so the *last* character is the byte at the bottom: "abc"
     // becomes 24'h616263, with 'a' in the top byte.
     let chars: Vec<char> = s.chars().collect();
-    let mut bits = Vec::with_capacity(chars.len() * 8);
+    let mut bits = Bits::with_capacity(chars.len() * 8);
     for ch in chars.iter().rev() {
         let b = *ch as u8;
         for k in 0..8 {

@@ -102,7 +102,7 @@ fn hex_to_val(h: &str, w: usize) -> Option<Val> {
         }
     }
     Some(Val {
-        bits,
+        bits: bits.into(),
         signed: false,
     })
 }

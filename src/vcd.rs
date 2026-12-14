@@ -753,7 +753,7 @@ pub fn read_str(text: &str) -> Result<FileWaves, String> {
                 tr.record(
                     *t,
                     &Val {
-                        bits: v,
+                        bits: v.into(),
                         signed: false,
                     },
                 );

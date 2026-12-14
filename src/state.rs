@@ -291,7 +291,7 @@ pub fn apply(sim: &mut Sim, doc: &Value) -> Result<Report, String> {
                             w,
                         },
                         Val {
-                            bits,
+                            bits: bits.into(),
                             signed: false,
                         },
                     );
@@ -392,7 +392,7 @@ pub fn from_vcd(sim: &mut Sim, file: &vcd::FileWaves, at_fs: i64) -> Report {
                 w,
             },
             Val {
-                bits,
+                bits: bits.into(),
                 signed: false,
             },
         );

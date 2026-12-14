@@ -4169,6 +4169,7 @@ dependencies = [
  "rfd",
  "serde_json",
  "similar",
+ "smallvec",
  "vte",
 ]
 

@@ -171,7 +171,7 @@ impl Snapshot {
             }
             Snapshot::Small { lo, hi }
         } else {
-            Snapshot::Wide(v.bits.clone())
+            Snapshot::Wide(v.bits.to_vec())
         }
     }
 
@@ -1682,7 +1682,7 @@ mod tests {
             lsb = msb.into_iter().rev().collect();
         }
         Val {
-            bits: lsb,
+            bits: lsb.into(),
             signed: false,
         }
     }

@@ -116,16 +116,17 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 - **The engine is faster on a running design.** A measured PicoRV32 bench
   (`tests/bench/picorv32_bench.f`, firmware driven out of reset) went from
-  **6.4 k → 18.0 k cycles/s** on the development machine (**2.8×**); the tiny
-  `examples/cntclk.v` counter went from **302 k → ~870 k cycles/s**. Phase 1
+  **6.4 k → 21.0 k cycles/s** on the development machine (**3.3×**); the tiny
+  `examples/cntclk.v` counter went from **302 k → ~855 k cycles/s**. Phase 1
   cut scheduling overhead (cached suspend flags, const ports once per pass,
   version-stamp due-checks, flat edge snapshots, no getenv / Instant on the
   hot path). Phase 2 lowers runtime process bodies so literals are parsed and
   names resolved once (`Expr::Lit` / `Expr::Sig`), skips the conversion
   re-evaluation in `eval_bin` for context-free leaves, and matches operators
-  as `BinOp`/`UnOp` enums on the lowered copies. Phase 3 starts visiting only
-  due assigns/conns/combs via per-signal fan-out bitsets (same visit order as
-  a full scan). Behaviour is unchanged against the parity and gap suites.
+  as `BinOp`/`UnOp` enums on the lowered copies. Phase 3 visits only due
+  assigns/conns/combs via fan-out bitsets, and keeps intermediate values
+  (`Val`) inline up to 64 bits via `SmallVec` so settle does not malloc per
+  evaluation. Behaviour is unchanged against the parity and gap suites.
   `make bench` (not in CI) re-measures.
 
 ## [0.5.0] - 2026-11-12

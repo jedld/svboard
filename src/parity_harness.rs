@@ -889,7 +889,7 @@ pub fn run_svboard(f: &Fixture) -> Result<(Vec<Obs>, Vec<String>), String> {
             sim.set_val(
                 loc,
                 Val {
-                    bits: spec.bits.clone(),
+                    bits: spec.bits.clone().into(),
                     signed: false,
                 },
             );

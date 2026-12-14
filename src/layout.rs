@@ -2458,7 +2458,7 @@ mod tests {
     /// pointer — the board says "there is more", it does not pretend the bus is short.
     #[test]
     fn a_value_that_will_not_fit_elides_and_keeps_the_whole_text() {
-        let v = Val { bits: vec![crate::logic4::Bit::X; 128], signed: false };
+        let v = Val { bits: vec![crate::logic4::Bit::X; 128].into(), signed: false };
         let t = value_text(&v, 12, 4);
         assert_eq!(t.lines.len(), 4, "{:?}", t.lines);
         assert!(
@@ -2493,7 +2493,7 @@ mod tests {
         let v = Val::from_i128(0xdead_beef_c0de_1234, 64);
         assert_eq!(group_value(&v.fmt_auto(), 4), "64'hDEAD BEEF C0DE 1234");
         let bits = Val {
-            bits: vec![crate::logic4::Bit::X; 5],
+            bits: vec![crate::logic4::Bit::X; 5].into(),
             signed: false,
         };
         assert_eq!(group_value(&bits.fmt_auto(), 2), "xx xx x");

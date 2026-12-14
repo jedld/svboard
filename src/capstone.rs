@@ -1162,7 +1162,7 @@ pub fn run_cap_svboard(f: &CapFixture) -> Result<(Vec<Obs>, bool), String> {
             // declared input pulses), and the same schedule generates the Icarus
             // bench, so a level is asserted on the same run cycles in both engines.
             let level = f.input_level(name, cycle);
-            let bits = (0..*width)
+            let bits: Vec<_> = (0..*width)
                 .map(|i| {
                     if (level >> i) & 1 == 1 {
                         Bit::One
@@ -1174,7 +1174,7 @@ pub fn run_cap_svboard(f: &CapFixture) -> Result<(Vec<Obs>, bool), String> {
             sim.set_val(
                 loc,
                 Val {
-                    bits,
+                    bits: bits.into(),
                     signed: false,
                 },
             );

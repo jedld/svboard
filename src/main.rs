@@ -4130,7 +4130,10 @@ impl App {
                     lo: 0,
                     w,
                 },
-                Val { bits, signed },
+                Val {
+                    bits: bits.into(),
+                    signed,
+                },
             );
         }
         self.sim.settle();
@@ -9279,7 +9282,7 @@ impl App {
                 self.sim.set_val(
                     loc,
                     Val {
-                        bits,
+                        bits: bits.into(),
                         signed: false,
                     },
                 );
