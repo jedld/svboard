@@ -94,6 +94,20 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   presses Tab, ↑ and Esc, and asserts focus never left the terminal — and it fails
   without the fix, which is how the theft was proven rather than guessed.
 
+### Changed
+
+- **The engine is faster on a running design.** A measured PicoRV32 bench
+  (`tests/bench/picorv32_bench.f`, firmware driven out of reset) went from
+  **6.4 k → 8.9 k cycles/s** on the development machine (~39 %); the tiny
+  `examples/cntclk.v` counter went from **302 k → 556 k cycles/s**. The wins
+  are pure scheduling work: cache whether each edge process can suspend,
+  apply const port tie-offs once per settle pass from a precomputed list,
+  read settle-debug env vars once, skip profiling timers when not profiling,
+  flatten edge-level snapshots (no re-parse / no per-cycle nested alloc), and
+  replace bit-vector due-check snapshots with per-signal version stamps.
+  Behaviour is unchanged against the parity and gap suites. `make bench`
+  (not in CI) is how to re-measure.
+
 ## [0.5.0] - 2026-11-12
 
 ### Changed

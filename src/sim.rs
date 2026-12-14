@@ -295,9 +295,10 @@ pub struct Scope {
     /// walk could not account for a name, and the assignment then evaluates on
     /// every settle pass the way it always did.
     pub assign_sens: Vec<Option<Vec<usize>>>,
-    /// The bits each `assigns` entry saw on its last run, so "did anything it
-    /// reads move?" is a comparison against a snapshot rather than a re-run.
-    pub assign_seen: Vec<Option<Vec<Vec<Bit>>>>,
+    /// `change_seq` at which each `assigns` entry last ran. Compared against
+    /// `Sim::sig_ver` of its sensitivity set: a root whose version is newer
+    /// means the assignment is due. Replaces cloning every watched bit vector.
+    pub assign_ran_at: Vec<Option<u64>>,
     /// Per assignment: may the settle pass skip it when its read set has not
     /// moved? True only when the read set is known, small enough that the
     /// snapshot costs less than the re-run, and the target is not a resolved
@@ -309,7 +310,7 @@ pub struct Scope {
     /// the copy may be skipped when they have not moved. Same contract as
     /// `assign_sens` / `assign_filterable`.
     pub conn_sens: Vec<Option<Vec<usize>>>,
-    pub conn_seen: Vec<Option<Vec<Vec<Bit>>>>,
+    pub conn_ran_at: Vec<Option<u64>>,
     pub conn_filterable: Vec<bool>,
     pub ffs: Vec<Always>,
     pub combs: Vec<Always>,
@@ -319,9 +320,8 @@ pub struct Scope {
     /// to. A process is re-run when one of these signals holds different bits from the last time
     /// it ran, which is what a level-sensitive list means.
     pub comb_sens: Vec<Option<Vec<usize>>>,
-    /// The bits each `combs` entry saw on its last run, so "did anything it reads move?" is a
-    /// comparison against a snapshot rather than a re-run to find out.
-    pub comb_seen: Vec<Option<Vec<Vec<Bit>>>>,
+    /// `change_seq` at which each `combs` entry last ran (see `assign_ran_at`).
+    pub comb_ran_at: Vec<Option<u64>>,
     /// Module-level `initial` statements, executed once at time 0 by
     /// `reset()` in elaboration order (see run_initials).
     pub initials: Vec<Stmt>,
@@ -372,11 +372,14 @@ enum EdgeKind {
 /// One entry of a sequential process sensitivity list: what edge to look for,
 /// and where to read it when the expression is a plain signal reference.  When
 /// `loc` is None the generic evaluator is used, which keeps hierarchical or
-/// indexed sensitivity expressions working exactly as before.
+/// indexed sensitivity expressions working exactly as before. `expr` holds the
+/// parsed form of that fallback, so the settle loop never re-tokenizes the
+/// event text on every half cycle.
 #[derive(Clone)]
 struct FFEvent {
     kind: EdgeKind,
     loc: Option<Loc>,
+    expr: Option<Expr>,
 }
 
 /// `posedge clk` -> (Posedge, "clk").  Splitting once and matching on a kind is
@@ -497,7 +500,17 @@ pub struct Sim {
     /// Where the clock stands, in femtoseconds since time 0. This is what the scheduler, the
     /// waveform stamps and `$time` all read; the ns accessors are for display.
     pub time_fs: i128,
-    event_levels: Vec<Vec<Vec<Bit>>>,
+    /// Flattened previous-edge levels for every FF event in the design (one
+    /// `Bit` per event). Paired with `event_levels_scratch` so a snapshot is a
+    /// fill + swap, not a fresh nested `Vec` allocation every half cycle.
+    event_levels: Vec<Bit>,
+    event_levels_scratch: Vec<Bit>,
+    /// Whether `event_levels` holds a valid previous snapshot. Replaces the old
+    /// `event_levels.len() != scopes.len()` "not initialised" test.
+    event_levels_ready: bool,
+    /// For process `(s, i)`, the index in `event_levels` of its first event.
+    /// Length of that process's events is `ff_events[s][i].len()`.
+    ff_event_base: Vec<Vec<usize>>,
     /// Edge events of every sequential process, classified once per design and -
     /// where the sensitivity expression is a plain signal reference - resolved to
     /// the location to sample.  The settle loop used to re-parse the event text
@@ -508,14 +521,31 @@ pub struct Sim {
     /// The same process bodies behind an Rc, so firing a process costs a
     /// reference count rather than a deep clone of its statement tree.
     ff_bodies: Vec<Vec<std::rc::Rc<Stmt>>>,
+    /// Parallel to `ff_bodies`: whether that process can suspend on a delay
+    /// (`timescale` present and a suspending `#` / NBA in the body). Computed
+    /// once in `ff_table` so a large `always @(posedge clk)` is not walked on
+    /// every edge just to answer no.
+    ff_suspends: Vec<Vec<bool>>,
     /// Bumped whenever a stored bit actually changes.  Combinational settling
     /// uses it as its fixed-point test instead of copying every signal in the
     /// design twice per pass and comparing the copies.
     change_seq: u64,
+    /// Per-signal version: equal to `change_seq` at the last write that changed
+    /// a bit of that signal. Due-checks compare this against `*_ran_at` instead
+    /// of cloning and comparing whole bit vectors.
+    sig_ver: Vec<u64>,
     /// Does any instance tie a port to a constant expression?  Re-applying those
     /// tie-offs means walking every connection of every scope, so the walk is
     /// skipped entirely unless some design actually asked for one.
     has_const_ports: bool,
+    /// Precomputed `(child_sig, value resized to that sig's width)` for every
+    /// const port tie-off. `apply_const_ports` writes from this list — no scope
+    /// walk, no `cval.clone()` — once per settle pass.
+    const_ports: Vec<(usize, Val)>,
+    /// `SVBOARD_SETTLE_DEBUG` captured once at construction. Reading the
+    /// environment takes a lock; doing it twice per settle pass showed up in
+    /// the profile.
+    settle_debug: bool,
     /// The change clock at which the combinational network last reached its
     /// fixed point.  `None` means it has to be run again.
     comb_settled_at: Option<u64>,
@@ -625,6 +655,9 @@ impl Sim {
             self.settle_log.push((sig, idx, old));
         }
         self.change_seq = self.change_seq.wrapping_add(1);
+        if let Some(v) = self.sig_ver.get_mut(sig) {
+            *v = self.change_seq;
+        }
         true
     }
 
@@ -651,40 +684,49 @@ impl Sim {
     /// Elaboration writes it once, but `reset()` clears storage, so without this
     /// a tie-off such as `.x(4'hC)` becomes zero after the first reset.
     fn apply_const_ports(&mut self) {
+        if self.const_ports.is_empty() {
+            return;
+        }
+        for i in 0..self.const_ports.len() {
+            let (sig, want) = self.const_ports[i].clone();
+            let lw = want.width();
+            let cur = self.read(&Loc {
+                sig,
+                path: vec![],
+                lo: 0,
+                w: lw,
+            });
+            if cur.bits != want.bits {
+                self.write_loc(
+                    &Loc {
+                        sig,
+                        path: vec![],
+                        lo: 0,
+                        w: lw,
+                    },
+                    want,
+                );
+            }
+        }
+    }
+
+    /// Fill `const_ports` from the elaborated connection lists (once per build).
+    fn collect_const_ports(&mut self) {
+        self.const_ports.clear();
         if !self.has_const_ports {
-            return; // no tie-offs to restore, so do not walk the connection lists
+            return;
         }
         for s in 0..self.scopes.len() {
-            let n = self.scopes[s].conns.len();
-            for i in 0..n {
-                if self.scopes[s].conns[i].dir != "const" {
+            for c in &self.scopes[s].conns {
+                if c.dir != "const" {
                     continue;
                 }
-                let (Some(v), sig) = (
-                    self.scopes[s].conns[i].cval.clone(),
-                    self.scopes[s].conns[i].child_sig,
-                ) else {
+                let Some(v) = c.cval.as_ref() else {
                     continue;
                 };
-                let lw = self.sigs[sig].w.max(1);
-                let cur = self.read(&Loc {
-                    sig,
-                    path: vec![],
-                    lo: 0,
-                    w: lw,
-                });
-                let want = v.clone().resize(lw, v.signed);
-                if cur.bits != want.bits {
-                    self.write_loc(
-                        &Loc {
-                            sig,
-                            path: vec![],
-                            lo: 0,
-                            w: lw,
-                        },
-                        want,
-                    );
-                }
+                let lw = self.sigs[c.child_sig].w.max(1);
+                self.const_ports
+                    .push((c.child_sig, v.clone().resize(lw, v.signed)));
             }
         }
     }
@@ -988,14 +1030,21 @@ impl Sim {
             clk_period_fs: 10 * 1_000_000,
             time_fs: 0,
             event_levels: Vec::new(),
+            event_levels_scratch: Vec::new(),
+            event_levels_ready: false,
+            ff_event_base: Vec::new(),
             ff_events: Vec::new(),
             ff_bodies: Vec::new(),
+            ff_suspends: Vec::new(),
             change_seq: 0,
+            sig_ver: Vec::new(),
             top_params: Vec::new(),
             delayed_updates: Vec::new(),
             suspended_processes: Vec::new(),
             net_parent: Vec::new(),
             has_const_ports: false,
+            const_ports: Vec::new(),
+            settle_debug: std::env::var_os("SVBOARD_SETTLE_DEBUG").is_some(),
             comb_settled_at: None,
             settle_log: Vec::new(),
             settle_logging: false,
@@ -1044,6 +1093,7 @@ impl Sim {
             resolved: false,
             is_var: false,
         });
+        self.sig_ver.push(0);
         self.sigs.len() - 1
     }
 
@@ -1074,15 +1124,15 @@ impl Sim {
             children: Vec::new(),
             assigns: Vec::new(),
             assign_sens: Vec::new(),
-            assign_seen: Vec::new(),
+            assign_ran_at: Vec::new(),
             assign_filterable: Vec::new(),
             conn_sens: Vec::new(),
-            conn_seen: Vec::new(),
+            conn_ran_at: Vec::new(),
             conn_filterable: Vec::new(),
             ffs: Vec::new(),
             combs: Vec::new(),
             comb_sens: Vec::new(),
-            comb_seen: Vec::new(),
+            comb_ran_at: Vec::new(),
             initials: Vec::new(),
             functions: HashMap::new(),
             conns: Vec::new(),
@@ -1803,13 +1853,20 @@ impl Sim {
 
     pub fn build(&mut self, top_name: &str) {
         self.event_levels.clear();
+        self.event_levels_scratch.clear();
+        self.event_levels_ready = false;
+        self.ff_event_base.clear();
         self.delayed_updates.clear();
         self.suspended_processes.clear();
         self.clk_sig = usize::MAX;
         self.scopes.clear();
         self.ff_events.clear();
         self.ff_bodies.clear();
+        self.ff_suspends.clear();
         self.sigs.clear();
+        self.sig_ver.clear();
+        self.has_const_ports = false;
+        self.const_ports.clear();
         self.pkg_consts.clear();
         self.pkg_types.clear();
         for p in &self.design.packages {
@@ -1839,7 +1896,10 @@ impl Sim {
         self.scopes.clear();
         self.ff_events.clear();
         self.ff_bodies.clear();
+        self.ff_suspends.clear();
+        self.ff_event_base.clear();
         self.sigs.clear();
+        self.sig_ver.clear();
         // re-seed typedefs/consts for real scopes
         for p in &self.design.packages {
             for (n, t) in &p.typedefs {
@@ -1909,8 +1969,10 @@ impl Sim {
         self.build_comb_reads();
         self.build_assign_reads();
         self.build_conn_reads();
+        self.collect_const_ports();
         self.settle();
     }
+
 
     /// Work out, for every level-sensitive process in the design, which stored signals it reads.
     /// That set is a property of the source rather than of the values, so it is computed once, at
@@ -1926,7 +1988,7 @@ impl Sim {
                 .collect();
             let n = sets.len();
             self.scopes[sid].comb_sens = sets;
-            self.scopes[sid].comb_seen = vec![None; n];
+            self.scopes[sid].comb_ran_at = vec![None; n];
         }
     }
 
@@ -1981,57 +2043,44 @@ impl Sim {
                 filterable.push(target_ok);
             }
             self.scopes[sid].assign_sens = sens;
-            self.scopes[sid].assign_seen = vec![None; n];
+            self.scopes[sid].assign_ran_at = vec![None; n];
             self.scopes[sid].assign_filterable = filterable;
         }
     }
 
     /// Whether a continuous assignment has anything to do: a signal it reads
-    /// holds different bits from the last time it ran, or it has never run.
+    /// was written since the last time it ran, or it has never run.
     fn assign_is_due(&self, sid: usize, idx: usize) -> bool {
         let sens = match self.scopes.get(sid).and_then(|s| s.assign_sens.get(idx)) {
             Some(Some(v)) => v,
             _ => return true,
         };
-        let seen = match self.scopes[sid].assign_seen.get(idx) {
-            Some(Some(v)) => v,
-            _ => return true,
+        let Some(Some(ran_at)) = self.scopes[sid].assign_ran_at.get(idx) else {
+            return true;
         };
-        !sens.iter().zip(seen.iter()).all(|(&sig, was)| {
-            // Reads land in the net group's root storage (read_loc routes
-            // through net_root), so the due-check compares the root's bits: a
-            // driver that writes the group moves the root, and a reader of any
-            // group member must see it move. Comparing a member's own bits —
-            // which nothing ever writes after elaboration — froze readers of
-            // inout-joined nets at their first-pass value.
-            let root = self.net_root(sig);
-            self.sigs.get(root).is_some_and(|s| &s.bits == was)
-        })
+        // Reads land in the net group's root storage (read_loc routes through
+        // net_root), so the due-check watches the root's version.
+        sens.iter()
+            .any(|&sig| self.sig_ver.get(self.net_root(sig)).copied().unwrap_or(0) > *ran_at)
     }
 
-    /// Remember what a continuous assignment could see just before it runs, so
-    /// the next pass can tell a change from a repeat.
+    /// Mark that a continuous assignment just ran at the current `change_seq`.
     fn assign_note_ran(&mut self, sid: usize, idx: usize) {
-        let sens = match self.scopes.get(sid).and_then(|s| s.assign_sens.get(idx)) {
-            Some(Some(v)) => v.clone(),
-            _ => return,
-        };
-        let snap: Vec<Vec<Bit>> = sens
-            .iter()
-            .map(|&sig| {
-                let root = self.net_root(sig);
-                self.sigs
-                    .get(root)
-                    .map(|s| s.bits.clone())
-                    .unwrap_or_default()
-            })
-            .collect();
+        if self
+            .scopes
+            .get(sid)
+            .and_then(|s| s.assign_sens.get(idx))
+            .and_then(|s| s.as_ref())
+            .is_none()
+        {
+            return;
+        }
         if let Some(slot) = self
             .scopes
             .get_mut(sid)
-            .and_then(|s| s.assign_seen.get_mut(idx))
+            .and_then(|s| s.assign_ran_at.get_mut(idx))
         {
-            *slot = Some(snap);
+            *slot = Some(self.change_seq);
         }
     }
 
@@ -2073,57 +2122,42 @@ impl Sim {
                 filterable.push(true);
             }
             self.scopes[sid].conn_sens = sens;
-            self.scopes[sid].conn_seen = vec![None; n];
+            self.scopes[sid].conn_ran_at = vec![None; n];
             self.scopes[sid].conn_filterable = filterable;
         }
     }
 
     /// Whether a port connection's copy has anything to do: a signal it reads
-    /// holds different bits from the last time it copied.
+    /// was written since the last time it copied.
     fn conn_is_due(&self, sid: usize, idx: usize) -> bool {
         let sens = match self.scopes.get(sid).and_then(|s| s.conn_sens.get(idx)) {
             Some(Some(v)) => v,
             _ => return true,
         };
-        let seen = match self.scopes[sid].conn_seen.get(idx) {
-            Some(Some(v)) => v,
-            _ => return true,
+        let Some(Some(ran_at)) = self.scopes[sid].conn_ran_at.get(idx) else {
+            return true;
         };
-        !sens.iter().zip(seen.iter()).all(|(&sig, was)| {
-            // Reads land in the net group's root storage (read_loc routes
-            // through net_root), so the due-check compares the root's bits: a
-            // driver that writes the group moves the root, and a reader of any
-            // group member must see it move. Comparing a member's own bits —
-            // which nothing ever writes after elaboration — froze readers of
-            // inout-joined nets at their first-pass value.
-            let root = self.net_root(sig);
-            self.sigs.get(root).is_some_and(|s| &s.bits == was)
-        })
+        sens.iter()
+            .any(|&sig| self.sig_ver.get(self.net_root(sig)).copied().unwrap_or(0) > *ran_at)
     }
 
-    /// Remember what a port connection could see just before it copies, so the
-    /// next pass can tell a change from a repeat.
+    /// Mark that a port connection just copied at the current `change_seq`.
     fn conn_note_ran(&mut self, sid: usize, idx: usize) {
-        let sens = match self.scopes.get(sid).and_then(|s| s.conn_sens.get(idx)) {
-            Some(Some(v)) => v.clone(),
-            _ => return,
-        };
-        let snap: Vec<Vec<Bit>> = sens
-            .iter()
-            .map(|&sig| {
-                let root = self.net_root(sig);
-                self.sigs
-                    .get(root)
-                    .map(|s| s.bits.clone())
-                    .unwrap_or_default()
-            })
-            .collect();
+        if self
+            .scopes
+            .get(sid)
+            .and_then(|s| s.conn_sens.get(idx))
+            .and_then(|s| s.as_ref())
+            .is_none()
+        {
+            return;
+        }
         if let Some(slot) = self
             .scopes
             .get_mut(sid)
-            .and_then(|s| s.conn_seen.get_mut(idx))
+            .and_then(|s| s.conn_ran_at.get_mut(idx))
         {
-            *slot = Some(snap);
+            *slot = Some(self.change_seq);
         }
     }
 
@@ -2435,52 +2469,40 @@ impl Sim {
         self.read_watch(cur, last, locals)
     }
 
-    /// Whether a level-sensitive process has anything to do: a signal it reads holds different
-    /// bits from the last time it ran, or it has never run, or its read set is unknown.
+    /// Whether a level-sensitive process has anything to do: a signal it reads
+    /// was written since the last time it ran, or it has never run, or its read
+    /// set is unknown.
     fn comb_is_due(&self, sid: usize, idx: usize) -> bool {
         let sens = match self.scopes.get(sid).and_then(|s| s.comb_sens.get(idx)) {
             Some(Some(v)) => v,
             _ => return true,
         };
-        let seen = match self.scopes[sid].comb_seen.get(idx) {
-            Some(Some(v)) => v,
-            _ => return true,
+        let Some(Some(ran_at)) = self.scopes[sid].comb_ran_at.get(idx) else {
+            return true;
         };
-        !sens.iter().zip(seen.iter()).all(|(&sig, was)| {
-            // Reads land in the net group's root storage (read_loc routes
-            // through net_root), so the due-check compares the root's bits: a
-            // driver that writes the group moves the root, and a reader of any
-            // group member must see it move. Comparing a member's own bits —
-            // which nothing ever writes after elaboration — froze readers of
-            // inout-joined nets at their first-pass value.
-            let root = self.net_root(sig);
-            self.sigs.get(root).is_some_and(|s| &s.bits == was)
-        })
+        sens.iter()
+            .any(|&sig| self.sig_ver.get(self.net_root(sig)).copied().unwrap_or(0) > *ran_at)
     }
 
-    /// Remember what a level-sensitive process could see just before it runs, so the next pass can
-    /// tell a change from a repeat.
+    /// Mark that a level-sensitive process just ran at the current `change_seq`.
+    /// Kept *before* the body runs (as the snapshot did), so a process that
+    /// writes something it reads is still due on the next pass.
     fn comb_note_ran(&mut self, sid: usize, idx: usize) {
-        let sens = match self.scopes.get(sid).and_then(|s| s.comb_sens.get(idx)) {
-            Some(Some(v)) => v.clone(),
-            _ => return,
-        };
-        let snap: Vec<Vec<Bit>> = sens
-            .iter()
-            .map(|&sig| {
-                let root = self.net_root(sig);
-                self.sigs
-                    .get(root)
-                    .map(|s| s.bits.clone())
-                    .unwrap_or_default()
-            })
-            .collect();
+        if self
+            .scopes
+            .get(sid)
+            .and_then(|s| s.comb_sens.get(idx))
+            .and_then(|s| s.as_ref())
+            .is_none()
+        {
+            return;
+        }
         if let Some(slot) = self
             .scopes
             .get_mut(sid)
-            .and_then(|s| s.comb_seen.get_mut(idx))
+            .and_then(|s| s.comb_ran_at.get_mut(idx))
         {
-            *slot = Some(snap);
+            *slot = Some(self.change_seq);
         }
     }
 
@@ -2740,7 +2762,7 @@ impl Sim {
                     } else {
                         self.scopes[sid].combs.push(a.clone());
                         self.scopes[sid].comb_sens.push(None);
-                        self.scopes[sid].comb_seen.push(None);
+                        self.scopes[sid].comb_ran_at.push(None);
                     }
                 }
                 GenItem::Inst {
@@ -4073,6 +4095,7 @@ impl Sim {
         }
     }
 
+
     fn eval_bin(
         &self,
         op: &str,
@@ -4180,6 +4203,10 @@ impl Sim {
         } else {
             x0.width().max(y0.width()).max(ctx_w)
         };
+        // Operands whose value does not depend on the evaluation context can
+        // skip the conversion re-evaluation: `resize` after this does the same
+        // extension. Nested arithmetic/unary/cast/call expressions must still
+        // re-evaluate — their context reaches inside (e.g. `-one` at 4 bits).
         let x = if signed != x0.signed || x0.width() != osize {
             self.eval_typed(a, env, Some(osize), Some(signed))?
         } else {
@@ -5768,7 +5795,7 @@ impl Sim {
         for pass in 0..max_passes {
             self.settle_passes += 1;
             let seq_before = self.change_seq;
-            if std::env::var_os("SVBOARD_SETTLE_DEBUG").is_some() {
+            if self.settle_debug {
                 eprintln!("[settle] pass {pass} START change_seq={}", self.change_seq);
                 for (i, s) in self.sigs.iter().enumerate() {
                     eprintln!(
@@ -5789,7 +5816,7 @@ impl Sim {
             // scope's drivers first, then apply them together so resolved
             // nets see their complete driver set in one pass.
             let mut all_updates: Vec<(Loc, Val)> = Vec::new();
-            let t_assigns = std::time::Instant::now();
+            let t_assigns = self.prof.then(std::time::Instant::now);
             for s in 0..nsc {
                 let assigns = std::mem::take(&mut self.scopes[s].assigns);
                 let env = self.mk_env(s);
@@ -5821,14 +5848,17 @@ impl Sim {
                 }
                 self.scopes[s].assigns = assigns;
             }
-            if self.prof {
-                self.prof_assigns_ns += t_assigns.elapsed().as_nanos() as u64;
+            if let Some(t) = t_assigns {
+                self.prof_assigns_ns += t.elapsed().as_nanos() as u64;
             }
             self.apply_net_updates(all_updates);
             let nsc = self.scopes.len();
-            let t_conns = std::time::Instant::now();
+            let t_conns = self.prof.then(std::time::Instant::now);
+            // Const ports are independent of the connection copies below: nothing
+            // in that loop writes a const port's child_sig, so one apply per pass
+            // is enough (and used to run once per scope).
+            self.apply_const_ports();
             for s in 0..nsc {
-                self.apply_const_ports();
                 let conns = std::mem::take(&mut self.scopes[s].conns);
                 for (ci, c) in conns.iter().enumerate() {
                     if c.dir == "const" {
@@ -5920,11 +5950,28 @@ impl Sim {
                 }
                 self.scopes[s].conns = conns;
             }
-            if self.prof {
-                self.prof_conns_ns += t_conns.elapsed().as_nanos() as u64;
+            if let Some(t) = t_conns {
+                self.prof_conns_ns += t.elapsed().as_nanos() as u64;
+            }
+            #[cfg(debug_assertions)]
+            if self.has_const_ports {
+                // Nothing in the connection loop may rewrite a const port; if it
+                // did, moving apply_const_ports above the loop would be wrong.
+                for (sig, want) in &self.const_ports {
+                    let cur = self.read(&Loc {
+                        sig: *sig,
+                        path: vec![],
+                        lo: 0,
+                        w: want.width(),
+                    });
+                    debug_assert_eq!(
+                        cur.bits, want.bits,
+                        "const port sig {sig} rewritten during conn loop"
+                    );
+                }
             }
             let nsc = self.scopes.len();
-            let t_combs = std::time::Instant::now();
+            let t_combs = self.prof.then(std::time::Instant::now);
             for s in 0..nsc {
                 let combs = std::mem::take(&mut self.scopes[s].combs);
                 for (i, a) in combs.iter().enumerate() {
@@ -5939,11 +5986,11 @@ impl Sim {
                 }
                 self.scopes[s].combs = combs;
             }
-            if self.prof {
-                self.prof_combs_ns += t_combs.elapsed().as_nanos() as u64;
+            if let Some(t) = t_combs {
+                self.prof_combs_ns += t.elapsed().as_nanos() as u64;
             }
             self.settle_logging = false;
-            if std::env::var_os("SVBOARD_SETTLE_DEBUG").is_some() {
+            if self.settle_debug {
                 eprintln!(
                     "[settle] pass {pass} END change_seq={} (was {seq_before})",
                     self.change_seq
@@ -5968,7 +6015,7 @@ impl Sim {
             // half-step reads is exactly the state this pass began with, so
             // the network has converged.  A genuine oscillation keeps its end
             // state different from its start state and is not settled here.
-            let t_fp = std::time::Instant::now();
+            let t_fp = self.prof.then(std::time::Instant::now);
             // Reused across passes: the map is cleared, not rebuilt, so a long
             // run does not allocate a fresh hash table every pass.
             self.settle_start.clear();
@@ -5988,8 +6035,8 @@ impl Sim {
                 }
             }
             last_still_moving = still_moving;
-            if self.prof {
-                self.prof_fixedpoint_ns += t_fp.elapsed().as_nanos() as u64;
+            if let Some(t) = t_fp {
+                self.prof_fixedpoint_ns += t.elapsed().as_nanos() as u64;
             }
             if last_still_moving.is_empty() {
                 self.comb_settled_at = Some(self.change_seq);
@@ -6088,16 +6135,23 @@ impl Sim {
         }
         let mut events: Vec<Vec<Vec<FFEvent>>> = Vec::new();
         let mut bodies: Vec<Vec<std::rc::Rc<Stmt>>> = Vec::new();
+        let mut suspends: Vec<Vec<bool>> = Vec::new();
+        let mut bases: Vec<Vec<usize>> = Vec::new();
+        let mut next_base = 0usize;
         for (s, scope) in self.scopes.iter().enumerate() {
             let env = self.mk_env(s);
             let mut per_ff: Vec<Vec<FFEvent>> = Vec::new();
             let mut per_bodies: Vec<std::rc::Rc<Stmt>> = Vec::new();
+            let mut per_suspends: Vec<bool> = Vec::new();
+            let mut per_bases: Vec<usize> = Vec::new();
+            let can_suspend = scope.timescale.is_some();
             for a in scope.ffs.iter() {
                 let mut per_ev: Vec<FFEvent> = Vec::new();
+                per_bases.push(next_base);
                 for ev in a.events.iter() {
                     let (kind, name) = split_event(ev);
-                    let loc = if kind == EdgeKind::Other || name.is_empty() {
-                        None
+                    let (loc, expr) = if kind == EdgeKind::Other || name.is_empty() {
+                        (None, None)
                     } else if name.contains('.') || name.contains('[') || name.contains(' ') {
                         // A selector on the event signal — `posedge
                         // clk_ref[1]` — re-read through the expression
@@ -6107,20 +6161,37 @@ impl Sim {
                         let mut p =
                             crate::parser::Parser::new(crate::lexer::tokenize(name), "event.sv");
                         let e = p.parse_expr();
-                        self.try_resolve(&e, &env)
+                        let loc = self.try_resolve(&e, &env);
+                        let expr = if loc.is_none() { Some(e) } else { None };
+                        (loc, expr)
                     } else {
-                        self.try_resolve(&Expr::Id(name.to_string()), &env)
+                        let loc = self.try_resolve(&Expr::Id(name.to_string()), &env);
+                        let expr = if loc.is_none() {
+                            Some(Expr::Id(name.to_string()))
+                        } else {
+                            None
+                        };
+                        (loc, expr)
                     };
-                    per_ev.push(FFEvent { kind, loc });
+                    per_ev.push(FFEvent { kind, loc, expr });
+                    next_base += 1;
                 }
                 per_ff.push(per_ev);
+                per_suspends.push(can_suspend && Self::has_suspending_delay(&a.body));
                 per_bodies.push(std::rc::Rc::new(a.body.clone()));
             }
             events.push(per_ff);
             bodies.push(per_bodies);
+            suspends.push(per_suspends);
+            bases.push(per_bases);
         }
         self.ff_events = events;
         self.ff_bodies = bodies;
+        self.ff_suspends = suspends;
+        self.ff_event_base = bases;
+        self.event_levels = vec![Bit::X; next_base];
+        self.event_levels_scratch = vec![Bit::X; next_base];
+        self.event_levels_ready = false;
     }
 
     /// One bit of a location, with no value allocation.  Unknown and missing
@@ -6152,52 +6223,37 @@ impl Sim {
             .unwrap_or(Bit::X)
     }
 
-    /// Which edge each event of each process now stands on, read from the design's storage.
-    fn event_snapshot(&mut self) -> Vec<Vec<Vec<Bit>>> {
+    /// Fill `event_levels_scratch` with the level each FF event stands on now.
+    /// Callers compare against `event_levels` then swap the two buffers.
+    fn event_snapshot_into_scratch(&mut self) {
         self.ff_snapshots += 1;
-        self.scopes
-            .iter()
-            .enumerate()
-            .map(|(s, scope)| {
-                let env = self.mk_env(s);
-                scope
-                    .ffs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, a)| {
-                        a.events
-                            .iter()
-                            .enumerate()
-                            .map(|(j, event)| {
-                                if let Some(loc) = self.ff_events[s][i][j].loc.clone() {
-                                    return self.level_at(&loc);
-                                }
-                                let name = event.split_whitespace().nth(1).unwrap_or("");
-                                let e = if name.contains('.')
-                                    || name.contains('[')
-                                    || name.contains(' ')
-                                {
-                                    // A selector on the event signal reads
-                                    // through the expression parser, the way
-                                    // the ff table resolves it.
-                                    let mut p = crate::parser::Parser::new(
-                                        crate::lexer::tokenize(name),
-                                        "event.sv",
-                                    );
-                                    p.parse_expr()
-                                } else {
-                                    Expr::Id(name.to_string())
-                                };
-                                self.eval_expr(&e, &env)
-                                    .ok()
-                                    .and_then(|v| v.bits.first().copied())
-                                    .unwrap_or(Bit::X)
-                            })
-                            .collect()
-                    })
-                    .collect()
-            })
-            .collect()
+        let n = self.event_levels_scratch.len();
+        for s in 0..self.scopes.len() {
+            let env = self.mk_env(s);
+            for i in 0..self.ff_events[s].len() {
+                let base = self.ff_event_base[s][i];
+                for j in 0..self.ff_events[s][i].len() {
+                    let level = if self.ff_events[s][i][j].loc.is_some() {
+                        // Clone the Loc so level_at can borrow self without
+                        // overlapping the ff_events borrow.
+                        let loc = self.ff_events[s][i][j].loc.clone().unwrap();
+                        self.level_at(&loc)
+                    } else if self.ff_events[s][i][j].expr.is_some() {
+                        let e = self.ff_events[s][i][j].expr.clone().unwrap();
+                        self.eval_expr(&e, &env)
+                            .ok()
+                            .and_then(|v| v.bits.first().copied())
+                            .unwrap_or(Bit::X)
+                    } else {
+                        Bit::X
+                    };
+                    let idx = base + j;
+                    if idx < n {
+                        self.event_levels_scratch[idx] = level;
+                    }
+                }
+            }
+        }
     }
 
     pub fn settle(&mut self) {
@@ -6246,59 +6302,62 @@ impl Sim {
     /// settle: inner region timers double-count their own scaffolding gaps, and
     /// `step_total` from the runner minus this is everything around it.
     fn settle_with_updates(&mut self, scheduled: Vec<(Loc, Val)>) {
-        let t_swu = std::time::Instant::now();
+        let t_swu = self.prof.then(std::time::Instant::now);
         self.settle_with_updates_inner(scheduled);
-        if self.prof {
-            self.prof_swu_ns += t_swu.elapsed().as_nanos() as u64;
+        if let Some(t) = t_swu {
+            self.prof_swu_ns += t.elapsed().as_nanos() as u64;
         }
     }
 
     fn settle_with_updates_inner(&mut self, mut scheduled: Vec<(Loc, Val)>) {
-        let t0 = std::time::Instant::now();
+        let t0 = self.prof.then(std::time::Instant::now);
         self.settle_combinational();
-        if self.prof {
-            self.prof_settle_ns += t0.elapsed().as_nanos() as u64;
+        if let Some(t) = t0 {
+            self.prof_settle_ns += t.elapsed().as_nanos() as u64;
         }
         self.ff_table();
-        if self.event_levels.len() != self.scopes.len() {
-            self.event_levels = self.event_snapshot();
+        if !self.event_levels_ready {
+            self.event_snapshot_into_scratch();
+            std::mem::swap(&mut self.event_levels, &mut self.event_levels_scratch);
+            self.event_levels_ready = true;
             return;
         }
         for _ in 0..1024 {
             self.settle_loop_iters += 1;
-            let t_snap = std::time::Instant::now();
-            let levels = self.event_snapshot();
-            if self.prof {
-                self.prof_snapshot_ns += t_snap.elapsed().as_nanos() as u64;
+            let t_snap = self.prof.then(std::time::Instant::now);
+            self.event_snapshot_into_scratch();
+            if let Some(t) = t_snap {
+                self.prof_snapshot_ns += t.elapsed().as_nanos() as u64;
             }
-            let t_scan = std::time::Instant::now();
+            let t_scan = self.prof.then(std::time::Instant::now);
             let mut active = Vec::new();
             let mut scanned = 0u64;
             for (s, scope) in self.scopes.iter().enumerate() {
                 for (i, a) in scope.ffs.iter().enumerate() {
                     scanned += a.events.len() as u64;
+                    let base = self.ff_event_base[s][i];
                     let fired = a.events.iter().enumerate().any(|(j, _event)| {
                         edge_fires(
                             self.ff_events[s][i][j].kind,
-                            self.event_levels[s][i][j],
-                            levels[s][i][j],
+                            self.event_levels[base + j],
+                            self.event_levels_scratch[base + j],
                         )
                     });
-                    if fired
-                        && !self
+                    let already_suspended = !self.suspended_processes.is_empty()
+                        && self
                             .suspended_processes
                             .iter()
-                            .any(|p| p.scope == s && p.process == i)
-                    {
+                            .any(|p| p.scope == s && p.process == i);
+                    if fired && !already_suspended {
                         active.push((s, i, self.ff_bodies[s][i].clone()));
                     }
                 }
             }
             self.ff_scans += scanned;
-            if self.prof {
-                self.prof_ffscan_ns += t_scan.elapsed().as_nanos() as u64;
+            if let Some(t) = t_scan {
+                self.prof_ffscan_ns += t.elapsed().as_nanos() as u64;
             }
-            self.event_levels = levels;
+            std::mem::swap(&mut self.event_levels, &mut self.event_levels_scratch);
             if active.is_empty() {
                 if let Some(index) = self
                     .suspended_processes
@@ -6316,9 +6375,9 @@ impl Sim {
                 }
             } else {
                 self.ff_bodies_run += active.len() as u64;
-                let t_exec = std::time::Instant::now();
+                let t_exec = self.prof.then(std::time::Instant::now);
                 for (s, i, body) in active {
-                    if self.scopes[s].timescale.is_some() && Self::has_suspending_delay(&body) {
+                    if self.ff_suspends[s][i] {
                         let process = SuspendedProcess {
                             due: self.time_fs,
                             scope: s,
@@ -6332,8 +6391,8 @@ impl Sim {
                         self.exec(&mut env, &body, Some(&mut scheduled));
                     }
                 }
-                if self.prof {
-                    self.prof_ffexec_ns += t_exec.elapsed().as_nanos() as u64;
+                if let Some(t) = t_exec {
+                    self.prof_ffexec_ns += t.elapsed().as_nanos() as u64;
                 }
             }
             self.settle_combinational();
@@ -6501,19 +6560,26 @@ impl Sim {
                 *b = fill;
             }
         }
+        // Direct bit writes above bypass `store_bit`; bump every version so
+        // due-checks see the wipe as a real change.
+        self.change_seq = self.change_seq.wrapping_add(1);
+        let v = self.change_seq;
+        for slot in &mut self.sig_ver {
+            *slot = v;
+        }
         self.comb_settled_at = None;
         // Every level-sensitive process has to run again after a reset, and a process that reads
         // nothing at all — a `always @*` body that only assigns constants — would otherwise sit out
         // the rest of the run, because its read set is empty and so cannot show a change. Its
         // outputs were just wiped to x with everything else.
         for sc in self.scopes.iter_mut() {
-            sc.comb_seen = vec![None; sc.combs.len()];
+            sc.comb_ran_at = vec![None; sc.combs.len()];
             // The same reasoning as the combs above, for the same reason: an
             // assignment whose read set is empty (or whose inputs the wipe
             // happened to restore) must not sit out the settle with an output
             // that was just erased to Z.
-            sc.assign_seen = vec![None; sc.assigns.len()];
-            sc.conn_seen = vec![None; sc.conns.len()];
+            sc.assign_ran_at = vec![None; sc.assigns.len()];
+            sc.conn_ran_at = vec![None; sc.conns.len()];
         }
         // A reset starts the telling-over again: the lines the old run printed belong
         // to that run, and a `$finish` that has already happened must not hold the new
@@ -6523,7 +6589,9 @@ impl Sim {
         self.clk_high = false;
         self.cycles = 0;
         self.time_fs = 0;
-        self.event_levels.clear();
+        // Keep the flattened event buffers' length (it is part of `ff_table`);
+        // only mark them unread so the next settle takes a fresh baseline.
+        self.event_levels_ready = false;
         self.delayed_updates.clear();
         self.suspended_processes.clear();
         // Zeroing above wipes the constant tie-offs elaboration wrote, so put

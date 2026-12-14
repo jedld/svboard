@@ -317,7 +317,7 @@ impl Stats {
                 0.0
             };
             println!(
-                "  simulate   cycles={} in {} ms ({rate:.0} cycles/s, two-state engine)",
+                "  simulate   cycles={} in {} ms ({rate:.0} cycles/s, four-state engine)",
                 self.cycles, self.sim_ms
             );
         }
