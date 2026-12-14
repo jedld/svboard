@@ -14,6 +14,7 @@
 #   make capstone-list    # list capstone fixtures
 #   make parity-random    # seeded random differential fixtures (SEED=, N=, VECTORS=)
 #   make stats FILE=… CYCLES=…  # elaboration/simulation/schematic/memory numbers
+#   make bench        # measured engine/layout numbers (PERFORMANCE_PLAN.md; not in CI)
 #   make ci           # the full required gate sequence, exactly as CI runs it
 #   make notices      # regenerate THIRD_PARTY_NOTICES.md from the crate graph
 #   make package      # build the downloadable artifacts for this host (tarball/.deb, or
@@ -35,7 +36,7 @@ ICONDIR := $(PREFIX)/share/icons/hicolor/scalable/apps
 HERE := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 BIN  := $(HERE)/target/release/svboard
 
-.PHONY: all build run debug check test parity parity-extended parity-list parity-random gap gap-check gap-bless capstone capstone-list stats vcd ci package screenshots install desktop uninstall clean
+.PHONY: all build run debug check test parity parity-extended parity-list parity-random gap gap-check gap-bless capstone capstone-list stats bench vcd ci package screenshots install desktop uninstall clean
 
 all: build
 
@@ -116,6 +117,11 @@ screenshots: build
 # design: make stats FILE=tests/capstone/cpu_top.f CYCLES=200
 stats: build
 	$(BIN) --stats $(FILE) --cycles $(or $(CYCLES),200)
+
+# Local performance numbers (PERFORMANCE_PLAN.md). Stages firmware so the
+# PicoRV32 bench actually runs instructions. Not part of `make ci`.
+bench: build
+	@bash tools/bench.sh
 
 # Write a VCD of a design run on the engine's own stepper (see vcd.rs):
 #   make vcd FILE=tests/capstone/picorv32.f CYCLES=200 [OUT=t.vcd] [TOP=] [ALL=1] [WATCH=a,b]
