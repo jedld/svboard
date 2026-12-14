@@ -5060,8 +5060,13 @@ impl Sim {
                 } else if !env.locals.contains_key(var) {
                     env.locals.insert(var.clone(), 0);
                 }
-                let mut guard = 0;
-                while guard < 100000 {
+                // The guard is the safety net against a `for(;;)` whose condition
+                // never clears. Memory-initialisation loops in testbenches run to
+                // the full depth of the backing store (2^29 qwords for a 4 GiB
+                // card), so the cap has to sit above that — 2^30 — rather than at
+                // the old 100 k, which silently truncated big fills.
+                let mut guard: i64 = 0;
+                while guard < 1_073_741_824 {
                     let cv = self.eval_expr(cond, env).unwrap_or(Val::zero(1));
                     if cv.as_u64() == 0 {
                         break;
@@ -5089,6 +5094,12 @@ impl Sim {
                         }
                     }
                     guard += 1;
+                }
+                if guard >= 1_073_741_824 {
+                    self.warn(format!(
+                        "for loop in {} hit the 2^30 iteration guard and was truncated",
+                        self.scopes[env.scope].path
+                    ));
                 }
             }
             Stmt::DelayedAssign(l, r, false, delay)
