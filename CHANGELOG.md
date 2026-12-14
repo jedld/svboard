@@ -98,15 +98,14 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 - **The engine is faster on a running design.** A measured PicoRV32 bench
   (`tests/bench/picorv32_bench.f`, firmware driven out of reset) went from
-  **6.4 k → 8.9 k cycles/s** on the development machine (~39 %); the tiny
-  `examples/cntclk.v` counter went from **302 k → 556 k cycles/s**. The wins
-  are pure scheduling work: cache whether each edge process can suspend,
-  apply const port tie-offs once per settle pass from a precomputed list,
-  read settle-debug env vars once, skip profiling timers when not profiling,
-  flatten edge-level snapshots (no re-parse / no per-cycle nested alloc), and
-  replace bit-vector due-check snapshots with per-signal version stamps.
-  Behaviour is unchanged against the parity and gap suites. `make bench`
-  (not in CI) is how to re-measure.
+  **6.4 k → 17.1 k cycles/s** on the development machine (**2.7×**); the tiny
+  `examples/cntclk.v` counter went from **302 k → ~860 k cycles/s**. Phase 1
+  cut scheduling overhead (cached suspend flags, const ports once per pass,
+  version-stamp due-checks, flat edge snapshots, no getenv / Instant on the
+  hot path). Phase 2 lowers runtime process bodies so literals are parsed and
+  names resolved once (`Expr::Lit` / `Expr::Sig`), and skips the conversion
+  re-evaluation in `eval_bin` for context-free leaves. Behaviour is unchanged
+  against the parity and gap suites. `make bench` (not in CI) re-measures.
 
 ## [0.5.0] - 2026-11-12
 

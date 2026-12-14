@@ -912,6 +912,9 @@ pub fn expr_str(e: &Expr) -> String {
         Expr::Cast(_, v) => expr_str(v),
         Expr::Call(n, _) => format!("{n}()"),
         Expr::PostOp(op, x) => format!("{}{op}", expr_str(x)),
+        // Runtime-only forms: treat like the constants / ids they stand for.
+        Expr::Lit(v) => format!("{}'h{:X}", v.width(), v.as_u64()),
+        Expr::Sig(id) => format!("sig{id}"),
     }
 }
 
@@ -1076,6 +1079,9 @@ impl Builder<'_> {
                 let i = self.expr(x, env);
                 self.add(Node::new(Kind::Block, *op, vec![i]), Some(e))
             }
+            // Runtime-only forms never appear in the trees gates draws from.
+            Expr::Lit(_) => self.constant(&expr_str(e), e),
+            Expr::Sig(id) => self.term(&format!("sig{id}")),
         }
     }
 

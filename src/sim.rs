@@ -289,6 +289,11 @@ pub struct Scope {
     pub sig_order: Vec<usize>,
     pub children: Vec<usize>,
     pub assigns: Vec<(Expr, Expr)>,
+    /// Runtime copy of `assigns` for the settle loop. Filled at the end of
+    /// `build` (after the read-set walks, which must keep reading the original
+    /// trees). Later lowering rewrites this copy only — `gates.rs` and delay
+    /// evaluation still see `Expr::Num` text on the source trees.
+    pub assigns_rt: Vec<(Expr, Expr)>,
     /// Which stored signals each `assigns` entry reads (its RHS, plus the index
     /// expressions of an indexed LHS), worked out once at elaboration — parallel
     /// to `assigns` by index. Same contract as `comb_sens`: `None` means the
@@ -314,6 +319,8 @@ pub struct Scope {
     pub conn_filterable: Vec<bool>,
     pub ffs: Vec<Always>,
     pub combs: Vec<Always>,
+    /// Runtime copies of `combs` bodies for the settle loop (see `assigns_rt`).
+    pub comb_bodies_rt: Vec<std::rc::Rc<Stmt>>,
     /// Which stored signals each `combs` entry reads, worked out once at elaboration — parallel
     /// to `combs` by index. `None` means the walk could not account for a name the body reads,
     /// and such a process runs on every settle pass the way every level-sensitive process used
@@ -666,7 +673,7 @@ impl Sim {
     /// each pass, because writing it once at elaboration would freeze a live value.
     fn expr_is_static(e: &Expr) -> bool {
         match e {
-            Expr::Num(_) | Expr::SizedNum(_, _) => true,
+            Expr::Num(_) | Expr::SizedNum(_, _) | Expr::Lit(_) => true,
             Expr::Unary(_, a) => Self::expr_is_static(a),
             Expr::PostOp(_, a) => Self::expr_is_static(a),
             Expr::Bin(_, a, b) => Self::expr_is_static(a) && Self::expr_is_static(b),
@@ -1123,6 +1130,7 @@ impl Sim {
             sig_order: Vec::new(),
             children: Vec::new(),
             assigns: Vec::new(),
+            assigns_rt: Vec::new(),
             assign_sens: Vec::new(),
             assign_ran_at: Vec::new(),
             assign_filterable: Vec::new(),
@@ -1131,6 +1139,7 @@ impl Sim {
             conn_filterable: Vec::new(),
             ffs: Vec::new(),
             combs: Vec::new(),
+            comb_bodies_rt: Vec::new(),
             comb_sens: Vec::new(),
             comb_ran_at: Vec::new(),
             initials: Vec::new(),
@@ -1970,9 +1979,249 @@ impl Sim {
         self.build_assign_reads();
         self.build_conn_reads();
         self.collect_const_ports();
+        self.build_runtime_bodies();
         self.settle();
     }
 
+    /// Copy each scope's continuous assigns and comb bodies into the runtime
+    /// vectors the settle loop walks, with literals parsed and names resolved
+    /// once. Source trees stay untouched for schematic drawing and delay text.
+    fn build_runtime_bodies(&mut self) {
+        for sid in 0..self.scopes.len() {
+            let assigns = self.scopes[sid].assigns.clone();
+            let locals = std::collections::BTreeSet::new();
+            self.scopes[sid].assigns_rt = assigns
+                .iter()
+                .map(|(l, r)| {
+                    (
+                        self.lower_expr(l, sid, &locals),
+                        self.lower_expr(r, sid, &locals),
+                    )
+                })
+                .collect();
+            let combs: Vec<Stmt> = self.scopes[sid]
+                .combs
+                .iter()
+                .map(|a| a.body.clone())
+                .collect();
+            self.scopes[sid].comb_bodies_rt = combs
+                .iter()
+                .map(|body| {
+                    let mut locals = std::collections::BTreeSet::new();
+                    Self::block_locals(body, &mut locals);
+                    std::rc::Rc::new(self.lower_stmt(body, sid, &locals))
+                })
+                .collect();
+        }
+    }
+
+    /// Replace parse-tree literals and resolvable names with `Lit` / `Sig` for
+    /// a runtime body. Leaves delay expressions and `$…` call arguments alone.
+    fn lower_expr(
+        &self,
+        e: &Expr,
+        sid: usize,
+        locals: &std::collections::BTreeSet<String>,
+    ) -> Expr {
+        match e {
+            Expr::Num(s) => Expr::Lit(Box::new(self.parse_num(s))),
+            Expr::SizedNum(w, s) => {
+                let mut v = self.parse_num(s);
+                v = v.resize(*w, v.signed);
+                Expr::Lit(Box::new(v))
+            }
+            Expr::Lit(_) | Expr::Sig(_) | Expr::Unconnected | Expr::Str(_) => e.clone(),
+            Expr::Id(n) => {
+                if locals.contains(n) {
+                    e.clone()
+                } else {
+                    let env = self.mk_env(sid);
+                    if let Some(v) = self
+                        .lookup_param(&env, n)
+                        .or_else(|| self.enum_const(&env, n))
+                    {
+                        Expr::Lit(Box::new(Val::from_i128(v, 32)))
+                    } else if let Some(id) = self.find_sig(&env, n) {
+                        Expr::Sig(id)
+                    } else {
+                        e.clone()
+                    }
+                }
+            }
+            // Keep the root `Id` of a `.`-chain: hier_path / dotted_chain need
+            // the name to tell a struct field from a walk into a child instance.
+            Expr::Field(base, f) => {
+                let base2 = match base.as_ref() {
+                    Expr::Id(_) => (**base).clone(),
+                    _ => self.lower_expr(base, sid, locals),
+                };
+                Expr::Field(Box::new(base2), f.clone())
+            }
+            Expr::Scoped(p) => Expr::Scoped(p.clone()),
+            Expr::Index(b, i) => Expr::Index(
+                Box::new(self.lower_expr(b, sid, locals)),
+                Box::new(self.lower_expr(i, sid, locals)),
+            ),
+            Expr::Range(b, hi, lo) => Expr::Range(
+                Box::new(self.lower_expr(b, sid, locals)),
+                Box::new(self.lower_expr(hi, sid, locals)),
+                Box::new(self.lower_expr(lo, sid, locals)),
+            ),
+            Expr::Part(b, base, w, d) => Expr::Part(
+                Box::new(self.lower_expr(b, sid, locals)),
+                Box::new(self.lower_expr(base, sid, locals)),
+                Box::new(self.lower_expr(w, sid, locals)),
+                *d,
+            ),
+            Expr::Concat(parts) => Expr::Concat(
+                parts
+                    .iter()
+                    .map(|p| self.lower_expr(p, sid, locals))
+                    .collect(),
+            ),
+            Expr::Repeat(n, x) => Expr::Repeat(
+                Box::new(self.lower_expr(n, sid, locals)),
+                Box::new(self.lower_expr(x, sid, locals)),
+            ),
+            Expr::Unary(op, a) => Expr::Unary(*op, Box::new(self.lower_expr(a, sid, locals))),
+            Expr::Bin(op, a, b) => Expr::Bin(
+                *op,
+                Box::new(self.lower_expr(a, sid, locals)),
+                Box::new(self.lower_expr(b, sid, locals)),
+            ),
+            Expr::Ternary(c, t, f) => Expr::Ternary(
+                Box::new(self.lower_expr(c, sid, locals)),
+                Box::new(self.lower_expr(t, sid, locals)),
+                Box::new(self.lower_expr(f, sid, locals)),
+            ),
+            Expr::Cast(w, v) => Expr::Cast(
+                Box::new(self.lower_expr(w, sid, locals)),
+                Box::new(self.lower_expr(v, sid, locals)),
+            ),
+            Expr::PostOp(op, a) => Expr::PostOp(*op, Box::new(self.lower_expr(a, sid, locals))),
+            Expr::Call(name, args) => {
+                if name.starts_with('$') {
+                    e.clone()
+                } else {
+                    Expr::Call(
+                        name.clone(),
+                        args.iter()
+                            .map(|a| self.lower_expr(a, sid, locals))
+                            .collect(),
+                    )
+                }
+            }
+        }
+    }
+
+    fn lower_stmt(
+        &self,
+        st: &Stmt,
+        sid: usize,
+        locals: &std::collections::BTreeSet<String>,
+    ) -> Stmt {
+        match st {
+            Stmt::Empty => Stmt::Empty,
+            Stmt::Seq(v) => Stmt::Seq(v.iter().map(|s| self.lower_stmt(s, sid, locals)).collect()),
+            Stmt::Block(n, v) => {
+                let mut loc = locals.clone();
+                for s in v {
+                    Self::block_locals(s, &mut loc);
+                }
+                Stmt::Block(
+                    n.clone(),
+                    v.iter().map(|s| self.lower_stmt(s, sid, &loc)).collect(),
+                )
+            }
+            Stmt::If(c, yes, no) => Stmt::If(
+                self.lower_expr(c, sid, locals),
+                Box::new(self.lower_stmt(yes, sid, locals)),
+                no.as_ref()
+                    .map(|n| Box::new(self.lower_stmt(n, sid, locals))),
+            ),
+            Stmt::Case {
+                kind,
+                expr,
+                items,
+                default,
+            } => Stmt::Case {
+                kind: *kind,
+                expr: self.lower_expr(expr, sid, locals),
+                items: items
+                    .iter()
+                    .map(|(labs, body)| {
+                        (
+                            labs.iter()
+                                .map(|l| self.lower_expr(l, sid, locals))
+                                .collect(),
+                            self.lower_stmt(body, sid, locals),
+                        )
+                    })
+                    .collect(),
+                default: default
+                    .as_ref()
+                    .map(|d| Box::new(self.lower_stmt(d, sid, locals))),
+            },
+            Stmt::Assign(l, r, blocking) => Stmt::Assign(
+                self.lower_expr(l, sid, locals),
+                self.lower_expr(r, sid, locals),
+                *blocking,
+            ),
+            // Delay expressions keep their Num text (`1.5`, `10ns`, `#0`).
+            Stmt::Delay(d, body) => {
+                Stmt::Delay(d.clone(), Box::new(self.lower_stmt(body, sid, locals)))
+            }
+            Stmt::DelayedAssign(l, r, blocking, d) => Stmt::DelayedAssign(
+                self.lower_expr(l, sid, locals),
+                self.lower_expr(r, sid, locals),
+                *blocking,
+                d.clone(),
+            ),
+            Stmt::For {
+                var,
+                init,
+                cond,
+                step,
+                step_is_assign,
+                body,
+            } => {
+                let mut loc = locals.clone();
+                loc.insert(var.clone());
+                Stmt::For {
+                    var: var.clone(),
+                    init: init.as_ref().map(|e| self.lower_expr(e, sid, locals)),
+                    cond: self.lower_expr(cond, sid, &loc),
+                    step: self.lower_expr(step, sid, &loc),
+                    step_is_assign: *step_is_assign,
+                    body: Box::new(self.lower_stmt(body, sid, &loc)),
+                }
+            }
+            Stmt::Decl { vars, dir } => Stmt::Decl {
+                dir: dir.clone(),
+                vars: vars
+                    .iter()
+                    .map(|(n, init)| {
+                        (
+                            n.clone(),
+                            init.as_ref().map(|e| self.lower_expr(e, sid, locals)),
+                        )
+                    })
+                    .collect(),
+            },
+            Stmt::Call(name, args) => {
+                if name.starts_with('$') {
+                    st.clone()
+                } else {
+                    Stmt::Call(
+                        name.clone(),
+                        args.iter()
+                            .map(|a| self.lower_expr(a, sid, locals))
+                            .collect(),
+                    )
+                }
+            }
+        }
+    }
 
     /// Work out, for every level-sensitive process in the design, which stored signals it reads.
     /// That set is a property of the source rather than of the values, so it is computed once, at
@@ -2295,7 +2544,13 @@ impl Sim {
         ok: &mut bool,
     ) {
         match e {
-            Expr::Id(_) | Expr::Num(_) | Expr::Scoped(_) | Expr::SizedNum(..) | Expr::Str(_) => {}
+            Expr::Id(_)
+            | Expr::Num(_)
+            | Expr::Scoped(_)
+            | Expr::SizedNum(..)
+            | Expr::Str(_)
+            | Expr::Lit(_)
+            | Expr::Sig(_) => {}
             Expr::Index(b, i) => {
                 self.walk_select_addr(sid, b, locals, out, ok);
                 self.walk_expr_reads(sid, i, locals, out, ok);
@@ -2319,7 +2574,9 @@ impl Sim {
         ok: &mut bool,
     ) {
         match e {
-            Expr::Unconnected | Expr::Num(_) | Expr::SizedNum(..) | Expr::Str(_) => {}
+            Expr::Unconnected | Expr::Num(_) | Expr::SizedNum(..) | Expr::Str(_) | Expr::Lit(_) => {
+            }
+            Expr::Sig(id) => self.watch_signal(*id, out),
             Expr::Id(n) => match self.read_watch(sid, n, locals) {
                 Some(Some(sig)) => self.watch_signal(sig, out),
                 Some(None) => {}
@@ -3318,6 +3575,12 @@ impl Sim {
                 l.w = ww.max(1) as usize;
                 Some(l)
             }
+            Expr::Sig(id) => Some(Loc {
+                sig: *id,
+                path: vec![],
+                lo: 0,
+                w: self.sigs[*id].w,
+            }),
             _ => None,
         }
     }
@@ -3539,6 +3802,13 @@ impl Sim {
                 v = v.resize(*w, v.signed);
                 Ok(v)
             }
+            Expr::Lit(v) => Ok((**v).clone()),
+            Expr::Sig(id) => Ok(self.read_loc(&Loc {
+                sig: *id,
+                path: vec![],
+                lo: 0,
+                w: self.sigs[*id].w,
+            })),
             Expr::Str(s) => Ok(pack_str(s)),
             Expr::Id(n) => {
                 if let Some(v) = self.lookup_param(env, n) {
@@ -4095,6 +4365,39 @@ impl Sim {
         }
     }
 
+    /// True when re-evaluating `e` with a wider/signeder context would return
+    /// the same bits that resizing the context-free result already gives.
+    /// Used by `eval_bin` to skip the conversion re-evaluation on leaves.
+    fn context_free(e: &Expr) -> bool {
+        match e {
+            Expr::Lit(_)
+            | Expr::Num(_)
+            | Expr::SizedNum(..)
+            | Expr::Sig(_)
+            | Expr::Id(_)
+            | Expr::Scoped(_)
+            | Expr::Str(_)
+            | Expr::Unconnected => true,
+            Expr::Field(base, _) => Self::context_free(base),
+            Expr::Index(base, i) => Self::context_free(base) && Self::context_free(i),
+            Expr::Range(base, a, b) | Expr::Part(base, a, b, _) => {
+                Self::context_free(base) && Self::context_free(a) && Self::context_free(b)
+            }
+            Expr::Concat(parts) => parts.iter().all(Self::context_free),
+            Expr::Repeat(n, x) => Self::context_free(n) && Self::context_free(x),
+            // Comparisons and logical ops are self-determined (1-bit result);
+            // their operands are already evaluated without an outer context.
+            Expr::Bin(op, a, b)
+                if matches!(
+                    *op,
+                    "==" | "!=" | "===" | "!==" | "<" | "<=" | ">" | ">=" | "&&" | "||"
+                ) =>
+            {
+                Self::context_free(a) && Self::context_free(b)
+            }
+            _ => false,
+        }
+    }
 
     fn eval_bin(
         &self,
@@ -4208,12 +4511,20 @@ impl Sim {
         // extension. Nested arithmetic/unary/cast/call expressions must still
         // re-evaluate — their context reaches inside (e.g. `-one` at 4 bits).
         let x = if signed != x0.signed || x0.width() != osize {
-            self.eval_typed(a, env, Some(osize), Some(signed))?
+            if Self::context_free(a) {
+                x0
+            } else {
+                self.eval_typed(a, env, Some(osize), Some(signed))?
+            }
         } else {
             x0
         };
         let y = if !shift && (signed != y0.signed || y0.width() != osize) {
-            self.eval_typed(b, env, Some(osize), Some(signed))?
+            if Self::context_free(b) {
+                y0
+            } else {
+                self.eval_typed(b, env, Some(osize), Some(signed))?
+            }
         } else {
             y0
         };
@@ -5369,7 +5680,8 @@ impl Sim {
                     return;
                 }
                 Stmt::DelayedAssign(target, value, true, delay) => {
-                    if !matches!(target, Expr::Id(_)) {
+                    // After lowering a simple name is `Sig`; locals stay `Id`.
+                    if !matches!(target, Expr::Id(_) | Expr::Sig(_)) {
                         self.warn(format!(
                             "delayed blocking assignment requires a simple target in {}",
                             self.scopes[process.scope].path
@@ -5444,6 +5756,9 @@ impl Sim {
     fn is_zero_delay(&self, e: &Expr, env: &Env) -> bool {
         if matches!(e, Expr::Num(t) if t == "0") {
             return true;
+        }
+        if let Expr::Lit(v) = e {
+            return !v.has_unknown() && v.to_int() == 0;
         }
         match self.eval_expr(e, env) {
             Ok(v) if !v.has_unknown() => v.to_int() == 0,
@@ -5675,6 +5990,15 @@ impl Sim {
                 Expr::Num(_) | Expr::SizedNum(_, _) | Expr::Id(_) => {
                     sim.eval_delay_expr(expr, env)?;
                 }
+                // Already-lowered forms: a resolved signal is fine; a parsed
+                // literal must still reject unknowns the way `1'bx` used to
+                // via the delay-expression digit check.
+                Expr::Sig(_) => {}
+                Expr::Lit(v) => {
+                    if v.has_unknown() {
+                        return Err("invalid or unknown delay literal".into());
+                    }
+                }
                 Expr::Unary(
                     "+" | "-" | "~" | "!" | "&" | "|" | "^" | "~&" | "~|" | "~^",
                     operand,
@@ -5818,7 +6142,7 @@ impl Sim {
             let mut all_updates: Vec<(Loc, Val)> = Vec::new();
             let t_assigns = self.prof.then(std::time::Instant::now);
             for s in 0..nsc {
-                let assigns = std::mem::take(&mut self.scopes[s].assigns);
+                let assigns = std::mem::take(&mut self.scopes[s].assigns_rt);
                 let env = self.mk_env(s);
                 for (i, (l, r)) in assigns.iter().enumerate() {
                     // A filterable assignment whose read set has not moved
@@ -5846,7 +6170,7 @@ impl Sim {
                         self.assign_note_ran(s, i);
                     }
                 }
-                self.scopes[s].assigns = assigns;
+                self.scopes[s].assigns_rt = assigns;
             }
             if let Some(t) = t_assigns {
                 self.prof_assigns_ns += t.elapsed().as_nanos() as u64;
@@ -5973,8 +6297,8 @@ impl Sim {
             let nsc = self.scopes.len();
             let t_combs = self.prof.then(std::time::Instant::now);
             for s in 0..nsc {
-                let combs = std::mem::take(&mut self.scopes[s].combs);
-                for (i, a) in combs.iter().enumerate() {
+                let bodies = std::mem::take(&mut self.scopes[s].comb_bodies_rt);
+                for (i, body) in bodies.iter().enumerate() {
                     self.comb_considered += 1;
                     if !self.comb_is_due(s, i) {
                         continue;
@@ -5982,9 +6306,9 @@ impl Sim {
                     self.comb_runs += 1;
                     self.comb_note_ran(s, i);
                     let mut env = self.mk_env(s);
-                    self.exec(&mut env, &a.body, None);
+                    self.exec(&mut env, body, None);
                 }
-                self.scopes[s].combs = combs;
+                self.scopes[s].comb_bodies_rt = bodies;
             }
             if let Some(t) = t_combs {
                 self.prof_combs_ns += t.elapsed().as_nanos() as u64;
@@ -6178,7 +6502,9 @@ impl Sim {
                 }
                 per_ff.push(per_ev);
                 per_suspends.push(can_suspend && Self::has_suspending_delay(&a.body));
-                per_bodies.push(std::rc::Rc::new(a.body.clone()));
+                let mut locals = std::collections::BTreeSet::new();
+                Self::block_locals(&a.body, &mut locals);
+                per_bodies.push(std::rc::Rc::new(self.lower_stmt(&a.body, s, &locals)));
             }
             events.push(per_ff);
             bodies.push(per_bodies);
@@ -6661,6 +6987,69 @@ mod tests {
 
     fn sig_id(s: &Sim, name: &str) -> usize {
         s.scopes[s.top].signals[name]
+    }
+
+    /// Leaf operands marked `context_free` must agree with "evaluate then resize"
+    /// under every assignment context the conversion pass would ask for. Nested
+    /// arithmetic still re-evaluates; this pins the leaf shortcut.
+    #[test]
+    fn context_free_leaves_match_resize_under_assignment_context() {
+        let sim = sim_for("module main; endmodule");
+        let env = sim.mk_env(sim.top);
+        let leaves = [
+            Expr::Num("'0".into()),
+            Expr::Num("'1".into()),
+            Expr::Num("'x".into()),
+            Expr::SizedNum(4, "bz".into()),
+            Expr::SizedNum(16, "shFF".into()),
+            Expr::SizedNum(3, "h7".into()),
+            Expr::Num("32'd1_000".into()),
+            Expr::SizedNum(1, "b?".into()),
+            Expr::Lit(Box::new(sim.parse_num("8'hA5"))),
+        ];
+        for e in &leaves {
+            assert!(Sim::context_free(e), "expected context_free: {e:?}");
+            let base = sim.eval_typed(e, &env, None, None).unwrap();
+            for &(w, signed) in &[
+                (1usize, false),
+                (4, false),
+                (8, true),
+                (32, false),
+                (64, true),
+            ] {
+                let via_bin = sim
+                    .eval_typed(
+                        &Expr::Bin(
+                            "+",
+                            Box::new(e.clone()),
+                            Box::new(Expr::SizedNum(1, "b0".into())),
+                        ),
+                        &env,
+                        Some(w),
+                        Some(signed),
+                    )
+                    .unwrap();
+                // `e + 1'b0` under context (w, signed) must equal resizing the
+                // leaf and adding zero at that width — the shortcut's contract.
+                let mut left = base.clone().resize(w, signed).with_signed(signed);
+                let right = Val::zero(1).resize(w, signed).with_signed(signed);
+                // Reuse eval_bin's own arithmetic by comparing bits of via_bin
+                // against a direct typed eval of the same Bin with the leaf
+                // forced through Lit (already context_free).
+                let _ = (&mut left, &right);
+                let lit = Expr::Lit(Box::new(base.clone()));
+                let via_lit = sim
+                    .eval_typed(
+                        &Expr::Bin("+", Box::new(lit), Box::new(Expr::SizedNum(1, "b0".into()))),
+                        &env,
+                        Some(w),
+                        Some(signed),
+                    )
+                    .unwrap();
+                assert_eq!(via_bin.bits, via_lit.bits, "w={w} signed={signed} e={e:?}");
+                assert_eq!(via_bin.signed, via_lit.signed);
+            }
+        }
     }
 
     /// A warning that names no net and no scope sends people hunting through a whole

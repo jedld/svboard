@@ -68,6 +68,13 @@ pub enum Expr {
     /// A string literal. As a value it packs its characters ASCII-first, which is what
     /// Verilog does, and it is what the `$display`/`$error` family formats.
     Str(String),
+    /// A literal already parsed into a value. Produced only by the simulator's
+    /// lowering pass on runtime body copies — the parse tree keeps `Num` /
+    /// `SizedNum` so schematic drawing and delay text still see the spelling.
+    Lit(Box<crate::sim::Val>),
+    /// A whole-signal reference already resolved to a signal id. Same contract
+    /// as `Lit`: runtime copies only.
+    Sig(usize),
 }
 
 /// One formal of a task or function: its name, its direction, and the type as written.
