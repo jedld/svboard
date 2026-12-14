@@ -351,11 +351,7 @@ fn lit_value(e: &Expr, p: &HashMap<String, i128>) -> Option<i128> {
         'o' | 'O' => (8, &rest[1..]),
         _ => return None,
     };
-    if digits.is_empty()
-        || digits
-            .chars()
-            .any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?'))
-    {
+    if digits.is_empty() || digits.chars().any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?')) {
         return None;
     }
     let mut v: i128 = 0;
@@ -599,7 +595,7 @@ fn bind_index(e: &Expr, params: &HashMap<String, i128>) -> Expr {
         Expr::Index(a, i) => Expr::Index(b(a), Box::new(idx(i))),
         Expr::Field(a, f) => Expr::Field(b(a), f.clone()),
         Expr::Range(a, m, l) => Expr::Range(b(a), b(m), b(l)),
-        Expr::Part(a, x, w, d) => Expr::Part(b(a), b(x), b(w), *d),
+        Expr::Part(a, x, w) => Expr::Part(b(a), b(x), b(w)),
         Expr::Concat(v) => Expr::Concat(v.iter().map(|x| bind_index(x, params)).collect()),
         Expr::Repeat(n, x) => Expr::Repeat(b(n), b(x)),
         Expr::Unary(o, x) => Expr::Unary(o, b(x)),
@@ -859,14 +855,8 @@ fn piece_suffix(e: &Expr) -> String {
         Expr::Id(_) => String::new(),
         Expr::Index(a, i) => format!("{}[{}]", piece_suffix(a), expr_str(i)),
         Expr::Range(a, m, l) => format!("{}[{}:{}]", piece_suffix(a), expr_str(m), expr_str(l)),
-        Expr::Part(a, b, w, d) => format!(
-            "{}[{}{}:{}]",
-            piece_suffix(a),
-            expr_str(b),
-            if *d { "-" } else { "+" },
-            expr_str(w)
-        ),
-        Expr::Field(a, f) => format!("{}.{}", piece_suffix(a), f),
+        Expr::Part(a, b, w) => format!("{}[{}+:{}]", piece_suffix(a), expr_str(b), expr_str(w)),
+        Expr::Field(a, f) => format!("{}.{f}", piece_suffix(a)),
         _ => expr_str(e),
     }
 }
@@ -875,7 +865,7 @@ fn piece_suffix(e: &Expr) -> String {
 fn base_name(e: &Expr) -> Option<String> {
     match e {
         Expr::Id(n) => Some(n.clone()),
-        Expr::Index(a, _) | Expr::Range(a, _, _) | Expr::Part(a, _, _, _) | Expr::Field(a, _) => {
+        Expr::Index(a, _) | Expr::Range(a, _, _) | Expr::Part(a, _, _) | Expr::Field(a, _) => {
             base_name(a)
         }
         _ => None,
@@ -894,13 +884,7 @@ pub fn expr_str(e: &Expr) -> String {
         Expr::Field(a, f) => format!("{}.{f}", expr_str(a)),
         Expr::Index(a, i) => format!("{}[{}]", expr_str(a), expr_str(i)),
         Expr::Range(a, m, l) => format!("{}[{}:{}]", expr_str(a), expr_str(m), expr_str(l)),
-        Expr::Part(a, b, w, d) => format!(
-            "{}[{}{}:{}]",
-            expr_str(a),
-            expr_str(b),
-            if *d { "-" } else { "+" },
-            expr_str(w)
-        ),
+        Expr::Part(a, b, w) => format!("{}[{}+:{}]", expr_str(a), expr_str(b), expr_str(w)),
         Expr::Concat(v) => format!(
             "{{{}}}",
             v.iter().map(expr_str).collect::<Vec<_>>().join(",")
@@ -1034,17 +1018,9 @@ impl Builder<'_> {
             Expr::Range(a, m, l) => {
                 self.tap(a, format!("[{}:{}]", expr_str(m), expr_str(l)), e, env)
             }
-            Expr::Part(a, b, w, d) => self.tap(
-                a,
-                format!(
-                    "[{}{}:{}]",
-                    expr_str(b),
-                    if *d { "-" } else { "+" },
-                    expr_str(w)
-                ),
-                e,
-                env,
-            ),
+            Expr::Part(a, b, w) => {
+                self.tap(a, format!("[{}+:{}]", expr_str(b), expr_str(w)), e, env)
+            }
             Expr::Field(a, f) => self.tap(a, format!(".{f}"), e, env),
             Expr::Concat(v) if v.len() == 1 => self.expr(&v[0], env),
             Expr::Concat(v) => {
@@ -1274,13 +1250,7 @@ impl Builder<'_> {
     /// it is drawn that way: the select and the label are both OR-ed with a mask that is 1 where
     /// the design wrote `x`, `z` or `?`, which makes those bit pairs agree by construction and
     /// leaves the rest to be compared.
-    fn arm_matches(
-        &mut self,
-        sel_expr: usize,
-        labels: &[Expr],
-        kind: CaseKind,
-        env: &Env0,
-    ) -> usize {
+    fn arm_matches(&mut self, sel_expr: usize, labels: &[Expr], kind: CaseKind, env: &Env0) -> usize {
         let mut acc: Option<usize> = None;
         for lab in labels {
             let eq = match Self::wild_label(lab, kind) {
@@ -1383,13 +1353,7 @@ impl Builder<'_> {
                     // mask, so the label side carries a 1 there too. Everywhere else the two
                     // strings say exactly what the design wrote.
                     Some(2) => '1',
-                    Some(1) => {
-                        if mask_only {
-                            '0'
-                        } else {
-                            '1'
-                        }
-                    }
+                    Some(1) => if mask_only { '0' } else { '1' },
                     _ => '0',
                 })
                 .collect::<String>()
@@ -1513,7 +1477,7 @@ impl Builder<'_> {
                 body,
             } => self.unroll(var, init, cond, step, *step_is_assign, body, env),
             Stmt::Empty | Stmt::Call(_, _) => {}
-            Stmt::Decl { vars, .. } => {
+            Stmt::Decl { vars } => {
                 // Block-level local variable; its initializer drives the name
                 // like an assignment would. Subsequent uses resolve through
                 // the env name table.
@@ -2083,20 +2047,16 @@ fn place_net(mut nodes: Vec<Node>) -> Placed {
 
     // vertical placement: a compact stack first — a column is exactly as tall
     // as its symbols and their gaps — then each node slides within the free
-    // space its neighbours leave to line up with the wires feeding it. A node
-    // never slides up (the stack is its floor) nor past the neighbour below,
-    // and a column's last node never sinks past the sheet's own height: the
-    // tallest column's compact height, which is what the fold planner measures
-    // (`sheet_of`). A short column therefore lines up with its feed without
-    // pushing the sheet taller than the model promised — the tallest column
-    // still lands at exactly its compact height, so the placed sheet and the
-    // model agree: a fold pays in width and buys height, never hidden slack.
-    let cap = cols
+    // space its neighbours leave to line up with the wires feeding it. The
+    // slide is clamped so a node can never push the column taller or overlap a
+    // neighbour, so the sheet's height is exactly what the fold planner
+    // measures: a fold pays in width and buys height, never hidden slack.
+    let colh: Vec<f32> = cols
         .iter()
         .map(|c| {
             c.iter().map(|&i| nodes[i].h).sum::<f32>() + VGAP * c.len().saturating_sub(1) as f32
         })
-        .fold(0.0f32, f32::max);
+        .collect();
     for c in &cols {
         let mut y = 0.0;
         for &i in c {
@@ -2153,7 +2113,7 @@ fn place_net(mut nodes: Vec<Node>) -> Placed {
                 };
                 let hi = match cols[*l].get(pos + 1) {
                     Some(&j) => (nodes[j].y - VGAP - n.h).max(lo),
-                    None => (cap - n.h).max(lo),
+                    None => (colh[*l] - n.h).max(lo),
                 };
                 nodes[i].y = desired.clamp(lo, hi);
             }
@@ -2557,6 +2517,13 @@ fn label_places(net: &Net, node: usize, w: f32, h: f32) -> Vec<(f32, f32)> {
                     out.push((cx + s, cy));
                 }
             }
+            // and past the ends of the run: a long label written clear of the
+            // corner has the whole trace beside it, which beside-a-midpoint
+            // never is — the midpoint rows only clear the trace's height, so a
+            // wide value collides with the symbol or the next bend instead
+            let cw = w * 0.5 + 4.0;
+            out.push((b.0 + ux * cw, b.1 + uy * cw));
+            out.push((a.0 - ux * cw, a.1 - uy * cw));
         }
     }
     if out.is_empty() || w > 40.0 {
@@ -3254,52 +3221,6 @@ mod tests {
     }
 
     #[test]
-    fn zz_probe_actual() {
-        let mut sv = String::from(
-            "module t(input [3:0] s, input [3:0] r, input [3:0] k, input [3:0] m, output [3:0] y0,",
-        );
-        for i in 1..60 {
-            sv += &format!(" output [3:0] y{i},");
-        }
-        sv.pop();
-        sv.push(')');
-        sv.push_str(";\n");
-        for i in 0..60 {
-            sv += &format!(" assign y{i} = s ^ r ^ k ^ m ^ 4'h{i:x};\n");
-        }
-        sv.push_str("endmodule\n");
-        let src = source(&sv);
-        let full = build_with(&src, true, 0.0).expect("x");
-        let mut nodes = summarize(full.detail_nodes.as_ref().unwrap(), &src.widths);
-        let level = levelize(&nodes);
-        for (n, l) in nodes.iter_mut().zip(&level) {
-            n.level = *l;
-            let (w, h) = node_size(n);
-            n.w = w;
-            n.h = h;
-        }
-        let top = nodes.iter().map(|n| n.level).max().unwrap();
-        for (plan, cols) in candidate_plans(&nodes, 1.4, top) {
-            let mut cand = nodes.clone();
-            if plan.iter().any(|&k| k > 1) {
-                let col = fold_columns(&cand, &plan, top);
-                for (n, c) in cand.iter_mut().zip(col) {
-                    n.level = c;
-                }
-            }
-            let pl = place_net(cand);
-            let mc = fold_columns(&nodes, &plan, top);
-            let (mw, mh) = sheet_of(&nodes, &mc, cols);
-            eprintln!(
-                "plan {plan:?} model {mw:.0}x{mh:.0} actual {:.0}x{:.0} ar {:.2}",
-                pl.w,
-                pl.h,
-                pl.w / pl.h.max(1.0)
-            );
-        }
-    }
-
-    #[test]
     fn and_gate_from_assign() {
         let n = net("module m(input a, input b, output y); assign y = a & b; endmodule");
         assert_eq!(
@@ -3922,9 +3843,11 @@ mod tests {
     }
 
     fn touches_a_wire(l: &Label, n: &Net) -> bool {
-        n.wires
-            .iter()
-            .any(|w| w.pts.windows(2).any(|pr| seg_hit(pr[0], pr[1], l.rect())))
+        n.wires.iter().any(|w| {
+            w.pts
+                .windows(2)
+                .any(|pr| seg_hit(pr[0], pr[1], l.rect()))
+        })
     }
 
     /// A value written on the trace it names reads as a wire that changed shape, and the
@@ -3939,10 +3862,7 @@ mod tests {
              endmodule",
         );
         let labels = labels_everywhere(&n);
-        assert!(
-            !labels.is_empty(),
-            "this schematic has wide nets to write on"
-        );
+        assert!(!labels.is_empty(), "this schematic has wide nets to write on");
         for l in &labels {
             assert!(
                 !touches_a_wire(l, &n),
@@ -4151,53 +4071,6 @@ mod board_render_tests {
     /// of the signals in between -- has to miss the wires, the symbols, the sheet edge and
     /// each other. This is the shape from the bug report: a 4-bit counter whose `4'b0000`
     /// and `1` sat across the mux inputs and the feedback trace.
-    #[test]
-    fn zz_probe_labels() {
-        let sim = sim_of_source(COUNTER, "counter_with_reset");
-        let net = from_scope(&sim, sim.top, true, 0.0).expect("counter schematic");
-        eprintln!(
-            "sheet {:.0}x{:.0} nodes={} wires={}",
-            net.w,
-            net.h,
-            net.nodes.len(),
-            net.wires.len()
-        );
-        for (i, n) in net.nodes.iter().enumerate() {
-            eprintln!(
-                "node {i} {:?} {:?} bits={} rect=({:.0},{:.0},{:.0},{:.0}) out=({:.0},{:.0})",
-                n.kind,
-                n.label,
-                n.bits,
-                n.x,
-                n.y,
-                n.x + n.w,
-                n.y + n.h,
-                n.out_pin().0,
-                n.out_pin().1
-            );
-        }
-        for (i, w) in net.wires.iter().enumerate() {
-            let pts: Vec<String> = w
-                .pts
-                .iter()
-                .map(|p| format!("({:.0},{:.0})", p.0, p.1))
-                .collect();
-            eprintln!("wire {i} src={} {}", w.src, pts.join(" "));
-        }
-        let labels = place_labels(&net, &|_| {
-            Some(Live {
-                high: Some(true),
-                text: "4'b0000".into(),
-            })
-        });
-        for l in &labels {
-            eprintln!(
-                "label {} node={} at ({:.0},{:.0})",
-                l.text, l.node, l.x, l.y
-            );
-        }
-    }
-
     #[test]
     fn a_schematic_writes_its_numbers_beside_the_traces_not_across_them() {
         let sim = sim_of_source(COUNTER, "counter_with_reset");

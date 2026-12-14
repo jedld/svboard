@@ -13,20 +13,26 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
-- **The circuit board aims at a shape, not a column count.** A new
-  `layout.aspectRatio` setting (default `1.4`, range `0`–`10`) is the
-  width/height ratio the board aims for. A scope picks how many columns of
-  children the drawing gets by measuring the shape each count would produce
-  and keeping the one nearest the target — a row of tall chips draws in fewer
-  columns, a stack of wide chips in more — so a design that would otherwise
-  run tall and thin comes out square or a slightly wide rectangle. The aim
-  reaches the gate schematics too: a logic level that stacks higher than the
-  sheet is wide is split across columns, and a fold is only taken when the
-  sheet it actually measures comes out closer to the target than the unfolded
-  flow (candidates are shortlisted by a model of the sheet they would make,
-  then placed and re-measured), so the reshaping never hides its cost. `1.0`
-  is square, `1.6` a wide rectangle; `0` turns the aim off and keeps the old
-  count-only grid and one column per level.
+- **The circuit is drawn to a shape, not just a row.** A new
+  **Target Aspect Ratio** (`layout.aspectRatio`, default 1.4) says what shape
+  the board aims for, and both levels of placement work toward it. A scope
+  now picks the column count its children fill by measuring the box each
+  count would produce: a row of tall chips reflows into columns, a stack of
+  wide chips gets fewer, and a chain of three small instances that used to
+  draw as a wide strip stacks into a near-square grid. Gate schematics fold
+  the same way: a logic level that stacks taller than the drawing is wide
+  splits into several adjacent columns of related logic, so a summarized
+  60-signal chip stops being a 5,000-unit ribbon and lands near square. A
+  fold has to honestly beat the plain flow — candidate plans are shortlisted
+  by a model and the winner is measured on the placed sheet, because the
+  wire-pull of placement stretches a real fold more than any estimate
+  prices — so an already well-shaped schematic keeps its one column per
+  level, and the Logic detail window keeps the plain reading flow. `0`
+  turns the whole optimization off and keeps the old count-only grid.
+  Labels on a folded summary stopped freezing the screen too: placement now
+  files wire segments, symbols and written labels into a grid so each
+  candidate is scored against what lies near it, and a label that drifts
+  off the paper is slid back onto it.
 - **The Explorer says what git thinks of each file.** Every file row now
   carries the repository's verdict on the file *on disk*: a **green name with
   a `U`** is untracked, green with an **`A`** is new and staged, **amber with
