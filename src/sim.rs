@@ -10536,22 +10536,25 @@ enum MemTok {
 /// `z` and `?` are digits like any other, because a memory full of unknowns is a legitimate
 /// thing for a testbench to want.
 fn mem_tokens(text: &str, radix: u32) -> Vec<MemTok> {
-    let chars: Vec<char> = text.chars().collect();
+    // Byte-wise comment stripping: a Vec<char> would quadruple the footprint
+    // of a multi-GB .mem file (4 bytes per char), and the format is ASCII
+    // anyway — hex digits, '@' addresses, whitespace, // and /* */ comments.
+    let b = text.as_bytes();
     let mut clean = String::with_capacity(text.len());
     let mut i = 0usize;
-    while i < chars.len() {
-        if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
-            while i < chars.len() && chars[i] != '\n' {
+    while i < b.len() {
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
                 i += 1;
             }
-        } else if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+        } else if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
             i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
                 i += 1;
             }
-            i = (i + 2).min(chars.len());
+            i = (i + 2).min(b.len());
         } else {
-            clean.push(chars[i]);
+            clean.push(b[i] as char);
             i += 1;
         }
     }
