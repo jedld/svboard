@@ -53,3 +53,11 @@ similar = "3.2.1"
 # literal and operator result — so settle doesn't malloc/free per evaluation.
 smallvec = { version = "1", features = ["union"] }
 vte = "0.15.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"

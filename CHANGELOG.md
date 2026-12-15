@@ -11,6 +11,12 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ## [Unreleased]
 
+### Changed
+
+- **Release builds use thin LTO** (`lto = "thin"`, `codegen-units = 1`). A `[profile.profiling]`
+  target inherits release with `debug = "line-tables-only"` for callgrind without invalidating
+  the normal release cache — build with `cargo build --profile profiling`.
+
 ### Added
 
 - **Zoomed-out boards become block diagrams.** When child instances are too

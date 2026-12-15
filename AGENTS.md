@@ -17,7 +17,8 @@ drives Python testbenches through an in-process bridge.
 
 ```sh
 cargo build                 # debug build
-cargo build --release       # release build (what `make` does)
+cargo build --release       # release build (what `make` does; thin LTO, codegen-units = 1)
+cargo build --profile profiling   # release + line tables, for callgrind (PERFORMANCE_PLAN.md)
 cargo test                  # unit tests (no GUI required)
 cargo run -- examples/examples.f
 ./run.sh                    # self-building launcher used by the desktop entry
