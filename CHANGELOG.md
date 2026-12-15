@@ -114,6 +114,14 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Changed
 
+- **Heavy UI work leaves the frame.** Opening a design, fetching a git
+  baseline for the gutter, re-parsing for syntax squiggles, and walking the
+  project for go-to-definition used to run on the UI thread and stall the
+  window (hundreds of milliseconds on PicoRV32, longer on bigger designs).
+  Each now runs on a worker with a generation number so a late answer for an
+  older request is dropped; the previous board stays until a load finishes,
+  and the gutter stays empty until git answers. `Sim` is `Send` (`Arc` for
+  process bodies) so elaboration can move off-thread.
 - **The source editor stops rebuilding every frame.** A quiet pane used to
   re-tokenize the whole buffer into a fresh `LayoutJob`, clone the text for
   the fold projection, and clone the diagnostic list on every paint — sixty

@@ -325,7 +325,7 @@ pub struct Scope {
     pub ffs: Vec<Always>,
     pub combs: Vec<Always>,
     /// Runtime copies of `combs` bodies for the settle loop (see `assigns_rt`).
-    pub comb_bodies_rt: Vec<std::rc::Rc<Stmt>>,
+    pub comb_bodies_rt: Vec<std::sync::Arc<Stmt>>,
     /// Which stored signals each `combs` entry reads, worked out once at elaboration — parallel
     /// to `combs` by index. `None` means the walk could not account for a name the body reads,
     /// and such a process runs on every settle pass the way every level-sensitive process used
@@ -530,9 +530,10 @@ pub struct Sim {
     /// of every half cycle, which dominated simulation of a design with a large
     /// always block.
     ff_events: Vec<Vec<Vec<FFEvent>>>,
-    /// The same process bodies behind an Rc, so firing a process costs a
-    /// reference count rather than a deep clone of its statement tree.
-    ff_bodies: Vec<Vec<std::rc::Rc<Stmt>>>,
+    /// The same process bodies behind an `Arc`, so firing a process costs a
+    /// reference count rather than a deep clone of its statement tree — and
+    /// the whole `Sim` stays `Send` for background load / parked ticks.
+    ff_bodies: Vec<Vec<std::sync::Arc<Stmt>>>,
     /// Parallel to `ff_bodies`: whether that process can suspend on a delay
     /// (`timescale` present and a suspending `#` / NBA in the body). Computed
     /// once in `ff_table` so a large `always @(posedge clk)` is not walked on
@@ -2316,7 +2317,7 @@ impl Sim {
             return;
         }
         let body = match self.scopes[s].comb_bodies_rt.get(i) {
-            Some(b) => std::rc::Rc::clone(b),
+            Some(b) => std::sync::Arc::clone(b),
             None => return,
         };
         self.comb_runs += 1;
@@ -2370,7 +2371,7 @@ impl Sim {
                 .map(|body| {
                     let mut locals = std::collections::BTreeSet::new();
                     Self::block_locals(body, &mut locals);
-                    std::rc::Rc::new(self.lower_stmt(body, sid, &locals))
+                    std::sync::Arc::new(self.lower_stmt(body, sid, &locals))
                 })
                 .collect();
         }
@@ -6900,14 +6901,14 @@ impl Sim {
             return;
         }
         let mut events: Vec<Vec<Vec<FFEvent>>> = Vec::new();
-        let mut bodies: Vec<Vec<std::rc::Rc<Stmt>>> = Vec::new();
+        let mut bodies: Vec<Vec<std::sync::Arc<Stmt>>> = Vec::new();
         let mut suspends: Vec<Vec<bool>> = Vec::new();
         let mut bases: Vec<Vec<usize>> = Vec::new();
         let mut next_base = 0usize;
         for (s, scope) in self.scopes.iter().enumerate() {
             let env = self.mk_env(s);
             let mut per_ff: Vec<Vec<FFEvent>> = Vec::new();
-            let mut per_bodies: Vec<std::rc::Rc<Stmt>> = Vec::new();
+            let mut per_bodies: Vec<std::sync::Arc<Stmt>> = Vec::new();
             let mut per_suspends: Vec<bool> = Vec::new();
             let mut per_bases: Vec<usize> = Vec::new();
             let can_suspend = scope.timescale.is_some();
@@ -6946,7 +6947,7 @@ impl Sim {
                 per_suspends.push(can_suspend && Self::has_suspending_delay(&a.body));
                 let mut locals = std::collections::BTreeSet::new();
                 Self::block_locals(&a.body, &mut locals);
-                per_bodies.push(std::rc::Rc::new(self.lower_stmt(&a.body, s, &locals)));
+                per_bodies.push(std::sync::Arc::new(self.lower_stmt(&a.body, s, &locals)));
             }
             events.push(per_ff);
             bodies.push(per_bodies);
@@ -7426,6 +7427,13 @@ impl Sim {
 mod tests {
     use super::*;
     use crate::{lexer, parser};
+
+    #[test]
+    fn sim_and_layout_are_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Sim>();
+        assert_send::<crate::layout::Layout>();
+    }
 
     fn sim_for(src: &str) -> Sim {
         let toks = lexer::tokenize(src);

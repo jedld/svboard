@@ -746,6 +746,20 @@ struct App {
     load_diags: Vec<(String, diag::Diag)>,
     // pristine git baseline per path (None = untracked / not a repo)
     git_baseline: std::collections::HashMap<String, Option<String>>,
+    /// In-flight `git::baseline` fetches: path → answer channel. The gutter
+    /// stays empty until the worker replies (phase 4.7).
+    git_base_jobs: std::collections::HashMap<String, std::sync::mpsc::Receiver<Option<String>>>,
+    /// In-flight `diag::check` runs: path → (wanted text hash, answer).
+    diag_jobs:
+        std::collections::HashMap<String, (u64, std::sync::mpsc::Receiver<Vec<diag::Diag>>)>,
+    /// Background project-index walk; late answers for an older generation drop.
+    index_job: Option<(u64, std::sync::mpsc::Receiver<IndexDelta>)>,
+    index_gen: u64,
+    /// Background design load; the old board stays until this answers.
+    load_job: Option<LoadJob>,
+    load_gen: u64,
+    /// Zoom and waveform state to restore after an async save-rebuild finishes.
+    board_refresh_pending: Option<BoardRefreshPending>,
     lay: Layout,
     gate_detail: Option<GateDetail>,
     cam: Vec2,
@@ -1115,6 +1129,13 @@ impl App {
             diag_cache: Default::default(),
             load_diags: Vec::new(),
             git_baseline: Default::default(),
+            git_base_jobs: Default::default(),
+            diag_jobs: Default::default(),
+            index_job: None,
+            index_gen: 0,
+            load_job: None,
+            load_gen: 0,
+            board_refresh_pending: None,
             cam: Vec2::new(20.0, 20.0),
             zoom: 1.0,
             files: Vec::new(),
@@ -1333,6 +1354,20 @@ impl App {
     }
 
     fn load_file(&mut self, path: &str) {
+        self.begin_load_file(path);
+        // Headless `--check` / startup / tests need the design before they
+        // continue. Interactive GUI paths call `load_file_bg` instead so
+        // `poll_load` can finish the job without freezing the window.
+        let _ = self.wait_load();
+    }
+
+    /// Start a design load without waiting — for menu / welcome / reload while
+    /// the window is already up.
+    fn load_file_bg(&mut self, path: &str) {
+        self.begin_load_file(path);
+    }
+
+    fn begin_load_file(&mut self, path: &str) {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) => {
@@ -1361,7 +1396,7 @@ impl App {
                 }
             }
         }
-        self.load_files(&files, path);
+        self.start_load(&files, path);
     }
 
     /// The dotted path of the scope the board is inside (`top.u_core`), which is
@@ -1395,34 +1430,138 @@ impl App {
         })
     }
 
-    /// Parse + elaborate; a panic in the front end becomes an error so a bad
-    /// file never takes the app down or clobbers the current design. True when
-    /// the design on screen is the new one — false means the old board is still
-    /// there, with the failure in `load_error`.
+    /// Parse + elaborate. Starts a worker (phase 4.7) so the UI thread is not
+    /// blocked; unit tests and other sync callers wait for the answer via
+    /// `wait_load`. True when the design on screen is the new one — false means
+    /// the old board is still there, with the failure in `load_error`.
     fn load_files(&mut self, files_in: &[String], path: &str) -> bool {
-        // the design's source list just changed: re-index next frame
+        self.start_load(files_in, path);
+        self.wait_load()
+    }
+
+    /// Kick off a background load; the previous board stays until `poll_load`
+    /// (or `wait_load`) installs the result.
+    fn start_load(&mut self, files_in: &[String], path: &str) {
         self.hdl_index_at = 0.0;
+        self.load_gen = self.load_gen.wrapping_add(1);
+        let want = self.load_gen;
+        if let Some(prev) = self.load_job.take() {
+            // abandon: drop the receiver; the worker finishes into a closed channel
+            drop(prev);
+        }
         let files: Vec<String> = files_in.to_vec();
-        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            Self::build_design(&files, path)
-        }));
-        match built {
-            Ok(Ok((sim, top))) => {
-                self.load_error = None;
-                self.install_design(sim, top, &files, path);
-                true
-            }
-            Ok(Err(e)) => {
+        let files_diag = files.clone();
+        let path_owned = path.to_string();
+        let params = self.params.clone();
+        self.status = format!("loading {}…", short_name(path));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match Self::build_design(&files, &path_owned) {
+                    Ok((sim, top)) => match std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| layout::build_layout(&sim, &params)),
+                    ) {
+                        Ok(lay) => {
+                            let diags = Self::diagnose(&files);
+                            LoadOutcome::Ok {
+                                sim,
+                                lay,
+                                top,
+                                files,
+                                diags,
+                            }
+                        }
+                        Err(_) => LoadOutcome::Err {
+                            msg: format!("cannot lay out {}", path_owned),
+                            diags: Self::diagnose(&files),
+                        },
+                    },
+                    Err(msg) => LoadOutcome::Err {
+                        diags: Self::diagnose(&files),
+                        msg,
+                    },
+                }
+            }));
+            let out = match outcome {
+                Ok(o) => o,
+                Err(_) => LoadOutcome::Err {
+                    msg: format!(
+                        "cannot elaborate {}: invalid or unsupported source",
+                        path_owned
+                    ),
+                    diags: Self::diagnose(&files_diag),
+                },
+            };
+            let _ = tx.send(out);
+        });
+        self.load_job = Some(LoadJob {
+            wanted: want,
+            path: path.to_string(),
+            rx,
+        });
+    }
+
+    /// Block until the in-flight load answers (tests / sync callers).
+    fn wait_load(&mut self) -> bool {
+        let Some(job) = self.load_job.take() else {
+            return self.loaded;
+        };
+        match job.rx.recv() {
+            Ok(out) if job.wanted == self.load_gen => self.apply_load(job.path, out),
+            Ok(_) => false, // superseded
+            Err(_) => {
+                let e = format!("cannot elaborate {}: load worker failed", job.path);
                 self.status = e.clone();
-                self.load_error = Some((path.to_string(), e));
-                self.load_diags = Self::diagnose(&files);
+                self.load_error = Some((job.path, e));
                 false
             }
-            Err(_) => {
-                let e = format!("cannot elaborate {}: invalid or unsupported source", path);
-                self.status = e.clone();
-                self.load_error = Some((path.to_string(), e));
-                self.load_diags = Self::diagnose(&files);
+        }
+    }
+
+    /// Take a finished load without blocking; request a repaint when one lands.
+    fn poll_load(&mut self) -> bool {
+        let Some(job) = self.load_job.take() else {
+            return false;
+        };
+        match job.rx.try_recv() {
+            Ok(out) => {
+                if job.wanted == self.load_gen {
+                    self.apply_load(job.path, out);
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.load_job = Some(job);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if job.wanted == self.load_gen {
+                    let e = format!("cannot elaborate {}: load worker failed", job.path);
+                    self.status = e.clone();
+                    self.load_error = Some((job.path, e));
+                }
+                true
+            }
+        }
+    }
+
+    fn apply_load(&mut self, path: String, out: LoadOutcome) -> bool {
+        match out {
+            LoadOutcome::Ok {
+                sim,
+                lay,
+                top,
+                files,
+                diags,
+            } => {
+                self.load_error = None;
+                self.install_built(sim, lay, top, &files, &path, diags);
+                true
+            }
+            LoadOutcome::Err { msg, diags } => {
+                self.status = msg.clone();
+                self.load_error = Some((path, msg));
+                self.load_diags = diags;
                 false
             }
         }
@@ -1637,8 +1776,23 @@ impl App {
                 return;
             }
         };
+        let diags = Self::diagnose(files);
+        self.install_built(sim, l, top, files, path, diags);
+    }
+
+    /// Install a design that was already elaborated and laid out (possibly on
+    /// a worker). Keeps the previous board until this is called.
+    fn install_built(
+        &mut self,
+        sim: Sim,
+        lay: Layout,
+        top: String,
+        files: &[String],
+        path: &str,
+        diags: Vec<(String, diag::Diag)>,
+    ) {
         self.parked.retain(|s| s.key != path);
-        self.load_diags = Self::diagnose(files);
+        self.load_diags = diags;
         if self.cur_key.as_deref() != Some(path) {
             if let Some(prev) = self.take_slot() {
                 self.parked.push(prev);
@@ -1665,7 +1819,7 @@ impl App {
                 );
             }
         }
-        self.lay = l;
+        self.lay = lay;
         self.gate_detail = None;
         self.focus = self.sim.top;
         self.path_chain = vec![self.sim.top];
@@ -1701,6 +1855,53 @@ impl App {
         self.reset_sim();
         self.need_fit = true;
         self.refresh_board_maps();
+        self.finish_board_refresh();
+    }
+
+    /// Put back zoom, drill-in and waveform rows after an async save-rebuild.
+    fn finish_board_refresh(&mut self) {
+        let Some(p) = self.board_refresh_pending.take() else {
+            return;
+        };
+        if self.cur_key.as_deref() != Some(p.path.as_str()) {
+            return;
+        }
+        self.need_fit = false;
+        self.zoom = p.zoom;
+        self.cam = p.cam;
+        if let Some(want) = p.drill
+            && let Some(sc) = self.sim.scopes.iter().position(|s| s.path == want)
+        {
+            let mut chain = vec![sc];
+            let mut cur = self.sim.scopes[sc].parent;
+            while cur != usize::MAX && cur != self.sim.top {
+                chain.push(cur);
+                cur = self.sim.scopes[cur].parent;
+            }
+            chain.push(self.sim.top);
+            chain.reverse();
+            self.path_chain = chain;
+            self.focus = sc;
+        }
+        if let Some(name) = p.sel
+            && let Some(loc) = self.loc_by_name(&name)
+        {
+            self.selected = Some(loc);
+            self.sel_name = name;
+        }
+        self.node_val.clear();
+        self.node_blink.clear();
+        self.live_cache = LiveCache::default();
+        self.label_cache = LabelCache::default();
+        self.pill_text = PillTextCache::default();
+        self.pill_cache = None;
+        if p.file.is_some() {
+            self.restore_waveforms(&p.live);
+        } else {
+            self.restore_waveforms(&p.views);
+        }
+        self.rate_mhz = p.rate_mhz;
+        self.running = p.running;
     }
 
     /// Recompute the Board panel's port mapping for the loaded design.
@@ -3238,6 +3439,8 @@ impl App {
             // made elsewhere are reflected in the gutter.
             self.gutter_cache.remove(path);
             self.git_baseline.remove(path);
+            self.git_base_jobs.remove(path);
+            self.diag_jobs.remove(path);
         }
         if !self.open_files.iter().any(|f| f == path) {
             self.open_files.push(path.to_string());
@@ -3477,11 +3680,13 @@ impl App {
                 ext,
                 gutter_cache,
                 git_baseline,
+                git_base_jobs,
                 sim,
                 index,
                 loaded,
                 fold_cache,
                 diag_cache,
+                diag_jobs,
                 follow_cache,
                 git_card,
                 status,
@@ -3515,12 +3720,14 @@ impl App {
                     &mut to_ops,
                     gutter_cache,
                     git_baseline,
+                    git_base_jobs,
                     sim,
                     index,
                     *loaded,
                     &mut goto_requests,
                     fold_cache,
                     diag_cache,
+                    diag_jobs,
                     follow_cache,
                     &self.editor_opts,
                     git_card,
@@ -3940,12 +4147,12 @@ impl App {
             Welcome::NewDesign => self.new_design_dialog(),
             Welcome::Recent(p) => self.open_folder(p),
             Welcome::Demo(f) => {
-                self.load_file(&f);
+                self.load_file_bg(&f);
                 if let Some(dir) = std::path::Path::new(&f).parent() {
                     self.set_root(dir.to_path_buf());
                 }
                 self.center_on_board();
-                self.status = format!("loaded {f} — press Space to run, → to step");
+                self.status = format!("loading {f}…");
             }
         }
     }
@@ -4068,6 +4275,8 @@ impl App {
                 self.dirty_since.remove(path);
                 self.gutter_cache.remove(path);
                 self.git_baseline.remove(path);
+                self.git_base_jobs.remove(path);
+                self.diag_jobs.remove(path);
                 self.status = format!("saved {}", short_name(path));
                 self.ext.note_saved(path);
                 if self.cfg.is_settings_path(path) {
@@ -4147,62 +4356,29 @@ impl App {
         } else {
             Vec::new()
         };
-        let (zoom, cam, running, rate) = (self.zoom, self.cam, self.running, self.rate_mhz);
         let sources = self.files.clone();
-
-        let rebuilt = if key.ends_with(".f") {
-            // a filelist may name different files now, so it is read again
-            self.load_file(&key);
-            self.cur_stamp.is_some() && self.cur_key.as_deref() == Some(key.as_str())
+        self.board_refresh_pending = Some(BoardRefreshPending {
+            path: key.clone(),
+            drill,
+            sel,
+            views,
+            file,
+            live,
+            zoom: self.zoom,
+            cam: self.cam,
+            running: self.running,
+            rate_mhz: self.rate_mhz,
+        });
+        if key.ends_with(".f") {
+            self.load_file_bg(&key);
         } else {
-            self.load_files(&sources, &key)
-        };
-        if !rebuilt {
-            return false;
+            self.start_load(&sources, &key);
         }
-        // the framing they set, not a fresh fit-to-window
-        self.need_fit = false;
-        self.zoom = zoom;
-        self.cam = cam;
-        // drill back into the scope they were inside, if it is still there
-        if let Some(want) = drill
-            && let Some(sc) = self.sim.scopes.iter().position(|s| s.path == want)
+        #[cfg(test)]
         {
-            let mut chain = vec![sc];
-            let mut cur = self.sim.scopes[sc].parent;
-            while cur != usize::MAX && cur != self.sim.top {
-                chain.push(cur);
-                cur = self.sim.scopes[cur].parent;
-            }
-            chain.push(self.sim.top);
-            chain.reverse();
-            self.path_chain = chain;
-            self.focus = sc;
+            return self.wait_load();
         }
-        if let Some(name) = sel
-            && let Some(loc) = self.loc_by_name(&name)
-        {
-            self.selected = Some(loc);
-            self.sel_name = name;
-        }
-        // the flip-flop blink trackers still hold the old model's values, which
-        // would flash a ring for a change that happened in a design no longer here
-        self.node_val.clear();
-        self.node_blink.clear();
-        self.live_cache = LiveCache::default();
-        self.label_cache = LabelCache::default();
-        self.pill_text = PillTextCache::default();
-        self.pill_cache = None;
-        if file.is_some() {
-            self.restore_waveforms(&live);
-        } else {
-            self.restore_waveforms(&views);
-        }
-        // a design that was stepping keeps stepping: the edit is now part of the
-        // run the person is watching
-        self.rate_mhz = rate;
-        self.running = running;
-        true
+        false
     }
 
     fn save_all(&mut self) {
@@ -4215,7 +4391,7 @@ impl App {
         if let Some(t) = self.active_tab.clone() {
             if t.ends_with(".sv") || t.ends_with(".v") || t.ends_with(".f") {
                 self.save_all();
-                self.load_file(&t);
+                self.load_file_bg(&t);
             }
         }
     }
@@ -4823,7 +4999,7 @@ impl App {
             }
             return;
         }
-        self.load_file(&ps);
+        self.load_file_bg(&ps);
         self.center_on_board();
         if let Some(r) = self.project_root.clone() {
             session::push_recent(&r, &self.files.clone());
@@ -4862,14 +5038,14 @@ impl App {
             self.set_root(dir.to_path_buf());
         }
         self.open_file_tab(&name);
-        self.load_file(&name);
+        self.load_file_bg(&name);
         self.center_on_board();
         if let Some(r) = self.project_root.clone() {
             session::push_recent(&r, &self.files.clone());
             self.refresh_recents();
         }
         self.status = format!(
-            "created {} — a module with clk, rst and a counter: press Space to run it",
+            "created {} — loading…",
             short_name(&name)
         );
     }
@@ -5550,8 +5726,14 @@ impl App {
     /// Nothing here re-reads the tree every frame: a file is read only when its mtime
     /// or size changed since the last pass, and the walk itself skips build output,
     /// dependencies and hidden folders (`files::hdls_under`), stopping at a cap so a
-    /// vendor checkout cannot stall the app.
+    /// vendor checkout cannot stall the app. The walk runs on a worker (phase 4.7);
+    /// `poll_index` applies the answer on the UI thread.
     fn index_project_files(&mut self) {
+        if self.index_job.is_some() {
+            return; // one walk at a time
+        }
+        self.index_gen = self.index_gen.wrapping_add(1);
+        let want = self.index_gen;
         let mut paths: Vec<String> = Vec::new();
         for f in &self.files {
             if files::is_hdl(f) && !paths.iter().any(|q| q == f) {
@@ -5567,38 +5749,140 @@ impl App {
                 }
             }
         }
-        for p in paths {
-            let Ok(md) = std::fs::metadata(&p) else {
-                self.disk_indexed.remove(&p);
-                continue;
-            };
-            // a 1 MiB generated or vendored file is not what a person is trying to
-            // jump to, and reading hundreds of them is not free
-            if md.len() > 1 << 20 {
-                continue;
-            }
-            let mtime = md.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            if self.index.knows(&p) && self.disk_indexed.get(&p) == Some(&(mtime, md.len())) {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&p) else {
-                continue;
-            };
-            self.index.set(&p, &text, editor::lang_of(&p));
-            self.disk_indexed.insert(p.clone(), (mtime, md.len()));
-        }
-        // a file that has left the project (deleted, moved out of the folder) leaves
-        // the index with it, so a follow cannot offer a jump to a path that is gone
-        let dead: Vec<String> = self
-            .disk_indexed
-            .keys()
-            .filter(|p| !std::path::Path::new(p).exists())
+        let known: std::collections::HashMap<String, (std::time::SystemTime, u64)> =
+            self.disk_indexed.clone();
+        let indexed: std::collections::HashSet<String> = paths
+            .iter()
+            .filter(|p| self.index.knows(p))
             .cloned()
             .collect();
-        for p in dead {
-            self.index.remove(&p);
-            self.disk_indexed.remove(&p);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut sets = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for p in &paths {
+                seen.insert(p.clone());
+                let Ok(md) = std::fs::metadata(p) else {
+                    continue;
+                };
+                if md.len() > 1 << 20 {
+                    continue;
+                }
+                let mtime = md.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                if indexed.contains(p) && known.get(p) == Some(&(mtime, md.len())) {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(p) else {
+                    continue;
+                };
+                sets.push((p.clone(), text, editor::lang_of(p), mtime, md.len()));
+            }
+            let removes: Vec<String> = known
+                .keys()
+                .filter(|p| !std::path::Path::new(p).exists())
+                .cloned()
+                .collect();
+            let _ = tx.send(IndexDelta { sets, removes });
+        });
+        self.index_job = Some((want, rx));
+        #[cfg(test)]
+        {
+            self.wait_index();
         }
+    }
+
+    fn wait_index(&mut self) {
+        let Some((want, rx)) = self.index_job.take() else {
+            return;
+        };
+        if let Ok(delta) = rx.recv()
+            && want == self.index_gen
+        {
+            for (p, text, lang, mtime, len) in delta.sets {
+                self.index.set(&p, &text, lang);
+                self.disk_indexed.insert(p, (mtime, len));
+            }
+            for p in delta.removes {
+                self.index.remove(&p);
+                self.disk_indexed.remove(&p);
+            }
+        }
+    }
+
+    fn poll_index(&mut self) -> bool {
+        let Some((want, rx)) = self.index_job.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(delta) => {
+                if want == self.index_gen {
+                    for (p, text, lang, mtime, len) in delta.sets {
+                        self.index.set(&p, &text, lang);
+                        self.disk_indexed.insert(p, (mtime, len));
+                    }
+                    for p in delta.removes {
+                        self.index.remove(&p);
+                        self.disk_indexed.remove(&p);
+                    }
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.index_job = Some((want, rx));
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => true,
+        }
+    }
+
+    fn poll_git_baselines(&mut self) -> bool {
+        let mut ready: Vec<(String, Option<String>)> = Vec::new();
+        let mut drop: Vec<String> = Vec::new();
+        for (path, rx) in &self.git_base_jobs {
+            match rx.try_recv() {
+                Ok(b) => ready.push((path.clone(), b)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    ready.push((path.clone(), None));
+                }
+            }
+        }
+        for (path, b) in ready.drain(..) {
+            self.gutter_cache.remove(&path);
+            self.git_baseline.insert(path.clone(), b);
+            drop.push(path);
+        }
+        for p in &drop {
+            self.git_base_jobs.remove(p);
+        }
+        !drop.is_empty()
+    }
+
+    fn poll_diag_jobs(&mut self, now: f64) -> bool {
+        let mut ready: Vec<(String, u64, Vec<diag::Diag>)> = Vec::new();
+        let mut drop: Vec<String> = Vec::new();
+        for (path, (hash, rx)) in &self.diag_jobs {
+            match rx.try_recv() {
+                Ok(d) => ready.push((path.clone(), *hash, d)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => drop.push(path.clone()),
+            }
+        }
+        for (path, hash, d) in ready.drain(..) {
+            let still = self
+                .src_cache
+                .get(&path)
+                .map(|t| editor::text_hash(t) == hash)
+                .unwrap_or(false);
+            if still {
+                self.diag_cache.insert(path.clone(), (hash, now, d));
+            }
+            drop.push(path);
+        }
+        for p in &drop {
+            self.diag_jobs.remove(p);
+        }
+        !drop.is_empty()
     }
 
     fn set_root(&mut self, p: std::path::PathBuf) {
@@ -5649,7 +5933,11 @@ impl App {
             self.status = format!("no .sv/.v files under {}", root.display());
             return;
         }
-        self.load_files(&files, &root.to_string_lossy());
+        self.start_load(&files, &root.to_string_lossy());
+        #[cfg(test)]
+        {
+            let _ = self.wait_load();
+        }
     }
 
     /// Folder new files are created in: the folder being browsed, else the project root.
@@ -5962,11 +6250,13 @@ impl App {
         remap_map(&mut self.dirty_since, old, new);
         remap_map(&mut self.gutter_cache, old, new);
         remap_map(&mut self.git_baseline, old, new);
+        remap_map(&mut self.git_base_jobs, old, new);
         // a card naming the old path points at a file that no longer has it
         if self.git_card.as_ref().is_some_and(|c| c.path == old) {
             self.git_card = None;
         }
         remap_map(&mut self.diag_cache, old, new);
+        remap_map(&mut self.diag_jobs, old, new);
         remap_map(&mut self.fold_cache, old, new);
         remap_set(&mut self.dirty, old, new);
         if let Some(set) = self.confirm_close.as_mut() {
@@ -7837,6 +8127,61 @@ struct SearchJob {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+fn _assert_send() {
+    fn f<T: Send>() {}
+    f::<Sim>();
+    f::<Layout>();
+}
+
+/// Files the background index walk wants applied on the UI thread.
+struct IndexDelta {
+    /// `(path, text, lang, mtime, size)` — `ProjectIndex::set` on each.
+    sets: Vec<(
+        String,
+        String,
+        editor::Lang,
+        std::time::SystemTime,
+        u64,
+    )>,
+    /// Paths that left the tree — `ProjectIndex::remove` on each.
+    removes: Vec<String>,
+}
+
+/// One background design load (phase 4.7).
+struct LoadJob {
+    wanted: u64,
+    path: String,
+    rx: std::sync::mpsc::Receiver<LoadOutcome>,
+}
+
+enum LoadOutcome {
+    Ok {
+        sim: Sim,
+        lay: Layout,
+        top: String,
+        files: Vec<String>,
+        diags: Vec<(String, diag::Diag)>,
+    },
+    Err {
+        msg: String,
+        diags: Vec<(String, diag::Diag)>,
+    },
+}
+
+/// What `refresh_board_render` stashes until a background rebuild lands.
+struct BoardRefreshPending {
+    path: String,
+    drill: Option<String>,
+    sel: Option<String>,
+    views: Vec<session::WaveView>,
+    file: Option<String>,
+    live: Vec<session::WaveView>,
+    zoom: f32,
+    cam: Vec2,
+    running: bool,
+    rate_mhz: f64,
+}
+
 /// Where a search's marks go on the circuit board for the camera as it stands now.
 /// Worked out before the board handles its clicks — a click on a callout box must not
 /// also be a click on the wire the box happens to float over — and drawn after the board
@@ -8351,12 +8696,14 @@ fn draw_leaf(
     to_ops: &mut Vec<(u32, TabOp)>,
     gutter_cache: &mut std::collections::HashMap<String, (u64, Option<git::Gutter>)>,
     git_baseline: &mut std::collections::HashMap<String, Option<String>>,
+    git_base_jobs: &mut std::collections::HashMap<String, std::sync::mpsc::Receiver<Option<String>>>,
     sim: &sim::Sim,
     index: &mut index::ProjectIndex,
     loaded: bool,
     goto_requests: &mut Vec<(String, usize)>,
     fold_cache: &mut std::collections::HashMap<String, std::collections::BTreeSet<usize>>,
     diag_cache: &mut std::collections::HashMap<String, (u64, f64, Vec<diag::Diag>)>,
+    diag_jobs: &mut std::collections::HashMap<String, (u64, std::sync::mpsc::Receiver<Vec<diag::Diag>>)>,
     follow_cache: &mut std::collections::HashMap<String, (u64, u64, Vec<index::Follow>)>,
     editor_opts: &editor::Opts,
     git_card: &mut Option<GitCard>,
@@ -8589,17 +8936,18 @@ fn draw_leaf(
         && *ch == h
     {
         // markers already up to date; just borrow the cached gutter
-    } else {
-        // (re)compute baseline + diff for this text
-        let base = if let Some(b) = git_baseline.get(&t) {
-            b.clone()
-        } else {
-            let b = git::baseline(Path::new(&t));
-            git_baseline.insert(t.clone(), b.clone());
-            b
-        };
-        let g = base.map(|b| git::gutter(&b, text));
+    } else if let Some(b) = git_baseline.get(&t) {
+        // Baseline is ready — diff against the buffer on this thread (cheap).
+        let g = b.as_ref().map(|base| git::gutter(base, text));
         gutter_cache.insert(t.clone(), (h, g));
+    } else if !git_base_jobs.contains_key(&t) {
+        // First open: ask a worker for `git show`. No gutter until it answers.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = t.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(git::baseline(Path::new(&p)));
+        });
+        git_base_jobs.insert(t.clone(), rx);
     }
     let gptr = gutter_cache.get(&t).and_then(|(_, g)| g.as_ref());
 
@@ -8612,7 +8960,7 @@ fn draw_leaf(
     // Syntax diagnostics of the buffer on screen. The front end is re-run when
     // the text changed *and* the last edit was a moment ago, so typing on a big
     // file stays smooth while the squiggles still follow the edits (a short,
-    // slightly stale set is far better than none).
+    // slightly stale set is far better than none). Parsing runs on a worker.
     let now = ctx.input(|i| i.time);
     if diag::checker(lang).is_some()
         && match diag_cache.get(&t) {
@@ -8620,8 +8968,16 @@ fn draw_leaf(
             None => true,
         }
     {
-        let d = diag::check(&t, text);
-        diag_cache.insert(t.clone(), (h, now, d));
+        let inflight = diag_jobs.get(&t).map(|(wh, _)| *wh == h).unwrap_or(false);
+        if !inflight {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let path = t.clone();
+            let body = text.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(diag::check(&path, &body));
+            });
+            diag_jobs.insert(t.clone(), (h, rx));
+        }
     }
     let empty_diags: &[diag::Diag] = &[];
     let diags = diag_cache
@@ -10592,8 +10948,26 @@ impl eframe::App for App {
             self.run_search();
         }
 
+        // ---- background git / diag / index / load (phase 4.7) ----
+        if self.poll_git_baselines() {
+            ctx.request_repaint();
+        }
+        if self.poll_load() {
+            ctx.request_repaint();
+        }
+        if self.load_job.is_some() {
+            ctx.request_repaint();
+        }
+        if self.poll_index() {
+            ctx.request_repaint();
+        }
+
         // ---- autosave: focus / window / delay triggers ----
         let now = ctx.input(|i| i.time);
+
+        if self.poll_diag_jobs(now) {
+            ctx.request_repaint();
+        }
 
         // ---- the declaration index behind follow-a-declaration (Ctrl+Click) ----
         // The design's sources and the project's own HDL files stay indexed, so a
@@ -11220,7 +11594,7 @@ impl eframe::App for App {
                     {
                         if let Some(f) = self.files.first().cloned() {
                             self.src_cache.clear();
-                            self.load_file(&f);
+                            self.load_file_bg(&f);
                         }
                     }
                     // one-click FPGA compile / deploy for the selected board
@@ -16962,6 +17336,18 @@ mod gate_detail_tests {
         panic!("the search never finished");
     }
 
+    /// The index walk runs on a worker like search; tests wait the same way.
+    fn drain_index(app: &mut App) {
+        for _ in 0..600 {
+            app.poll_index();
+            if app.index_job.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("the index walk never finished");
+    }
+
     /// The search view of the left dock, driven headlessly the way the Explorer harness
     /// drives the tree.
     struct SearchPanel<'a> {
@@ -20428,6 +20814,7 @@ mod gate_detail_tests {
         );
         // the same pass the frame runs every couple of seconds
         a.index_project_files();
+        drain_index(&mut a);
         assert!(
             a.index.knows(&cs),
             "counter.sv was never opened, and is indexed anyway"
@@ -20503,6 +20890,7 @@ mod gate_detail_tests {
         a.open_file_tab(&tops);
         a.center = Center::Source;
         a.index_project_files();
+        drain_index(&mut a);
         let col = a.th.accent.gamma_multiply(0.72);
         let ctx = Context::default();
         let run = |a: &mut App, ctrl: bool| -> egui::FullOutput {
@@ -20583,6 +20971,7 @@ mod gate_detail_tests {
             a.status
         );
         a.index_project_files();
+        drain_index(&mut a);
 
         // the chip for the instance, aimed at the middle of its box
         let chip = a
