@@ -2658,22 +2658,37 @@ fn label_places(net: &Net, node: usize, w: f32, h: f32) -> Vec<(f32, f32)> {
 /// already-written labels, reachable by the cells their bounds cross. Scoring
 /// every candidate against every trace is fine on a hand-sized schematic and a
 /// frozen screen on a summarized one (a folded summary draws a thousand traces).
+/// Dense `cells` indexed by sheet size — no SipHash per cell, no alloc per query.
 struct Buckets {
     step: f32,
+    cols: i32,
+    rows: i32,
     rect: Vec<Rect>,
-    cells: HashMap<(i32, i32), Vec<u32>>,
+    cells: Vec<Vec<u32>>,
     seen: Vec<u32>,
     stamp: u32,
 }
 
 impl Buckets {
-    fn new(step: f32) -> Self {
+    fn new(step: f32, sheet_w: f32, sheet_h: f32) -> Self {
+        let cols = ((sheet_w.max(1.0) / step).ceil() as i32).max(1) + 1;
+        let rows = ((sheet_h.max(1.0) / step).ceil() as i32).max(1) + 1;
         Buckets {
             step,
+            cols,
+            rows,
             rect: Vec::new(),
-            cells: HashMap::new(),
+            cells: vec![Vec::new(); (cols * rows) as usize],
             seen: Vec::new(),
             stamp: 0,
+        }
+    }
+
+    fn cell_ix(&self, cx: i32, cy: i32) -> Option<usize> {
+        if cx < 0 || cy < 0 || cx >= self.cols || cy >= self.rows {
+            None
+        } else {
+            Some((cy * self.cols + cx) as usize)
         }
     }
 
@@ -2681,20 +2696,39 @@ impl Buckets {
         let id = self.rect.len() as u32;
         self.rect.push(r);
         self.seen.push(0);
-        for cx in (r.0 / self.step) as i32..=(r.2 / self.step) as i32 {
-            for cy in (r.1 / self.step) as i32..=(r.3 / self.step) as i32 {
-                self.cells.entry((cx, cy)).or_default().push(id);
+        let cx0 = (r.0 / self.step) as i32;
+        let cx1 = (r.2 / self.step) as i32;
+        let cy0 = (r.1 / self.step) as i32;
+        let cy1 = (r.3 / self.step) as i32;
+        for cx in cx0..=cx1 {
+            for cy in cy0..=cy1 {
+                if let Some(i) = self.cell_ix(cx, cy) {
+                    self.cells[i].push(id);
+                }
             }
         }
     }
 
     /// The bounds of everything that could touch `q`, each item at most once.
-    fn near(&mut self, q: Rect) -> Vec<Rect> {
-        self.stamp += 1;
-        let mut out = Vec::new();
-        for cx in (q.0 / self.step) as i32..=(q.2 / self.step) as i32 {
-            for cy in (q.1 / self.step) as i32..=(q.3 / self.step) as i32 {
-                for &id in self.cells.get(&(cx, cy)).into_iter().flatten() {
+    /// Clears and fills `out` so the caller owns the buffer across queries.
+    fn near_into(&mut self, q: Rect, out: &mut Vec<Rect>) {
+        out.clear();
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            // wrap: every `seen` slot looks "current" if left at 0
+            self.seen.fill(0);
+            self.stamp = 1;
+        }
+        let cx0 = (q.0 / self.step) as i32;
+        let cx1 = (q.2 / self.step) as i32;
+        let cy0 = (q.1 / self.step) as i32;
+        let cy1 = (q.3 / self.step) as i32;
+        for cx in cx0..=cx1 {
+            for cy in cy0..=cy1 {
+                let Some(i) = self.cell_ix(cx, cy) else {
+                    continue;
+                };
+                for &id in &self.cells[i] {
                     if self.seen[id as usize] != self.stamp {
                         self.seen[id as usize] = self.stamp;
                         out.push(self.rect[id as usize]);
@@ -2702,7 +2736,6 @@ impl Buckets {
                 }
             }
         }
-        out
     }
 }
 
@@ -2758,18 +2791,20 @@ pub fn label_wants(net: &Net, live: &dyn Fn(usize) -> Option<Live>) -> Vec<(usiz
 pub fn place_label_slots(net: &Net, want: &[LabelWant]) -> Vec<(usize, LabelSlot)> {
     // Everything a candidate label could lie on, filed into a grid so each
     // candidate is scored against what lies near it, not against the whole net.
-    let mut wg = Buckets::new(64.0);
+    let step = 64.0;
+    let mut wg = Buckets::new(step, net.w, net.h);
     for wr in &net.wires {
         for pr in wr.pts.windows(2) {
             let (a, b) = (pr[0], pr[1]);
             wg.push((a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)));
         }
     }
-    let mut ng = Buckets::new(64.0);
+    let mut ng = Buckets::new(step, net.w, net.h);
     for m in &net.nodes {
         ng.push(node_rect(m));
     }
-    let mut lg = Buckets::new(64.0);
+    let mut lg = Buckets::new(step, net.w, net.h);
+    let mut scratch: Vec<Rect> = Vec::new();
     let mut out: Vec<(usize, LabelSlot)> = Vec::new();
     for (wi, &(node, chars, _value)) in want.iter().enumerate() {
         let (w, h) = (chars as f32 * 4.6 + 6.0, 11.0);
@@ -2784,17 +2819,20 @@ pub fn place_label_slots(net: &Net, want: &[LabelWant]) -> Vec<(usize, LabelSlot
             let r = (cx - w * 0.5, cy - h * 0.5, cx + w * 0.5, cy + h * 0.5);
             let mut cost = 0.0f32;
             let qr = grow(r, 1.0);
-            for s in wg.near(qr) {
+            wg.near_into(qr, &mut scratch);
+            for &s in &scratch {
                 if seg_hit((s.0, s.1), (s.2, s.3), qr) {
                     cost += ON_TRACE;
                 }
             }
-            for m in ng.near(r) {
+            ng.near_into(r, &mut scratch);
+            for &m in &scratch {
                 if hit(r, m) {
                     cost += ON_SYMBOL;
                 }
             }
-            for lr in lg.near(r) {
+            lg.near_into(r, &mut scratch);
+            for &lr in &scratch {
                 if hit(r, lr) {
                     cost += ON_LABEL;
                 }
@@ -2803,12 +2841,9 @@ pub fn place_label_slots(net: &Net, want: &[LabelWant]) -> Vec<(usize, LabelSlot
                 cost += OFF_SHEET;
             }
             // a label nobody could connect to a wire is a footnote on an empty corner
-            let beside = {
-                let gr = grow(r, 4.0);
-                wg.near(gr)
-                    .iter()
-                    .any(|s| seg_hit((s.0, s.1), (s.2, s.3), gr))
-            };
+            let gr = grow(r, 4.0);
+            wg.near_into(gr, &mut scratch);
+            let beside = scratch.iter().any(|s| seg_hit((s.0, s.1), (s.2, s.3), gr));
             if !beside {
                 cost += ORPHAN;
             }

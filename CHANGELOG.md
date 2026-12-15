@@ -114,6 +114,11 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Changed
 
+- **Gate label spatial queries skip the hash map.** Label placement filed
+  obstacles into a `HashMap` cell grid and allocated a new neighbour list on
+  every candidate score. The grid is now a dense `Vec` sized to the sheet, and
+  queries reuse one caller-owned buffer — same geometry, less work on large
+  schematics and `--export`.
 - **Gate label placement is cached by digit count.** Scoring every value and
   signal-name label against wires and symbols used to run on every frame (and
   dominated `--export`). Placement now depends only on net geometry and each
