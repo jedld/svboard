@@ -114,6 +114,11 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Changed
 
+- **Parked designs tick side by side.** Background tabs that are still running
+  used to advance one after another on the UI thread, so two running designs
+  paid twice the frame budget in series. When two or more are running they now
+  share a `thread::scope` (a single runner stays inline); each keeps its own
+  per-frame step budget.
 - **Heavy UI work leaves the frame.** Opening a design, fetching a git
   baseline for the gutter, re-parsing for syntax squiggles, and walking the
   project for go-to-definition used to run on the UI thread and stall the

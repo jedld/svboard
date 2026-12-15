@@ -365,6 +365,34 @@ impl SimSlot {
     }
 }
 
+/// Advance every running parked slot by `dt` seconds of wall time.
+/// One runner stays on this thread (spawn cost is not worth it); two or more
+/// share a `thread::scope` so their frame budgets overlap in wall time.
+fn tick_parked_slots(parked: &mut [SimSlot], dt: f64) {
+    let n = parked.iter().filter(|p| p.running).count();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        if let Some(s) = parked.iter_mut().find(|p| p.running) {
+            s.tick(dt);
+        }
+        return;
+    }
+    // `split_first_mut` gives each scoped thread a disjoint `&mut SimSlot`;
+    // a filtered `iter_mut` does not always prove that to the borrow checker
+    // (and can silently under-tick if the spawn capture goes wrong).
+    std::thread::scope(|scope| {
+        let mut rest = parked;
+        while let Some((slot, next)) = rest.split_first_mut() {
+            rest = next;
+            if slot.running {
+                scope.spawn(|| slot.tick(dt));
+            }
+        }
+    });
+}
+
 /// Wall-time budget for simulation work inside one UI frame (half of 60 Hz).
 const SIM_FRAME_BUDGET: Duration = Duration::from_millis(8);
 /// Cap on accumulated simulated-clock debt (seconds). Without this, a stall
@@ -11023,12 +11051,8 @@ impl eframe::App for App {
         }
         {
             let dt = ctx.input(|i| i.stable_dt) as f64;
-            let mut bg = false;
-            for s in &mut self.parked {
-                s.tick(dt);
-                bg |= s.running;
-            }
-            if bg {
+            tick_parked_slots(&mut self.parked, dt);
+            if self.parked.iter().any(|s| s.running) {
                 ctx.request_repaint();
             }
         }
@@ -16698,6 +16722,53 @@ mod gate_detail_tests {
         app.step_cycle();
         assert!(app.status.contains("invalid clock rate"));
         assert_eq!(app.sim.time_ns(), 0.0);
+    }
+
+
+
+    #[test]
+    fn two_parked_running_slots_advance_together() {
+        let mk = |name: &str| {
+            let source = format!(
+                "module {name}(input clk, output reg q); always @(posedge clk) q <= ~q; endmodule"
+            );
+            let design =
+                parser::Parser::new(lexer::tokenize(&source), &format!("{name}.sv")).parse_design();
+            let mut sim = Sim::new(design);
+            sim.build(name);
+            SimSlot {
+                key: name.into(),
+                stamp: None,
+                sim,
+                lay: Layout::default(),
+                files: vec![],
+                running: true,
+                rate_mhz: 100.0,
+                acc: 0.0,
+                selected: None,
+                sel_name: String::new(),
+                watches: vec![],
+                wave_file: None,
+                wave_live: vec![],
+                node_val: Default::default(),
+                node_blink: Default::default(),
+                focus: 0,
+                path_chain: vec![],
+                cam: Vec2::ZERO,
+                zoom: 1.0,
+            }
+        };
+        let mut parked = vec![mk("a"), mk("b")];
+        // One runner stays on this thread.
+        parked[1].running = false;
+        tick_parked_slots(&mut parked, 0.01); // one full period → one cycle
+        assert_eq!(parked[0].sim.cycles, 1);
+        assert_eq!(parked[1].sim.cycles, 0);
+        // Two runners share a scope; each still gets a full frame budget.
+        parked[1].running = true;
+        tick_parked_slots(&mut parked, 0.01);
+        assert_eq!(parked[0].sim.cycles, 2);
+        assert_eq!(parked[1].sim.cycles, 1);
     }
 
     #[test]
