@@ -114,6 +114,11 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Changed
 
+- **Port pills skip off-screen pins.** Every port of the board used to be
+  read, formatted and measured each frame before placement. Pills are now
+  built only for pins in the visible world (grown by the widest-pill
+  estimate) whose scope is large enough for LOD, and the formatted rows are
+  reused until `Sim::generation` or the layout/column budget changes.
 - **Gate label spatial queries skip the hash map.** Label placement filed
   obstacles into a `HashMap` cell grid and allocated a new neighbour list on
   every candidate score. The grid is now a dense `Vec` sized to the sheet, and

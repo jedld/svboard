@@ -824,6 +824,10 @@ struct App {
     /// A frame that only moves the camera, or ticks a value whose digits are the same
     /// length, asks the same question and gets the same answer.
     pill_cache: Option<(u64, Vec<PortPill>)>,
+    /// Per-port formatted rows, reused while `Sim::generation` (and the layout /
+    /// column budget) stay put — formatting every port every frame was the cost
+    /// before placement even ran.
+    pill_text: PillTextCache,
     hover_gate_wire: Option<(usize, usize)>,
     /// Canvas hover targets for the kind-of-component tooltip: a gate symbol
     /// (scope, node index) or a module/gen box (scope).
@@ -1145,6 +1149,7 @@ impl App {
             file_flags: Default::default(),
             probe_left: 0,
             pill_cache: None,
+            pill_text: PillTextCache::default(),
             hover_gate_wire: None,
             hover_gate: None,
             hover_box: None,
@@ -1528,6 +1533,8 @@ impl App {
         };
         self.live_cache = LiveCache::default();
         self.label_cache = LabelCache::default();
+        self.pill_text = PillTextCache::default();
+        self.pill_cache = None;
         Some(slot)
     }
 
@@ -1553,6 +1560,8 @@ impl App {
         self.node_blink.clear();
         self.live_cache = LiveCache::default();
         self.label_cache = LabelCache::default();
+        self.pill_text = PillTextCache::default();
+        self.pill_cache = None;
         self.focus = s.focus;
         self.path_chain = s.path_chain;
         self.cam = s.cam;
@@ -1713,6 +1722,8 @@ impl App {
         self.node_blink.clear();
         self.live_cache = LiveCache::default();
         self.label_cache = LabelCache::default();
+        self.pill_text = PillTextCache::default();
+        self.pill_cache = None;
         if self.focus != usize::MAX
             && self.focus != self.sim.top
             && self.focus < self.sim.scopes.len()
@@ -1908,6 +1919,8 @@ impl App {
         self.node_blink.clear();
         self.live_cache = LiveCache::default();
         self.label_cache = LabelCache::default();
+        self.pill_text = PillTextCache::default();
+        self.pill_cache = None;
     }
 
     // ---------- the state of the design: take it, and come back to it ----------
@@ -2000,6 +2013,8 @@ impl App {
         self.node_blink.clear();
         self.live_cache = LiveCache::default();
         self.label_cache = LabelCache::default();
+        self.pill_text = PillTextCache::default();
+        self.pill_cache = None;
         for w in &mut self.watches {
             w.rewind_to(rep.time_fs);
         }
@@ -4176,6 +4191,8 @@ impl App {
         self.node_blink.clear();
         self.live_cache = LiveCache::default();
         self.label_cache = LabelCache::default();
+        self.pill_text = PillTextCache::default();
+        self.pill_cache = None;
         if file.is_some() {
             self.restore_waveforms(&live);
         } else {
@@ -10421,6 +10438,89 @@ struct PortPill {
     is_out: bool,
 }
 
+/// Name + value lines for one port pill (before galleys). Pure so the generation
+/// cache and the tests share one formatter.
+fn port_pill_rows(
+    name: &str,
+    bits: usize,
+    v: &Val,
+    cols: usize,
+    lines: usize,
+) -> (Vec<String>, Option<String>) {
+    let vt = layout::value_text(v, cols, lines);
+    let rows = if bits <= 1 {
+        vec![if v.top() {
+            format!("{name} \u{25cf}")
+        } else {
+            name.to_string()
+        }]
+    } else if vt.lines.len() == 1 {
+        vec![format!("{name} {}", vt.lines[0])]
+    } else {
+        let mut rows = vec![name.to_string()];
+        rows.extend(vt.lines.iter().cloned());
+        rows
+    };
+    (rows, vt.hidden)
+}
+
+/// World-space growth around the visible rect so a pill whose pin is just off
+/// screen but whose text would still reach into view is not dropped early.
+fn pill_view_margin(ports: &[layout::PortNode], cols: usize, lines: usize) -> f32 {
+    // Monospace at `10 * zoom` is ~6 world units per glyph after `/ zoom`.
+    const GLYPH: f32 = 6.0;
+    let name = ports
+        .iter()
+        .map(|p| p.name.chars().count())
+        .max()
+        .unwrap_or(4);
+    let val = cols.saturating_mul(lines.max(1));
+    (name + val + 4) as f32 * GLYPH + layout::PILL_STANDOFF + 16.0
+}
+
+/// Formatted pill text per port, keyed by sim generation + layout + column budget.
+#[derive(Default)]
+struct PillTextCache {
+    sim_gen: u64,
+    lay_id: u64,
+    cols: usize,
+    lines: usize,
+    texts: std::collections::HashMap<usize, (Vec<String>, Option<String>)>,
+}
+
+impl PillTextCache {
+    fn clear_if_stale(&mut self, sim_gen: u64, lay_id: u64, cols: usize, lines: usize) {
+        if self.sim_gen != sim_gen
+            || self.lay_id != lay_id
+            || self.cols != cols
+            || self.lines != lines
+        {
+            self.sim_gen = sim_gen;
+            self.lay_id = lay_id;
+            self.cols = cols;
+            self.lines = lines;
+            self.texts.clear();
+        }
+    }
+
+    fn rows(
+        &mut self,
+        sim_gen: u64,
+        lay_id: u64,
+        cols: usize,
+        lines: usize,
+        port: usize,
+        name: &str,
+        bits: usize,
+        v: &Val,
+    ) -> &(Vec<String>, Option<String>) {
+        self.clear_if_stale(sim_gen, lay_id, cols, lines);
+        self.texts
+            .entry(port)
+            .or_insert_with(|| port_pill_rows(name, bits, v, cols, lines))
+    }
+}
+
 impl eframe::App for App {
     /// Persist the project session (tabs, design, board, waveforms, terminals,
     /// panels) on shutdown and every auto-save interval.
@@ -13079,11 +13179,25 @@ impl App {
     /// along the chip's edge, not just the four pixel dot of the pin — is the thing a person
     /// aims at, the chip's title has to leave room for it, and the drawing has to say exactly
     /// what the click test measured. Three places, one layout.
-    fn port_pills(&mut self, painter: &egui::Painter, zoom: f32) -> Vec<PortPill> {
+    ///
+    /// Only ports whose pin lies in `world_vis` (grown by the widest-pill estimate) and
+    /// whose scope is in `pill_scopes` are formatted and placed — an off-screen pill is
+    /// neither drawn nor clickable.
+    fn port_pills(
+        &mut self,
+        painter: &egui::Painter,
+        zoom: f32,
+        world_vis: Rect,
+        pill_scopes: &std::collections::HashSet<usize>,
+    ) -> Vec<PortPill> {
         let th = self.th;
         let cols = self.cfg.merged.board_value_cols;
         let lines = self.cfg.merged.board_value_lines;
         let font = egui::FontId::monospace(10.0 * zoom);
+        let sim_gen = self.sim.generation();
+        let lay_id = self.lay.id();
+        let margin = pill_view_margin(&self.lay.ports, cols, lines);
+        let vis = world_vis.expand(margin);
 
         // What each pill says, and where its pin is -- before anywhere to put it.
         struct Written {
@@ -13099,31 +13213,27 @@ impl App {
         }
         let mut written: Vec<Written> = Vec::new();
         for (i, p) in self.lay.ports.iter().enumerate() {
+            if !pill_scopes.contains(&p.scope) {
+                continue;
+            }
+            if !vis.contains(Pos2::new(p.pos.x, p.pos.y)) {
+                continue;
+            }
             let v = self.sim.read(&p.loc);
             let is_out = p.dir == "output";
             // A single bit has no number to write: the pin itself is the value. Anything
             // wider is a bus, and a bus is written as its name and then the value across as
             // few lines as its column budget asks for.
-            let vt = layout::value_text(&v, cols, lines);
-            let mut rows: Vec<String> = Vec::new();
-            if p.loc.w <= 1 {
-                rows.push(if v.top() {
-                    format!("{} \u{25cf}", p.name)
-                } else {
-                    p.name.clone()
-                });
-            } else if vt.lines.len() == 1 {
-                rows.push(format!("{} {}", p.name, vt.lines[0]));
-            } else {
-                rows.push(p.name.clone());
-                rows.extend(vt.lines.iter().cloned());
-            }
+            let (rows, hidden) = self
+                .pill_text
+                .rows(sim_gen, lay_id, cols, lines, i, &p.name, p.loc.w, &v)
+                .clone();
             written.push(Written {
                 port: i,
                 scope: p.scope,
                 rows,
                 galleys: Vec::new(),
-                hidden: vt.hidden,
+                hidden,
                 wide: 0.0,
                 tall: 0.0,
                 is_out,
@@ -13290,18 +13400,18 @@ impl App {
         // is what a zoomed-out board should look like.
         let lod = layout::board_lod(&self.lay, &self.sim, zoom, layout::LodThresh::DEFAULT);
 
+        // Visible world before pills so off-screen ports are never formatted.
+        let vis_min = self.to_world(rect.min);
+        let vis_max = self.to_world(rect.max);
+        let world_vis = Rect::from_min_max(vis_min, vis_max).expand(8.0);
+
         // The written port values, laid out once for this frame. Everything below reads
         // this: where a click lands, how much clear space a chip's title has left, and what
         // the pill actually says. Only scopes large enough on screen pay for a pill.
         let pills = if lod.pills.is_empty() {
             Vec::new()
         } else {
-            let mut all = self.port_pills(painter, zoom);
-            all.retain(|pl| {
-                let sc = self.lay.ports[pl.port].scope;
-                lod.pills.contains(&sc) && lod.shows(sc)
-            });
-            all
+            self.port_pills(painter, zoom, world_vis, &lod.pills)
         };
         let pill_boxes: Vec<(usize, [f32; 4])> =
             pills.iter().map(|pl| (pl.port, pl.world)).collect();
@@ -13552,9 +13662,6 @@ impl App {
         }
 
         // boxes: deepest on top; descendants of a collapsed parent are skipped
-        let vis_min = self.to_world(rect.min);
-        let vis_max = self.to_world(rect.max);
-        let world_vis = Rect::from_min_max(vis_min, vis_max).expand(8.0);
         let lod_t = layout::LodThresh::DEFAULT;
         let mut boxes: Vec<&layout::BoxNode> = self.lay.boxes.iter().collect();
         boxes.sort_by_key(|b| b.depth as i64);
@@ -19342,7 +19449,15 @@ mod gate_detail_tests {
             |ui| {
                 let (resp, painter) = ui.allocate_painter(view.size(), Sense::hover());
                 a.origin = resp.rect.min.to_vec2();
-                got = a.port_pills(&painter, zoom);
+                // Headless tests want every pill the board owns, not a camera cull.
+                let b = a.lay.bounds();
+                let world_vis = Rect::from_min_max(
+                    Pos2::new(b[0] - 1.0e4, b[1] - 1.0e4),
+                    Pos2::new(b[2] + 1.0e4, b[3] + 1.0e4),
+                );
+                let scopes: std::collections::HashSet<usize> =
+                    a.lay.ports.iter().map(|p| p.scope).collect();
+                got = a.port_pills(&painter, zoom, world_vis, &scopes);
             },
         );
         // a headless frame does not apply its texture deltas; dropping them unapplied
@@ -21493,6 +21608,82 @@ mod gate_detail_tests {
         assert_ne!(a, c);
         let d = cache.slots(2, sim.top, &net, &key).to_vec();
         assert_eq!(d, a, "fresh layout id rebuilds from the same want");
+    }
+
+    #[test]
+    fn port_pill_rows_match_single_bit_and_bus_shapes() {
+        let one = Val::from_i128(1, 1);
+        let (rows, hidden) = port_pill_rows("clk", 1, &one, 8, 2);
+        assert_eq!(rows, vec!["clk \u{25cf}".to_string()]);
+        assert!(hidden.is_none());
+        let bus = Val::from_i128(0xab, 8);
+        let (rows, _) = port_pill_rows("data", 8, &bus, 8, 2);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].starts_with("data "), "{}", rows[0]);
+    }
+
+    #[test]
+    fn pill_text_cache_reuses_rows_until_generation_moves() {
+        let mut cache = PillTextCache::default();
+        let v0 = Val::from_i128(0, 4);
+        let a = cache
+            .rows(1, 10, 8, 2, 0, "q", 4, &v0)
+            .0
+            .clone();
+        let b = cache
+            .rows(1, 10, 8, 2, 0, "q", 4, &v0)
+            .0
+            .clone();
+        assert_eq!(a, b);
+        let v1 = Val::from_i128(0xf, 4);
+        // Same generation: still the old text even if the value argument differs —
+        // the sim only bumps generation when bits change, and the cache keys on that.
+        let c = cache
+            .rows(1, 10, 8, 2, 0, "q", 4, &v1)
+            .0
+            .clone();
+        assert_eq!(c, a);
+        let d = cache
+            .rows(2, 10, 8, 2, 0, "q", 4, &v1)
+            .0
+            .clone();
+        assert_ne!(d, a);
+    }
+
+    #[test]
+    fn port_pills_skip_pins_outside_the_visible_world() {
+        let (mut a, dir) = labelled_leaf_project("pill-cull");
+        let ctx = Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0));
+        let all = frame_pills(&mut a, &ctx, view);
+        assert!(
+            all.len() >= 2,
+            "the labelled leaf should write several pills, got {}",
+            all.len()
+        );
+        // A world window that covers nothing: every pin is culled.
+        let empty = Rect::from_min_max(Pos2::new(-1.0e6, -1.0e6), Pos2::new(-1.0e6 + 1.0, -1.0e6 + 1.0));
+        let scopes: std::collections::HashSet<usize> =
+            a.lay.ports.iter().map(|p| p.scope).collect();
+        let mut none: Vec<PortPill> = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(view),
+                ..Default::default()
+            },
+            |ui| {
+                let (resp, painter) = ui.allocate_painter(view.size(), Sense::hover());
+                a.origin = resp.rect.min.to_vec2();
+                none = a.port_pills(&painter, a.zoom, empty, &scopes);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            none.is_empty(),
+            "pins far outside the view must not get pills: {}",
+            none.len()
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The half-cycle step of the simulation controls: the clock stops on one
