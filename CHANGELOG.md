@@ -114,6 +114,10 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Changed
 
+- **Board wire routing scores candidate paths faster.** Obstacle checks
+  along each segment only touch module boxes whose span can intersect it,
+  and a route that already cuts through too many modules is dropped before
+  graze and overlap scoring — same traces, less work per net.
 - **Gate schematics for each scope build in parallel.** Before the layout walk
   measures the board, every scope that has summarized logic is laid out on a
   worker thread instead of one after another — faster export and board refresh

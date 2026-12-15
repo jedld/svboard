@@ -1665,7 +1665,7 @@ fn cross_wires(
     sim: &Sim,
     lay: &mut Layout,
     nets: &HashMap<String, (Loc, Vec<usize>, Vec<usize>)>,
-    blocks: &HashMap<usize, Vec<[f32; 4]>>,
+    blocks: &HashMap<usize, Obstacles>,
     occ: &mut HashMap<usize, Occ>,
 ) {
     let mut keys: Vec<&String> = nets.keys().collect();
@@ -1677,7 +1677,7 @@ fn cross_wires(
         let sscope = lay.ports[d[0]].scope;
         let srect = lay.rect[&sscope];
         let lane = 6.0 + (n % 5) as f32 * 3.0;
-        let mut obs: Vec<[f32; 4]> = Vec::new();
+        let mut obs = Obstacles::default();
         lay.dots.push(Dot {
             pos: src,
             loc: l.clone(),
@@ -1721,12 +1721,13 @@ fn cross_wires(
             // the clear channels of that scope, past the modules it is only passing.
             let scope = sim.scopes[tp.scope].parent;
             if let Some(fr) = lay.rect.get(&scope).copied() {
-                blockers_for(blocks, scope, src, tgt, &mut obs);
-                if !obs.is_empty() {
+                blockers_for(blocks, scope, &mut obs);
+                if !obs.by_x.is_empty() {
                     let empty = Occ::default();
                     let sc = occ.get(&scope).unwrap_or(&empty);
                     let r = Route {
-                        obs: &obs,
+                        obs_x: &obs.by_x,
+                        obs_y: &obs.by_y,
                         frame: &fr,
                         occ: sc,
                         net: l.sig,
@@ -1734,7 +1735,9 @@ fn cross_wires(
                         lane,
                     };
                     let best = wire_path(src, tgt, want, &r);
-                    if score(&best, &obs, sc, l.sig) < score(&pts, &obs, sc, l.sig) {
+                    if score(&best, &obs.by_x, &obs.by_y, sc, l.sig)
+                        < score(&pts, &obs.by_x, &obs.by_y, sc, l.sig)
+                    {
                         pts = best;
                     }
                 }
@@ -1842,7 +1845,7 @@ fn wires(sim: &Sim, lay: &mut Layout, p: &Params) {
             let mut t_sorted = t.clone();
             t_sorted.sort_by_key(|&ti| lay.ports[ti].pos.y as i64);
             let frame = lay.rect.get(&parent).copied().unwrap_or(child_rect);
-            let mut obs: Vec<[f32; 4]> = Vec::new();
+            let mut obs = Obstacles::default();
             for &ti in t_sorted.iter() {
                 let tp = &lay.ports[ti];
                 let src = if !d.is_empty() {
@@ -1851,10 +1854,11 @@ fn wires(sim: &Sim, lay: &mut Layout, p: &Params) {
                     // net driven by assign / internal: draw from dot at targets centroid
                     continue;
                 };
-                blockers_for(&blocks, parent, src, tp.pos, &mut obs);
+                blockers_for(&blocks, parent, &mut obs);
                 let empty = Occ::default();
                 let r = Route {
-                    obs: &obs,
+                    obs_x: &obs.by_x,
+                    obs_y: &obs.by_y,
                     frame: &frame,
                     occ: occ.get(&parent).unwrap_or(&empty),
                     net: l.sig,
@@ -1890,10 +1894,11 @@ fn wires(sim: &Sim, lay: &mut Layout, p: &Params) {
                 });
                 for &ti in t.iter() {
                     let tp2 = &lay.ports[ti];
-                    blockers_for(&blocks, parent, dot, tp2.pos, &mut obs);
+                    blockers_for(&blocks, parent, &mut obs);
                     let empty = Occ::default();
                     let r = Route {
-                        obs: &obs,
+                        obs_x: &obs.by_x,
+                        obs_y: &obs.by_y,
                         frame: &frame,
                         occ: occ.get(&parent).unwrap_or(&empty),
                         net: l.sig,
@@ -2019,7 +2024,14 @@ impl Occ {
 /// A generate block is left out: the dashed frame is where its modules live, not
 /// something standing between two pins, and its children *are* in the way. So a chip
 /// inside a generate block is filed under the scope that owns the wiring instead.
-fn scope_blockers(sim: &Sim, lay: &Layout) -> HashMap<usize, Vec<[f32; 4]>> {
+/// Module boxes a wire may run through in one scope, sorted for segment queries.
+#[derive(Clone, Default)]
+struct Obstacles {
+    by_x: Vec<[f32; 4]>,
+    by_y: Vec<[f32; 4]>,
+}
+
+fn scope_blockers(sim: &Sim, lay: &Layout) -> HashMap<usize, Obstacles> {
     let gens: std::collections::HashSet<usize> = lay
         .boxes
         .iter()
@@ -2039,10 +2051,14 @@ fn scope_blockers(sim: &Sim, lay: &Layout) -> HashMap<usize, Vec<[f32; 4]>> {
             out.entry(p).or_default().push(b.rect);
         }
     }
-    for v in out.values_mut() {
-        v.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
-    }
-    out
+    out.into_iter()
+        .map(|(scope, mut by_x)| {
+            by_x.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+            let mut by_y = by_x.clone();
+            by_y.sort_by(|a, b| a[1].total_cmp(&b[1]).then(a[0].total_cmp(&b[0])));
+            (scope, Obstacles { by_x, by_y })
+        })
+        .collect()
 }
 
 /// True when `p` is on or inside the box: a pin that sits there means the wire belongs
@@ -2066,13 +2082,41 @@ fn through(r: [f32; 4], a: Pos, b: Pos) -> bool {
     }
 }
 
+/// Obstacles that might intersect a vertical segment at `x` (sorted by `r[0]`).
+fn vertical_cut_candidates<'a>(x: f32, obs: &'a [[f32; 4]]) -> &'a [[f32; 4]] {
+    for (i, r) in obs.iter().enumerate() {
+        if r[0] > x {
+            return &obs[..i];
+        }
+    }
+    obs
+}
+
+/// Obstacles that might intersect a horizontal segment at `y` (sorted by `r[1]`).
+fn horizontal_cut_candidates<'a>(y: f32, obs: &'a [[f32; 4]]) -> &'a [[f32; 4]] {
+    for (i, r) in obs.iter().enumerate() {
+        if r[1] > y {
+            return &obs[..i];
+        }
+    }
+    obs
+}
+
 /// How many modules a polyline cuts through. Zero means the wire only ever ran in the
 /// channels between chips, which is what makes a route followable by eye.
-fn cuts(pts: &[Pos], obs: &[[f32; 4]]) -> usize {
+fn cuts(pts: &[Pos], obs_x: &[[f32; 4]], obs_y: &[[f32; 4]]) -> usize {
     let mut n = 0;
     for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let obs = if a.x == b.x {
+            vertical_cut_candidates(a.x, obs_x)
+        } else if a.y == b.y {
+            horizontal_cut_candidates(a.y, obs_y)
+        } else {
+            obs_x
+        };
         for r in obs {
-            if through(*r, w[0], w[1]) {
+            if through(*r, a, b) {
                 n += 1;
             }
         }
@@ -2116,9 +2160,23 @@ fn grazes(pts: &[Pos], obs: &[[f32; 4]]) -> usize {
 
 /// How much a route is worth: crossing modules dominates everything, then riding
 /// borders, then lying on top of another net; length and bends only break ties.
-fn score(pts: &[Pos], obs: &[[f32; 4]], occ: &Occ, net: usize) -> f32 {
-    cuts(pts, obs) as f32 * 1_000.0
-        + grazes(pts, obs) as f32 * 60.0
+fn score(pts: &[Pos], obs_x: &[[f32; 4]], obs_y: &[[f32; 4]], occ: &Occ, net: usize) -> f32 {
+    score_bounded(pts, obs_x, obs_y, occ, net, None)
+}
+
+fn score_bounded(
+    pts: &[Pos],
+    obs_x: &[[f32; 4]],
+    obs_y: &[[f32; 4]],
+    occ: &Occ,
+    net: usize,
+    bound: Option<f32>,
+) -> f32 {
+    let c = cuts(pts, obs_x, obs_y) as f32 * 1_000.0;
+    if bound.is_some_and(|bs| c > bs) {
+        return c;
+    }
+    c + grazes(pts, obs_x) as f32 * 60.0
         + occ.shares(pts, net) as f32 * 40.0
         + (pts.len() - 1) as f32 * 3.0
         + length(pts) * 0.02
@@ -2251,7 +2309,8 @@ fn wire_path(src: Pos, tgt: Pos, want: f32, c: &Route<'_>) -> Vec<Pos> {
         if pts.len() < 2 {
             return;
         }
-        let sc = score(&pts, c.obs, c.occ, c.net);
+        let bound = best.as_ref().map(|(bs, _)| *bs);
+        let sc = score_bounded(&pts, c.obs_x, c.obs_y, c.occ, c.net, bound);
         if best.as_ref().is_none_or(|(bs, _)| sc < *bs - 0.01) {
             *best = Some((sc, pts));
         }
@@ -2259,7 +2318,7 @@ fn wire_path(src: Pos, tgt: Pos, want: f32, c: &Route<'_>) -> Vec<Pos> {
     if (src.y - tgt.y).abs() < 1.5 || (src.x - tgt.x).abs() < 1.5 {
         offer(vec![src, tgt], &mut best);
     }
-    if c.obs.is_empty() {
+    if c.obs_x.is_empty() {
         return best.map(|(_, p)| p).unwrap_or_else(|| {
             tidy(vec![
                 src,
@@ -2272,8 +2331,8 @@ fn wire_path(src: Pos, tgt: Pos, want: f32, c: &Route<'_>) -> Vec<Pos> {
     // Two channel lists: a trace leaves home through the channel nearest its own pin and
     // arrives through the lane it was assigned, so the two ends of a route are chosen
     // against different neighbours.
-    let out = channels_x(c.obs, c.frame, src.x, c.pitch, c.lane);
-    let xs = channels_x(c.obs, c.frame, want, c.pitch, c.lane);
+    let out = channels_x(c.obs_x, c.frame, src.x, c.pitch, c.lane);
+    let xs = channels_x(c.obs_x, c.frame, want, c.pitch, c.lane);
     for x in xs.iter().take(12) {
         offer(
             vec![src, Pos { x: *x, y: src.y }, Pos { x: *x, y: tgt.y }, tgt],
@@ -2283,7 +2342,10 @@ fn wire_path(src: Pos, tgt: Pos, want: f32, c: &Route<'_>) -> Vec<Pos> {
     // No one channel does the whole job: carry the wire along a band that gets past the
     // modules, leaving through the channel nearest its start and coming back on its lane.
     let mid = (src.y + tgt.y) * 0.5;
-    for y in rails_y(c.obs, c.frame, mid, c.pitch, c.lane).iter().take(6) {
+    for y in rails_y(c.obs_x, c.frame, mid, c.pitch, c.lane)
+        .iter()
+        .take(6)
+    {
         for x1 in out.iter().take(6) {
             for x2 in xs.iter().take(6) {
                 offer(
@@ -2316,16 +2378,12 @@ fn wire_path(src: Pos, tgt: Pos, want: f32, c: &Route<'_>) -> Vec<Pos> {
 /// re-enter the chip it starts from and run back across its body to reach a pin
 /// below or beside it (which is what put a trace on top of that chip's own port
 /// stub once children started stacking in columns).
-fn blockers_for(
-    blocks: &HashMap<usize, Vec<[f32; 4]>>,
-    scope: usize,
-    _a: Pos,
-    _b: Pos,
-    out: &mut Vec<[f32; 4]>,
-) {
-    out.clear();
+fn blockers_for(blocks: &HashMap<usize, Obstacles>, scope: usize, out: &mut Obstacles) {
+    out.by_x.clear();
+    out.by_y.clear();
     if let Some(v) = blocks.get(&scope) {
-        out.extend(v.iter().copied());
+        out.by_x.extend(v.by_x.iter().copied());
+        out.by_y.extend(v.by_y.iter().copied());
     }
 }
 
@@ -2477,7 +2535,8 @@ fn route(src: Pos, tgt: Pos, crect: [f32; 4], side: i8, c: &Route<'_>) -> Vec<Po
 /// drawn in, the traces already laid down in it, and the lane geometry that keeps two
 /// nets sharing a channel from being drawn on one line.
 struct Route<'a> {
-    obs: &'a [[f32; 4]],
+    obs_x: &'a [[f32; 4]],
+    obs_y: &'a [[f32; 4]],
     frame: &'a [f32; 4],
     occ: &'a Occ,
     net: usize,
@@ -3662,5 +3721,39 @@ endmodule
         let edge = vec![Pos { x: 2.0, y: 40.0 }, Pos { x: 120.0, y: 40.0 }];
         assert!(wire_inside_collapsed(&inner, &lod, &lay));
         assert!(!wire_inside_collapsed(&edge, &lod, &lay));
+    }
+
+    #[test]
+    fn cuts_candidates_match_full_scan_on_chain() {
+        fn cuts_full(pts: &[Pos], obs: &[[f32; 4]]) -> usize {
+            let mut n = 0;
+            for w in pts.windows(2) {
+                for r in obs {
+                    if through(*r, w[0], w[1]) {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        }
+        let design = Parser::new(lexer::tokenize(CHAIN), "simple_logic_unit.sv").parse_design();
+        let mut sim = Sim::new(design);
+        sim.build("simple_logic_unit");
+        let lay = build_layout(&sim, &Params::default());
+        let blocks = scope_blockers(&sim, &lay);
+        for obs in blocks.values() {
+            for w in &lay.wires {
+                for seg in w.pts.windows(2) {
+                    let pts = vec![seg[0], seg[1]];
+                    assert_eq!(
+                        cuts_full(&pts, &obs.by_x),
+                        cuts(&pts, &obs.by_x, &obs.by_y),
+                        "{} {:?}",
+                        w.label,
+                        seg,
+                    );
+                }
+            }
+        }
     }
 }
