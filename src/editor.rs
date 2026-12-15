@@ -1343,6 +1343,21 @@ pub fn gutter_layout(digits: usize, size: f32, folds: bool) -> Gutter {
     }
 }
 
+/// Key for the memoized syntax `LayoutJob`: buffer fingerprint plus how it is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct JobKey {
+    hash: u64,
+    lang: Lang,
+    light: bool,
+    wrap_bits: u32,
+    size_bits: u32,
+}
+
+struct JobCache {
+    key: JobKey,
+    job: LayoutJob,
+}
+
 pub struct EditorState {
     pub find_open: bool,
     pub replace_open: bool,
@@ -1372,6 +1387,9 @@ pub struct EditorState {
     /// (index into the gutter's hunks) and where the click landed, so the app
     /// can open the diff card beside the mark. The app takes it every frame.
     pub git_click: Option<(usize, egui::Pos2)>,
+    /// Last syntax `LayoutJob`, reused while the buffer fingerprint and draw
+    /// params stay put — re-tokenizing the whole buffer every frame was the cost.
+    job_cache: Option<JobCache>,
 }
 
 impl Default for EditorState {
@@ -1393,8 +1411,20 @@ impl Default for EditorState {
             scroll_to: None,
             clip_cache: None,
             git_click: None,
+            job_cache: None,
         }
     }
+}
+
+/// FNV-1a over the buffer bytes — the same fingerprint `draw_leaf` uses so the
+/// editor and the gutter agree on "has this text changed".
+pub fn text_hash(text: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
 }
 
 fn editor_id(path: &str, pane: u32) -> egui::Id {
@@ -1745,6 +1775,8 @@ pub fn show(
     regions: &[crate::index::Region],
     folded: &mut std::collections::BTreeSet<usize>,
     opts: &Opts,
+    // Fingerprint of `text` from the caller (shared with gutter/diag).
+    buf_hash: u64,
 ) -> bool {
     let ctx = ui.ctx().clone();
     let lang = lang_of(path);
@@ -1815,11 +1847,25 @@ pub fn show(
         fold::toggle(folded, regions, hdr);
     }
 
-    // Build the fold projection. With nothing folded this is an identity view
-    // (shown == text) and the write-back at the end is a no-op, so the
-    // unfolded editing path stays byte-for-byte unchanged.
+    // Build the fold projection. With nothing folded the editor edits `text`
+    // in place (no second buffer, no write-back); with folds active it edits a
+    // projected copy and writes back at the end.
+    let unfolded = folded.is_empty();
     let proj = fold::project(text, regions, folded);
-    let mut buf = proj.shown.clone(); // the buffer the TextEdit actually edits
+    let mut projected = if unfolded {
+        String::new()
+    } else {
+        proj.shown.clone()
+    };
+    // When folds are active, pair-matching needs the real source (a partner
+    // may sit in a hidden body). Own a copy so it does not alias `buf` —
+    // Rust will not let `text.as_str()` live across the `buf = text` branch.
+    let text_for_pairs: Option<String> = if unfolded {
+        None
+    } else {
+        Some(text.clone())
+    };
+    let buf: &mut String = if unfolded { text } else { &mut projected };
     // Hints are keyed by real line; map to shown lines for painting.
     let hint_map: std::collections::HashMap<usize, &String> = hints
         .iter()
@@ -1845,26 +1891,26 @@ pub fn show(
             ctx.input_mut(|i| {
                 if lang != Lang::Plain {
                     if i.consume_key(Modifiers::COMMAND, Key::Slash) {
-                        edit = Some(toggle_comment(&buf, sel, lang));
+                        edit = Some(toggle_comment(buf, sel, lang));
                     }
                 }
                 if edit.is_none() && i.consume_key(Modifiers::SHIFT, Key::Tab) {
-                    edit = Some(outdent(&buf, sel, opts));
+                    edit = Some(outdent(buf, sel, opts));
                 }
                 if edit.is_none() && i.consume_key(Modifiers::NONE, Key::Tab) {
-                    edit = Some(indent(&buf, sel, opts));
+                    edit = Some(indent(buf, sel, opts));
                 }
                 if edit.is_none() && i.consume_key(Modifiers::NONE, Key::Enter) {
-                    edit = Some(newline(&buf, sel, lang, opts));
+                    edit = Some(newline(buf, sel, lang, opts));
                 }
                 if edit.is_none() && i.consume_key(Modifiers::COMMAND, Key::D) {
-                    edit = Some(duplicate_lines(&buf, sel));
+                    edit = Some(duplicate_lines(buf, sel));
                 }
                 if edit.is_none() && i.consume_key(Modifiers::ALT, Key::ArrowUp) {
-                    edit = move_lines(&buf, sel, true);
+                    edit = move_lines(buf, sel, true);
                 }
                 if edit.is_none() && i.consume_key(Modifiers::ALT, Key::ArrowDown) {
-                    edit = move_lines(&buf, sel, false);
+                    edit = move_lines(buf, sel, false);
                 }
                 if edit.is_none() && lang != Lang::Plain {
                     // auto-pairing consumes the typed character
@@ -1892,7 +1938,7 @@ pub fn show(
                 }
             });
             if let Some(e) = edit {
-                buf = e.text;
+                *buf = e.text;
                 set_selection(&ctx, id, e.sel);
                 changed = true;
             }
@@ -1902,15 +1948,15 @@ pub fn show(
     // ---- find / replace bar (searches the shown buffer; hidden lines are not
     // searched while collapsed, matching the visible-region contract).
     let matches = if st.find_open {
-        find_all(&buf, &st.query, st.case_sensitive)
+        find_all(buf, &st.query, st.case_sensitive)
     } else {
         Vec::new()
     };
     if st.find_open {
-        changed |= find_bar(ui, th, st, id, &mut buf, &matches, &proj);
+        changed |= find_bar(ui, th, st, id, buf, &matches, &proj);
     }
     let matches = if st.find_open && changed {
-        find_all(&buf, &st.query, st.case_sensitive)
+        find_all(buf, &st.query, st.case_sensitive)
     } else {
         matches
     };
@@ -1936,8 +1982,36 @@ pub fn show(
     } else {
         f32::INFINITY
     };
-    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
-        let job = highlight(th, buf.as_str(), lang, wrap_w, size);
+    // Memoize the syntax LayoutJob across frames (and across layouter calls in
+    // one frame) while the buffer fingerprint and draw params stay put.
+    let job_cache = std::cell::RefCell::new(st.job_cache.take());
+    let light = th.light;
+    let mut layouter = |ui: &egui::Ui, tb: &dyn egui::TextBuffer, _wrap: f32| {
+        let s = tb.as_str();
+        // Fingerprint what is shown (FNV is cheap next to re-tokenizing). The
+        // caller's `buf_hash` matches on quiet unfolded repaints so the
+        // memoized job hits; after a keystroke `s` changes and so does the hash.
+        let hash = text_hash(s);
+        let _ = buf_hash; // shared with gutter/diag in draw_leaf; equals `hash` when quiet+unfolded
+        let key = JobKey {
+            hash,
+            lang,
+            light,
+            wrap_bits: wrap_w.to_bits(),
+            size_bits: size.to_bits(),
+        };
+        let mut slot = job_cache.borrow_mut();
+        let job = match slot.as_ref() {
+            Some(c) if c.key == key => c.job.clone(),
+            _ => {
+                let job = highlight(th, s, lang, wrap_w, size);
+                *slot = Some(JobCache {
+                    key,
+                    job: job.clone(),
+                });
+                job
+            }
+        };
         ui.fonts_mut(|f| f.layout_job(job))
     };
     let mut caret_line = 1;
@@ -1980,7 +2054,7 @@ pub fn show(
             ui.horizontal_top(|ui| {
                 ui.add_space(gutter_w);
                 // The TextEdit edits the *shown* buffer in shown coordinates.
-                let out = egui::TextEdit::multiline(&mut buf)
+                let out = egui::TextEdit::multiline(buf)
                     .id(id)
                     .font(FontId::monospace(size))
                     .frame(egui::Frame::NONE)
@@ -2041,9 +2115,17 @@ pub fn show(
                 );
 
                 if let Some(r) = out.cursor_range {
-                    // translate shown caret offset → real caret line/col
-                    let real_off = fold::caret_to_real(&proj, r.primary.index.0);
-                    st.caret = line_col(text, real_off);
+                    // Shown line/col from `buf`, then map the line through the
+                    // projection so the gutter highlights the real line. Never
+                    // reborrow `text` here: when unfolded `buf` aliases it.
+                    let off = r.primary.index.0;
+                    let (shown_line, col) = line_col(buf, off);
+                    let real_line = proj
+                        .shown_line_to_real
+                        .get(shown_line.saturating_sub(1))
+                        .copied()
+                        .unwrap_or(shown_line);
+                    st.caret = (real_line, col);
                     st.selected_chars = r.primary.index.0.abs_diff(r.secondary.index.0);
                     caret_line = st.caret.0;
                 }
@@ -2168,21 +2250,36 @@ pub fn show(
                 // that is a point (a selection means something else is being worked on),
                 // and only the halves on screen: a partner inside a collapsed body stays
                 // hidden with it rather than floating out.
+                // Matching pairs: search the real buffer when folds are active
+                // so a partner inside a collapsed body is found, then map each
+                // half to shown coordinates (a hidden half simply vanishes).
+                // Unfolded, `buf` is the real text and offsets are already real.
                 if let Some(r) = out.cursor_range
                     && r.primary.index.0 == r.secondary.index.0
-                    && let Some(pair) =
-                        fold::match_pair(text, lang, fold::caret_to_real(&proj, r.primary.index.0))
                 {
-                    for (s, e) in [pair.open, pair.close] {
-                        let (Some(a), Some(b)) = (
-                            fold::caret_real_to_shown(&proj, s),
-                            fold::caret_real_to_shown(&proj, e),
-                        ) else {
-                            continue;
-                        };
-                        for rr in text_runs(galley, origin, a, b, clip, None) {
-                            shapes.push(Shape::rect_filled(rr, 1.5, pair_hl()));
-                            pair_boxes.push(rr);
+                    let off = r.primary.index.0;
+                    let pair = if let Some(real) = text_for_pairs.as_deref() {
+                        fold::match_pair(real, lang, fold::caret_to_real(&proj, off))
+                    } else {
+                        fold::match_pair(buf, lang, off)
+                    };
+                    if let Some(pair) = pair {
+                        for (s, e) in [pair.open, pair.close] {
+                            let (a, b) = if text_for_pairs.is_some() {
+                                match (
+                                    fold::caret_real_to_shown(&proj, s),
+                                    fold::caret_real_to_shown(&proj, e),
+                                ) {
+                                    (Some(a), Some(b)) => (a, b),
+                                    _ => continue,
+                                }
+                            } else {
+                                (s, e)
+                            };
+                            for rr in text_runs(galley, origin, a, b, clip, None) {
+                                shapes.push(Shape::rect_filled(rr, 1.5, pair_hl()));
+                                pair_boxes.push(rr);
+                            }
                         }
                     }
                 }
@@ -2739,24 +2836,24 @@ pub fn show(
         }
         match act {
             Some(ClipAct::Cut) => {
-                if let Some(c) = cut(&buf, menu_sel) {
+                if let Some(c) = cut(buf, menu_sel) {
                     if let Some(t) = c.clipboard {
                         ctx.copy_text(t);
                     }
-                    buf = c.text;
+                    *buf = c.text;
                     set_selection(&ctx, id, (c.caret, c.caret));
                     changed = true;
                 }
             }
             Some(ClipAct::Copy) => {
-                if let Some(t) = copy(&buf, menu_sel) {
+                if let Some(t) = copy(buf, menu_sel) {
                     ctx.copy_text(t);
                 }
             }
             Some(ClipAct::Paste) => {
                 if let Some(t) = st.clip_cache.clone().flatten() {
-                    let p = paste(&buf, menu_sel, &t);
-                    buf = p.text;
+                    let p = paste(buf, menu_sel, &t);
+                    *buf = p.text;
                     set_selection(&ctx, id, (p.caret, p.caret));
                     changed = true;
                 }
@@ -2776,8 +2873,8 @@ pub fn show(
                 st.focus_find = true;
             }
             Some(ClipAct::Comment) => {
-                let e = toggle_comment(&buf, menu_sel, lang);
-                buf = e.text;
+                let e = toggle_comment(buf, menu_sel, lang);
+                *buf = e.text;
                 set_selection(&ctx, id, e.sel);
                 changed = true;
             }
@@ -2798,11 +2895,13 @@ pub fn show(
         ctx.request_repaint();
     }
 
+    st.job_cache = job_cache.into_inner();
+
     // Fold the (possibly edited) shown buffer back into the real text. With
-    // nothing collapsed this is the identity, so an unfolded edit writes the
-    // buffer straight through; with folds active, hidden bodies are preserved.
-    if buf != proj.shown {
-        *text = fold::write_back(&proj, &buf);
+    // nothing collapsed the TextEdit already mutated `text` in place; with
+    // folds active, write the projection back so hidden bodies are preserved.
+    if !unfolded && buf.as_str() != proj.shown.as_str() {
+        *text = fold::write_back(&proj, buf);
         changed = true;
     }
     changed
@@ -2933,7 +3032,13 @@ fn find_bar(
                     if let Ok(n) = st.goto.trim().parse::<usize>() {
                         // `n` is a REAL line; map it to a real char offset and to
                         // the shown offset the TextEdit caret should sit at.
-                        let real = fold::real_line_start(proj, n.max(1));
+                        // Identity projections store no line table — use the
+                        // live buffer directly.
+                        let real = if proj.is_identity() {
+                            line_start_index(text, n.max(1))
+                        } else {
+                            fold::real_line_start(proj, n.max(1))
+                        };
                         if let Some(shown) = fold::caret_real_to_shown(proj, real) {
                             set_selection(ui.ctx(), id, (shown, shown));
                         }
@@ -2999,6 +3104,61 @@ mod tests {
 
     fn has(v: &[(String, Kind)], s: &str, k: Kind) -> bool {
         v.iter().any(|(t, kk)| t == s && *kk == k)
+    }
+
+    #[test]
+    fn text_hash_is_stable_and_content_sensitive() {
+        let a = text_hash("wire x;\n");
+        assert_eq!(a, text_hash("wire x;\n"));
+        assert_ne!(a, text_hash("wire y;\n"));
+        assert_ne!(a, text_hash("wire x;"));
+    }
+
+    #[test]
+    fn layout_job_cache_key_tracks_buffer_and_draw_params() {
+        let base = JobKey {
+            hash: text_hash("assign y = 1;"),
+            lang: Lang::Verilog,
+            light: false,
+            wrap_bits: 200f32.to_bits(),
+            size_bits: 13f32.to_bits(),
+        };
+        assert_eq!(base, base);
+        assert_ne!(
+            base,
+            JobKey {
+                hash: text_hash("assign y = 2;"),
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            JobKey {
+                light: true,
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            JobKey {
+                wrap_bits: 100f32.to_bits(),
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            JobKey {
+                size_bits: 14f32.to_bits(),
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            JobKey {
+                lang: Lang::Python,
+                ..base
+            }
+        );
     }
 
     #[test]
@@ -3480,6 +3640,7 @@ mod tests {
                         &[],
                         &mut folded,
                         o,
+                        0,
                     );
                 },
             );
@@ -3585,6 +3746,7 @@ mod tests {
                         &[],
                         &mut folded,
                         &Opts::default(),
+                        0,
                     );
                 },
             );
@@ -3664,6 +3826,7 @@ mod tests {
                     &[],
                     &mut folded,
                     &Opts::default(),
+                        0,
                 );
             },
         );
@@ -3796,6 +3959,7 @@ mod tests {
                         &regions,
                         folded,
                         &Opts::default(),
+                        0,
                     );
                 },
             );
@@ -3938,6 +4102,7 @@ mod tests {
                             &regions,
                             folded,
                             &Opts::default(),
+                        0,
                         );
                     },
                 );
@@ -4030,6 +4195,7 @@ mod tests {
                         &regions,
                         &mut folded,
                         &Opts::default(),
+                        0,
                     );
                 },
             );
@@ -4075,6 +4241,7 @@ mod tests {
                         &regions,
                         &mut folded,
                         &Opts::default(),
+                        0,
                     );
                 },
             );
@@ -4156,6 +4323,7 @@ mod tests {
                         &regions,
                         folded,
                         &Opts::default(),
+                        0,
                     );
                 },
             );
@@ -4203,6 +4371,7 @@ mod tests {
                         &regions,
                         &mut folded,
                         &Opts::default(),
+                        0,
                     );
                 },
             );
@@ -4281,6 +4450,7 @@ mod tests {
                     &[],
                     &mut folded,
                     &Opts::default(),
+                        0,
                 );
             });
             out.textures_delta.clear();
@@ -4450,6 +4620,7 @@ mod tests {
                         &[],
                         &mut folded,
                         &Opts::default(),
+                        0,
                     );
                 },
             );

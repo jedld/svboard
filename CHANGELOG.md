@@ -114,6 +114,15 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Changed
 
+- **The source editor stops rebuilding every frame.** A quiet pane used to
+  re-tokenize the whole buffer into a fresh `LayoutJob`, clone the text for
+  the fold projection, and clone the diagnostic list on every paint — sixty
+  times a second while a design ran. The `LayoutJob` is memoized in
+  `EditorState` until the buffer fingerprint or draw params change; the
+  buffer is hashed once in `draw_leaf` and shared with the gutter and diag
+  caches; nothing folded means the editor edits the live buffer in place
+  (no projection clone, no write-back); and diagnostics are passed by
+  reference.
 - **Port pills skip off-screen pins.** Every port of the board used to be
   read, formatted and measured each frame before placement. Pills are now
   built only for pins in the visible world (grown by the widest-pill

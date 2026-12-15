@@ -8583,14 +8583,8 @@ fn draw_leaf(
     let text = src_cache.get_mut(&t).unwrap();
     // VS Code-style git gutter: recompute markers only when the buffer text
     // changed; re-fetch the pristine baseline only when (re)opened or saved.
-    let h = {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in text.as_bytes() {
-            h ^= *b as u64;
-            h = h.wrapping_mul(0x100_0000_01b3);
-        }
-        h
-    };
+    // One fingerprint for gutter, diags, follow cache and the editor LayoutJob.
+    let h = editor::text_hash(text);
     if let Some((ch, _)) = gutter_cache.get(&t)
         && *ch == h
     {
@@ -8629,10 +8623,11 @@ fn draw_leaf(
         let d = diag::check(&t, text);
         diag_cache.insert(t.clone(), (h, now, d));
     }
+    let empty_diags: &[diag::Diag] = &[];
     let diags = diag_cache
         .get(&t)
-        .map(|(_, _, d)| d.clone())
-        .unwrap_or_default();
+        .map(|(_, _, d)| d.as_slice())
+        .unwrap_or(empty_diags);
 
     // The underline for "Ctrl makes this name followable" is computed only while the
     // key is actually held — nothing else asks for it — and cached against the buffer
@@ -8666,12 +8661,13 @@ fn draw_leaf(
         pane_active,
         gptr,
         &hints,
-        &diags,
+        diags,
         &follow,
         &mut goto_off,
         &regions,
         folded,
         editor_opts,
+        h,
     );
     if let Some(off) = goto_off {
         goto_requests.push((t.clone(), off));

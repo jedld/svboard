@@ -39,7 +39,16 @@ pub struct Projection {
     /// each collapsed header, used to draw a gutter chevron.
     pub fold_markers: Vec<(usize, usize, usize)>,
     /// Real text's line contents, 1-based (index 0 unused), for body re-insert.
+    /// Empty means an identity projection (shown == real; no clone was made).
     real_lines: Vec<String>,
+}
+
+impl Projection {
+    /// True when nothing is folded: the editor edits the live buffer in place
+    /// and offset mapping is the identity.
+    pub fn is_identity(&self) -> bool {
+        self.real_lines.is_empty()
+    }
 }
 
 /// 1-based char starts of each logical line of `text`.
@@ -70,6 +79,30 @@ pub fn real_lines(text: &str) -> Vec<String> {
 /// Build the projection for `text`, given foldable `regions` and the set of
 /// real **header lines** the user collapsed.
 pub fn project(text: &str, regions: &[Region], folded: &BTreeSet<usize>) -> Projection {
+    // Nothing collapsed: the shown buffer is the real one. Skip splitting every
+    // line into owned strings and rebuilding the text — the editor edits the
+    // original in place when `folded` is empty.
+    if folded.is_empty() {
+        // Identity: the editor edits the live buffer in place. Do not clone the
+        // text into `shown` or split it into `real_lines` — mapping helpers
+        // treat an empty `real_lines` as "shown == real".
+        let n = char_starts(text).len();
+        let shown_line_to_real: Vec<usize> = (1..=n).collect();
+        let segs: Vec<Seg> = shown_line_to_real
+            .iter()
+            .map(|&l| Seg {
+                real_line: l,
+                fold_end: 0,
+            })
+            .collect();
+        return Projection {
+            segs,
+            shown: String::new(),
+            shown_line_to_real,
+            fold_markers: Vec::new(),
+            real_lines: Vec::new(),
+        };
+    }
     let end_for_start: HashMap<usize, usize> = regions.iter().map(|r| (r.start, r.end)).collect();
     let rl = real_lines(text);
     let total = rl.len() - 1;
@@ -138,6 +171,10 @@ pub fn shown_text(lines: &[String]) -> String {
 
 /// Map a shown caret char offset to a real char offset.
 pub fn caret_to_real(p: &Projection, shown_idx: usize) -> usize {
+    // Identity projection: shown and real share the same offsets.
+    if p.real_lines.is_empty() {
+        return shown_idx;
+    }
     // shown_idx counts chars in `p.shown`; find the shown line and column,
     // translate the line, sum lengths of preceding real visible lines + col.
     let shown_chars: Vec<char> = p.shown.chars().collect();
@@ -168,7 +205,13 @@ pub fn caret_to_real(p: &Projection, shown_idx: usize) -> usize {
 
 /// Real char offset of the start of a real line (1-based), summing all real
 /// lines before it. Out-of-range lines clamp to the buffer end.
+///
+/// Identity projections (`real_lines` empty) have no stored line table — the
+/// caller must use `editor::line_start_index` on the live buffer instead.
 pub fn real_line_start(p: &Projection, real_line: usize) -> usize {
+    if p.real_lines.is_empty() {
+        return 0;
+    }
     let total = p.real_lines.len() - 1;
     let l = real_line.clamp(1, total);
     let mut base = 0usize;
@@ -202,6 +245,10 @@ pub fn shown_offset_for_line(p: &Projection, shown_line_1based: usize) -> usize 
 /// real coordinates into TextEdit (shown) coordinates. Returns None if the real
 /// line is hidden.
 pub fn caret_real_to_shown(p: &Projection, real_offset: usize) -> Option<usize> {
+    // Identity projection: shown and real share the same offsets.
+    if p.real_lines.is_empty() {
+        return Some(real_offset);
+    }
     // which real line holds real_offset?
     let mut rl = 1usize;
     let mut base = 0usize;
@@ -224,6 +271,10 @@ pub fn caret_real_to_shown(p: &Projection, real_offset: usize) -> Option<usize> 
 /// segments to the new shown lines with an LCS over their text, then emits the
 /// new lines, re-inserting each matched header's hidden body verbatim.
 pub fn write_back(p: &Projection, new_shown: &str) -> String {
+    // Identity projection: the shown buffer *is* the real text.
+    if p.real_lines.is_empty() {
+        return new_shown.to_string();
+    }
     let rl = &p.real_lines;
     let old_lines: Vec<String> = p.shown.split('\n').map(|s| s.to_string()).collect();
     let new_lines: Vec<String> = new_shown.split('\n').map(|s| s.to_string()).collect();
@@ -614,8 +665,11 @@ mod tests {
     fn empty_fold_is_identity_projection() {
         let src = "line1\nline2\nline3";
         let p = project(src, &[], &BTreeSet::new());
-        assert_eq!(p.shown, src);
+        assert!(p.shown.is_empty(), "identity path must not clone the buffer");
+        assert!(p.real_lines.is_empty());
         assert_eq!(p.shown_line_to_real, vec![1, 2, 3]);
+        assert_eq!(caret_to_real(&p, 7), 7);
+        assert_eq!(caret_real_to_shown(&p, 7), Some(7));
     }
 
     #[test]
