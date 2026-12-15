@@ -18,7 +18,7 @@ drives Python testbenches through an in-process bridge.
 ```sh
 cargo build                 # debug build
 cargo build --release       # release build (what `make` does; thin LTO, codegen-units = 1)
-cargo build --profile profiling   # release + line tables, for callgrind (PERFORMANCE_PLAN.md)
+cargo build --profile profiling   # release + line tables, for callgrind
 cargo test                  # unit tests (no GUI required)
 cargo run -- examples/examples.f
 ./run.sh                    # self-building launcher used by the desktop entry
@@ -826,11 +826,12 @@ named, off the minimap, leader line connected — rather than pixels.
 
 ## Documentation, and the pictures in it
 
-`README.md` opens as a landing page — logo, a hero shot, six captioned figures, a plain
-answer to "what does this do that `iverilog` does not", and an honest comparison table —
-and the long reference material follows under a contents list. Keep that shape when the
-file grows: a reader deciding whether to download anything should see the program in the
-first screenful, and the parity fixture inventories should stay where a contributor looks.
+`README.md` is a landing page only — logo, hero shot, captioned figures, vs-Icarus table,
+install/downloads, a short feature map, and links out. How-to and reference material lives
+under `docs/` (`UI.md`, `EDITOR.md`, `SETTINGS.md`, `LANGUAGE.md`, `PYTHON.md`, `FPGA.md`).
+Contributor/CI/source-layout notes stay in this file and in `tests/*/README.md`. Keep the
+README short: a reader deciding whether to download anything should see the program in the
+first screenful; do not grow editor tutorials or language essays back into it.
 
 **The figures are output of this program, not artwork.** `make screenshots`
 (`tools/screenshots.py`) starts the built binary on a private `Xvfb` display with a private

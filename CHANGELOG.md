@@ -13,6 +13,10 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Changed
 
+- **README is a landing page.** Overview, screenshots, install, and a short
+  feature map stay in `README.md`; editor/how-to and reference material moved
+  to `docs/` (`UI`, `EDITOR`, `SETTINGS`, `LANGUAGE`, `PYTHON`, `FPGA`). Plan /
+  agent scratch files (`*_PLAN.md`, `.cursor/`, …) are gitignored.
 - **Release builds use thin LTO** (`lto = "thin"`, `codegen-units = 1`). A `[profile.profiling]`
   target inherits release with `debug = "line-tables-only"` for callgrind without invalidating
   the normal release cache — build with `cargo build --profile profiling`.

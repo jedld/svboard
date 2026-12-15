@@ -1,5 +1,7 @@
 # Python testbench samples
 
+API and usage: [docs/PYTHON.md](../../docs/PYTHON.md).
+
 | File | Design to load | Shows |
 |---|---|---|
 | `tb_01_counter.py` | `counter.sv` | drive / step / expect / watch |
