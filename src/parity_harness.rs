@@ -42,6 +42,10 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::Command,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
     time::Instant,
 };
 
@@ -932,14 +936,68 @@ pub fn run_svboard(f: &Fixture) -> Result<(Vec<Obs>, Vec<String>), String> {
     Ok((trace, warnings))
 }
 
+// ---------------------------------------------------------------- fixture pool
+
+/// How many fixtures the parity, capstone and gap suites run at once. Override with
+/// `SVBOARD_JOBS` (default: machine parallelism).
+pub fn fixture_jobs() -> usize {
+    std::env::var("SVBOARD_JOBS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        })
+}
+
+/// Run `count` indexed jobs on up to `jobs` threads; results are in index order.
+pub fn run_indexed_parallel<T, F>(count: usize, jobs: usize, f: F) -> Vec<T>
+where
+    T: Send,
+    F: Fn(usize) -> T + Send + Sync,
+{
+    if count == 0 {
+        return Vec::new();
+    }
+    let jobs = jobs.max(1).min(count);
+    let slots: Vec<Mutex<Option<T>>> = (0..count).map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= count {
+                        break;
+                    }
+                    let r = f(i);
+                    *slots[i].lock().unwrap() = Some(r);
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|m| m.into_inner().unwrap().expect("every indexed job ran"))
+        .collect()
+}
+
 // ---------------------------------------------------------------- icarus
+
+static SCRATCH_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 pub struct Scratch(pub PathBuf);
 
 impl Scratch {
     pub fn new(tag: &str) -> Scratch {
-        let path =
-            std::env::temp_dir().join(format!("svboard-parity-{}-{}", tag, std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "svboard-parity-{}-{}-{}",
+            tag,
+            std::process::id(),
+            SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("temp dir");
         Scratch(path)
@@ -1944,8 +2002,14 @@ pub fn cli(args: &[String]) -> i32 {
     );
     let mut counts = [0u32; 5]; // pass fail skip xfail xpass
     let mut failed = load_error;
-    for f in &fixtures {
-        let r = run_fixture(f);
+    let jobs = fixture_jobs();
+    let reports: Vec<Report> = if jobs <= 1 {
+        fixtures.iter().map(run_fixture).collect()
+    } else {
+        run_indexed_parallel(fixtures.len(), jobs, |i| run_fixture(&fixtures[i]))
+    };
+    for (f, r) in fixtures.iter().zip(reports) {
+        let r = r;
         println!("{}", r.line());
         if let Some(d) = &r.detail {
             for line in d.lines().skip(1) {

@@ -21,8 +21,10 @@
 //! measures, with both engines driven by the same generated testbench; a gap probe asks what
 //! happens to one construct at time zero, which both engines can answer in sequence.
 
+use crate::parity_harness::{self, run_indexed_parallel};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The prefix every line a probe wants compared starts with.
 pub const MARK: &str = "GAP";
@@ -503,11 +505,21 @@ pub fn cli(args: &[String]) -> i32 {
         unjudged.clear();
     }
 
-    let scratch = std::env::temp_dir().join(format!("svboard-gap-{}", std::process::id()));
+    static GAP_SCRATCH_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let scratch = std::env::temp_dir().join(format!(
+        "svboard-gap-{}-{}",
+        std::process::id(),
+        GAP_SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let _ = std::fs::create_dir_all(&scratch);
     let missing_tools = !which("iverilog") || !which("vvp");
 
-    let mut reports: Vec<Report> = Vec::new();
+    struct GapJob {
+        probe: Probe,
+        image: PathBuf,
+    }
+
+    let mut jobs_list: Vec<GapJob> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
     for probe in &manifest.probes {
         if let Some(o) = &only {
@@ -520,20 +532,44 @@ pub fn cli(args: &[String]) -> i32 {
             missing.push(probe.file.clone());
             continue;
         }
-        eprintln!("gap: probing {}", probe.construct);
         let image = scratch.join(format!(
-            "{}.vvp",
-            probe.file.trim_end_matches(".sv").replace('/', "_")
+            "{}-{}.vvp",
+            probe.file.trim_end_matches(".sv").replace('/', "_"),
+            jobs_list.len()
         ));
-        let got = measure(probe, &dir, &image);
+        jobs_list.push(GapJob {
+            probe: probe.clone(),
+            image,
+        });
+    }
+
+    let jobs = parity_harness::fixture_jobs();
+    let measured: Vec<Measured> = if jobs <= 1 {
+        jobs_list
+            .iter()
+            .map(|j| {
+                eprintln!("gap: probing {}", j.probe.construct);
+                measure(&j.probe, &dir, &j.image)
+            })
+            .collect()
+    } else {
+        let dir = &dir;
+        run_indexed_parallel(jobs_list.len(), jobs, |i| {
+            let j = &jobs_list[i];
+            measure(&j.probe, dir, &j.image)
+        })
+    };
+
+    let mut reports: Vec<Report> = Vec::with_capacity(jobs_list.len());
+    for (j, got) in jobs_list.iter().zip(measured) {
         let (verdict, too_many) = verdict(
-            probe.claim,
+            j.probe.claim,
             got.class,
             got.mine.errors.len(),
-            probe.max_errors,
+            j.probe.max_errors,
         );
         reports.push(Report {
-            probe: probe.clone(),
+            probe: j.probe.clone(),
             got,
             verdict,
             too_many_errors: too_many,

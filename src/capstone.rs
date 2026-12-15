@@ -2438,8 +2438,14 @@ pub fn cap_cli(args: &[String]) -> i32 {
     }
     let required = CapFixture::required();
     let mut bad = load_error;
-    for f in &fixtures {
-        let r = run_cap_fixture(f);
+    let jobs = ph::fixture_jobs();
+    let reports: Vec<CapReport> = if jobs <= 1 {
+        fixtures.iter().map(run_cap_fixture).collect()
+    } else {
+        ph::run_indexed_parallel(fixtures.len(), jobs, |i| run_cap_fixture(&fixtures[i]))
+    };
+    for (f, r) in fixtures.iter().zip(reports) {
+        let r = r;
         println!("{}", r.line());
         if !r.config.is_empty() {
             println!("  config | {r} (identical in both engines)", r = r.config);
