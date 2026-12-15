@@ -114,6 +114,10 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Changed
 
+- **Large gate schematics try fold plans in parallel.** When a summarized
+  logic sheet has enough nodes to fold, each shortlisted column plan is placed
+  on its own thread instead of one after another — export and board layout pay
+  less for wide chips, with the same geometry as before.
 - **Parked designs tick side by side.** Background tabs that are still running
   used to advance one after another on the UI thread, so two running designs
   paid twice the frame budget in series. When two or more are running they now

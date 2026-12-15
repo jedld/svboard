@@ -2340,6 +2340,7 @@ fn layout(mut nodes: Vec<Node>, aspect: f32) -> Net {
     let mut best_cost = cost(best.w, best.h);
     let mut best_cols = top + 1;
     if aspect > 0.0 && top > 0 {
+        let mut folded: Vec<(usize, Vec<Node>)> = Vec::new();
         for (plan, cols) in candidate_plans(&nodes, aspect, top) {
             if plan.iter().all(|&k| k <= 1) {
                 continue;
@@ -2349,7 +2350,27 @@ fn layout(mut nodes: Vec<Node>, aspect: f32) -> Net {
             for (n, c) in cand.iter_mut().zip(col) {
                 n.level = c;
             }
-            let pl = place_net(cand);
+            folded.push((cols, cand));
+        }
+        let cols_list: Vec<usize> = folded.iter().map(|(cols, _)| *cols).collect();
+        const PARALLEL_FOLD_NODES: usize = 200;
+        let placed: Vec<Placed> = if nodes.len() > PARALLEL_FOLD_NODES && !folded.is_empty() {
+            std::thread::scope(|s| {
+                folded
+                    .into_iter()
+                    .map(|(_, cand)| s.spawn(move || place_net(cand)))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .collect()
+            })
+        } else {
+            folded
+                .into_iter()
+                .map(|(_, cand)| place_net(cand))
+                .collect()
+        };
+        for (cols, pl) in cols_list.into_iter().zip(placed) {
             let c = cost(pl.w, pl.h);
             if c < best_cost - 1e-3 || ((c - best_cost).abs() <= 1e-3 && cols < best_cols) {
                 best = pl;
