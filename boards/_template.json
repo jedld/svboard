@@ -16,6 +16,7 @@
       [".venv/bin/pip", "install", "-r", "requirements.txt"]
     ]
   },
+  "_toolchain_note": "Built-in flows: \"apio\", \"openfpga\", \"vivado\" (needs vivado on PATH or $XILINX_VIVADO; Board panel writes vivado_build.tcl / vivado_prog.tcl). For Vivado set \"fpga\" to the part string Vivado expects, e.g. xc7a200tfbg484-1.",
   "resources": [
     {
       "name": "SYSCLK",

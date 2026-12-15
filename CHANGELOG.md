@@ -21,6 +21,11 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **Vivado as a built-in board toolchain.** Board JSON `"toolchain": { "name":
+  "vivado" }` runs `vivado -mode batch` for Build/Deploy when Vivado is on
+  `$PATH`, `$XILINX_VIVADO`, or a common install tree. The Board panel offers
+  **+ vivado.tcl** (writes `vivado_build.tcl` / `vivado_prog.tcl`) alongside the
+  existing XDC scaffold; missing Vivado is reported but not auto-installed.
 - **State machines draw as state diagrams.** A recognisable FSM (clocked state
   register plus a `case` on that state with constant next-states — one-process
   or two-process) paints as bubbles and arcs, with the live state highlighted,

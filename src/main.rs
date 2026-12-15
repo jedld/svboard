@@ -10198,6 +10198,37 @@ impl App {
         }
     }
 
+    /// Create starter Vivado batch Tcl scripts (`vivado_build.tcl` /
+    /// `vivado_prog.tcl`) for the active board + loaded top module.
+    fn board_write_vivado_tcl(&mut self) {
+        let (Some(root), Some(b)) = (self.project_root.clone(), self.board.clone()) else {
+            return;
+        };
+        let top = if self.loaded && self.sim.top != usize::MAX {
+            self.sim.scopes[self.sim.top].module.clone()
+        } else {
+            "main".to_string()
+        };
+        let build_path = root.join(board::VIVADO_BUILD_TCL);
+        let prog_path = root.join(board::VIVADO_PROG_TCL);
+        match (
+            std::fs::write(&build_path, b.generate_vivado_build_tcl(&top)),
+            std::fs::write(&prog_path, b.generate_vivado_prog_tcl(&top)),
+        ) {
+            (Ok(()), Ok(())) => {
+                self.status = format!(
+                    "created {} + {} (top={top}, part={})",
+                    board::VIVADO_BUILD_TCL,
+                    board::VIVADO_PROG_TCL,
+                    b.fpga
+                );
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                self.status = format!("cannot write vivado tcl: {e}");
+            }
+        }
+    }
+
     /// Write the board's pin constraints for the loaded design as `<board-id>.xdc`.
     fn board_write_xdc(&mut self) {
         let (Some(root), Some(b)) = (self.project_root.clone(), self.board.clone()) else {
@@ -10326,7 +10357,7 @@ impl App {
             ui.label(egui::RichText::new("No board selected or detected.").color(th.dim));
             ui.label(
                 egui::RichText::new(
-                    "Pick a board above, or add support by dropping a JSON file\ninto <project>/boards/ or ~/.config/svboard/boards/.\n\nA board declares:\n• part + on-board resources (clk, LEDs, buttons, GPIO) with FPGA pins\n• a toolchain flow for one-click build/deploy (apio, openFPGA, custom commands)",
+                    "Pick a board above, or add support by dropping a JSON file\ninto <project>/boards/ or ~/.config/svboard/boards/.\n\nA board declares:\n• part + on-board resources (clk, LEDs, buttons, GPIO) with FPGA pins\n• a toolchain flow for one-click build/deploy (apio, openFPGA, vivado, custom commands)",
                 )
                 .small()
                 .color(th.dim),
@@ -10450,6 +10481,12 @@ impl App {
                         self.board_run("setup");
                     }
                 });
+            } else if b.toolchain.name == "vivado" {
+                ui.label(
+                    egui::RichText::new(format!("✓ vivado ready ({})", board::vivado_binary()))
+                        .small()
+                        .color(th.good),
+                );
             } else if has_setup {
                 if ui
                     .add_enabled(
@@ -10496,6 +10533,8 @@ impl App {
                 .filter_map(|e| e.ok())
                 .find(|e| e.path().extension().and_then(|x| x.to_str()) == Some("xdc"))
                 .map(|e| e.file_name().to_string_lossy().to_string());
+            let has_vivado_tcl = root.join(board::VIVADO_BUILD_TCL).exists()
+                && root.join(board::VIVADO_PROG_TCL).exists();
             ui.horizontal(|ui| {
                 if b.toolchain.name == "apio" {
                     if has_ini {
@@ -10506,6 +10545,23 @@ impl App {
                         .clicked()
                     {
                         self.board_write_apio_ini();
+                    }
+                }
+                if b.toolchain.name == "vivado" {
+                    if has_vivado_tcl {
+                        ui.label(
+                            egui::RichText::new("✓ vivado_*.tcl")
+                                .small()
+                                .color(th.good),
+                        );
+                    } else if ui
+                        .button("+ vivado.tcl")
+                        .on_hover_text(
+                            "create vivado_build.tcl + vivado_prog.tcl for this board (non-project batch flow)",
+                        )
+                        .clicked()
+                    {
+                        self.board_write_vivado_tcl();
                     }
                 }
                 if let Some(x) = &xdc {

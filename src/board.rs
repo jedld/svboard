@@ -12,8 +12,8 @@
 //!
 //! The workspace scope can override a bundled board simply by using the same
 //! `"id"`. A toolchain entry picks the one-click compile/deploy commands: the
-//! built-in `"apio"` and `"openfpga"` flows map to known command lines, while
-//! `"custom"` runs literal `steps` / `upload` command arrays.
+//! built-in `"apio"`, `"openfpga"` and `"vivado"` flows map to known command
+//! lines, while `"custom"` runs literal `steps` / `upload` command arrays.
 //!
 //! The same definitions drive the *board simulator panel*: each resource
 //! (LED, button, clock, …) becomes a widget that drives or reads the matching
@@ -32,7 +32,7 @@ pub const BUNDLED: &[(&str, &str)] = &[(
 /// Per-board toolchain: how to compile and deploy a design.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Toolchain {
-    /// Flow name: "apio", "openfpga", "custom", or any unknown name (= generic make).
+    /// Flow name: "apio", "openfpga", "vivado", "custom", or any unknown name (= generic make).
     pub name: String,
     /// Environment name/path of the apio venv to auto-activate (apio-flow only).
     pub venv: Option<String>,
@@ -97,8 +97,10 @@ impl Toolchain {
     /// defines `setup`, those literal steps are used (so any board can declare
     /// how its toolchain is bootstrapped). Otherwise built-in flows provide
     /// defaults: **apio** auto-installs itself into a project-local `.venv` and
-    /// downloads its tool packages (idempotent; safe to re-run). Flows with no
-    /// known bootstrap (openFPGA, custom, generic make) return `[]`.
+    /// downloads its tool packages (idempotent; safe to re-run). **Vivado**
+    /// cannot be auto-installed (proprietary installer); missing `vivado` is
+    /// reported via `needs_setup` with no setup steps. Flows with no known
+    /// bootstrap (openFPGA, custom, generic make) return `[]`.
     pub fn setup_cmds(&self, project_dir: &Path) -> Vec<Vec<String>> {
         if !self.setup.is_empty() {
             return self.setup.clone();
@@ -133,6 +135,10 @@ impl Toolchain {
                     vec![".venv/bin/apio".into(), "packages".into(), "install".into()],
                 ]
             }
+            // Vivado is a multi-gigabyte proprietary install — there is no
+            // sensible one-click bootstrap. The Board panel shows "not found"
+            // and points the user at PATH / XILINX_VIVADO instead.
+            "vivado" => Vec::new(),
             _ => Vec::new(),
         }
     }
@@ -142,6 +148,7 @@ impl Toolchain {
     pub fn needs_setup(&self, project_dir: &Path) -> bool {
         match self.name.as_str() {
             "apio" => !apio_ready(project_dir, self.venv.as_deref()),
+            "vivado" => !vivado_ready(),
             _ => false,
         }
     }
@@ -160,6 +167,20 @@ impl Toolchain {
             }
             "openfpga" => {
                 let mut cmd = vec!["openFPGAPro".into(), "-run".into(), "ALL".into()];
+                cmd.extend(self.extra_build_args.iter().cloned());
+                vec![cmd]
+            }
+            "vivado" => {
+                let bin = vivado_binary();
+                let mut cmd = vec![
+                    bin,
+                    "-mode".into(),
+                    "batch".into(),
+                    "-nojournal".into(),
+                    "-nolog".into(),
+                    "-source".into(),
+                    VIVADO_BUILD_TCL.into(),
+                ];
                 cmd.extend(self.extra_build_args.iter().cloned());
                 vec![cmd]
             }
@@ -194,6 +215,20 @@ impl Toolchain {
                 cmd.extend(self.extra_upload_args.iter().cloned());
                 Some(cmd)
             }
+            "vivado" => {
+                let bin = vivado_binary();
+                let mut cmd = vec![
+                    bin,
+                    "-mode".into(),
+                    "batch".into(),
+                    "-nojournal".into(),
+                    "-nolog".into(),
+                    "-source".into(),
+                    VIVADO_PROG_TCL.into(),
+                ];
+                cmd.extend(self.extra_upload_args.iter().cloned());
+                Some(cmd)
+            }
             _ => {
                 let mut cmd = vec!["make".into(), "program".into()];
                 cmd.extend(self.extra_upload_args.iter().cloned());
@@ -207,11 +242,16 @@ impl Toolchain {
         match self.name.as_str() {
             "apio" => "apio build → apio upload".into(),
             "openfpga" => "openFPGAPro".into(),
+            "vivado" => "vivado batch (synth → bit → program)".into(),
             "custom" => "custom command steps".into(),
             other => format!("make (flow: {other})"),
         }
     }
 }
+
+/// Project-relative Tcl scripts the built-in Vivado flow sources.
+pub const VIVADO_BUILD_TCL: &str = "vivado_build.tcl";
+pub const VIVADO_PROG_TCL: &str = "vivado_prog.tcl";
 
 /// Python interpreter used to bootstrap a venv: `$SVBOARD_PYTHON`, then
 /// `python3`, then `python`.
@@ -298,6 +338,65 @@ pub fn apio_binary(project_dir: &Path, named_venv: Option<&str>) -> String {
         }
     }
     "apio".into()
+}
+
+/// True when a usable `vivado` launcher can be found (`$PATH`, `$XILINX_VIVADO`,
+/// or a common install tree under `/opt`, `/tools`, or `$HOME`).
+pub fn vivado_ready() -> bool {
+    vivado_binary() != "vivado" || which_on_path("vivado")
+}
+
+fn which_on_path(name: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for p in std::env::split_paths(&paths) {
+        if p.join(name).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve the Vivado batch launcher. Search order: `$XILINX_VIVADO/bin/vivado`,
+/// then the newest `Vivado/<version>/bin/vivado` under common install roots
+/// (`/tools/Xilinx`, `/opt/Xilinx`, `$HOME/Xilinx`, `$HOME/tools/Xilinx`), then
+/// the bare `vivado` on `$PATH`.
+pub fn vivado_binary() -> String {
+    if let Some(root) = std::env::var_os("XILINX_VIVADO") {
+        let p = PathBuf::from(root).join("bin/vivado");
+        if p.is_file() {
+            return p.to_string_lossy().to_string();
+        }
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for base in ["/tools/Xilinx", "/opt/Xilinx"] {
+        roots.push(PathBuf::from(base));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        roots.push(home.join("Xilinx"));
+        roots.push(home.join("tools/Xilinx"));
+    }
+    let mut found: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        let vivado_dir = root.join("Vivado");
+        let Ok(rd) = std::fs::read_dir(&vivado_dir) else {
+            continue;
+        };
+        for e in rd.filter_map(|e| e.ok()) {
+            let p = e.path().join("bin/vivado");
+            if p.is_file() {
+                found.push(p);
+            }
+        }
+    }
+    // Prefer the lexicographically latest version folder (2024.2 > 2023.1 …).
+    found.sort();
+    if let Some(p) = found.pop() {
+        return p.to_string_lossy().to_string();
+    }
+    "vivado".into()
 }
 
 /// One on-board peripheral: its FPGA package pin(s), simulator kind, active
@@ -547,6 +646,84 @@ impl Board {
              # Board: {} ({})\n\n\
              [env:default]\nboard = {}\ntop-module = {}\n",
             self.name, self.fpga, self.id, top
+        )
+    }
+
+    /// Non-project-mode Vivado Tcl that synthesises, places, routes and writes
+    /// a bitstream for `top`. Sources are every `.v`/`.sv` in the project
+    /// folder (testbenches matching `*_tb` / `tb_*` are skipped); every `.xdc`
+    /// is read as constraints. Edit freely — svboard only writes this when
+    /// asked (Board panel **+ vivado.tcl**).
+    ///
+    /// `fpga` should be the part string Vivado expects (e.g. `xc7a200tfbg484-1`);
+    /// hyphens and case from the board JSON are passed through as-is.
+    pub fn generate_vivado_build_tcl(&self, top: &str) -> String {
+        // Brace-brace escapes Tcl/Rust: `{{` → `{` in the output. Named
+        // `{part}` / `{top}` / `{name}` are the only Rust interpolations.
+        format!(
+            "\
+# Vivado non-project build — generated by svboard for board '{name}' ({part}).\n\
+# Edit freely: svboard only writes this when asked.\n\
+# Requires: vivado on PATH (or $XILINX_VIVADO), plus a .xdc for pin constraints.\n\
+# Part string should be what Vivado expects (e.g. xc7a200tfbg484-1).\n\
+\n\
+set _part {{{part}}}\n\
+set _top {{{top}}}\n\
+\n\
+puts \"svboard: vivado build top=$_top part=$_part\"\n\
+\n\
+foreach f [lsort [glob -nocomplain *.v *.sv]] {{\n\
+  set base [file rootname [file tail $f]]\n\
+  if {{[string match *_tb $base] || [string match tb_* $base] || [string match *_testbench $base]}} {{\n\
+    puts \"svboard: skip testbench $f\"\n\
+    continue\n\
+  }}\n\
+  puts \"svboard: read $f\"\n\
+  read_verilog -sv $f\n\
+}}\n\
+foreach f [lsort [glob -nocomplain *.xdc]] {{\n\
+  puts \"svboard: constraints $f\"\n\
+  read_xdc $f\n\
+}}\n\
+\n\
+synth_design -top $_top -part $_part\n\
+opt_design\n\
+place_design\n\
+route_design\n\
+write_checkpoint -force ${{_top}}_routed.dcp\n\
+write_bitstream -force ${{_top}}.bit\n\
+puts \"svboard: wrote ${{_top}}.bit\"\n\
+",
+            name = self.name,
+            part = self.fpga,
+            top = top,
+        )
+    }
+
+    /// Vivado Tcl that programs the first open hardware device with `<top>.bit`
+    /// produced by [`Self::generate_vivado_build_tcl`].
+    pub fn generate_vivado_prog_tcl(&self, top: &str) -> String {
+        format!(
+            "\
+# Vivado hardware program — generated by svboard for board '{name}'.\n\
+# Programs the first device on the open hardware target with {top}.bit.\n\
+\n\
+set _bit {{{top}.bit}}\n\
+if {{![file exists $_bit]}} {{\n\
+  error \"svboard: bitstream '$_bit' not found — run Build first\"\n\
+}}\n\
+\n\
+open_hw_manager\n\
+connect_hw_server -allow_non_jtag\n\
+open_hw_target\n\
+current_hw_device [lindex [get_hw_devices] 0]\n\
+refresh_hw_device [current_hw_device]\n\
+set_property PROGRAM.FILE $_bit [current_hw_device]\n\
+program_hw_devices [current_hw_device]\n\
+puts \"svboard: programmed $_bit\"\n\
+",
+            name = self.name,
+            top = top,
         )
     }
 }
@@ -870,6 +1047,43 @@ mod tests {
             b.toolchain.upload_cmd(Path::new(".")),
             Some(vec!["make".to_string(), "prog".to_string()])
         );
+    }
+
+    /// Built-in Vivado flow: batch-mode build/program sourcing project Tcl,
+    /// and no auto-install (proprietary toolchain).
+    #[test]
+    fn vivado_toolchain_batch_scripts() {
+        let v = json!({
+            "id": "t",
+            "name": "Demo",
+            "fpga": "xc7a200tfbg484-1",
+            "toolchain": { "name": "vivado" }
+        });
+        let b = Board::from_json(&v, "test").unwrap();
+        assert_eq!(b.toolchain.describe(), "vivado batch (synth → bit → program)");
+        assert!(b.toolchain.setup_cmds(Path::new(".")).is_empty());
+        // needs_setup tracks whether vivado is findable on this machine
+        assert_eq!(b.toolchain.needs_setup(Path::new(".")), !vivado_ready());
+
+        let build = b.toolchain.build_cmds(Path::new("."));
+        assert_eq!(build.len(), 1);
+        assert!(build[0].windows(2).any(|w| w == ["-source", VIVADO_BUILD_TCL]));
+        assert!(build[0].contains(&"-mode".to_string()) && build[0].contains(&"batch".to_string()));
+
+        let up = b.toolchain.upload_cmd(Path::new(".")).unwrap();
+        assert!(up.windows(2).any(|w| w == ["-source", VIVADO_PROG_TCL]));
+
+        let tcl = b.generate_vivado_build_tcl("blinky");
+        assert!(tcl.contains("set _part {xc7a200tfbg484-1}"));
+        assert!(tcl.contains("set _top {blinky}"));
+        assert!(tcl.contains("synth_design -top $_top -part $_part"));
+        assert!(tcl.contains("write_bitstream -force ${_top}.bit"));
+        // Rust must not leave broken `${_blinky}` interpolations behind
+        assert!(!tcl.contains("${_blinky}"));
+
+        let prog = b.generate_vivado_prog_tcl("blinky");
+        assert!(prog.contains("set _bit {blinky.bit}"));
+        assert!(prog.contains("program_hw_devices"));
     }
 
     /// A board can declare its own one-time setup steps (extensible per-board

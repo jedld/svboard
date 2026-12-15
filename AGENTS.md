@@ -213,7 +213,7 @@ Board definitions are separate flat JSON files (not settings): bundled in
 `~/.config/svboard/boards/*.json` and `<project root>/boards/*.json`; the
 active board is selected by the `board.id` setting or auto-detected from
 `apio.ini`. Adding a board = adding a JSON file (see `boards/_template.json`);
-toolchain flows are `apio` / `openfpga` / `custom` (literal command arrays).
+toolchain flows are `apio` / `openfpga` / `vivado` / `custom` (literal command arrays).
 The Board panel (FPGA-chip activity icon) also drives the on-board I/O
 simulator widgets that map resources (LEDs/buttons/…) onto top-level ports by alias.
 
