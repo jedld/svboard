@@ -8,3 +8,13 @@ _build/
 # deterministic, and check D of verify_image.py proves they match their source.
 !tests/capstone/firmware/**/*.hex
 __pycache__/
+
+# Local planning / agent scratch — keep on disk, do not ship
+*_PLAN.md
+*_HANDOVER.md
+*HANDOVER*.md
+.cursor/
+.agent/
+*.tmp
+*.temp
+*~
