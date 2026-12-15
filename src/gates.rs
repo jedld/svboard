@@ -181,6 +181,10 @@ pub struct Net {
     pub h: f32,
     /// Unlaid-out original nodes, retained only for summarized schematics.
     detail_nodes: Option<Vec<Node>>,
+    /// When this leaf's always-blocks are a recognisable FSM, the bubble/arc
+    /// diagram sits beside the gate net so a toggle can switch views without
+    /// rebuilding. `None` for ordinary combinational / non-FSM leaves.
+    pub fsm: Option<crate::fsm::Fsm>,
 }
 
 impl Net {
@@ -696,13 +700,16 @@ pub fn build_with(src: &Source, fold: bool, aspect: f32) -> Option<Net> {
     if nodes.is_empty() {
         return None;
     }
-    if nodes.len() > MAX_NODES {
+    let fsm = crate::fsm::detect(src);
+    let mut net = if nodes.len() > MAX_NODES {
         let mut net = layout(summarize(&nodes, &src.widths), aspect);
         net.detail_nodes = Some(nodes);
-        Some(net)
+        net
     } else {
-        Some(layout(nodes, aspect))
-    }
+        layout(nodes, aspect)
+    };
+    net.fsm = fsm;
+    Some(net)
 }
 
 /// Summarize each driven signal as one block connected to its source signals.
@@ -2318,6 +2325,7 @@ fn route_net(p: Placed) -> Net {
         w,
         h,
         detail_nodes: None,
+        fsm: None,
     }
 }
 

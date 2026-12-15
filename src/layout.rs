@@ -503,6 +503,10 @@ pub struct Params {
     /// wide — so the finished shape lands near this ratio: 1.0 is square, 1.6 is a wide
     /// rectangle. `0.0` turns the optimization off and keeps the old count-only grid.
     pub aspect: f32,
+    /// When a leaf's logic is a recognisable FSM, draw the state diagram (bubbles and
+    /// arcs) instead of the gate/mux schematic. Off keeps the circuit view. Detection
+    /// still runs either way — the toggle only picks which picture is laid out and painted.
+    pub state_diagram: bool,
 }
 
 impl Default for Params {
@@ -516,6 +520,7 @@ impl Default for Params {
             inner_margin: GATE_MARGIN,
             inner_pad: GATE_PAD,
             aspect: 1.4,
+            state_diagram: true,
         }
     }
 }
@@ -996,7 +1001,7 @@ pub fn build_layout(sim: &Sim, p: &Params) -> Layout {
     place(sim, sim.top, MARGIN, MARGIN, &mut lay, 0, p);
     ports(sim, &mut lay, p);
     wires(sim, &mut lay, p);
-    port_stubs(sim, &mut lay, p.inner_pad);
+    port_stubs(sim, &mut lay, p.inner_pad, p.state_diagram);
     // Every trace is down, so the joins can be marked and each bus given the one trace
     // that will carry its width.
     post_routes(&mut lay);
@@ -1123,6 +1128,13 @@ fn leaf_size(sim: &Sim, sid: usize, p: &Params, net: Option<&crate::gates::Net>)
         (HEADER + np as f32 * p.port_pitch + 18.0).max(64.0),
     );
     match net {
+        Some(n) if p.state_diagram && n.fsm.is_some() => {
+            let f = n.fsm.as_ref().unwrap();
+            (
+                w.max(f.w + 2.0 * p.inner_margin),
+                h.max(HEADER + f.h + 2.0 * p.inner_pad),
+            )
+        }
         Some(n) => (
             w.max(n.w + 2.0 * p.inner_margin),
             h.max(HEADER + n.h + 2.0 * p.inner_pad),
@@ -1327,11 +1339,15 @@ fn place(sim: &Sim, sid: usize, x: f32, y: f32, lay: &mut Layout, depth: usize, 
     });
     let kids: Vec<usize> = sim.scopes[sid].children.clone();
     if let Some(net) = lay.gates.get(&sid) {
-        let ox = x + (w - net.w) / 2.0;
+        let (cw, ch) = match (p.state_diagram, net.fsm.as_ref()) {
+            (true, Some(f)) => (f.w, f.h),
+            _ => (net.w, net.h),
+        };
+        let ox = x + (w - cw) / 2.0;
         let oy = if kids.is_empty() {
-            y + HEADER + p.inner_pad + (h - HEADER - 2.0 * p.inner_pad - net.h) / 2.0
+            y + HEADER + p.inner_pad + (h - HEADER - 2.0 * p.inner_pad - ch) / 2.0
         } else {
-            y + h - p.inner_pad - net.h
+            y + h - p.inner_pad - ch
         };
         lay.gate_origin.insert(sid, [ox, oy]);
     }
@@ -1467,7 +1483,7 @@ fn overlaps_stubs(used: &[(Vec<Pos>, usize)], pts: &[Pos], sig: usize) -> usize 
     n
 }
 
-fn port_stubs(sim: &Sim, lay: &mut Layout, pad: f32) {
+fn port_stubs(sim: &Sim, lay: &mut Layout, pad: f32, state_diagram: bool) {
     let mut new = Vec::new();
     let mut sids: Vec<usize> = lay.gates.keys().copied().collect();
     sids.sort_unstable();
@@ -1480,6 +1496,56 @@ fn port_stubs(sim: &Sim, lay: &mut Layout, pad: f32) {
             continue;
         };
         let has_kids = !sim.scopes[sid].children.is_empty();
+        // State-diagram leaves: route stubs to the FSM panel's left/right edges
+        // (where the painted border is), not to hidden gate I/O flags whose
+        // coordinates belong to the circuit layout.
+        if state_diagram && !has_kids {
+            if let Some(fsm) = net.fsm.as_ref() {
+                let mut used: Vec<(Vec<Pos>, usize)> = Vec::new();
+                let margin = 12.0;
+                let y0 = o[1] + margin;
+                let y1 = o[1] + fsm.h - margin;
+                let ports: Vec<usize> = lay
+                    .ports
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.scope == sid)
+                    .map(|(i, _)| i)
+                    .collect();
+                for pi in ports {
+                    let port = &lay.ports[pi];
+                    let is_out = port.dir == "output";
+                    let cy = port.pos.y.clamp(y0, y1.max(y0));
+                    let edge_x = if is_out { o[0] + fsm.w } else { o[0] };
+                    let mut pick: Option<(usize, Vec<Pos>)> = None;
+                    for k in 0..12usize {
+                        let mx = port.pos.x - port.side as f32 * (10.0 + k as f32 * 4.0);
+                        let pts = vec![
+                            port.pos,
+                            Pos {
+                                x: mx,
+                                y: port.pos.y,
+                            },
+                            Pos { x: mx, y: cy },
+                            Pos { x: edge_x, y: cy },
+                        ];
+                        let over = overlaps_stubs(&used, &pts, port.sig);
+                        if over == 0 {
+                            pick = Some((0, pts));
+                            break;
+                        }
+                        if pick.as_ref().is_none_or(|(o, _)| over < *o) {
+                            pick = Some((over, pts));
+                        }
+                    }
+                    if let Some((_, pts)) = pick {
+                        used.push((pts.clone(), port.sig));
+                        new.push(stub_wire(sim, port.loc.clone(), port.sig, pts));
+                    }
+                }
+                continue;
+            }
+        }
         let strip_top = rect[3] - strip_h(net, pad);
         // The stubs drawn inside this scope so far, with the signal each one carries: the
         // next one is steered off them.

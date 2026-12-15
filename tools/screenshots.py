@@ -271,10 +271,15 @@ class Window:
 
 @dataclasses.dataclass
 class Export:
-    """One circuit diagram, through `--export`, on a light background."""
+    """One circuit diagram, through `--export`, on a light background.
+
+    `circuit=True` passes `--circuit` so an FSM leaf is drawn as gates/muxes
+    instead of the state diagram (the default when recognition succeeds).
+    """
 
     src: str
     light: bool = True
+    circuit: bool = False
 
 
 def project(name: str, files: list[str], session: dict, scratch: pathlib.Path) -> pathlib.Path:
@@ -424,6 +429,10 @@ def scenes(scratch: pathlib.Path) -> dict[str, object]:
         # What the front end makes of gate primitives and continuous assignments: two XORs,
         # two ANDs and an OR, with the carry chain named after the nets the source names.
         "adder": Export("examples/verilog/full_adder.v"),
+        # Recognisable one-process FSM: bubbles and arcs (default), then the same leaf
+        # forced to the gate/mux view so the README can show both sides of the toggle.
+        "fsm": Export("examples/fsm_light.sv"),
+        "fsm_circuit": Export("examples/fsm_light.sv", circuit=True),
     }
 
 
@@ -525,6 +534,7 @@ def main():
                 str(svg),
                 str(ROOT / sc.src),
                 *(["--light"] if sc.light else []),
+                *(["--circuit"] if sc.circuit else []),
             ]
         )
         if r.returncode != 0:

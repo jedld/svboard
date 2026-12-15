@@ -63,6 +63,23 @@ double-click). Zoom or double-click in to open that scope; gate schematics appea
 is large enough to read them. Inter-module wiring that leaves a block still draws; wiring trapped
 inside a collapsed chip stays hidden with it.
 
+### State machines as diagrams (toggleable)
+
+A classic FSM — clocked `state` plus a `case (state)` that drives the next state with constants —
+is drawn as bubbles and arcs instead of a nest of multiplexers. The live state is highlighted.
+**Layout → State Diagrams** (or the **FSM / Gates** button on the board bar when an FSM is present)
+switches back to the circuit view of the same leaf. `examples/fsm_light.sv` is the small example
+used in the figures below.
+
+<p align="center">
+  <img src="assets/screenshots/fsm.png" width="520" alt="Three-state FSM drawn as bubbles and arcs">
+  &nbsp;
+  <img src="assets/screenshots/fsm_circuit.png" width="520" alt="Same FSM as a gate/mux schematic">
+</p>
+
+<p align="center"><sub>Left: state diagram (default). Right: the same module with
+<strong>State Diagrams</strong> off / <code>--export --circuit</code>.</sub></p>
+
 ### `case` as the mux it is
 
 <p align="center">

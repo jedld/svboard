@@ -162,6 +162,13 @@ impl App {
             } else {
                 th.box_node
             };
+            if self.params.state_diagram {
+                if let Some(fsm) = net.fsm.as_ref() {
+                    let cur = crate::fsm::live_state(&self.sim, *sid, fsm);
+                    crate::fsm::draw(fsm, &mut canvas, &th, cur);
+                    continue;
+                }
+            }
             let live = |i| gates::live_value(&self.sim, *sid, &net.nodes[i]);
             let labels = gates::place_labels(net, &live);
             gates::draw(net, &mut canvas, &th, bg, &live, &labels);

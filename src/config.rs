@@ -94,6 +94,9 @@ pub struct Settings {
     /// Draw a `case` / `if` ladder that is one multiplexer as one multiplexer (the circuit
     /// synthesis builds) rather than a comparator and a two-way pick per arm.
     pub fold_case_mux: bool,
+    /// When a leaf is a recognisable FSM, draw bubbles and arcs instead of the gate/mux
+    /// schematic. Off keeps the circuit view; detection still runs either way.
+    pub state_diagrams: bool,
     /// The width/height ratio the circuit board aims for. Child grids pick their column
     /// count, and schematics split over-tall levels, so the drawn shape lands near this
     /// ratio. 0 turns the optimization off.
@@ -142,6 +145,7 @@ impl Default for Settings {
             inner_pad: 12.0,
             logic_gates: true,
             fold_case_mux: true,
+            state_diagrams: true,
             layout_aspect: 1.4,
             board_id: String::new(),
             board_auto_detect: true,
@@ -193,6 +197,7 @@ impl Settings {
                 .clamp(0.0, 120.0) as f32,
             logic_gates: get_bool(v, "layout.showLogicGates").unwrap_or(d.logic_gates),
             fold_case_mux: get_bool(v, "layout.foldCaseMuxes").unwrap_or(d.fold_case_mux),
+            state_diagrams: get_bool(v, "layout.stateDiagrams").unwrap_or(d.state_diagrams),
             layout_aspect: get_num(v, "layout.aspectRatio")
                 .unwrap_or(d.layout_aspect as f64)
                 .clamp(0.0, 10.0) as f32,
@@ -749,6 +754,16 @@ pub const DEFS: &[Def] = &[
         desc: "Draw a case (or an if ladder that says the same thing) as the one multiplexer \
                synthesis builds for it, with the labels on the inputs they choose, instead of \
                a comparator and a two-way pick per arm.",
+        kind: Kind::Bool,
+        default_json: "true",
+    },
+    Def {
+        key: "layout.stateDiagrams",
+        category: "Layout",
+        label: "State Diagrams",
+        desc: "When a leaf module is a recognisable FSM (clocked state register plus a case \
+               on that state), draw bubbles and arcs instead of the gate/mux schematic. Turn \
+               off to see the circuit view of the same logic.",
         kind: Kind::Bool,
         default_json: "true",
     },

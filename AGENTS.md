@@ -320,6 +320,12 @@ automatically.
   nets still draw. `box_at` / clicks / hover use the same plan so a
   double-click on a block dives into that block, not a hidden child. Export
   stays full detail (no LOD).
+- **FSM diagrams** (`fsm.rs`): `gates::build_with` always runs `fsm::detect` and
+  stores `Net.fsm` when a one- or two-process state machine is recognised.
+  `Params.state_diagram` / `layout.stateDiagrams` (default on) picks whether
+  paint/export/leaf size use the bubble diagram or the gate net; the board-bar
+  **FSM/Gates** button flips the same setting. `--export --circuit` forces
+  gates. Keep detection strict — counters and mux-only cases must stay `None`.
 - A **number base** is one decision shared by three places: the read-out, the edit
   box, and the wave rows. `waves::Fmt::render_bits(w, signed, bits)` is the single
   renderer (the snapshot-taking `Fmt::render` delegates to it). Editing adds the
