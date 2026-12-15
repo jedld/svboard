@@ -991,7 +991,8 @@ pub fn build_layout(sim: &Sim, p: &Params) -> Layout {
         id: LAYOUT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         ..Default::default()
     };
-    measure(sim, sim.top, &mut lay, 0, p);
+    let mut gate_nets = build_gate_nets(sim, p);
+    measure(sim, sim.top, &mut lay, 0, p, &mut gate_nets);
     place(sim, sim.top, MARGIN, MARGIN, &mut lay, 0, p);
     ports(sim, &mut lay, p);
     wires(sim, &mut lay, p);
@@ -1017,10 +1018,57 @@ pub fn build_layout(sim: &Sim, p: &Params) -> Layout {
     lay
 }
 
-fn measure(sim: &Sim, sid: usize, lay: &mut Layout, depth: usize, p: &Params) -> (f32, f32) {
+/// Build gate schematics for every scope in parallel; each net depends only on its scope.
+fn build_gate_nets(sim: &Sim, p: &Params) -> HashMap<usize, crate::gates::Net> {
+    if !p.logic {
+        return HashMap::new();
+    }
+    let sids: Vec<usize> = (0..sim.scopes.len()).collect();
+    if sids.is_empty() {
+        return HashMap::new();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(sids.len());
+    let chunk = (sids.len() + workers - 1) / workers;
+    std::thread::scope(|s| {
+        let handles: Vec<_> = sids
+            .chunks(chunk)
+            .map(|chunk| {
+                let chunk: Vec<usize> = chunk.to_vec();
+                s.spawn(move || {
+                    chunk
+                        .into_iter()
+                        .filter_map(|sid| {
+                            crate::gates::from_scope(sim, sid, p.fold_mux, p.aspect)
+                                .map(|net| (sid, net))
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut out = HashMap::new();
+        for h in handles {
+            for (sid, net) in h.join().unwrap() {
+                out.insert(sid, net);
+            }
+        }
+        out
+    })
+}
+
+fn measure(
+    sim: &Sim,
+    sid: usize,
+    lay: &mut Layout,
+    depth: usize,
+    p: &Params,
+    gate_nets: &mut HashMap<usize, crate::gates::Net>,
+) -> (f32, f32) {
     let kids = n_children(sim, sid);
     if p.logic {
-        if let Some(net) = crate::gates::from_scope(sim, sid, p.fold_mux, p.aspect) {
+        if let Some(net) = gate_nets.remove(&sid) {
             lay.gates.insert(sid, net);
         }
     }
@@ -1029,7 +1077,7 @@ fn measure(sim: &Sim, sid: usize, lay: &mut Layout, depth: usize, p: &Params) ->
     } else {
         let mut sizes = Vec::new();
         for &c in &sim.scopes[sid].children {
-            sizes.push(measure(sim, c, lay, depth + 1, p));
+            sizes.push(measure(sim, c, lay, depth + 1, p, gate_nets));
         }
         let (gw, gh) = grid_size(
             &sizes,

@@ -114,6 +114,10 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Changed
 
+- **Gate schematics for each scope build in parallel.** Before the layout walk
+  measures the board, every scope that has summarized logic is laid out on a
+  worker thread instead of one after another — faster export and board refresh
+  on designs with many instances, with unchanged geometry.
 - **Gate schematic placement sorts faster.** Barycenter ordering in each column
   precomputes wire-averaging keys once per pass instead of on every comparison
   during the sort, which speeds layout and export on dense summarized logic
