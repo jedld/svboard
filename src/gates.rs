@@ -2110,7 +2110,9 @@ fn place_net(mut nodes: Vec<Node>) -> Placed {
                 }
             };
             let mut c = std::mem::take(&mut cols[l]);
-            c.sort_by(|&a, &b| key(a, &rank).total_cmp(&key(b, &rank)));
+            let mut keys: Vec<(f32, usize)> = c.iter().map(|&i| (key(i, &rank), i)).collect();
+            keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+            c = keys.into_iter().map(|(_, i)| i).collect();
             cols[l] = c;
             refresh(&cols, &mut rank);
         }
@@ -2124,7 +2126,9 @@ fn place_net(mut nodes: Vec<Node>) -> Placed {
                 }
             };
             let mut c = std::mem::take(&mut cols[l]);
-            c.sort_by(|&a, &b| key(a, &rank).total_cmp(&key(b, &rank)));
+            let mut keys: Vec<(f32, usize)> = c.iter().map(|&i| (key(i, &rank), i)).collect();
+            keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+            c = keys.into_iter().map(|(_, i)| i).collect();
             cols[l] = c;
             refresh(&cols, &mut rank);
         }

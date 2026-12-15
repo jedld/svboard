@@ -114,6 +114,10 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Changed
 
+- **Gate schematic placement sorts faster.** Barycenter ordering in each column
+  precomputes wire-averaging keys once per pass instead of on every comparison
+  during the sort, which speeds layout and export on dense summarized logic
+  without moving a symbol.
 - **Large gate schematics try fold plans in parallel.** When a summarized
   logic sheet has enough nodes to fold, each shortlisted column plan is placed
   on its own thread instead of one after another — export and board layout pay
