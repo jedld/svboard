@@ -114,6 +114,9 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Changed
 
+- **Wide values format without per-digit heap churn.** Hex readouts on the
+  board and in waveforms write into one buffer with a digit lookup table
+  instead of allocating a string for every nibble.
 - **Board wire routing scores candidate paths faster.** Obstacle checks
   along each segment only touch module boxes whose span can intersect it,
   and a route that already cuts through too many modules is dropped before

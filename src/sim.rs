@@ -125,23 +125,23 @@ impl Val {
         if self.has_unknown() {
             return format!("{}'h{}", self.bits.len(), self.binary());
         }
-        let mut nibs: Vec<u8> = Vec::new();
-        let mut i = 0;
-        while i < self.bits.len() {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let n_nibs = (self.bits.len() + 3) / 4;
+        let mut out = String::with_capacity(self.bits.len().to_string().len() + 3 + n_nibs.max(1));
+        out.push_str(&self.bits.len().to_string());
+        out.push_str("'h");
+        let n_nibs = n_nibs.max(1);
+        for ni in (0..n_nibs).rev() {
+            let base = ni * 4;
             let mut nib = 0u8;
             for j in 0..4 {
-                if i + j < self.bits.len() && self.bits[i + j] == Bit::One {
+                if base + j < self.bits.len() && self.bits[base + j] == Bit::One {
                     nib |= 1 << j;
                 }
             }
-            nibs.push(nib);
-            i += 4;
+            out.push(HEX[nib as usize] as char);
         }
-        if nibs.is_empty() {
-            nibs.push(0);
-        }
-        let s: String = nibs.iter().rev().map(|n| format!("{:X}", n)).collect();
-        format!("{}'h{}", self.bits.len(), s)
+        out
     }
     /// MSB-first four-state text ("0", "1", "x", "z" per bit).
     pub fn binary(&self) -> String {
