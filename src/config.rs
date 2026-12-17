@@ -862,7 +862,9 @@ pub const DEFS: &[Def] = &[
         label: "Drag Chips To Move",
         desc: "Dragging a chip by its body moves it and records the offset as a \
                `// svboard: place <instance> <dx> <dy>` comment above the module header that \
-               instantiates it. Off, every drag pans the board.",
+               instantiates it. Dragging a flip-flop, mux or gate inside a visible schematic \
+               does the same for that symbol, as `// svboard: gplace <id> <dx> <dy>` above the \
+               module whose logic it is (the hover text shows the id). Off, every drag pans the board.",
         kind: Kind::Bool,
         default_json: "true",
     },

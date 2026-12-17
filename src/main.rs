@@ -1520,8 +1520,9 @@ impl App {
             let outcome =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     || match Self::build_design(&files, &path_owned) {
-                        Ok((sim, top, place)) => {
+                        Ok((sim, top, place, gplace)) => {
                             params.place = place;
+                            params.gplace = gplace;
                             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 layout::build_layout(&sim, &params)
                             })) {
@@ -1533,6 +1534,7 @@ impl App {
                                         top,
                                         files,
                                         place: params.place.clone(),
+                                        gplace: params.gplace.clone(),
                                         diags,
                                     }
                                 }
@@ -1619,11 +1621,13 @@ impl App {
                 top,
                 files,
                 place,
+                gplace,
                 diags,
             } => {
                 self.load_error = None;
                 // The comments are the record; the live Params just mirror them.
                 self.params.place = place;
+                self.params.gplace = gplace;
                 self.install_built(sim, lay, top, &files, &path, diags);
                 true
             }
@@ -1674,6 +1678,19 @@ impl App {
         ));
     }
 
+    /// Merge the `// svboard: gplace …` directives one file declares into the
+    /// map. The first directive for a component wins, same as the chip and
+    /// clock comments, so a duplicate cannot make the answer depend on file
+    /// order.
+    fn merge_gplace(into: &mut layout::GPlaceMap, text: &str) {
+        for (m, ids) in layout::gplace_directives(text) {
+            let e = into.entry(m).or_default();
+            for (id, d) in ids {
+                e.entry(id).or_insert(d);
+            }
+        }
+    }
+
     /// Merge the `// svboard: place …` directives one file declares into the map.
     fn merge_place(into: &mut layout::PlaceMap, text: &str) {
         for (m, insts) in layout::place_directives(text) {
@@ -1687,8 +1704,9 @@ impl App {
     fn build_design(
         files: &[String],
         path: &str,
-    ) -> Result<(Sim, String, layout::PlaceMap), String> {
+    ) -> Result<(Sim, String, layout::PlaceMap, layout::GPlaceMap), String> {
         let mut place = layout::PlaceMap::new();
+        let mut gplace = layout::GPlaceMap::new();
         let mut clk: HashMap<String, String> = HashMap::new();
         if files.len() == 1 && files[0] == path && (path.ends_with(".sv") || path.ends_with(".v")) {
             // Placement comments live in the raw text of the design's own folder —
@@ -1697,6 +1715,7 @@ impl App {
             // as the record of where a chip sits.
             if let Ok(t) = std::fs::read_to_string(path) {
                 Self::merge_place(&mut place, &t);
+                Self::merge_gplace(&mut gplace, &t);
                 Self::merge_clk(&mut clk, &t);
             }
             let dir = std::path::Path::new(path).parent().map(|p| p.to_path_buf());
@@ -1711,6 +1730,7 @@ impl App {
                         && let Ok(t) = std::fs::read_to_string(&p)
                     {
                         Self::merge_place(&mut place, &t);
+                        Self::merge_gplace(&mut gplace, &t);
                         Self::merge_clk(&mut clk, &t);
                     }
                 }
@@ -1725,7 +1745,7 @@ impl App {
                 return Err(format!("cannot elaborate top module in {}", path));
             }
             Self::apply_clk_hint(&mut sim, &clk, &top);
-            return Ok((sim, top, place));
+            return Ok((sim, top, place, gplace));
         }
         let mut design = ast::Design {
             modules: Vec::new(),
@@ -1742,6 +1762,7 @@ impl App {
             let raw =
                 std::fs::read_to_string(f).map_err(|e| format!("cannot read {}: {}", f, e))?;
             Self::merge_place(&mut place, &raw);
+            Self::merge_gplace(&mut gplace, &raw);
             Self::merge_clk(&mut clk, &raw);
             let t = pp.run(&raw, &dir);
             let toks = lexer::tokenize(&t);
@@ -1777,7 +1798,7 @@ impl App {
             return Err(format!("cannot elaborate top module in {}", path));
         }
         Self::apply_clk_hint(&mut sim, &clk, &top);
-        Ok((sim, top, place))
+        Ok((sim, top, place, gplace))
     }
 
     fn blank_sim() -> Sim {
@@ -8296,6 +8317,8 @@ enum LoadOutcome {
         files: Vec<String>,
         /// Placement comments read from the design's own text.
         place: layout::PlaceMap,
+        /// Gate-component placement comments from the same text.
+        gplace: layout::GPlaceMap,
         diags: Vec<(String, diag::Diag)>,
     },
     Err {
@@ -9593,6 +9616,7 @@ impl App {
                 // Placement overrides live in the source comments, not in the
                 // settings — a settings change keeps them.
                 place: self.params.place.clone(),
+                gplace: self.params.gplace.clone(),
             };
             if p != self.params {
                 self.params = p;
@@ -10964,11 +10988,22 @@ fn probe_stamp(md: &std::fs::Metadata) -> u64 {
 /// One port's written name and value: the laid-out lines, what an ellipsis left out, and
 /// both rectangles it covers (screen for drawing, world for the click).
 #[derive(Clone)]
+/// What a drag has grabbed: a whole chip (module instance) or one component
+/// inside a gate schematic. Both record their offset into the source on
+/// release — `// svboard: place` for the chip, `// svboard: gplace <id>` for
+/// the symbol — but the offset means different things: the chip's is added to
+/// the parent's grid cell, the component's to where the schematic's own
+/// layout placed the symbol.
+enum DragOn {
+    Chip(usize),
+    Node { sid: usize, node: usize },
+}
+
 /// A chip the person has grabbed and is moving. `acc` is the pointer travel in
 /// screen pixels since `drag_started`; dividing by the zoom turns it into the
 /// world offset the placement comment records.
 struct ChipDrag {
-    sid: usize,
+    target: DragOn,
     acc: egui::Vec2,
 }
 
@@ -14005,19 +14040,33 @@ impl App {
     ) {
         let zoom = self.zoom;
         let th = self.th;
-        // A drag pans, except while a chip is grabbed: then the chip rides under
-        // the pointer and the release records where it landed in the source that
-        // instantiates it. The grab is a chip's body only — never a port pin,
-        // never the top scope, never while search callouts own the canvas — so
-        // every other drag keeps panning the way it always has.
+        // Screen-space level of detail: when children are too small to name,
+        // their parent paints as an opaque block and their internals stay
+        // hidden. Computed here, before the drag grab, because gate-symbol
+        // visibility decides both what paints and what a drag may grab.
+        let lod = layout::board_lod(&self.lay, &self.sim, zoom, layout::LodThresh::DEFAULT);
+        // A drag pans, except while something is grabbed: then it rides under
+        // the pointer and the release records where it landed in the source.
+        // The innermost thing wins: a symbol inside a visible gate schematic
+        // grabs as a component (`svboard: gplace`), a chip's bare body grabs
+        // as a chip (`svboard: place`). Never a port pin, never the top scope
+        // as a chip, never while search callouts own the canvas — so every
+        // other drag keeps panning the way it always has.
         if resp.drag_started() && self.drag_to_move && !self.search_board_on {
-            self.chip_drag = resp
-                .hover_pos()
-                .and_then(|p| self.chip_at(self.to_world(p)))
-                .map(|sid| ChipDrag {
-                    sid,
-                    acc: egui::Vec2::ZERO,
-                });
+            self.chip_drag = resp.hover_pos().and_then(|p| {
+                let wp = self.to_world(p);
+                self.gate_pick(wp, &lod)
+                    .map(|(sid, node)| ChipDrag {
+                        target: DragOn::Node { sid, node },
+                        acc: egui::Vec2::ZERO,
+                    })
+                    .or_else(|| {
+                        self.chip_at(wp).map(|sid| ChipDrag {
+                            target: DragOn::Chip(sid),
+                            acc: egui::Vec2::ZERO,
+                        })
+                    })
+            });
         }
         if resp.dragged() {
             self.need_fit = false;
@@ -14032,7 +14081,10 @@ impl App {
                 // A tap is not a move: under two pixels the chip stays where the
                 // layout put it and nothing is written.
                 if dx.abs() > 2.0 || dy.abs() > 2.0 {
-                    self.commit_chip_move(d.sid, dx, dy);
+                    match d.target {
+                        DragOn::Chip(sid) => self.commit_chip_move(sid, dx, dy),
+                        DragOn::Node { sid, node } => self.commit_gate_move(sid, node, dx, dy),
+                    }
                 }
             }
         }
@@ -14051,12 +14103,9 @@ impl App {
             }
         }
 
-        // Screen-space level of detail: when children are too small to name, their
-        // parent paints as an opaque block and their internals stay hidden. Zoom
-        // alone used to blank titles and gate symbols while leaving a field of
-        // unreadable dots — a block diagram of the modules that still have room
-        // is what a zoomed-out board should look like.
-        let lod = layout::board_lod(&self.lay, &self.sim, zoom, layout::LodThresh::DEFAULT);
+        // (The screen-space LOD was computed above, before the drag grab: the
+        // same gate-visibility answer decides what paints and what a drag can
+        // grab, so the two can never disagree.)
 
         // Visible world before pills so off-screen ports are never formatted.
         let vis_min = self.to_world(rect.min);
@@ -14095,41 +14144,7 @@ impl App {
             // gate symbols are the innermost thing under the pointer (deepest
             // scope wins when nested modules overlap)
             if !lod.gates.is_empty() {
-                let mut best: Option<(usize, usize, usize)> = None; // (scope, node, depth)
-                for b in &self.lay.boxes {
-                    if !lod.gates.contains(&b.scope) {
-                        continue;
-                    }
-                    let (Some(net), Some(o)) = (
-                        self.lay.gates.get(&b.scope),
-                        self.lay.gate_origin.get(&b.scope),
-                    ) else {
-                        continue;
-                    };
-                    let ox = wp.x - o[0];
-                    let oy = wp.y - o[1];
-                    if ox < -2.0 || oy < -2.0 || ox > net.w + 2.0 || oy > net.h + 2.0 {
-                        continue;
-                    }
-                    for (ni, n) in net.nodes.iter().enumerate() {
-                        if n.kind == gates::Kind::Dummy {
-                            continue;
-                        }
-                        if ox >= n.x - 3.0
-                            && ox <= n.x + n.w + 3.0
-                            && oy >= n.y - 3.0
-                            && oy <= n.y + n.h + 3.0
-                        {
-                            if best.map(|(_, _, d)| b.depth > d).unwrap_or(true) {
-                                best = Some((b.scope, ni, b.depth));
-                            }
-                            break;
-                        }
-                    }
-                }
-                if let Some((sid, ni, _)) = best {
-                    self.hover_gate = Some((sid, ni));
-                }
+                self.hover_gate = self.gate_pick(wp, &lod);
                 if self.hover_port.is_none()
                     && self.hover_net.is_none()
                     && self.hover_gate.is_none()
@@ -14851,9 +14866,41 @@ impl App {
         // an outline, not a moved picture, is what says "not yet written".
         if let Some(d) = &self.chip_drag {
             let off = d.acc / zoom;
+            if let DragOn::Node { sid, node } = d.target {
+                // A grabbed symbol rides as an outline at its offset; the
+                // wires keep their live places until the release commits and
+                // reroutes from the pin where the symbol lands.
+                let (Some(net), Some(o)) =
+                    (self.lay.gates.get(&sid), self.lay.gate_origin.get(&sid))
+                else {
+                    return;
+                };
+                if let Some(n) = net.nodes.get(node) {
+                    let r = Rect::from_min_max(
+                        self.to_screen(Pos2::new(o[0] + n.x + off.x, o[1] + n.y + off.y)),
+                        self.to_screen(Pos2::new(
+                            o[0] + n.x + n.w + off.x,
+                            o[1] + n.y + n.h + off.y,
+                        )),
+                    );
+                    painter.rect_stroke(
+                        r,
+                        3.0,
+                        Stroke::new(1.5, th.accent.gamma_multiply(0.8)),
+                        egui::StrokeKind::Middle,
+                    );
+                }
+                return;
+            }
+            // (a Node grab already returned above; this is the chip case,
+            // but keep the binding total so the outline can't pick a wrong id)
+            let sid = match d.target {
+                DragOn::Chip(sid) => sid,
+                DragOn::Node { sid, .. } => sid,
+            };
             let mut want = std::collections::BTreeSet::new();
-            let mut stack = vec![d.sid];
-            want.insert(d.sid);
+            let mut stack = vec![sid];
+            want.insert(sid);
             while let Some(s) = stack.pop() {
                 for &k in &self.sim.scopes[s].children {
                     if want.insert(k) {
@@ -14876,6 +14923,123 @@ impl App {
                 }
             }
         }
+    }
+
+    /// The gate symbol under a world point, or nothing: the innermost draw —
+    /// deepest chip box wins, only scopes whose schematic this zoom actually
+    /// paints (the same `BoardLod` the painter reads, so a drag can never
+    /// grab a symbol the picture hides), FSM-bubble leaves excluded (their
+    /// gate nodes are not on screen), `Dummy` waypoints are not grabbable,
+    /// and 3 world units of slack because a NOT is small. Shared by the hover
+    /// outline and the drag grab so "what hover marked" and "what a drag
+    /// takes" cannot disagree.
+    fn gate_pick(&self, wp: Pos2, lod: &layout::BoardLod) -> Option<(usize, usize)> {
+        let mut best: Option<(usize, usize, usize)> = None; // (scope, node, depth)
+        for b in &self.lay.boxes {
+            if !lod.gates.contains(&b.scope) {
+                continue;
+            }
+            let (Some(net), Some(o)) = (
+                self.lay.gates.get(&b.scope),
+                self.lay.gate_origin.get(&b.scope),
+            ) else {
+                continue;
+            };
+            // In the state-diagram view the leaf draws bubbles, not symbols.
+            if self.params.state_diagram && net.fsm.is_some() {
+                continue;
+            }
+            let ox = wp.x - o[0];
+            let oy = wp.y - o[1];
+            if ox < -2.0 || oy < -2.0 || ox > net.w + 2.0 || oy > net.h + 2.0 {
+                continue;
+            }
+            for (ni, n) in net.nodes.iter().enumerate() {
+                if n.kind == gates::Kind::Dummy {
+                    continue;
+                }
+                if ox >= n.x - 3.0
+                    && ox <= n.x + n.w + 3.0
+                    && oy >= n.y - 3.0
+                    && oy <= n.y + n.h + 3.0
+                {
+                    if best.map(|(_, _, d)| b.depth > d).unwrap_or(true) {
+                        best = Some((b.scope, ni, b.depth));
+                    }
+                    break;
+                }
+            }
+        }
+        best.map(|(sid, ni, _)| (sid, ni))
+    }
+
+    /// Record a gate symbol's new home: a `// svboard: gplace <id> <dx> <dy>`
+    /// line above the header of the module whose body contains the logic (the
+    /// mirror of `commit_chip_move`, which writes to the module that
+    /// instantiates a chip). Ids are stable across relayouts and rebuilds
+    /// (see `gates::node_ids`), so the comment keeps meaning the same symbol
+    /// after edits — and the second drag adds to the first rather than
+    /// forgetting where the first put it, because the comment is measured
+    /// against where the *automatic* layout would put the symbol.
+    fn commit_gate_move(&mut self, sid: usize, node: usize, dx: f32, dy: f32) {
+        let Some(module) = self.sim.scopes.get(sid).map(|s| s.module.clone()) else {
+            return;
+        };
+        let Some(id) = self
+            .lay
+            .gates
+            .get(&sid)
+            .and_then(|net| net.ids.get(node))
+            .cloned()
+        else {
+            return;
+        };
+        let prev = self
+            .params
+            .gplace
+            .get(&module)
+            .and_then(|m| m.get(&id))
+            .copied()
+            .unwrap_or((0.0, 0.0));
+        let (dx, dy) = (prev.0 + dx, prev.1 + dy);
+        let Some(target) = self.index.find_module(&module, None) else {
+            self.status = format!(
+                "cannot record the move of '{id}': '{module}' is not a module I know a file for"
+            );
+            return;
+        };
+        let file = target.path;
+        let open = self.src_cache.contains_key(&file);
+        let text = match self.src_cache.get(&file) {
+            Some(t) => t.clone(),
+            None => match std::fs::read_to_string(&file) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.status = format!("cannot record the move of '{id}': {e}");
+                    return;
+                }
+            },
+        };
+        let Some(now) = layout::gplace_edit(&text, &module, &id, dx, dy) else {
+            self.status = format!("cannot record the move of '{id}': '{module}' is not in {file}");
+            return;
+        };
+        if open {
+            if let Some(t) = self.src_cache.get_mut(&file) {
+                *t = now;
+            }
+            self.dirty.insert(file.clone());
+        } else if let Err(e) = std::fs::write(&file, &now) {
+            self.status = format!("cannot record the move of '{id}': {e}");
+            return;
+        }
+        self.params
+            .gplace
+            .entry(module)
+            .or_default()
+            .insert(id.clone(), (dx, dy));
+        self.relayout();
+        self.status = format!("moved '{id}' — recorded in {}", short_name(&file));
     }
 
     /// The chip a chip-drag may grab at this world point: the deepest visible
@@ -15179,6 +15343,12 @@ impl App {
             };
             if n.bits > 1 {
                 title = format!("{title} [{}-bit]", n.bits);
+            }
+            // The stable id, spelled out: it is what a `// svboard: gplace`
+            // comment names, so the hover text is where a person reads the
+            // exact token to write by hand — and the token a drag just used.
+            if let Some(id) = net.ids.get(ni) {
+                title = format!("{title} · {id}");
             }
             let mut detail = match &note {
                 Some(note) => note.clone(),
@@ -17248,6 +17418,113 @@ mod gate_detail_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Drag-to-place one level down: grab a flip-flop inside a leaf's gate
+    /// schematic and the source gains `// svboard: gplace dff:q 60 40`. The id
+    /// is stable through the relayout the commit itself triggers, the second
+    /// drag adds to the first, and a reload obeys the comment — the whole
+    /// round trip, without a window.
+    #[test]
+    fn dragging_a_gate_symbol_records_a_gplace_directive_in_the_source() {
+        let dir = std::env::temp_dir().join(format!("svboard_gdrag_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("counter.sv");
+        std::fs::write(
+            &src,
+            "module counter(input clk, input rst, output reg [7:0] q);\n\
+             \talways @(posedge clk) if (rst) q <= 0; else q <= q + 1;\n\
+             endmodule\n",
+        )
+        .unwrap();
+        let src_s = src.to_string_lossy().to_string();
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        assert!(
+            a.load_files(std::slice::from_ref(&src_s), &src_s),
+            "{}",
+            a.status
+        );
+        a.index.set(
+            &src_s,
+            &std::fs::read_to_string(&src).unwrap(),
+            editor::Lang::Verilog,
+        );
+
+        let sid = a.sim.top;
+        let net = a
+            .lay
+            .gates
+            .get(&sid)
+            .expect("the counter draws a schematic");
+        let node = net
+            .ids
+            .iter()
+            .position(|i| i == "dff:q")
+            .unwrap_or_else(|| panic!("the register is named: {:?}", net.ids));
+        let before_x = net.nodes[node].x;
+
+        a.commit_gate_move(sid, node, 60.0, 40.0);
+
+        let text = std::fs::read_to_string(&src).unwrap();
+        assert!(
+            text.contains("// svboard: gplace dff:q 60 40"),
+            "the comment records the move: {text}"
+        );
+        assert_eq!(a.params.gplace["counter"]["dff:q"], (60.0, 40.0));
+        assert!(
+            a.status.contains("dff:q"),
+            "the bar names the id: {}",
+            a.status
+        );
+
+        // The relayout the commit triggers re-derives the same id for the same
+        // symbol — the comment can target it again — and the symbol sits 60
+        // units right of where the automatic layout put it.
+        let after = &a.lay.gates[&sid];
+        assert_eq!(after.ids[node], "dff:q", "the id survived the relayout");
+        assert!(
+            (after.nodes[node].x - (before_x + 60.0)).abs() < 0.01,
+            "the symbol moved: {before_x} -> {}",
+            after.nodes[node].x
+        );
+
+        // A second drag adds to the first: one line, rewritten, never stacked.
+        a.commit_gate_move(sid, node, -20.0, 0.0);
+        let text = std::fs::read_to_string(&src).unwrap();
+        assert_eq!(
+            text.matches("// svboard: gplace dff:q").count(),
+            1,
+            "{text}"
+        );
+        assert!(text.contains("gplace dff:q 40 40"), "{text}");
+        assert_eq!(a.params.gplace["counter"]["dff:q"], (40.0, 40.0));
+
+        // And a fresh load obeys the comment it now reads from the file.
+        assert!(
+            a.load_files(std::slice::from_ref(&src_s), &src_s),
+            "{}",
+            a.status
+        );
+        assert_eq!(a.params.gplace["counter"]["dff:q"], (40.0, 40.0));
+        let back = &a.lay.gates[&sid];
+        assert!(
+            (back.nodes[node].x - (before_x + 40.0)).abs() < 0.01,
+            "reload obeys: {before_x} -> {}",
+            back.nodes[node].x
+        );
+
+        // The grab sees exactly what the board shows: a point at the symbol's
+        // centre picks that symbol, through the same LOD the painter reads.
+        let lod = layout::board_lod(&a.lay, &a.sim, a.zoom, layout::LodThresh::DEFAULT);
+        assert!(
+            lod.gates.contains(&sid),
+            "the schematic is on screen at this zoom"
+        );
+        let o = a.lay.gate_origin[&sid];
+        let n = &a.lay.gates[&sid].nodes[node];
+        let at = Pos2::new(o[0] + n.x + n.w / 2.0, o[1] + n.y + n.h / 2.0);
+        assert_eq!(a.gate_pick(at, &lod), Some((sid, node)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
     #[test]
     fn two_parked_running_slots_advance_together() {
         let mk = |name: &str| {

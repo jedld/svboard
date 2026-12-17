@@ -68,7 +68,7 @@ Example `settings.json`:
 | `board.valueLines` | 1–8 | lines the circuit board may break a value across (1 = one line, shortened) |
 | `board.valueWrapCols` | 4–60 | characters of a value per line before the board breaks it |
 | `board.autoDetect` | bool | detect the board from apio.ini / a boards/ folder in the project |
-| `board.dragToMove` | bool | dragging a chip's body moves it and records the offset as a `// svboard: place` comment in the source (off = every drag pans) |
+| `board.dragToMove` | bool | dragging a chip's body moves it and records the offset as a `// svboard: place` comment in the source; dragging a gate-schematic symbol records `// svboard: gplace <id>` (off = every drag pans) |
 
 ## Auto save
 `files.autoSave` controls when dirty files are written automatically:

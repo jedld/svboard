@@ -178,6 +178,80 @@ impl Node {
     }
 }
 
+/// The short kind tag used inside a component id: one word per symbol kind,
+/// never a Debug form a refactor could rename.
+fn kind_tag(k: Kind) -> &'static str {
+    match k {
+        Kind::Input => "in",
+        Kind::Output => "out",
+        Kind::Const => "const",
+        Kind::And => "and",
+        Kind::Or => "or",
+        Kind::Xor => "xor",
+        Kind::Nand => "nand",
+        Kind::Nor => "nor",
+        Kind::Xnor => "xnor",
+        Kind::Not => "not",
+        Kind::Buf => "buf",
+        Kind::Mux => "mux",
+        Kind::Block => "block",
+        Kind::Concat => "concat",
+        Kind::Slice => "slice",
+        Kind::Tap => "tap",
+        Kind::Dff => "dff",
+        Kind::Dummy => "dummy",
+    }
+}
+
+/// Stable handles for the drawn components of a schematic — the names a
+/// person writes in a `// svboard: gplace <id> <dx> <dy>` comment to pin a
+/// flip-flop, mux, or gate somewhere other than where the auto-layout put it.
+///
+/// The scheme, in the order it tries:
+///
+/// 1. **A node that names a signal of the module gets `kind:sig`** —
+///    `dff:q`, `mux:sel_y`, `in:a`, `out:sum`, `tap:clk`. Signal names are
+///    what the source already gives these components, they are unique per
+///    signal in a scope, and they survive every relayout, drag of the parent
+///    chip, zoom change, or re-elaboration of an edited file that still
+///    declares that signal. This covers every flip-flop, mux, output block,
+///    input pin, output pin, tap, slice and concat, and every summary box
+///    (a box is named by the signal it drives).
+/// 2. **A name two nodes share gets an occurrence suffix**: `dff:q#0`,
+///    `dff:q#1` — e.g. a register driven from two always blocks. The suffix
+///    appears only on names that actually collide, so an id that never
+///    collided never renumbers.
+/// 3. **An unnamed internal gate gets `kind` plus a suffix when that kind
+///    repeats**: `and`, `and#1`. These are the only ids that can shift when
+///    the *expression* is edited — the honest limit of the scheme, and the
+///    reason the hover text always shows the id, so a comment that stopped
+///    matching can be retyped from the board.
+///
+/// Ids contain no whitespace and no `#`/`:` from signal names (Verilog
+/// identifiers cannot), so one id is exactly one comment token.
+pub fn node_ids(nodes: &[Node]) -> Vec<String> {
+    let mut ids: Vec<String> = nodes
+        .iter()
+        .map(|n| match n.sig.as_deref().filter(|s| !s.is_empty()) {
+            Some(name) => format!("{}:{name}", kind_tag(n.kind)),
+            None => kind_tag(n.kind).to_string(),
+        })
+        .collect();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for id in &ids {
+        *counts.entry(id.clone()).or_default() += 1;
+    }
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for id in &mut ids {
+        if counts[id] > 1 {
+            let k = seen.entry(id.clone()).or_default();
+            *id = format!("{id}#{k}");
+            *k += 1;
+        }
+    }
+    ids
+}
+
 #[derive(Clone, Debug)]
 pub struct Wire {
     pub pts: Vec<(f32, f32)>,
@@ -188,6 +262,10 @@ pub struct Wire {
 #[derive(Clone, Debug, Default)]
 pub struct Net {
     pub nodes: Vec<Node>,
+    /// A stable handle per node, same order as `nodes` — see [`node_ids`].
+    /// This is what a `// svboard: gplace <id> <dx> <dy>` comment names, and
+    /// what the hover text shows so the comment can be written by hand.
+    pub ids: Vec<String>,
     pub wires: Vec<Wire>,
     pub dots: Vec<(f32, f32)>,
     pub w: f32,
@@ -647,7 +725,19 @@ fn bind_index(e: &Expr, params: &HashMap<String, i128>) -> Expr {
 /// that get split into several, so a wide module's schematic ends up a near-square grid
 /// rather than one enormous column. `0.0` keeps one column per logic level.
 pub fn from_scope(sim: &Sim, sid: usize, fold: bool, aspect: f32) -> Option<Net> {
-    let mut net = build_with(&Source::from_scope(sim, sid), fold, aspect)?;
+    from_scope_place(sim, sid, fold, aspect, &HashMap::new())
+}
+
+/// The production entry: build the schematic for one elaborated scope, honour-
+/// ing the `// svboard: gplace` overrides its module declares (id → dx, dy).
+pub fn from_scope_place(
+    sim: &Sim,
+    sid: usize,
+    fold: bool,
+    aspect: f32,
+    place: &HashMap<String, (f32, f32)>,
+) -> Option<Net> {
+    let mut net = build_place(&Source::from_scope(sim, sid), fold, aspect, place)?;
     bind_signals(&mut net, sim, sid);
     Some(net)
 }
@@ -684,7 +774,21 @@ pub fn build(src: &Source) -> Option<Net> {
     build_with(src, true, 0.0)
 }
 
+#[cfg(test)]
 pub fn build_with(src: &Source, fold: bool, aspect: f32) -> Option<Net> {
+    build_place(src, fold, aspect, &HashMap::new())
+}
+
+/// `place` pins individual components by id (see [`node_ids`]) before the
+/// wires are routed — the schematic half of the `// svboard: place` story.
+/// Production enters through [`from_scope_place`]; this is the Source-level
+/// door the tests and any by-name builder use.
+pub fn build_place(
+    src: &Source,
+    fold: bool,
+    aspect: f32,
+    place: &HashMap<String, (f32, f32)>,
+) -> Option<Net> {
     if src.assigns.is_empty() && src.always.is_empty() && src.initials.is_empty() {
         return None;
     }
@@ -719,11 +823,11 @@ pub fn build_with(src: &Source, fold: bool, aspect: f32) -> Option<Net> {
     }
     let fsm = crate::fsm::detect(src);
     let mut net = if nodes.len() > MAX_NODES {
-        let mut net = layout(summarize(&nodes, &src.widths), aspect);
+        let mut net = layout_place(summarize(&nodes, &src.widths), aspect, place);
         net.detail_nodes = Some(nodes);
         net
     } else {
-        layout(nodes, aspect)
+        layout_place(nodes, aspect, place)
     };
     net.fsm = fsm;
     Some(net)
@@ -2550,6 +2654,7 @@ fn route_net(p: Placed) -> Net {
         }
     }
     Net {
+        ids: node_ids(&nodes),
         nodes,
         wires,
         dots,
@@ -2567,7 +2672,14 @@ fn route_net(p: Placed) -> Net {
 /// is the one whose placed sheet is closest — the barycenter relaxation pulls
 /// symbols further apart than any model prices, so a fold promised by the
 /// estimate has to be checked against the real thing before it ships.
-fn layout(mut nodes: Vec<Node>, aspect: f32) -> Net {
+///
+/// `place` carries the reader's overrides — component id → (dx, dy) — and is
+/// applied to the winning plan *before* the wires are routed, so every wire
+/// leaves from the pin where the symbol actually stands. The sheet then grows
+/// to contain what was moved: the chip's own box is sized from this sheet, so
+/// a component shoved toward the margin widens the chip rather than escaping
+/// the drawing.
+fn layout_place(mut nodes: Vec<Node>, aspect: f32, place: &HashMap<String, (f32, f32)>) -> Net {
     let level = levelize(&nodes);
     for (n, l) in nodes.iter_mut().zip(&level) {
         n.level = *l;
@@ -2622,7 +2734,43 @@ fn layout(mut nodes: Vec<Node>, aspect: f32) -> Net {
             }
         }
     }
+    // The reader's word, last: overrides move the winning plan's symbols from
+    // where the engine put them, and the sheet is re-measured so the chip
+    // still draws everything inside itself. Routing follows, from the pins as
+    // they landed — a moved symbol's wires come with it, not left behind.
+    if !place.is_empty() {
+        let ids = node_ids(&best.nodes);
+        for (i, id) in ids.iter().enumerate() {
+            if let Some(&(dx, dy)) = place.get(id) {
+                best.nodes[i].x += dx;
+                best.nodes[i].y += dy;
+            }
+        }
+        let tx = best
+            .nodes
+            .iter()
+            .map(|n| n.x)
+            .fold(f32::MAX, f32::min)
+            .min(0.0);
+        let ty = best
+            .nodes
+            .iter()
+            .map(|n| n.y)
+            .fold(f32::MAX, f32::min)
+            .min(0.0);
+        for n in &mut best.nodes {
+            n.x -= tx;
+            n.y -= ty;
+        }
+        best.w = best.nodes.iter().map(|n| n.x + n.w).fold(0.0, f32::max);
+        best.h = best.nodes.iter().map(|n| n.y + n.h).fold(0.0, f32::max);
+    }
     route_net(best)
+}
+
+/// The no-overrides layout: every caller that has no `gplace` map in hand.
+fn layout(nodes: Vec<Node>, aspect: f32) -> Net {
+    layout_place(nodes, aspect, &HashMap::new())
 }
 
 // ------------------------------------------------------------------ drawing
@@ -3469,6 +3617,111 @@ mod tests {
 
     fn count(n: &Net, k: Kind) -> usize {
         n.nodes.iter().filter(|x| x.kind == k).count()
+    }
+
+    /// The id scheme on real schematics: signal-named components get
+    /// `kind:sig`, an id two components share gets `#k`, and an unnamed
+    /// internal gate falls back to its kind. Every id is one token — no
+    /// whitespace — so it survives the comment round trip.
+    #[test]
+    fn component_ids_name_the_signal_or_fall_back_to_the_kind() {
+        let mux = net_of(
+            "module m(input s, input a, input b, output y); assign y = s ? a : b; endmodule",
+            "m",
+        );
+        assert!(mux.ids.iter().any(|i| i == "mux:y"), "got {:?}", mux.ids);
+        assert!(mux.ids.iter().any(|i| i == "in:a"), "got {:?}", mux.ids);
+        assert!(mux.ids.iter().any(|i| i == "out:y"), "got {:?}", mux.ids);
+        assert_eq!(mux.ids.len(), mux.nodes.len(), "one id per drawn symbol");
+        assert!(mux.ids.iter().all(|i| i.split_whitespace().count() == 1));
+
+        // A register written from two always blocks is two flip-flops sharing
+        // the signal name: the collision is numbered, not swallowed.
+        let two = net_of(
+            "module m(input ck, input a, input b, output reg [1:0] q); \
+             always @(posedge ck) q[0] <= a; \
+             always @(posedge ck) q[1] <= b; endmodule",
+            "m",
+        );
+        let dffs: Vec<&String> = two.ids.iter().filter(|i| i.starts_with("dff:q")).collect();
+        assert_eq!(dffs.len(), count(&two, Kind::Dff), "got {:?}", two.ids);
+        assert!(dffs.iter().any(|i| *i == "dff:q#0"), "got {:?}", two.ids);
+        assert!(dffs.iter().any(|i| *i == "dff:q#1"), "got {:?}", two.ids);
+
+        // Unnamed internal gates carry their kind; ids stay unique overall.
+        let deep = net_of(
+            "module m(input a, input b, input c, output y); assign y = (a & b) & (a & c); endmodule",
+            "m",
+        );
+        let mut uniq = deep.ids.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), deep.ids.len(), "ids are unique: {:?}", deep.ids);
+    }
+
+    /// The whole point of the scheme: ids do not move when the drawing does.
+    /// A different fold plan rearranges columns and a `gplace` offset shoves
+    /// symbols around; neither may renumber a symbol.
+    #[test]
+    fn component_ids_survive_relayout_and_offsets() {
+        let src = "module m(input ck, input en, input [3:0] d, output reg [3:0] q); \
+                   always @(posedge ck) if (en) q <= d; endmodule";
+        let mut p = parser::Parser::new(lexer::tokenize(src), "t.sv");
+        let design = p.parse_design();
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        let mut sim = Sim::new(design);
+        sim.build("m");
+        let plain = from_scope(&sim, sim.top, true, 0.0).expect("schematic");
+        let wide = from_scope(&sim, sim.top, true, 1.4).expect("folded schematic");
+        assert_eq!(plain.ids, wide.ids, "a fold plan does not renumber");
+        let over: HashMap<String, (f32, f32)> =
+            [("dff:q".to_string(), (40.0, 25.0))].into_iter().collect();
+        let off = from_scope_place(&sim, sim.top, true, 0.0, &over).expect("placed schematic");
+        assert_eq!(plain.ids, off.ids, "an offset does not renumber");
+    }
+
+    /// A placed symbol moves, and its wires move with it: routing runs after
+    /// the override, from the pins as they landed. The sheet grows to contain
+    /// what was shoved toward the margin.
+    #[test]
+    fn a_placed_component_moves_and_its_wires_follow() {
+        let src = "module m(input s, input a, input b, output y); assign y = s ? a : b; endmodule";
+        let mut p = parser::Parser::new(lexer::tokenize(src), "t.sv");
+        let design = p.parse_design();
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        let mut sim = Sim::new(design);
+        sim.build("m");
+        let plain = from_scope(&sim, sim.top, true, 0.0).expect("schematic");
+        let k = plain
+            .ids
+            .iter()
+            .position(|i| i == "mux:y")
+            .expect("the mux is named");
+        let over: HashMap<String, (f32, f32)> =
+            [("mux:y".to_string(), (30.0, 15.0))].into_iter().collect();
+        let moved = from_scope_place(&sim, sim.top, true, 0.0, &over).expect("placed schematic");
+        let near =
+            |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01;
+        assert!(
+            near(
+                (moved.nodes[k].x - 30.0, moved.nodes[k].y - 15.0),
+                (plain.nodes[k].x, plain.nodes[k].y)
+            ),
+            "the symbol itself moved: {:?} -> {:?}",
+            (plain.nodes[k].x, plain.nodes[k].y),
+            (moved.nodes[k].x, moved.nodes[k].y)
+        );
+        for pin in 0..moved.nodes[k].ins.len() {
+            let want = moved.nodes[k].in_pin(pin);
+            assert!(
+                moved
+                    .wires
+                    .iter()
+                    .any(|w| w.pts.last().is_some_and(|p| near(*p, want))),
+                "wire {pin} did not follow the pin to {want:?}"
+            );
+        }
+        assert!(moved.w >= plain.w, "the sheet widened to contain it");
     }
 
     #[test]

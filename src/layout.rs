@@ -514,6 +514,12 @@ pub struct Params {
     /// map is read back out of the source itself — see `place_directives` —
     /// so dragging a chip and editing the comment are the same edit.
     pub place: PlaceMap,
+    /// The same, one level down: where the reader told a component *inside* a
+    /// gate schematic to sit. module → component id (`gates::node_ids`) →
+    /// (dx, dy) added to where the schematic's own layout put that symbol.
+    /// Read back out of the source by `gplace_directives`, written back by a
+    /// drag — the same round trip as `place`.
+    pub gplace: GPlaceMap,
 }
 
 impl Default for Params {
@@ -529,6 +535,7 @@ impl Default for Params {
             aspect: 1.4,
             state_diagram: true,
             place: PlaceMap::new(),
+            gplace: GPlaceMap::new(),
         }
     }
 }
@@ -536,6 +543,11 @@ impl Default for Params {
 /// Per-instance placement overrides: module (the scope that *contains* the
 /// instance) → instance name → (dx, dy) offset added to the grid position.
 pub type PlaceMap = HashMap<String, HashMap<String, (f32, f32)>>;
+
+/// Per-component overrides inside a gate schematic: module (the one whose body
+/// declares the logic) → component id → (dx, dy) offset added to where the
+/// schematic layout placed the symbol.
+pub type GPlaceMap = HashMap<String, HashMap<String, (f32, f32)>>;
 
 /// The module name a line of source declares, when it is a `module <name>` header.
 fn module_header_name(line: &str) -> Option<&str> {
@@ -692,6 +704,96 @@ pub fn place_edit(text: &str, module: &str, inst: &str, dx: f32, dy: f32) -> Opt
             break;
         }
         if place_directive(t).is_some_and(|(n, _)| n == inst) {
+            let indent = &prev[..prev.len() - prev.trim_start().len()];
+            lines[i - 1] = format!("{indent}{line}");
+            return Some(lines.join("\n"));
+        }
+        i -= 1;
+    }
+    let indent: String = lines[h]
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    lines.insert(h, format!("{indent}{line}"));
+    Some(lines.join("\n"))
+}
+
+/// One gate-component placement line: `// svboard: gplace dff:q 40 -20`. The
+/// id is a `gates::node_ids` handle for a symbol in *this* module's schematic
+/// (the module whose header the comment block sits above — unlike `place`,
+/// which names a child instance and therefore hangs off the parent), and the
+/// numbers are whole world units added to where the schematic's own layout
+/// placed the symbol.
+fn gplace_directive(line: &str) -> Option<(String, (f32, f32))> {
+    let t = line.trim();
+    let rest = t.strip_prefix("//")?.trim();
+    let rest = rest.strip_prefix("svboard:")?.trim();
+    let rest = rest.strip_prefix("gplace")?.trim();
+    let mut it = rest.split_whitespace();
+    let id = it.next()?;
+    let dx: f32 = it.next()?.parse().ok()?;
+    let dy: f32 = it.next()?.parse().ok()?;
+    Some((id.to_string(), (dx, dy)))
+}
+
+/// Read every `// svboard: gplace` line a source declares: module → component
+/// id → (dx, dy). Same above-the-header binding as [`place_directives`]; the
+/// directive belongs to the module whose header the block sits directly above,
+/// because that module's body is what contains the symbol.
+pub fn gplace_directives(text: &str) -> GPlaceMap {
+    let mut map = GPlaceMap::new();
+    let mut pending: Vec<(String, (f32, f32))> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with("// svboard:") {
+            // Two directive families share one comment block; whichever this
+            // line belongs to joins the pending list for the header below.
+            if let Some(d) = gplace_directive(t) {
+                pending.push(d);
+            }
+            continue;
+        }
+        if t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') {
+            continue; // an ordinary comment does not break a directive block
+        }
+        match module_header_name(t) {
+            Some(name) if !pending.is_empty() => {
+                let m = map.entry(name.to_string()).or_default();
+                for (id, d) in pending.drain(..) {
+                    m.entry(id).or_insert(d);
+                }
+            }
+            Some(_) => {}
+            None => pending.clear(), // it must actually sit above the header
+        }
+    }
+    map
+}
+
+/// Write a gate-component override into the source: update the existing
+/// `// svboard: gplace <id> …` line above `module <module>`, or add one to
+/// that comment block. The header written to is the module that *declares*
+/// the logic — the mirror of `place_edit`, which writes to the module that
+/// instantiates a chip.
+pub fn gplace_edit(text: &str, module: &str, id: &str, dx: f32, dy: f32) -> Option<String> {
+    let mut lines: Vec<String> = text.split('\n').map(String::from).collect();
+    let h = (0..lines.len()).find(|&i| module_header_name(lines[i].trim()) == Some(module))?;
+    let line = format!(
+        "// svboard: gplace {id} {} {}",
+        place_num(dx),
+        place_num(dy)
+    );
+    let mut i = h;
+    while i > 0 {
+        let prev = lines[i - 1].trim_end();
+        let t = prev.trim();
+        if !(t.is_empty() || t.starts_with("//") || t.starts_with("/*")) {
+            break;
+        }
+        if gplace_directive(t).is_some_and(|(n, _)| n == id) {
             let indent = &prev[..prev.len() - prev.trim_start().len()];
             lines[i - 1] = format!("{indent}{line}");
             return Some(lines.join("\n"));
@@ -1227,7 +1329,12 @@ fn build_gate_nets(sim: &Sim, p: &Params) -> HashMap<usize, crate::gates::Net> {
                     chunk
                         .into_iter()
                         .filter_map(|sid| {
-                            crate::gates::from_scope(sim, sid, p.fold_mux, p.aspect)
+                            let over = p
+                                .gplace
+                                .get(sim.scopes[sid].module.as_str())
+                                .cloned()
+                                .unwrap_or_default();
+                            crate::gates::from_scope_place(sim, sid, p.fold_mux, p.aspect, &over)
                                 .map(|net| (sid, net))
                         })
                         .collect::<Vec<_>>()
@@ -3161,6 +3268,42 @@ mod tests {
             clk_directives(typo).is_empty(),
             "a malformed line is not a hint"
         );
+    }
+
+    /// `// svboard: gplace <id> <dx> <dy>` pins one symbol inside a module's
+    /// own schematic — bound to the header below (the module whose body holds
+    /// the logic, not the parent that instantiates it, as `place` is). The
+    /// board's drag writes exactly this line, and rewrites it on the next drag.
+    #[test]
+    fn a_gplace_directive_binds_to_its_module_and_round_trips() {
+        let src = "// svboard: place u 5 5\n\
+                   // svboard: gplace dff:q 40 -20\n\
+                   module top(input tick, output q);\n  leaf u();\nendmodule\n";
+        let g = gplace_directives(src);
+        assert_eq!(g["top"]["dff:q"], (40.0, -20.0), "the block below owns it");
+        assert_eq!(
+            place_directives(src)["top"]["u"],
+            (5.0, 5.0),
+            "place still reads"
+        );
+        let body = "module a;\n  // svboard: gplace dff:q 1 2\nendmodule\n";
+        assert!(gplace_directives(body).is_empty(), "buried claims nothing");
+        let junk = "// svboard: gplace dff:q forty\nmodule a;\nendmodule\n";
+        assert!(
+            gplace_directives(junk).is_empty(),
+            "a malformed line is not a pin"
+        );
+
+        let one = gplace_edit("module top;\nendmodule\n", "top", "mux:y", 12.0, -8.5).unwrap();
+        assert_eq!(one.matches("// svboard: gplace mux:y").count(), 1, "{one}");
+        assert!(one.contains("gplace mux:y 12 -8.5"), "{one}");
+        let two = gplace_edit(&one, "top", "mux:y", 30.0, 4.0).unwrap();
+        assert_eq!(
+            two.matches("// svboard: gplace mux:y").count(),
+            1,
+            "rewritten: {two}"
+        );
+        assert_eq!(gplace_directives(&two)["top"]["mux:y"], (30.0, 4.0));
     }
 
     /// The board writes the same comment the person could have typed: an update

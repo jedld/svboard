@@ -13,6 +13,22 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **Flip-flops, muxes and gates are draggable, and their positions are source
+  comments.** Zoom a leaf chip until its schematic draws, grab a symbol, and
+  the offset lands as `// svboard: gplace <id> <dx> <dy>` above the header of
+  the module whose logic it is — the schematic half of `// svboard: place`.
+  Each drawn component carries a stable id, shown in its hover text:
+  `kind:sig` (`dff:q`, `mux:sel_y`, `in:a`) when it names a signal of the
+  module, `kind:sig#k` when two components share one name (a register driven
+  from two always blocks), `kind#k` for an unnamed internal gate. Ids are
+  invariant across relayouts, fold plans, zoom, parent-chip drags and
+  rebuilds of an edited file; the honest limit — kind-numbered ids of unnamed
+  gates may renumber when the *expression* is rewritten — is documented where
+  it bites, and the hover text shows the token so a stale comment can be
+  retyped from the board. Wires re-route from where a moved symbol lands, the
+  chip box grows to contain it, a second drag rewrites the one line, and
+  `--export` honours the comment too. `docs/UI.md`, *Flip-flops, muxes and
+  gates too*.
 - **A design can name its own clock.** A comment above the module header —
   `// svboard: clk CLK_100M` — tells the simulator which net to clock, for
   the many designs whose clock is called `tick`, `CLK`, `gclk` or anything

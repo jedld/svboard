@@ -84,6 +84,37 @@ claims nothing. Nesting is included — a chip moved inside a scope takes its wh
 subtree with it. `board.dragToMove` off (or a drag that starts on a port pin, or on
 the top-level frame) keeps the old habit where every drag pans the board.
 
+### Flip-flops, muxes and gates too
+Zoom until a leaf chip shows its schematic and **the symbols themselves are
+grabbable** — drag a flip-flop, mux, AND or summary box and the offset is
+recorded the same way, one comment above the header of the module whose logic
+it is:
+
+```verilog
+// svboard: gplace dff:q 60 40
+module counter(input clk, input rst, output reg [7:0] q);
+```
+
+The id — shown in the symbol's hover text, and named in the status bar after a
+drag — is assigned so it **means the same symbol across relayouts, zooms,
+drags of the parent chip, and re-elaboration of an edited file**:
+
+| id shape | what it names | example |
+|---|---|---|
+| `kind:sig` | a component that names a signal of the module — every flip-flop, mux, gate driving a named net, input/output pin, tap, slice, concat, and summary box (named by the signal it drives) | `dff:q`, `mux:sel_y`, `in:a`, `out:sum`, `block:y` |
+| `kind:sig#k` | the same signal named by two components (a register written from two `always` blocks): numbered by source order; a name that never collides is never numbered | `dff:q#0`, `dff:q#1` |
+| `kind` / `kind#k` | an **unnamed internal gate** — one with no signal of its own inside an expression | `and`, `and#1` |
+
+Signal-named ids are as stable as the signal name itself. The kind-numbered
+ones are the honest limit: they stay put through every redraw and rebuild, but
+*rewriting the expression* can renumber them — which is why the hover text
+always shows the id, so a comment that stopped matching can be retyped from
+the board. The offset is measured from where the schematic's own layout places
+the symbol (drag twice and the second move adds to the first, one line always
+rewritten), wires re-route from where the symbol lands, and the chip box grows
+if the symbol was shoved toward the margin. State-diagram bubbles are not
+symbols and keep their own layout.
+
 ## Naming your own clock
 The auto-clock looks for a top-level port **named `clk`, or ending in `clk`**
 (`clk_100m` starts with it, which the rule deliberately does not match, and the
