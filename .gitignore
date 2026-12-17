@@ -7,6 +7,10 @@ _build/
 # ...but the capstone firmware images *are* pinned artifacts: they are generated,
 # deterministic, and check D of verify_image.py proves they match their source.
 !tests/capstone/firmware/**/*.hex
+# ...and so is the one file the `readmem file` gap probe loads: gitignored, CI
+# ran the probe without it — both engines then agreed on x and only svboard
+# said so, measuring `modelled+note` on the runner while it read the hex at home.
+!tests/gap/*.hex
 __pycache__/
 
 # Local planning / agent scratch — keep on disk, do not ship
