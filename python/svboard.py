@@ -17,18 +17,27 @@ connection to the simulated design.  Everything you do shows up on the board.
     sb.wait_until(dut.done, 1, timeout=500)
     sb.log("finished at cycle", sb.cycle())
 
+    sb.view("both")                   # script beside the live board
+    # sb.board_window(True)           # or float the board in its own window
+    sb.run(); ...; sb.pause()         # free-run the clock at the panel rate
+
 Signals
     dut.name                  signal on the top module (attribute access)
     dut.child.name            signal in a child instance; use dut["g_row[0]"] for generate blocks
     dut["mem"][3]             element of an unpacked array / memory
+    dut.q[3] / dut.q[7:4]     bit or part-select of a packed vector (also sig[3], sig[7:4])
     sig.value                 read (unsigned int) or assign (negative ints are wrapped)
     sig.signed                value interpreted as two's complement
     sig.width, sig.path       metadata
-    sig.watch()               add to the waveform panel
+    sig.watch() / unwatch()   add / remove a waveform row
+    sig.select()              put this contact in the Inspector (board highlight)
 
 Control
     step(n=1)                 run n full clock cycles
     half(n=1)                 run n half cycles (clock edges)
+    run() / pause()           free-run / stop the panel clock
+    run_to(t)                 advance until simulation time t ("100ns" or bare ns)
+    rate(mhz)                 set the clock rate the free-run / panel uses
     run_until(pred, max_cycles=10000)   step until pred() is truthy
     wait_until(sig, value, timeout=10000)
     apply_reset(signal=None, cycles=2, active_low=None)
@@ -36,6 +45,14 @@ Control
     reset_pins()            [(name, active_low)] the app itself considers resets
     sim_reset()               zero all state and restart simulation time
     cycle(), time_ns()
+
+View
+    view("board"|"source"|"both")   centre view; "both" opens the script beside the board
+    board_window(True/False)        pop the board into its own window (script stays centred)
+
+State
+    state() / restore(doc)    capture / apply a state document (dict)
+    save_state(path) / load_state(path)   write / read an svboard state file
 
 Checking
     check(cond, msg)          record a pass/fail (does not stop the script)
@@ -49,10 +66,13 @@ import os
 import sys
 
 __all__ = [
-    "dut", "Signal", "Scope", "SvboardError", "step", "half", "run_until", "wait_until",
+    "dut", "Signal", "Scope", "SvboardError", "step", "half", "run", "pause", "run_to",
+    "rate", "run_until", "wait_until",
     "apply_reset", "reset_pins", "sim_reset", "cycle", "time_ns",
+    "view", "board_window",
+    "state", "restore", "save_state", "load_state",
     "check", "expect", "fail", "log",
-    "signals", "find", "watch",
+    "signals", "find", "watch", "unwatch", "select",
 ]
 
 
@@ -189,7 +209,7 @@ class Signal:
         return self.path.rsplit(".", 1)[-1]
 
     def _read(self):
-        hexv, w, s = _get_link().call("get", self.path)
+        hexv, w, s = _get_link().call("get", _esc(self.path))
         return int(hexv, 16), int(w), s == "1"
 
     @property
@@ -207,19 +227,43 @@ class Signal:
 
     def set(self, v):
         v = int(v) & ((1 << self.width) - 1)
-        _get_link().call("set", self.path, format(v, "x"))
+        _get_link().call("set", _esc(self.path), format(v, "x"))
 
     def watch(self):
-        """Add this signal to the waveform panel."""
-        _get_link().call("watch", self.path)
+        """Add this signal (or bit/part-select) to the waveform panel."""
+        _get_link().call("watch", _esc(self.path))
+        return self
+
+    def unwatch(self):
+        """Remove this contact from the waveform panel."""
+        _get_link().call("unwatch", _esc(self.path))
+        return self
+
+    def select(self):
+        """Highlight this contact on the board and open it in the Inspector."""
+        _get_link().call("select", _esc(self.path))
         return self
 
     def __getitem__(self, i):
-        if self.count == 0:
-            raise SvboardError("%s is not an unpacked array" % self.path)
-        if not 0 <= i < self.count:
-            raise IndexError("%s[%d] out of range (size %d)" % (self.path, i, self.count))
-        return Signal("%s[%d]" % (self.path, i), self.width, self._signed)
+        # Packed bit / part-select: dut.q[3] or dut.q[7:4] (slice start:stop).
+        if isinstance(i, slice):
+            if i.step is not None:
+                raise SvboardError("bit slices do not take a step")
+            if i.start is None or i.stop is None:
+                raise SvboardError("bit slice needs both ends, e.g. q[7:4]")
+            hi, lo = int(i.start), int(i.stop)
+            if hi < lo:
+                hi, lo = lo, hi
+            return Signal("%s[%d:%d]" % (self.path, hi, lo), hi - lo + 1, False)
+        if self.count > 0:
+            if not 0 <= i < self.count:
+                raise IndexError("%s[%d] out of range (size %d)" % (self.path, i, self.count))
+            return Signal("%s[%d]" % (self.path, i), self.width, self._signed)
+        # Packed vector bit-select (width collapses to 1).
+        i = int(i)
+        if not 0 <= i < self.width:
+            raise IndexError("%s[%d] out of range (width %d)" % (self.path, i, self.width))
+        return Signal("%s[%d]" % (self.path, i), 1, False)
 
     def __len__(self):
         return self.count
@@ -324,6 +368,19 @@ def watch(*sigs):
         (find(s) if isinstance(s, str) else s).watch()
 
 
+def unwatch(*sigs):
+    for s in sigs:
+        (find(s) if isinstance(s, str) else s).unwatch()
+
+
+def select(*sigs):
+    """Put the last named contact in the Inspector (board highlight)."""
+    last = None
+    for s in sigs:
+        last = (find(s) if isinstance(s, str) else s).select()
+    return last
+
+
 def step(n=1):
     """Run n full clock cycles."""
     _get_link().call("step", int(n))
@@ -332,6 +389,64 @@ def step(n=1):
 def half(n=1):
     """Run n half clock cycles."""
     _get_link().call("half", int(n))
+
+
+def run():
+    """Free-run the clock at the panel rate. Call pause() (or run_to) to stop.
+
+    The UI advances between RPC calls, so a script that free-runs should poll
+    with cycle() / time_ns() (or sleep briefly) until its condition holds.
+    """
+    _get_link().call("run")
+
+
+def pause():
+    """Stop a free-run started with run()."""
+    _get_link().call("pause")
+
+
+def run_to(t):
+    """Advance until simulation time reaches t. Bare numbers are ns; '100ns', '1us' ok."""
+    _get_link().call("run_to", _esc(str(t)))
+
+
+def rate(mhz):
+    """Set the clock rate (MHz) used by free-run and the panel. Returns the rate."""
+    return float(_get_link().call("rate", float(mhz))[0])
+
+
+def view(mode):
+    """Set the centre view: 'board', 'source', or 'both' (script beside the board)."""
+    _get_link().call("view", str(mode).lower())
+
+
+def board_window(on=True):
+    """Show the circuit board in its own window (True) or dock it again (False)."""
+    _get_link().call("board_window", "true" if on else "false")
+
+
+def state():
+    """Capture the design's storage as a dict (same shape as a state file)."""
+    import json
+    return json.loads(_unesc(_get_link().call("state_get")[0]))
+
+
+def restore(doc):
+    """Apply a state dict previously returned by state() / load_state()."""
+    import json
+    if not isinstance(doc, dict):
+        raise SvboardError("restore expects a state dict from state() or load_state()")
+    _get_link().call("state_set", _esc(json.dumps(doc, separators=(",", ":"))))
+
+
+def save_state(path):
+    """Write the current design state to an svboard state JSON file."""
+    _get_link().call("state_save", _esc(str(path)))
+
+
+def load_state(path):
+    """Load a state JSON file into the design on screen."""
+    _get_link().call("state_load", _esc(str(path)))
 
 
 def cycle():
@@ -345,6 +460,7 @@ def time_ns():
 def sim_reset():
     """Zero all state and restart simulation time (not the design's reset signal)."""
     _get_link().call("reset")
+    _get_link().call("pause")
 
 
 def reset_pins():

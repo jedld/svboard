@@ -556,7 +556,7 @@ impl App {
         Some((|| -> Result<Vec<String>, String> {
             match op {
                 "get" => {
-                    let loc = self.resolve_sig(arg(0)?)?;
+                    let loc = self.resolve_sig(&unesc(arg(0)?))?;
                     let v = self.sim.read(&loc);
                     let signed = v.signed;
                     Ok(vec![
@@ -566,7 +566,7 @@ impl App {
                     ])
                 }
                 "set" => {
-                    let loc = self.resolve_sig(arg(0)?)?;
+                    let loc = self.resolve_sig(&unesc(arg(0)?))?;
                     let v = hex_to_val(arg(1)?, loc.w).ok_or("bad hex value")?;
                     self.sim.set_val(&loc, v);
                     Ok(vec![])
@@ -608,11 +608,167 @@ impl App {
                     .map(|p| format!("{}:{}", p.name, if p.active_low { "low" } else { "high" }))
                     .collect()),
                 "watch" => {
-                    let name = arg(0)?.to_string();
+                    let name = unesc(arg(0)?);
                     let loc = self.resolve_sig(&name)?;
                     let full = format!("{}.{}", self.sim.scopes[self.sim.top].name, name);
                     self.add_watch(loc, full);
                     Ok(vec![])
+                }
+                "unwatch" => {
+                    let name = unesc(arg(0)?);
+                    let loc = self.resolve_sig(&name)?;
+                    let key = format!("{}:{:?}:{}:{}", loc.sig, loc.path, loc.lo, loc.w);
+                    let before = self.watches.len();
+                    self.watches.retain(|w| {
+                        format!("{}:{:?}:{}:{}", w.loc.sig, w.loc.path, w.loc.lo, w.loc.w) != key
+                    });
+                    if self.watches.len() == before {
+                        return Err(format!("'{name}' is not on the waveform panel"));
+                    }
+                    Ok(vec![])
+                }
+                // Put a contact in the Inspector the way a board click would.
+                "select" => {
+                    let name = unesc(arg(0)?);
+                    let loc = self.resolve_sig(&name)?;
+                    self.selected = Some(loc);
+                    self.sel_name = name;
+                    self.edit_buf.clear();
+                    Ok(vec![])
+                }
+                // Centre view: board / source / both (side-by-side with the script).
+                "view" => {
+                    let mode = arg(0)?.to_ascii_lowercase();
+                    self.board_detached = false;
+                    match mode.as_str() {
+                        "board" => self.center = crate::Center::Board,
+                        "source" => self.center = crate::Center::Source,
+                        "both" => {
+                            self.center = crate::Center::Both;
+                            let script = run.script.clone();
+                            if !script.is_empty() {
+                                self.open_file_tab(&script);
+                            }
+                        }
+                        _ => {
+                            return Err("view expects 'board', 'source', or 'both'".into());
+                        }
+                    }
+                    Ok(vec![])
+                }
+                // Pop the circuit board into its own window (script stays in the centre).
+                "board_window" => {
+                    let on = match arg(0)?.to_ascii_lowercase().as_str() {
+                        "1" | "true" | "on" | "yes" => true,
+                        "0" | "false" | "off" | "no" => false,
+                        _ => {
+                            return Err("board_window expects true/false".into());
+                        }
+                    };
+                    self.board_detached = on;
+                    if on {
+                        if self.center == crate::Center::Board {
+                            self.center = crate::Center::Source;
+                        }
+                        let script = run.script.clone();
+                        if !script.is_empty() {
+                            self.open_file_tab(&script);
+                        }
+                    }
+                    Ok(vec![])
+                }
+                // Free-run the clock at the panel rate; the UI advances between RPCs.
+                "run" => {
+                    self.sim.set_clock_rate_mhz(self.rate_mhz)?;
+                    if self.sim.clk_sig == usize::MAX {
+                        return Err("no clock signal found on top module".into());
+                    }
+                    self.running = true;
+                    Ok(vec![])
+                }
+                "pause" => {
+                    self.running = false;
+                    self.run_to_fs = None;
+                    Ok(vec![])
+                }
+                "rate" => {
+                    let mhz: f64 = arg(0)?
+                        .parse()
+                        .map_err(|_| "rate expects a number in MHz".to_string())?;
+                    self.sim.set_clock_rate_mhz(mhz)?;
+                    self.rate_mhz = mhz;
+                    Ok(vec![mhz.to_string()])
+                }
+                // Advance until simulation time reaches the stamp (ns if bare).
+                "run_to" => {
+                    let text = unesc(arg(0)?);
+                    let target = crate::waves::parse_time(&text)
+                        .ok_or_else(|| format!("not a time: {text}"))?;
+                    self.sim.set_clock_rate_mhz(self.rate_mhz)?;
+                    if self.sim.clk_sig == usize::MAX {
+                        return Err("no clock signal found on top module".into());
+                    }
+                    let now = self.sim.time_fs_i64();
+                    if target <= now {
+                        return Ok(vec![]);
+                    }
+                    let half = (self.sim.clk_period_fs / 2).max(1);
+                    let halves = ((i128::from(target - now) + half - 1) / half) as u64;
+                    if halves > 0 {
+                        run.pending = Some((id, halves));
+                        return Err("\u{0}deferred".into());
+                    }
+                    Ok(vec![])
+                }
+                "state_get" => {
+                    let doc = crate::state::capture(&self.sim);
+                    let text = serde_json::to_string(&doc)
+                        .map_err(|e| format!("could not capture state: {e}"))?;
+                    Ok(vec![esc(&text)])
+                }
+                "state_set" => {
+                    // The owning script may restore while it drives the design —
+                    // that is the point of a checkpoint mid-bench. The UI refuses
+                    // the same thing from a menu so a free-run does not stamp over it.
+                    let text = unesc(arg(0)?);
+                    let doc: serde_json::Value = serde_json::from_str(&text)
+                        .map_err(|e| format!("not a state document: {e}"))?;
+                    let was_running = self.running;
+                    self.running = false;
+                    match crate::state::apply(&mut self.sim, &doc) {
+                        Ok(rep) => {
+                            self.state_landed(rep, "python");
+                            self.running = was_running;
+                            Ok(vec![])
+                        }
+                        Err(e) => {
+                            self.running = was_running;
+                            Err(e)
+                        }
+                    }
+                }
+                "state_save" => {
+                    let path = unesc(arg(0)?);
+                    let doc = crate::state::capture(&self.sim);
+                    crate::state::write_file(std::path::Path::new(&path), &doc)?;
+                    Ok(vec![])
+                }
+                "state_load" => {
+                    let path = unesc(arg(0)?);
+                    let doc = crate::state::read_file(std::path::Path::new(&path))?;
+                    let was_running = self.running;
+                    self.running = false;
+                    match crate::state::apply(&mut self.sim, &doc) {
+                        Ok(rep) => {
+                            self.state_landed(rep, &path);
+                            self.running = was_running;
+                            Ok(vec![])
+                        }
+                        Err(e) => {
+                            self.running = was_running;
+                            Err(e)
+                        }
+                    }
                 }
                 "list" => Ok(self.signal_list()),
                 _ => Err(format!("unknown operation '{op}'")),
@@ -675,6 +831,9 @@ impl App {
         {
             parts.remove(0);
         }
+        if parts.is_empty() {
+            return Err("empty signal name".into());
+        }
         let mut sc = top;
         for p in &parts[..parts.len() - 1] {
             sc = self.sim.scopes[sc]
@@ -685,32 +844,133 @@ impl App {
                 .ok_or_else(|| format!("no instance '{p}' in '{}'", self.rel_path(sc)))?;
         }
         let last = parts[parts.len() - 1];
-        let (base, idx) = match (last.find('['), last.ends_with(']')) {
-            (Some(i), true) => (
-                &last[..i],
-                last[i + 1..last.len() - 1].parse::<usize>().ok(),
-            ),
-            _ => (last, None),
+        // Prefer an exact signal name (covers generate-style identifiers that
+        // happen to end in `[n]`), then peel trailing bit/part/unpacked selects.
+        let (base, sels) = if self.sim.scopes[sc].signals.contains_key(last) {
+            (last.to_string(), Vec::new())
+        } else {
+            peel_selects(last)?
         };
         let sg = *self.sim.scopes[sc]
             .signals
-            .get(base)
+            .get(base.as_str())
             .ok_or_else(|| format!("no signal '{base}' in '{}'", self.rel_path(sc)))?;
-        let sig = &self.sim.sigs[sg];
-        let id = match idx {
-            None => sg,
-            Some(i) => *sig
-                .children
-                .get(i)
-                .ok_or_else(|| format!("'{base}' has no element {i}"))?,
-        };
-        Ok(Loc {
-            sig: id,
+        let mut loc = Loc {
+            sig: sg,
             path: vec![],
             lo: 0,
-            w: self.sim.sigs[id].w,
-        })
+            w: self.sim.sigs[sg].w,
+        };
+        for sel in sels {
+            loc = self.apply_select(loc, sel)?;
+        }
+        Ok(loc)
     }
+
+    /// Apply one `[i]` or `[hi:lo]` to a location: unpacked cell, packed element
+    /// path, or a bit/part-select of a vector — the same rules `Sim::try_resolve`
+    /// uses for `Expr::Index` / `Expr::Range`.
+    fn apply_select(&self, mut l: Loc, sel: Select) -> Result<Loc, String> {
+        let leaf = {
+            let mut s = l.sig;
+            for &i in &l.path {
+                let sig = &self.sim.sigs[s];
+                if !sig.children.is_empty() {
+                    s = *sig
+                        .children
+                        .get(i)
+                        .ok_or_else(|| format!("select [{i}] is out of range"))?;
+                }
+            }
+            s
+        };
+        match sel {
+            Select::Index(i) => {
+                let sig = &self.sim.sigs[leaf];
+                if !sig.children.is_empty() {
+                    let c = *sig
+                        .children
+                        .get(i)
+                        .ok_or_else(|| format!("'{i}' is past the end of the array"))?;
+                    return Ok(Loc {
+                        sig: c,
+                        path: vec![],
+                        lo: 0,
+                        w: self.sim.sigs[c].w,
+                    });
+                }
+                if !sig.dims.is_empty() {
+                    if l.path.len() < sig.dims.len() && i < sig.dims[l.path.len()] {
+                        l.path.push(i);
+                        l.lo = 0;
+                        l.w = sig.elem_w;
+                        return Ok(l);
+                    }
+                    return Err(format!("bit select [{i}] is out of range"));
+                }
+                if i < l.w {
+                    l.lo += i;
+                    l.w = 1;
+                    return Ok(l);
+                }
+                Err(format!("bit select [{i}] is out of range"))
+            }
+            Select::Range(a, b) => {
+                let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+                let w = hi - lo + 1;
+                if lo + w > l.w {
+                    return Err(format!("part select [{hi}:{lo}] is out of range"));
+                }
+                l.lo += lo;
+                l.w = w;
+                Ok(l)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Select {
+    Index(usize),
+    Range(usize, usize),
+}
+
+/// Peel trailing `[i]` / `[hi:lo]` selects off a leaf name. Generate-block
+/// instance names that include brackets are handled by the exact-match path
+/// in `resolve_sig` before this runs.
+fn peel_selects(last: &str) -> Result<(String, Vec<Select>), String> {
+    let mut s = last.to_string();
+    let mut sels = Vec::new();
+    while s.ends_with(']') {
+        let Some(open) = s.rfind('[') else {
+            break;
+        };
+        let inside = &s[open + 1..s.len() - 1];
+        let sel = if let Some((a, b)) = inside.split_once(':') {
+            let hi: usize = a
+                .trim()
+                .parse()
+                .map_err(|_| format!("bad part select '[{inside}]'"))?;
+            let lo: usize = b
+                .trim()
+                .parse()
+                .map_err(|_| format!("bad part select '[{inside}]'"))?;
+            Select::Range(hi, lo)
+        } else {
+            let i: usize = inside
+                .trim()
+                .parse()
+                .map_err(|_| format!("bad select '[{inside}]'"))?;
+            Select::Index(i)
+        };
+        s.truncate(open);
+        sels.push(sel);
+    }
+    if s.is_empty() {
+        return Err("empty signal name".into());
+    }
+    sels.reverse();
+    Ok((s, sels))
 }
 
 fn reply(run: &mut PyRun, id: u64, r: Result<Vec<String>, String>) {
@@ -1014,6 +1274,93 @@ mod tests {
     /// A script asks the app which pins are resets rather than keeping its own list of
     /// plausible names: two such lists drift, and then the Reset button and the testbench
     /// drive different pins in the same design.
+    #[test]
+    fn resolve_sig_names_bits_and_parts_of_a_vector() {
+        let design = parser::Parser::new(
+            lexer::tokenize(
+                "module top(input clk, output [7:0] q);\n\
+                 reg [7:0] q;\n\
+                 reg [3:0] mem [0:3];\n\
+                 endmodule",
+            ),
+            "sel.sv",
+        )
+        .parse_design();
+        let mut app = App::blank();
+        app.sim = Sim::new(design);
+        app.sim.build("top");
+        let whole = app.resolve_sig("q").unwrap();
+        assert_eq!(whole.w, 8);
+        let bit = app.resolve_sig("q[3]").unwrap();
+        assert_eq!(bit.w, 1, "bit select collapses width");
+        let part = app.resolve_sig("q[7:4]").unwrap();
+        assert_eq!((part.lo, part.w), (4, 4), "part select [7:4]");
+        let cell = app.resolve_sig("mem[2]").unwrap();
+        assert_eq!(cell.w, 4, "unpacked element keeps element width");
+        assert!(app.resolve_sig("q[9]").is_err());
+        assert!(app.resolve_sig("q[7:0]").is_ok());
+    }
+
+    #[test]
+    fn python_view_and_state_ops_drive_the_app() {
+        let design = parser::Parser::new(
+            lexer::tokenize("module top(input clk, output reg [3:0] q); endmodule"),
+            "ui.sv",
+        )
+        .parse_design();
+        let mut app = App::blank();
+        app.sim = Sim::new(design);
+        app.sim.build("top");
+        app.loaded = true;
+        app.rate_mhz = 50.0;
+        let (_tx, rx) = channel();
+        let mut run = PyRun {
+            child: Command::new("true").spawn().unwrap(),
+            stdin: None,
+            rx,
+            out_eof: false,
+            err_eof: false,
+            pending: None,
+            passed: 0,
+            failed: 0,
+            started: Instant::now(),
+            script: String::new(),
+        };
+        app.serve(&mut run, 1, "view", &["both"]).unwrap().unwrap();
+        assert_eq!(app.center, crate::Center::Both);
+        assert!(!app.board_detached);
+        app.serve(&mut run, 2, "board_window", &["true"])
+            .unwrap()
+            .unwrap();
+        assert!(app.board_detached);
+        app.serve(&mut run, 3, "board_window", &["false"])
+            .unwrap()
+            .unwrap();
+        assert!(!app.board_detached);
+        app.serve(&mut run, 4, "rate", &["25"]).unwrap().unwrap();
+        assert!((app.rate_mhz - 25.0).abs() < 1e-9);
+        app.serve(&mut run, 5, "run", &[]).unwrap().unwrap();
+        assert!(app.running);
+        app.serve(&mut run, 6, "pause", &[]).unwrap().unwrap();
+        assert!(!app.running);
+        let snap = app.serve(&mut run, 7, "state_get", &[]).unwrap().unwrap();
+        assert_eq!(snap.len(), 1);
+        assert!(snap[0].contains("signals"), "{}", snap[0]);
+        app.serve(&mut run, 8, "state_set", &[&snap[0]])
+            .unwrap()
+            .unwrap();
+        app.serve(&mut run, 9, "select", &["q[1]"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(app.sel_name, "q[1]");
+        assert!(app.selected.as_ref().is_some_and(|l| l.w == 1));
+        // run_to defers like step: pending half-cycles cover the remaining time
+        assert!(app.serve(&mut run, 10, "run_to", &["20ns"]).is_none());
+        assert!(run.pending.is_some_and(|(_, n)| n > 0));
+        run.pending = None;
+        run.child.wait().unwrap();
+    }
+
     #[test]
     fn a_script_asks_the_app_which_pins_are_resets() {
         let design = parser::Parser::new(

@@ -76,6 +76,9 @@ struct ArcGeom {
 pub struct Fsm {
     pub state_sig: String,
     pub states: Vec<State>,
+    // Painted arcs carry `ArcGeom`; the logical edges are read by the
+    // detection tests.
+    #[allow(dead_code)]
     pub transitions: Vec<Transition>,
     pub reset: Option<i128>,
     pub w: f32,
@@ -84,22 +87,12 @@ pub struct Fsm {
     arcs: Vec<ArcGeom>,
 }
 
-impl Fsm {
-    pub fn state_index(&self, value: i128) -> Option<usize> {
-        self.states.iter().position(|s| s.value == value)
-    }
-}
-
 /// Try to recognise a state machine in this scope's logic. `None` leaves the
 /// chip as an ordinary gate schematic.
 pub fn detect(src: &Source) -> Option<Fsm> {
     let params = &src.params;
     let ffs: Vec<&Always> = src.always.iter().filter(|a| a.kind == "ff").collect();
-    let combs: Vec<&Always> = src
-        .always
-        .iter()
-        .filter(|a| a.kind != "ff")
-        .collect();
+    let combs: Vec<&Always> = src.always.iter().filter(|a| a.kind != "ff").collect();
 
     // Prefer two-process (state <= next + comb case) then one-process.
     for a in &ffs {
@@ -137,9 +130,8 @@ fn finalize(mut raw: Raw) -> Option<Raw> {
     }
     // Dedup identical arcs; keep the first condition text.
     let mut seen = HashSet::new();
-    raw.transitions.retain(|t| {
-        seen.insert((t.from, t.to, t.cond.clone()))
-    });
+    raw.transitions
+        .retain(|t| seen.insert((t.from, t.to, t.cond.clone())));
     Some(raw)
 }
 
@@ -165,14 +157,7 @@ fn two_process(
     }
     let mut found = false;
     for c in combs {
-        if harvest_case(
-            &c.body,
-            &state,
-            &next,
-            params,
-            &mut raw,
-            String::new(),
-        ) {
+        if harvest_case(&c.body, &state, &next, params, &mut raw, String::new()) {
             found = true;
         }
     }
@@ -237,10 +222,7 @@ fn ff_state_from_next(
     Some((state, next, reset))
 }
 
-fn split_reset<'a>(
-    body: &'a Stmt,
-    params: &HashMap<String, i128>,
-) -> (Option<i128>, &'a Stmt) {
+fn split_reset<'a>(body: &'a Stmt, params: &HashMap<String, i128>) -> (Option<i128>, &'a Stmt) {
     match body {
         Stmt::If(_, t, Some(e)) => {
             // Treat the then-branch as reset if it assigns a constant to something.
@@ -270,15 +252,7 @@ fn harvest_case(
                 Expr::Id(n) if n == state => n.as_str(),
                 _ => return false,
             };
-            collect_case_arms(
-                sel,
-                next,
-                items,
-                default.as_deref(),
-                params,
-                raw,
-                cond,
-            )
+            collect_case_arms(sel, next, items, default.as_deref(), params, raw, cond)
         }
         Stmt::If(c, t, e) => {
             let ctxt = short_cond(c);
@@ -631,7 +605,11 @@ fn parse_verilog_literal(raw: &str) -> Option<i128> {
         'o' | 'O' => (8, &rest[1..]),
         _ => return None,
     };
-    if digits.is_empty() || digits.chars().any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?')) {
+    if digits.is_empty()
+        || digits
+            .chars()
+            .any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?'))
+    {
         return None;
     }
     let mut v: i128 = 0;
@@ -750,8 +728,14 @@ fn layout(raw: Raw) -> Fsm {
         };
         let px = -uy;
         let py = ux;
-        let start = (a.cx + ux * a.r + px * off * 0.3, a.cy + uy * a.r + py * off * 0.3);
-        let end = (b.cx - ux * b.r + px * off * 0.3, b.cy - uy * b.r + py * off * 0.3);
+        let start = (
+            a.cx + ux * a.r + px * off * 0.3,
+            a.cy + uy * a.r + py * off * 0.3,
+        );
+        let end = (
+            b.cx - ux * b.r + px * off * 0.3,
+            b.cy - uy * b.r + py * off * 0.3,
+        );
         let mid = (
             (start.0 + end.0) * 0.5 + px * (18.0 + off.abs()),
             (start.1 + end.1) * 0.5 + py * (18.0 + off.abs()),
@@ -853,12 +837,7 @@ fn content_bounds(bubbles: &[Bubble], arcs: &[ArcGeom]) -> (f32, f32, f32, f32) 
 }
 
 /// Paint the diagram. `current` is the live value of the state register, when known.
-pub fn draw(
-    fsm: &Fsm,
-    c: &mut dyn Canvas,
-    th: &Theme,
-    current: Option<i128>,
-) {
+pub fn draw(fsm: &Fsm, c: &mut dyn Canvas, th: &Theme, current: Option<i128>) {
     // Panel behind the bubbles: module-edge stubs land on this border instead of
     // dying in empty space where the gate I/O flags used to be.
     let inset = 1.0;
@@ -905,8 +884,10 @@ pub fn draw(
         let col = th.box_stroke;
         c.line(&arc.pts, 1.3, col);
         // Arrowhead at the end.
-        if let (Some(&a), Some(&b)) = (arc.pts.iter().nth(arc.pts.len().saturating_sub(2)), arc.pts.last())
-        {
+        if let (Some(&a), Some(&b)) = (
+            arc.pts.iter().nth(arc.pts.len().saturating_sub(2)),
+            arc.pts.last(),
+        ) {
             let dx = b.0 - a.0;
             let dy = b.1 - a.1;
             let len = (dx * dx + dy * dy).sqrt().max(1.0);

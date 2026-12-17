@@ -47,6 +47,9 @@ pub struct Session {
     /// docked along the bottom. Like `splitView`, this is window state, not a
     /// setting: it describes where the panel was, not whether it is on.
     pub waves_detached: bool,
+    /// Whether the circuit board was last in its own window (Python
+    /// `board_window`, or a close-docked popover). Absent in older sessions.
+    pub board_detached: bool,
     pub show_inspector: bool,
     pub show_board: bool,
     pub show_extensions: bool,
@@ -164,6 +167,7 @@ impl Session {
                 "console": self.show_console,
                 "waves": self.show_waves,
                 "wavesDetached": self.waves_detached,
+                "boardDetached": self.board_detached,
                 "inspector": self.show_inspector,
                 "board": self.show_board,
                 "extensions": self.show_extensions,
@@ -205,6 +209,7 @@ impl Session {
             show_console: boolean(p.get("console"), false),
             show_waves: boolean(p.get("waves"), true),
             waves_detached: boolean(p.get("wavesDetached"), false),
+            board_detached: boolean(p.get("boardDetached"), false),
             show_inspector: boolean(p.get("inspector"), true),
             show_board: boolean(p.get("board"), false),
             show_extensions: boolean(p.get("extensions"), false),
@@ -390,6 +395,7 @@ mod tests {
         let got = Session::from_json("{}").expect("empty parses");
         assert!(got.show_inspector); // panels default visible
         assert!(!got.waves_detached); // a session predating detach loads docked
+        assert!(!got.board_detached);
         assert!(got.waveforms.is_empty());
         assert_eq!(got.active_file, None);
     }

@@ -665,7 +665,10 @@ mod tests {
     fn empty_fold_is_identity_projection() {
         let src = "line1\nline2\nline3";
         let p = project(src, &[], &BTreeSet::new());
-        assert!(p.shown.is_empty(), "identity path must not clone the buffer");
+        assert!(
+            p.shown.is_empty(),
+            "identity path must not clone the buffer"
+        );
         assert!(p.real_lines.is_empty());
         assert_eq!(p.shown_line_to_real, vec![1, 2, 3]);
         assert_eq!(caret_to_real(&p, 7), 7);

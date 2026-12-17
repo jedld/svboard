@@ -54,6 +54,7 @@ Example `settings.json`:
 | `editor.insertSpaces` | bool | Tab types spaces rather than a tab character |
 | `editor.renderWhitespace` | `none` \| `boundary` \| `all` \| `selection` | how whitespace is drawn: dots for spaces, dashes for tabs |
 | `editor.rulers` | `80, 120` | columns to draw a faint margin rule at |
+| `editor.intellisense` | `true` \| `false` | Verilog completion: keywords, names from the file and the project, and the ports of an instantiation |
 | `files.autoSave` | `off` \| `afterDelay` \| `onFocusChange` \| `onWindowChange` | autosave mode |
 | `files.autoSaveDelay` | ms | delay for `afterDelay` |
 | `simulation.clockRateMHz` | 0.001–500 | starting clock rate |
@@ -67,6 +68,7 @@ Example `settings.json`:
 | `board.valueLines` | 1–8 | lines the circuit board may break a value across (1 = one line, shortened) |
 | `board.valueWrapCols` | 4–60 | characters of a value per line before the board breaks it |
 | `board.autoDetect` | bool | detect the board from apio.ini / a boards/ folder in the project |
+| `board.dragToMove` | bool | dragging a chip's body moves it and records the offset as a `// svboard: place` comment in the source (off = every drag pans) |
 
 ## Auto save
 `files.autoSave` controls when dirty files are written automatically:

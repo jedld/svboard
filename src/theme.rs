@@ -203,12 +203,21 @@ impl Theme {
 }
 
 fn pref_path() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
-        })?;
-    Some(base.join("svboard").join("theme"))
+    #[cfg(test)]
+    {
+        // Same redirect as `config::user_config_dir`: `set_theme` in a headless
+        // test must not overwrite the developer's theme preference.
+        Some(crate::config::user_config_dir())
+    }
+    #[cfg(not(test))]
+    {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+            })?;
+        Some(base.join("svboard").join("theme"))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -808,35 +817,6 @@ pub fn action_row(
     }
 }
 
-/// Icon + label button (flat, with a hover background).
-pub fn icon_label(ui: &mut Ui, th: &Theme, icon: Icon, label: &str, on: bool) -> Response {
-    let font = FontId::proportional(13.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, th.text);
-    let size = Vec2::new(galley.size().x + 34.0, 24.0);
-    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
-    if on {
-        ui.painter().rect_filled(r, 3.0, th.select);
-    } else if resp.hovered() {
-        ui.painter().rect_filled(r, 3.0, th.hover);
-    }
-    let ir = Rect::from_center_size(Pos2::new(r.min.x + 14.0, r.center().y), Vec2::splat(15.0));
-    paint_icon(
-        ui.painter(),
-        ir,
-        icon,
-        if on { th.text } else { th.dim },
-        th.sidebar,
-    );
-    ui.painter().galley(
-        Pos2::new(r.min.x + 26.0, r.center().y - galley.size().y / 2.0),
-        galley,
-        th.text,
-    );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
 /// Section header such as "EXPLORER".
 pub fn header(ui: &mut Ui, th: &Theme, text: &str) {
     ui.add_space(4.0);
@@ -1118,7 +1098,7 @@ pub fn paint_tab(
 /// close button was clicked.
 pub fn tab_at(ui: &mut Ui, th: &Theme, r: Rect, resp: &Response, face: &TabFace) -> bool {
     let cr = tab_close_rect(r);
-    let cresp = ui.interact(cr, ui.id().with(("tabx", face.name)), Sense::click());
+    let cresp = ui.interact(cr, ui.scope_id().with(("tabx", face.name)), Sense::click());
     paint_tab(ui.painter(), th, r, face, resp.hovered(), cresp.hovered());
     cresp.clicked()
 }

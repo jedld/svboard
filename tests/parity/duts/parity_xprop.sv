@@ -79,7 +79,8 @@ module parity_xprop(
     assign o_ne   = (xa != xb);
     assign o_ceq  = (xa === 4'b01xz);
     assign o_cne  = (xa !== 4'b0101);
-    assign o_shl  = xa << 2;
+    assign o_shl  = xa << 2;                 // 4-bit output, 6-bit value: both engines
+                                             // drop the top 2, svboard's lint says so
     assign o_shr  = xa >> 1;
     assign o_xsh  = xa << xa[0];            // shift amount is z -> result all x
     assign o_mux  = en ? xa : xb;

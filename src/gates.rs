@@ -35,6 +35,11 @@ pub enum Kind {
     Buf,
     Mux,
     Block,
+    /// Bus join: concatenation (inputs labelled with the output bits each
+    /// carries) and replication (one input, the copy count inside the symbol).
+    Concat,
+    /// Bit slice: the labelled window `[msb:lsb]` taken out of the bus.
+    Slice,
     Tap,
     Dff,
     /// Zero-size routing waypoint for edges that span several columns.
@@ -86,6 +91,14 @@ impl Kind {
                 "passes the selected input, chosen by the select line",
             ),
             Kind::Block => ("logic block", "an expression evaluated as one unit"),
+            Kind::Concat => (
+                "bus concatenation",
+                "joins its inputs into one bus; each pin is labelled with the bits it carries",
+            ),
+            Kind::Slice => (
+                "bit slice",
+                "takes the labelled window of bits out of the bus feeding it",
+            ),
             Kind::Tap => ("signal tap", "branches one signal onto several wires"),
             Kind::Dff => (
                 "D flip-flop",
@@ -219,7 +232,7 @@ impl Net {
         let blocks = detail
             .nodes
             .iter()
-            .filter(|n| matches!(n.kind, Kind::Block | Kind::Mux))
+            .filter(|n| matches!(n.kind, Kind::Block | Kind::Mux | Kind::Concat | Kind::Slice))
             .count();
         let mut parts: Vec<String> = Vec::new();
         if gates > 0 {
@@ -398,6 +411,10 @@ struct MuxShape<'a> {
     /// what an input number with no arm of its own drives
     rest: Option<&'a Stmt>,
 }
+
+/// One arm of a ternary ladder: the input number it asks for, the label as the source
+/// wrote it (which becomes the pin label), and the value it drives.
+type TernArm<'e> = (i128, String, &'e Expr);
 
 /// How many input numbers the fold needs. The select's width sets the floor — a 2-bit
 /// select has four numbers whether or not the source wrote an arm for every one of them —
@@ -1084,6 +1101,15 @@ impl Builder<'_> {
                 }
             }
             Expr::Ternary(c, t, f) => {
+                // A ladder of `sel == k ? v :` arms is one multiplexer, not a
+                // chain of two-way picks with a comparator apiece; a lone
+                // ternary, or a chain whose arms are not equalities against one
+                // select, still draws the way the source spells it.
+                if self.fold
+                    && let Some(m) = self.tern_mux(e, env)
+                {
+                    return m;
+                }
                 let f0 = self.expr(f, env);
                 let t0 = self.expr(t, env);
                 let c0 = self.expr(c, env);
@@ -1095,28 +1121,72 @@ impl Builder<'_> {
             }
             Expr::Index(a, i) => self.tap(a, format!("[{}]", expr_str(i)), e, env),
             Expr::Range(a, m, l) => {
-                self.tap(a, format!("[{}:{}]", expr_str(m), expr_str(l)), e, env)
+                self.slice(a, format!("[{}:{}]", expr_str(m), expr_str(l)), e, env)
             }
             Expr::Part(a, b, w, d) => {
                 let op = if *d { "-:" } else { "+:" };
-                self.tap(a, format!("[{}{op}{}]", expr_str(b), expr_str(w)), e, env)
+                self.slice(a, format!("[{}{op}{}]", expr_str(b), expr_str(w)), e, env)
             }
             Expr::Field(a, f) => self.tap(a, format!(".{f}"), e, env),
             Expr::Concat(v) if v.len() == 1 => self.expr(&v[0], env),
             Expr::Concat(v) => {
-                let ins: Vec<usize> = v.iter().take(8).map(|x| self.expr(x, env)).collect();
-                self.add(Node::new(Kind::Block, "{ }", ins), Some(e))
+                let ins: Vec<usize> = v.iter().map(|x| self.expr(x, env)).collect();
+                let mut n = Node::new(Kind::Concat, String::new(), ins);
+                // The funnel says *join*; the pins say *which bits go where*.
+                // With every part's width written down, each pin names the
+                // output range it carries, MSB first like the source spells it;
+                // a part of unknown width gets its spelling instead of a
+                // guessed range, so no pin ever lies about the bus.
+                let widths: Vec<Option<usize>> = v.iter().map(|x| self.static_width(x)).collect();
+                if let Some(total) = widths
+                    .iter()
+                    .copied()
+                    .collect::<Option<Vec<usize>>>()
+                    .map(|ws| ws.iter().sum())
+                    .filter(|&t| t > 0)
+                {
+                    let mut top = total;
+                    n.pin_labels = widths
+                        .iter()
+                        .map(|w| {
+                            let w = w.unwrap();
+                            let hi = top - 1;
+                            top -= w;
+                            let lo = top;
+                            if lo == hi {
+                                format!("[{hi}]")
+                            } else {
+                                format!("[{hi}:{lo}]")
+                            }
+                        })
+                        .collect();
+                    n.bits = total;
+                } else {
+                    n.pin_labels = v.iter().map(|x| short(&expr_str(x), 12)).collect();
+                }
+                self.add(n, Some(e))
             }
             Expr::Repeat(n, x) => {
                 let i = self.expr(x, env);
-                self.add(
-                    Node::new(
-                        Kind::Block,
-                        short(&format!("{{{}{{}}}}", expr_str(n)), 9),
-                        vec![i],
-                    ),
-                    Some(e),
-                )
+                // Replication is a value concatenated with itself: the same
+                // funnel, one input, and the copy count inside the symbol.
+                let mut node = Node::new(Kind::Concat, String::new(), vec![i]);
+                match (const_usize(n), self.static_width(x)) {
+                    (Some(c), Some(w)) if c > 0 => {
+                        node.label = format!("×{c}");
+                        node.pin_labels = vec![format!("[{}:0]", c * w - 1)];
+                        node.bits = c * w;
+                    }
+                    (Some(c), None) => {
+                        node.label = format!("×{c}");
+                        node.pin_labels = vec![short(&expr_str(x), 12)];
+                    }
+                    _ => {
+                        node.label = short(&format!("×{}", expr_str(n)), 9);
+                        node.pin_labels = vec![short(&expr_str(x), 12)];
+                    }
+                }
+                self.add(node, Some(e))
             }
             Expr::Cast(_, v) => self.expr(v, env),
             Expr::Call(n, args)
@@ -1147,6 +1217,60 @@ impl Builder<'_> {
             Node::new(Kind::Tap, short(&label, 12), vec![i]),
             Some(whole),
         )
+    }
+
+    /// A bit slice keeps its whole window label — `[base[7]+3:4]` is long but
+    /// it is what the source says, and `[base[7]…` names nothing. The bit
+    /// count lands on `bits` when the window is a constant, which is what
+    /// puts the standard width tick on the output wire.
+    fn slice(&mut self, base: &Expr, label: String, whole: &Expr, env: &Env0) -> usize {
+        let i = self.expr(base, env);
+        let mut n = Node::new(Kind::Slice, label, vec![i]);
+        if let Some(w) = self.static_width(whole) {
+            n.bits = w;
+        }
+        self.add(n, Some(whole))
+    }
+
+    /// The bit width of an expression fragment *when the source writes it
+    /// down*: a named signal with a declared range, a sized literal, a join or
+    /// slice of such parts. Anything context-determined (`a + b`, an unsized
+    /// `3`) is `None` — a label built on a guessed width is a wrong label.
+    fn static_width(&self, e: &Expr) -> Option<usize> {
+        let w = match e {
+            Expr::Id(name) => *self.src.widths.get(name)?,
+            Expr::SizedNum(w, _) => *w,
+            // The front end often keeps a sized literal as its spelling, and
+            // the width is written right there in front of the tick. An
+            // unsized `3` has no width written down — only a `'`-sized form
+            // counts, or a bare number would invent its own.
+            Expr::Num(s) => s.split_once('\'')?.0.replace('_', "").parse().ok()?,
+            Expr::Str(s) => 8 * s.chars().count(),
+            Expr::Concat(v) => v
+                .iter()
+                .map(|x| self.static_width(x))
+                .sum::<Option<usize>>()?,
+            Expr::Repeat(n, x) => const_usize(n)? * self.static_width(x)?,
+            Expr::Range(_, m, l) => {
+                let (a, b) = (const_usize(m)?, const_usize(l)?);
+                a.max(b) - a.min(b) + 1
+            }
+            Expr::Part(_, _, w, _) => const_usize(w)?,
+            Expr::Unary(op, x) => self.unary_width(op, x)?,
+            Expr::UnOp(op, x) => self.unary_width(op.as_str(), x)?,
+            _ => return None,
+        };
+        (w > 0).then_some(w)
+    }
+
+    /// Width of a unary: a reduction or logical operator answers one bit from
+    /// any bus; bitwise `~` keeps its operand's width.
+    fn unary_width(&self, op: &str, x: &Expr) -> Option<usize> {
+        match op {
+            "!" | "&" | "|" | "^" | "~&" | "~|" | "~^" => Some(1),
+            "~" => self.static_width(x),
+            _ => None,
+        }
     }
 
     fn unary(&mut self, op: &str, x: &Expr, whole: &Expr, env: &Env0) -> usize {
@@ -1257,6 +1381,98 @@ impl Builder<'_> {
             Expr::Id(n) => self.src.widths.get(n).copied(),
             _ => None,
         }
+    }
+
+    /// One arm of a ternary ladder: `(sel == k) ? v : ...`, read as the equality it is.
+    /// Answers the select, the number it is asked for, and the label as the source wrote
+    /// it. Anything else — a plain condition, a `casez`-style wildcard, an unknown
+    /// parameter — is not an input number, and a mux that pretended it was would select
+    /// something other than what the source says.
+    fn eq_arm<'e>(
+        c: &'e Expr,
+        p: &std::collections::HashMap<String, i128>,
+    ) -> Option<(&'e Expr, i128, String)> {
+        let (a, b) = match c {
+            Expr::Bin(op, a, b) if *op == "==" => (a.as_ref(), b.as_ref()),
+            Expr::BinOp(op, a, b) if op.as_str() == "==" => (a.as_ref(), b.as_ref()),
+            _ => return None,
+        };
+        if let Some(v) = lit_value(b, p) {
+            Some((a, v, expr_str(b)))
+        } else if let Some(v) = lit_value(a, p) {
+            Some((b, v, expr_str(a)))
+        } else {
+            None
+        }
+    }
+
+    /// The `assign` form of the case ladder: a chain of nested ternaries, each arm an
+    /// equality of the same select against a number. Synthesis maps that to one N-way
+    /// mux just like a `case` — which is why drawing a comparator and a two-way pick per
+    /// arm makes the reader reassemble the select out of the chain. The walk stops at the
+    /// first arm that is not a fresh number against the same select; whatever remains —
+    /// a plain else value or the rest of the chain — is the default, so a ladder that
+    /// only partly matches still draws its matched part as one mux.
+    fn tern_ladder<'e>(&self, e: &'e Expr) -> Option<(&'e Expr, Vec<TernArm<'e>>, &'e Expr)> {
+        let Expr::Ternary(c, t, f) = e else {
+            return None;
+        };
+        let (sel, v, lab) = Self::eq_arm(c, &self.src.params)?;
+        if v < 0 || v >= MAX_MUX_ARMS as i128 {
+            return None;
+        }
+        let mut arms: Vec<TernArm> = vec![(v, lab, t)];
+        let mut rest: &Expr = f;
+        while let Expr::Ternary(c, t, f) = rest {
+            let Some((s2, v2, lab2)) = Self::eq_arm(c, &self.src.params) else {
+                break;
+            };
+            if v2 < 0
+                || v2 >= MAX_MUX_ARMS as i128
+                || expr_str(s2) != expr_str(sel)
+                || arms.iter().any(|(x, _, _)| *x == v2)
+            {
+                break;
+            }
+            arms.push((v2, lab2, t));
+            rest = f;
+        }
+        if arms.len() < 2 {
+            return None;
+        }
+        Some((sel, arms, rest))
+    }
+
+    /// One N-way mux for a ternary ladder, under the same sizing rules as a folded
+    /// `case`: the select's width sets the floor, a label raises it, and past a point
+    /// the comparators are the clearer picture again.
+    fn tern_mux(&mut self, e: &Expr, env: &Env0) -> Option<usize> {
+        let (sel_e, arms, rest_e) = self.tern_ladder(e)?;
+        let max_label = arms.iter().map(|(v, _, _)| *v).max()?;
+        let inputs = fold_inputs(self.sel_width(sel_e), max_label, arms.len())?;
+        // One node shared by every number with no arm of its own — that is what the
+        // chain's else value means when the select lands off the labels.
+        let rest = self.expr(rest_e, env);
+        let sel = self.expr(sel_e, env);
+        let mut ins = Vec::new();
+        let mut labels = Vec::new();
+        for i in 0..inputs as i128 {
+            match arms.iter().find(|(v, _, _)| *v == i) {
+                Some((_, text, body)) => {
+                    ins.push(self.expr(body, env));
+                    labels.push(text.clone());
+                }
+                None => {
+                    ins.push(rest);
+                    labels.push("-".into());
+                }
+            }
+        }
+        ins.push(sel);
+        labels.push("S".into());
+        let mut n = Node::new(Kind::Mux, "", ins);
+        n.pin_labels = labels;
+        Some(self.add(n, Some(e)))
     }
 
     fn mux_case(&mut self, base: &mut Env0, sh: &MuxShape, inputs: usize) {
@@ -1819,6 +2035,16 @@ fn or_curve(f: f32) -> f32 {
     0.8 * f * (1.0 - f)
 }
 
+/// A constant integer written plainly — a repeat count or a window bound
+/// (`4`, `7`). Underscore digit separators are what people write for wide
+/// constants; anything not a plain number (`N`, `W-1`) is not a constant here.
+fn const_usize(e: &Expr) -> Option<usize> {
+    match e {
+        Expr::Num(s) => s.replace('_', "").parse().ok(),
+        _ => None,
+    }
+}
+
 fn node_size(n: &Node) -> (f32, f32) {
     let chars = |s: &str| s.chars().count() as f32;
     let pins = n.ins.len().max(1) as f32;
@@ -1838,6 +2064,11 @@ fn node_size(n: &Node) -> (f32, f32) {
             (8.0 * chars(&n.label) + 18.0).max(40.0),
             (12.0 * pins + 10.0).max(30.0),
         ),
+        Kind::Concat => (
+            (34.0 + 7.0 * n.pin_labels.iter().map(|l| chars(l)).fold(0.0f32, f32::max)).max(44.0),
+            (14.0 * pins + 12.0).max(30.0),
+        ),
+        Kind::Slice => (7.0 * chars(&n.label) + 16.0, 26.0),
         Kind::Tap => (7.0 * chars(&n.label) + 12.0, 20.0),
         Kind::Dff => (54.0, (16.0 * pins + 12.0).max(52.0)),
         _ => (0.0, 6.0),
@@ -2601,6 +2832,8 @@ pub struct Label {
 }
 
 impl Label {
+    // The collision tests ask a label for its box; painting uses x/y/w/h directly.
+    #[cfg(test)]
     pub fn rect(&self) -> Rect {
         (
             self.x - self.w / 2.0,
@@ -2623,10 +2856,6 @@ const ORPHAN: f32 = 14.0;
 /// Worth paying per pixel of distance from the pin, so a clean place near the wire beats a
 /// clean place on the other side of the schematic.
 const REACH: f32 = 0.05;
-
-fn text_w(s: &str) -> f32 {
-    s.chars().count() as f32 * 4.6 + 6.0
-}
 
 /// The places a label for `node` could sit: beside the traces leaving it, at a few points
 /// along each stretch and on either side, and — when the node has no trace long enough to
@@ -3065,6 +3294,53 @@ pub fn draw(
                     Anchor::Center,
                 );
             }
+            Kind::Concat => {
+                // The join funnel: the tall left edge is where the parts come
+                // in, each pin labelled with the output bits it carries; the
+                // narrow right edge is the one bus they become. Replication is
+                // the same symbol with its copy count inside.
+                c.poly(
+                    &[
+                        (x, y),
+                        (x + w, y + h * 0.18),
+                        (x + w, y + h * 0.82),
+                        (x, y + h),
+                    ],
+                    Some(fill),
+                    stroke,
+                );
+                if !n.label.is_empty() {
+                    c.text(
+                        (x + w * 0.52, y + h / 2.0),
+                        &n.label,
+                        9.0,
+                        th.box_label,
+                        Anchor::Center,
+                    );
+                }
+            }
+            Kind::Slice => {
+                // A smaller funnel: the wide bus in on the left, the labelled
+                // window out on the right. The label is never cut — the window
+                // is the whole point of the symbol.
+                c.poly(
+                    &[
+                        (x, y),
+                        (x + w, y + h * 0.22),
+                        (x + w, y + h * 0.78),
+                        (x, y + h),
+                    ],
+                    Some(th.box_node),
+                    Some((1.0, th.dim)),
+                );
+                c.text(
+                    (x + w * 0.54, y + h / 2.0),
+                    &n.label,
+                    9.0,
+                    th.box_label,
+                    Anchor::Center,
+                );
+            }
             Kind::Tap => {
                 c.poly(
                     &[(x, y), (x + w, y), (x + w, y + h), (x, y + h)],
@@ -3119,7 +3395,7 @@ pub fn draw(
                     None,
                     Some((1.0, ink)),
                 );
-            } else if !l.is_empty() && matches!(n.kind, Kind::Mux | Kind::Dff) {
+            } else if !l.is_empty() && matches!(n.kind, Kind::Mux | Kind::Dff | Kind::Concat) {
                 c.text((p.0 + 3.0, p.1), l, 8.0, th.dim, Anchor::Left);
             }
         }
@@ -3193,6 +3469,86 @@ mod tests {
 
     fn count(n: &Net, k: Kind) -> usize {
         n.nodes.iter().filter(|x| x.kind == k).count()
+    }
+
+    #[test]
+    fn a_concatenation_names_the_bits_each_pin_carries() {
+        // The join funnel replaces the anonymous `{ }` box: every pin says
+        // which output bits ride on it, MSB first like the source spells it.
+        let n = net_of(
+            "module m(input [3:0] a, input [1:0] s, input en, output [10:0] y);\n\
+             \x20 assign y = {a, s, en, 4'd9};\nendmodule\n",
+            "m",
+        );
+        assert_eq!(count(&n, Kind::Concat), 1, "one funnel, not a block box");
+        let c = n.nodes.iter().find(|x| x.kind == Kind::Concat).unwrap();
+        assert_eq!(c.pin_labels, ["[10:7]", "[6:5]", "[4]", "[3:0]"]);
+        assert_eq!(c.bits, 11, "4 + 2 + 1 + 4 — the width the wire becomes");
+    }
+
+    #[test]
+    fn a_replication_is_one_funnel_marked_with_its_copy_count() {
+        let n = net_of(
+            "module m(input en, output [3:0] y);\n\x20 assign y = {4{en}};\nendmodule\n",
+            "m",
+        );
+        assert_eq!(count(&n, Kind::Concat), 1);
+        let c = n.nodes.iter().find(|x| x.kind == Kind::Concat).unwrap();
+        assert_eq!(c.ins.len(), 1, "one input repeated, not four boxes");
+        assert_eq!(c.label, "×4");
+        assert_eq!(c.pin_labels, ["[3:0]"]);
+        assert_eq!(c.bits, 4);
+    }
+
+    #[test]
+    fn a_bit_slice_keeps_its_window_and_says_how_wide_it_is() {
+        let n = net_of(
+            "module m(input [7:0] v, output [3:0] lo, output [2:0] mid);\n\
+             \x20 assign lo = v[3:0];\n\x20 assign mid = v[5 +: 3];\nendmodule\n",
+            "m",
+        );
+        let slices: Vec<(&str, usize)> = n
+            .nodes
+            .iter()
+            .filter(|x| x.kind == Kind::Slice)
+            .map(|x| (x.label.as_str(), x.bits))
+            .collect();
+        assert!(
+            slices.contains(&("[3:0]", 4)) && slices.contains(&("[5+:3]", 3)),
+            "{slices:?}"
+        );
+    }
+
+    #[test]
+    fn a_long_slice_label_is_never_cut_to_fit() {
+        // `short(_, 12)` used to turn `[top_idx-1:top_idx-8]` into
+        // `[top_idx-1:` — a window with the right edge deleted names nothing.
+        let n = net_of(
+            "module m(input [15:0] v, input [7:0] top_idx, output [7:0] w);\n\
+             \x20 assign w = v[top_idx-1:top_idx-8];\nendmodule\n",
+            "m",
+        );
+        let s = n.nodes.iter().find(|x| x.kind == Kind::Slice).unwrap();
+        assert_eq!(s.label, "[(top_idx - 1):(top_idx - 8)]");
+    }
+
+    #[test]
+    fn a_concat_part_of_unknown_width_gets_its_spelling_not_a_guessed_range() {
+        // `a + b` is context-determined: the schematic does not know its width,
+        // so the pin says `a + b` instead of inventing `[7:4]`.
+        let n = net_of(
+            "module m(input [3:0] a, input [3:0] b, output [7:0] y);\n\
+             \x20 assign y = {a + b, a};\nendmodule\n",
+            "m",
+        );
+        let c = n.nodes.iter().find(|x| x.kind == Kind::Concat).unwrap();
+        assert_eq!(c.pin_labels.len(), 2);
+        assert!(
+            c.pin_labels.iter().all(|l| !l.starts_with('[')),
+            "no ranges without widths: {:?}",
+            c.pin_labels
+        );
+        assert!(c.pin_labels[0].contains('+'), "{:?}", c.pin_labels);
     }
 
     #[test]
@@ -3526,6 +3882,60 @@ mod tests {
         let mux = n.nodes.iter().find(|x| x.kind == Kind::Mux).unwrap();
         assert_eq!(mux.ins.len(), 3);
         assert_eq!(mux.pin_labels.last().map(String::as_str), Some("S"));
+    }
+
+    /// The `assign` form of the case ladder: five `sel == k` arms are one pick with
+    /// the numbers written on its inputs — not five comparators, five constants and a
+    /// chain of two-way picks the reader has to reassemble in their head.
+    #[test]
+    fn a_ternary_ladder_folds_into_one_multiplexer_with_its_labels_on_the_inputs() {
+        let n = net_of(
+            "module m(input [2:0] sel, input [7:0] a, b, c, d, e, output [7:0] out); \
+             assign out = (sel == 3'b000) ? a : (sel == 3'b001) ? b : (sel == 3'b010) ? c : \
+             (sel == 3'b011) ? d : (sel == 3'b100) ? e : 8'd0; \
+             endmodule",
+            "m",
+        );
+        assert_eq!(count(&n, Kind::Mux), 1, "one pick for the whole ladder");
+        assert_eq!(
+            compares(&n),
+            0,
+            "the equalities became pin labels, not comparators"
+        );
+        let mux = n.nodes.iter().find(|x| x.kind == Kind::Mux).unwrap();
+        // eight input numbers (five labelled, three the else value's), plus the select
+        assert_eq!(mux.ins.len(), 9, "{:?}", mux.pin_labels);
+        assert_eq!(
+            &mux.pin_labels[..5],
+            ["3'b000", "3'b001", "3'b010", "3'b011", "3'b100"],
+            "each arm's number names the input it drives"
+        );
+        assert_eq!(&mux.pin_labels[5..8], ["-", "-", "-"], "the rest default");
+        assert_eq!(mux.pin_labels.last().map(String::as_str), Some("S"));
+        // the select pin carries the select itself, kept as wide as the source wrote it
+        let s_pin = n.nodes[mux.ins[8]].kind == Kind::Input;
+        assert!(s_pin, "the select arrives as the signal, not a reduced bit");
+    }
+
+    /// A ladder that only partly matches still folds its matched part: what remains —
+    /// here, a plain condition test — becomes the default input, one node shared by
+    /// every number with no arm of its own.
+    #[test]
+    fn a_ladder_that_only_partly_matches_folds_the_part_that_matches() {
+        let n = net_of(
+            "module m(input [1:0] s, input a, b, c, d, output y); \
+             assign y = (s == 2'd0) ? a : (s == 2'd1) ? b : (c > d) ? c : d; endmodule",
+            "m",
+        );
+        // the folded ladder, plus the one two-way pick the leftover ternary still draws
+        assert_eq!(count(&n, Kind::Mux), 2);
+        let mux = n
+            .nodes
+            .iter()
+            .find(|x| x.kind == Kind::Mux && x.pin_labels.len() == 5)
+            .unwrap();
+        assert_eq!(&mux.pin_labels[..4], ["2'd0", "2'd1", "-", "-"]);
+        assert_eq!(mux.ins[2], mux.ins[3], "the default is one node, not two");
     }
 
     /// How many `==` symbols the drawing has.

@@ -576,6 +576,19 @@ impl<'a> Parser<'a> {
         self.error_spans.push(span);
     }
 
+    /// A name may not begin with a digit (IEEE 1364 4.3). The lexer reads a
+    /// digit-led word as one token precisely so this check can name it — and
+    /// the whole design is not thrown away for one bad label. Icarus rejects
+    /// such a design too; accepting it here used to be a quiet disagreement.
+    fn check_name(&mut self, span: (usize, usize), name: &str, what: &str) {
+        if name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            self.fail_at(
+                format!("invalid {what} name '{name}': identifiers cannot begin with a digit"),
+                span,
+            );
+        }
+    }
+
     /// Char range of the current token; at EOF the last token is blamed, which
     /// is where an "unexpected end of file" is worth pointing.
     fn at_span(&self) -> (usize, usize) {
@@ -885,7 +898,9 @@ impl<'a> Parser<'a> {
             None => None,
         };
         self.eat_kw("module");
+        let nspan = self.at_span();
         let name = self.word_string().unwrap_or_default();
+        self.check_name(nspan, &name, "module");
         self.skip_attrs();
         let mut params = Vec::new();
         if self.is_p("#") {
@@ -1281,19 +1296,15 @@ impl<'a> Parser<'a> {
             // generate-for
             self.pos += 1;
             self.expect_p("(");
-            let mut var = String::new();
-            let mut init = Expr::Num("0".into());
-            let mut cond = Expr::Num("0".into());
-            let mut step = Expr::Num("0".into());
             self.eat_kw("genvar");
             self.eat_kw("int");
-            var = self.word_string().unwrap_or_default();
+            let var = self.word_string().unwrap_or_default();
             self.expect_p("=");
-            init = self.parse_expr();
+            let init = self.parse_expr();
             self.expect_p(";");
-            cond = self.parse_expr();
+            let cond = self.parse_expr();
             self.expect_p(";");
-            step = self.parse_expr();
+            let mut step = self.parse_expr();
             // Canonical generate steps: `i = i + 1`, `i++`, or a bare
             // counter. `i = expr` parses as bare `i` (expression parsing
             // stops at `=`); the RHS must then be consumed as the actual
@@ -1674,8 +1685,10 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.expect_p(")");
+                let nspan = self.at_span();
                 if let Some(nm) = self.word_string() {
                     if self.is_p("(") {
+                        self.check_name(nspan, &nm, "instance");
                         self.pos += 1;
                         let conns = self.parse_port_conns();
                         self.expect_p(";");
@@ -1702,8 +1715,10 @@ impl<'a> Parser<'a> {
             }
             if path.len() > 1 {
                 // scoped type: must be followed by a name then ; or = or [
+                let nspan = self.at_span();
                 if let Some(nm) = self.word_string() {
                     if self.is_p("(") {
+                        self.check_name(nspan, &nm, "instance");
                         self.pos += 1;
                         let conns = self.parse_port_conns();
                         self.expect_p(";");
@@ -1736,8 +1751,10 @@ impl<'a> Parser<'a> {
                 return None;
             }
             // plain user type or array etc. followed by name
+            let nspan = self.at_span();
             if let Some(nm) = self.word_string() {
                 if self.is_p("(") {
+                    self.check_name(nspan, &nm, "instance");
                     self.pos += 1;
                     let conns = self.parse_port_conns();
                     self.expect_p(";");
@@ -1889,6 +1906,7 @@ impl<'a> Parser<'a> {
         }
         let mut out = Vec::new();
         loop {
+            let nspan = self.at_span();
             let name = match self.word_string() {
                 Some(n) => n,
                 None => {
@@ -1896,6 +1914,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
             };
+            self.check_name(nspan, &name, "declaration");
             let dims = self.parse_unpacked_dims();
             let init = if self.eat("=") {
                 Some(self.parse_expr())
@@ -3388,12 +3407,54 @@ pub fn parse_package_impl(p: &mut Parser) -> PkgDef {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lexer::tokenize;
+    use crate::lexer::{tokenize, tokenize_spans};
 
     fn parse(src: &str) -> ModuleDef {
         let mut p = Parser::new(tokenize(src), "t.sv");
         let d = p.parse_design();
         d.modules.into_iter().next().expect("one module")
+    }
+
+    /// `adder_4bit 4bit (…)` — an instance label that starts with a digit — is what
+    /// a real person typed, and Icarus refuses the whole design for it ("Invalid
+    /// module instantiation"). svboard used to accept the name in silence; now the
+    /// name is blamed at its own span, and the instantiation itself survives the
+    /// typo, because one bad label must not hide the board behind it.
+    #[test]
+    fn an_instance_name_that_begins_with_a_digit_is_named() {
+        let src = "module top;\n\tadder_4bit 4bit (.a(a), .b(b), .y(y));\nendmodule\n";
+        let mut p = Parser::with_spans(tokenize_spans(src), "t.sv");
+        let d = p.parse_design();
+        assert_eq!(p.errors.len(), 1, "exactly one error: {:?}", p.errors);
+        assert_eq!(
+            p.errors[0],
+            "invalid instance name '4bit': identifiers cannot begin with a digit"
+        );
+        let (lo, hi) = p.error_spans[0];
+        assert_eq!(&src[lo..hi], "4bit", "the span is the name itself");
+        let m = d.modules.first().expect("one module");
+        assert!(
+            m.items.iter().any(|i| matches!(i,
+                GenItem::Inst { module, name, .. }
+                if module == "adder_4bit" && name == "4bit")),
+            "the chip still reaches the board"
+        );
+    }
+
+    /// The same rule on a net name: a declaration Icarus rejects may not parse
+    /// here in silence either.
+    #[test]
+    fn a_wire_named_2x_says_so_too() {
+        let src = "module top(); wire 2x; endmodule";
+        let mut p = Parser::new(tokenize(src), "t.sv");
+        p.parse_design();
+        assert!(
+            p.errors.iter().any(
+                |e| e == "invalid declaration name '2x': identifiers cannot begin with a digit"
+            ),
+            "{:?}",
+            p.errors
+        );
     }
 
     /// `case … inside` keeps its keyword long enough to say which half of it svboard does not

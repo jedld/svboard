@@ -894,7 +894,6 @@ pub struct PortMap {
     /// Bit slice of the port this resource controls; `None` = whole port.
     pub lo: Option<usize>,
     pub width: usize,
-    pub dir: String,
 }
 
 /// Link every resource in `board` to a matching port of the loaded design's
@@ -906,7 +905,7 @@ pub fn map_ports(board: &Board, sim: &Sim) -> Vec<PortMap> {
     let sc = &sim.scopes[sim.top];
     let mut out = Vec::new();
     for res in board.sim_resources() {
-        for (pname, sid, dir) in &sc.ports {
+        for (pname, sid, _) in &sc.ports {
             if !Board::port_matches(res, pname) {
                 continue;
             }
@@ -926,7 +925,6 @@ pub fn map_ports(board: &Board, sim: &Sim) -> Vec<PortMap> {
                         port: pname.clone(),
                         lo: Some(i),
                         width: 1,
-                        dir: dir.clone(),
                     });
                 }
             } else {
@@ -935,7 +933,6 @@ pub fn map_ports(board: &Board, sim: &Sim) -> Vec<PortMap> {
                     port: pname.clone(),
                     lo: None,
                     width: 1,
-                    dir: dir.clone(),
                 });
             }
             break;
@@ -1060,14 +1057,21 @@ mod tests {
             "toolchain": { "name": "vivado" }
         });
         let b = Board::from_json(&v, "test").unwrap();
-        assert_eq!(b.toolchain.describe(), "vivado batch (synth → bit → program)");
+        assert_eq!(
+            b.toolchain.describe(),
+            "vivado batch (synth → bit → program)"
+        );
         assert!(b.toolchain.setup_cmds(Path::new(".")).is_empty());
         // needs_setup tracks whether vivado is findable on this machine
         assert_eq!(b.toolchain.needs_setup(Path::new(".")), !vivado_ready());
 
         let build = b.toolchain.build_cmds(Path::new("."));
         assert_eq!(build.len(), 1);
-        assert!(build[0].windows(2).any(|w| w == ["-source", VIVADO_BUILD_TCL]));
+        assert!(
+            build[0]
+                .windows(2)
+                .any(|w| w == ["-source", VIVADO_BUILD_TCL])
+        );
         assert!(build[0].contains(&"-mode".to_string()) && build[0].contains(&"batch".to_string()));
 
         let up = b.toolchain.upload_cmd(Path::new(".")).unwrap();
@@ -1168,10 +1172,10 @@ mod tests {
         // 1. a differently named venv in the project's parent: somebody else's environment
         let (root, proj) = fresh("siblings");
         write_apio(&root.join("project_venv"));
-        assert_eq!(
-            apio_binary(&proj, None),
-            "apio",
-            "an ancestor's children are not this project's toolchains"
+        let found = apio_binary(&proj, None);
+        assert!(
+            !found.contains("project_venv"),
+            "an ancestor's children are not this project's toolchains: {found}"
         );
 
         // 2. the same venv, inside the project folder: the project's own, named freely
@@ -1214,7 +1218,12 @@ mod tests {
         let b = Board::from_json(&v, "test").unwrap();
         let cmds = b.toolchain.build_cmds(Path::new("/nonexistent-project"));
         assert_eq!(cmds.len(), 1);
-        assert_eq!(cmds[0][0], "apio");
+        // The apio binary: plain "apio" where it is only on PATH, the home-installed
+        // path where ~/.local/bin or ~/.cargo/bin carries it — either is the toolchain.
+        assert!(
+            cmds[0][0] == "apio" || cmds[0][0].ends_with("/apio"),
+            "the build command is the apio binary: {cmds:?}"
+        );
         assert_eq!(cmds[0][1], "build");
         assert_eq!(
             b.toolchain.upload_cmd(Path::new("/nonexistent")).unwrap()[1],

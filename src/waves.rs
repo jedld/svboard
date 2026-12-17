@@ -567,6 +567,9 @@ impl Trace {
     /// The formatted value at `at_fs`. The panel's value column uses this when
     /// the view is parked on an older part of the run; a file summary uses it to
     /// say what a row held at the end of the file.
+    // The panel formats via `value_at` + `show` directly; the VCD tests drive
+    // this wrapper.
+    #[cfg(test)]
     pub fn show_at(&self, at_fs: i64) -> Option<String> {
         self.value_at(at_fs).map(|s| self.show(s))
     }

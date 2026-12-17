@@ -57,6 +57,13 @@
       "note": "a delay that moves time inside a process: named, and the plan's M3 is what removes the gap."
     },
     {
+      "file": "digit_led_name.sv",
+      "construct": "digit-led identifier",
+      "claim": "no-oracle",
+      "max_errors": 1,
+      "note": "Icarus cannot even parse an identifier that starts with a digit, so the cell has no oracle: it is a refusal on both sides, not a behavioural comparison. svboard names the identifier at its span (it used to parse in silence, which is the quietly-accepted this probe exists to keep closed)."
+    },
+    {
       "file": "dpi_import.sv",
       "construct": "dpi import",
       "claim": "no-oracle",
@@ -307,6 +314,13 @@
       "claim": "approximated",
       "max_errors": 0,
       "note": "`wait (expr)` is now named where it is written, and the statements after it still run in sequence — which is the honest reading of an engine with no way to suspend a process. The event kernel (M3) is what removes the gap."
+    },
+    {
+      "file": "wide_assign.sv",
+      "construct": "wide continuous assign",
+      "claim": "modelled+note",
+      "max_errors": 0,
+      "note": "the value is wider than the net it drives: both engines drop the top bits and agree on the answer, and svboard additionally warns with the bit counts it dropped — a note, not a refusal, because truncating assigns are legal Verilog."
     }
   ]
 }

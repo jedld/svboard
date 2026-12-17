@@ -11,8 +11,22 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ## [Unreleased]
 
+### Added
+
+- Nothing yet. Work that lands after 0.6.0 is recorded here until the next release.
+
+## [0.6.0] - 2026-12-17
+
 ### Changed
 
+- **A ternary ladder draws as one multiplexer.** `assign out = (sel == 3'b000) ? a :
+  (sel == 3'b001) ? b : …` used to draw as a chain of two-way picks with a comparator
+  and a constant apiece — five muxes for five arms. Synthesis builds one N-way mux for
+  that shape (exactly as it does for a `case`, which svboard already folds), so the
+  schematic now shows one mux with each arm's number written on the input it chooses and
+  the select on `S`; a chain that only partly matches folds the part that matches and
+  carries the rest on the default inputs. The **Fold Case Multiplexers** layout switch
+  (`layout.foldCaseMuxes`) covers it.
 - **README is a landing page.** Overview, screenshots, install, and a short
   feature map stay in `README.md`; editor/how-to and reference material moved
   to `docs/` (`UI`, `EDITOR`, `SETTINGS`, `LANGUAGE`, `PYTHON`, `FPGA`). Plan /
@@ -25,6 +39,45 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **Concatenation, replication and bit slicing draw as themselves on the gate
+  schematic.** `{a, s, en}` is a join funnel whose input pins name the output
+  bits each carries (`[7:4]`, `[3:2]`, `[1]`); `{4{en}}` is the same funnel
+  with the copy count inside; slices like `v[3:0]` or `v[5 +: 3]` keep their
+  whole window label — no more `[base[7]…` — and their outputs carry the
+  standard width tick. A part whose width is not written in the source is
+  labelled with its spelling, never with a guessed range.
+- **Chips can be moved by hand, and the move lives in the source.** Grab a chip
+  on the board by its body and drag: an outline rides under the pointer, the
+  wires re-route on release, and the offset is written as a
+  `// svboard: place <instance> <dx> <dy>` comment above the header of the
+  module that instantiates it. The comment is the record — type or adjust it in
+  the editor and the board obeys; drag again and the same line is rewritten.
+  Every source comment is a venue for exactly this kind of override.
+  `board.dragToMove` off restores the old pan-everything canvas.
+- **Truncating assigns now say what they drop.** A continuous assignment whose
+  value is wider than the net it drives is legal Verilog and both engines drop
+  the top bits in silence — an un-ranged `output left_shift` fed by `a << 1`
+  reads 0 forever and looks like a broken simulator. svboard answers the same
+  value as Icarus and additionally warns
+  `assign to 'left_shift' is 1 bit(s), but this value needs 5 — the top 4 are
+  dropped` into the warnings list and `--check`. A gap probe
+  (`wide continuous assign`) pins the agreement.
+- **Verilog completion, no AI, no language server.** The editor reads the same
+  declaration index that Ctrl+Click follows: after two letters (or on
+  **Ctrl+Space**) a list appears under the caret with keywords, names from the
+  buffer, and the project's modules and declarations. A module completes to a
+  whole `counter inst ()` with the instance name selected; inside a connection
+  list `DFlipFlop ff0 (.` it offers the ports and parameters not yet connected,
+  each inserting `.name()` with the caret between the parens. Enter/Tab accept,
+  ↑↓ pick, Esc closes. `editor.intellisense` turns it off.
+- **Python drives the board UI, clock, state and probes.** A testbench can set
+  the centre view (`view("board"|"source"|"both")`), float the circuit in its
+  own window (`board_window(True)`), free-run / pause / `run_to` / `rate` the
+  clock, capture and restore design state (`state` / `restore` / `save_state` /
+  `load_state`), and probe any contact — including bit and part-selects
+  (`dut.q[3]`, `dut.q[7:4]`) — with `watch` / `unwatch` / `select`. The owning
+  script may restore state while it runs; the menu still refuses that during a
+  free-run it does not own.
 - **Vivado as a built-in board toolchain.** Board JSON `"toolchain": { "name":
   "vivado" }` runs `vivado -mode batch` for Build/Deploy when Vivado is on
   `$PATH`, `$XILINX_VIVADO`, or a common install tree. The Board panel offers
@@ -109,6 +162,47 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Fixed
 
+- **The capstone image oracle stopped depending on a cross-linker.** The image
+  check asked clang to *link* a RISC-V program and extracted `.text` from the
+  ELF; a newer clang (CI: 21.x) handed `elf32lriscv` to the host x86 `ld` and
+  the whole step died with an unread message — every recent CI run was red on
+  it. The harness now assembles with `-c -mno-relax` and pulls `.text` out of
+  the object; no linker is involved, and the check is verified against clang
+  18 and 22 side by side. `svboard --capstone` also prints the harness's
+  **stderr** on failure — a red job with no log is the one failure you cannot
+  debug.
+- **The SIGNALS IN SCOPE list follows the Inspector's number base.** Picking
+  **hex** (or bin/oct/signed) under the read-out re-coursed the value box and the
+  wave rows but left every row in the signal list decimal — the base is one
+  decision, so it now covers the list too; `auto` keeps its per-value guess.
+- **An identifier that begins with a digit is refused, not swallowed.** An
+  instance like `adder_4bit 4bit (…)` parses in svboard but Icarus rejects the
+  whole design ("Invalid module instantiation") — a quiet disagreement. svboard
+  now raises `invalid instance name '4bit': identifiers cannot begin with a
+  digit` at the name's own span (ports, wires and module names get the same
+  check), and the design still loads so the typo can be seen and fixed. A
+  gap probe (`digit-led identifier`) pins the cell.
+- **Escape closes the completion list, not the editor.** egui answers Escape
+  before any widget sees it by dropping the focused widget, so closing the
+  Verilog completion list also dropped the caret: Enter stopped working until
+  you clicked back in — and the click re-opened the very list you had just
+  dismissed, because the dismissal was never recorded. The editor now takes
+  the key back while the list is open: one Escape shuts the list, the caret
+  stays live, Enter breaks the line as usual, and the same context stays shut
+  until the question changes.
+- **A test run no longer fills your Open Recent list.** The headless UI tests
+  open throwaway `/tmp/svexplorer…` projects, and `push_recent` wrote them to
+  the real `~/.config/svboard/recent.json` — the 10-entry cap then evicted the
+  projects you actually work on. Under `cfg(test)` the whole global config
+  folder (recents, settings, theme preference, extensions, user boards) now
+  lives in a per-process temp folder, so a test run cannot touch it.
+- **The build is warning-free.** All 63 dead-code and egui-0.37 deprecation
+  warnings are gone: `Panel::show_inside`/`Id::new`/`ui.id()` moved to their
+  0.37 names (`show`/`Id::unique`/`scope_id` — verified to hash the same ids,
+  so remembered panel sizes and open menus still survive), code only tests
+  call is now `#[cfg(test)]`, record fields tests read are `#[allow(dead_code)]`
+  with a reason, and truly dead helpers were deleted. The two apio toolchain
+  tests no longer fail on a machine that happens to have apio installed.
 - **A trace no longer cuts back through the chip it is leaving.** The router
   used to treat the chips at a wire's two pins as no obstacle, so a trace
   could loop back through the chip it was leaving on its way to a lane.

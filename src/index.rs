@@ -62,6 +62,10 @@ pub struct FileIndex {
     idents: Vec<Ident>,
     defs: Vec<Def>,
     by_name: HashMap<String, Vec<usize>>,
+    /// Ports and parameters declared inside each named definition (module,
+    /// function, …), in source order — what an instance of that module must
+    /// (or may) connect. Built in the same scan; completion reads it.
+    blocks: HashMap<String, Vec<(String, Kind)>>,
 }
 
 impl FileIndex {
@@ -122,6 +126,9 @@ impl FileIndex {
         let mut defs: Vec<Def> = Vec::new();
         let mut decl: Option<Kind> = None; // active net/port/param declaration
         let mut def_kw: Option<Kind> = None; // pending module/function/task/class name
+        // the named block whose ports/params we are inside, for `blocks`
+        let mut cur_block: Option<String> = None;
+        let mut blocks: HashMap<String, Vec<(String, Kind)>> = HashMap::new();
 
         let mut i = 0usize;
         while i < n {
@@ -167,8 +174,19 @@ impl FileIndex {
                 let ln = line_at[start];
 
                 if let Some(k) = sv_decl_kw(&word) {
-                    decl = Some(k);
+                    // `output reg [3:0] b` — a direction word wins over the type
+                    // word that follows it: b is a port, not just a reg.
+                    decl = match (decl, k) {
+                        (Some(p), Kind::Signal) if matches!(p, Kind::Port | Kind::Param) => Some(p),
+                        _ => Some(k),
+                    };
                     continue;
+                }
+                if matches!(
+                    word.as_str(),
+                    "endmodule" | "endfunction" | "endclass" | "endtask"
+                ) {
+                    cur_block = None;
                 }
                 if word == "module" {
                     def_kw = Some(Kind::Module);
@@ -214,6 +232,17 @@ impl FileIndex {
                 // Python assignment targets (`x = …`) are promoted where the '='
                 // is seen, via the '='-lookahead branch below.
                 if is_def {
+                    if matches!(kind, Kind::Module | Kind::Function | Kind::Class) {
+                        cur_block = Some(word.clone());
+                    }
+                    if let Some(cb) = cur_block.as_ref() {
+                        if matches!(kind, Kind::Port | Kind::Param) {
+                            blocks
+                                .entry(cb.clone())
+                                .or_default()
+                                .push((word.clone(), kind));
+                        }
+                    }
                     defs.push(Def {
                         name: word,
                         kind,
@@ -261,6 +290,7 @@ impl FileIndex {
             idents,
             defs,
             by_name,
+            blocks,
         }
     }
 
@@ -294,6 +324,13 @@ impl FileIndex {
     /// Every definition, in source order.
     pub fn defs(&self) -> &[Def] {
         &self.defs
+    }
+
+    /// The ports and parameters declared inside the named block (module,
+    /// function, …), in source order. Empty when no block of that name in this
+    /// file declares any.
+    pub fn block_decls(&self, name: &str) -> Vec<(String, Kind)> {
+        self.blocks.get(name).cloned().unwrap_or_default()
     }
 
     /// True when `start..end` *is* a declaration name of this file — the word
@@ -759,6 +796,48 @@ impl ProjectIndex {
         }
         best
     }
+
+    /// The ports and parameters of a named module (or function), read from the
+    /// file that declares it — `from` wins, then first by path, the same order
+    /// `find_module` keeps so an instantiated name and a followed name resolve
+    /// to the same declaration. Empty when the index has never seen that block.
+    pub fn block_decls(&self, name: &str, from: Option<&str>) -> Vec<(String, Kind)> {
+        let mut paths: Vec<&String> = self.files.keys().collect();
+        paths.sort();
+        let mut best: Option<Vec<(String, Kind)>> = None;
+        for path in paths {
+            let decls = self
+                .file(path)
+                .map(|f| f.block_decls(name))
+                .unwrap_or_default();
+            if decls.is_empty() {
+                continue;
+            }
+            if from == Some(path.as_str()) {
+                return decls;
+            }
+            if best.is_none() {
+                best = Some(decls);
+            }
+        }
+        best.unwrap_or_default()
+    }
+
+    /// Every module name the index has seen, sorted — so instantiation
+    /// completion offers the project's modules in a stable order rather than
+    /// whichever entry a HashMap yielded.
+    pub fn module_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for e in self.files.values() {
+            for d in e.ix.defs() {
+                if d.kind == Kind::Module && !out.contains(&d.name) {
+                    out.push(d.name.clone());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
 }
 
 fn fi_line(text: &str, idx: usize) -> usize {
@@ -983,5 +1062,75 @@ mod tests {
         // f's body covers lines 1..4, g's body 5..6
         assert!(r.contains(&Region { start: 1, end: 4 }));
         assert!(r.contains(&Region { start: 5, end: 6 }));
+    }
+
+    #[test]
+    fn an_ansi_port_list_records_the_ports_of_its_module() {
+        let fi = FileIndex::build(
+            "module dff (input clk, output q);\nlocalparam W = 8;\nendmodule",
+            Lang::Verilog,
+        );
+        let d = fi.block_decls("dff");
+        assert_eq!(
+            d,
+            vec![
+                ("clk".to_string(), Kind::Port),
+                ("q".to_string(), Kind::Port),
+                ("W".to_string(), Kind::Param),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_non_ansi_declaration_list_records_too() {
+        let fi = FileIndex::build(
+            "module cnt(a, b);\ninput a;\noutput reg [3:0] b;\nparameter N = 4;\nendmodule",
+            Lang::Verilog,
+        );
+        let d = fi.block_decls("cnt");
+        assert!(d.contains(&("a".to_string(), Kind::Port)));
+        assert!(d.contains(&("b".to_string(), Kind::Port)));
+        assert!(d.contains(&("N".to_string(), Kind::Param)));
+        // ports after endmodule would be a different story — they are not here
+        assert!(fi.block_decls("nope").is_empty());
+    }
+
+    #[test]
+    fn block_decls_prefers_the_asking_file_then_sorted_path() {
+        let mut p = ProjectIndex::default();
+        p.set("z.sv", "module dup (input zz);\nendmodule", Lang::Verilog);
+        p.set(
+            "a.sv",
+            "module dup (input aa, output bb);\nendmodule",
+            Lang::Verilog,
+        );
+        let from_a: Vec<String> = p
+            .block_decls("dup", Some("a.sv"))
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        let from_none: Vec<String> = p
+            .block_decls("dup", None)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(from_a, vec!["aa".to_string(), "bb".to_string()]);
+        // no asking file: a.sv sorts before z.sv, always
+        assert_eq!(from_none, vec!["aa".to_string(), "bb".to_string()]);
+    }
+
+    #[test]
+    fn module_names_are_sorted_and_deduped() {
+        let mut p = ProjectIndex::default();
+        p.set(
+            "b.sv",
+            "module zeta(); endmodule module alpha(); endmodule",
+            Lang::Verilog,
+        );
+        p.set("a.sv", "module zeta(); endmodule", Lang::Verilog);
+        assert_eq!(
+            p.module_names(),
+            vec!["alpha".to_string(), "zeta".to_string()]
+        );
     }
 }

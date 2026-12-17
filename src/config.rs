@@ -29,6 +29,7 @@ pub enum AutoSave {
 }
 
 impl AutoSave {
+    #[cfg(test)]
     pub fn id(&self) -> &'static str {
         match self {
             AutoSave::Off => "off",
@@ -44,9 +45,6 @@ impl AutoSave {
             "onWindowChange" => AutoSave::OnWindowChange,
             _ => AutoSave::Off,
         }
-    }
-    pub fn opts() -> &'static [(&'static str, &'static str)] {
-        AUTOSAVE_OPTS
     }
 }
 
@@ -74,6 +72,9 @@ pub struct Settings {
     pub render_whitespace: String,
     /// Columns to draw a faint vertical rule at — the margin a line should not cross.
     pub rulers: Vec<usize>,
+    /// The HDL completion popup: words, project symbols, ports of an
+    /// instantiation. Shown while typing and on Ctrl+Space.
+    pub intellisense: bool,
     pub auto_save: AutoSave,
     pub auto_save_delay_ms: f64,
     pub clock_mhz: f64,
@@ -105,6 +106,9 @@ pub struct Settings {
     pub board_id: String,
     /// Auto-detect the board from the project (apio.ini / boards folder).
     pub board_auto_detect: bool,
+    /// Dragging a chip by its body moves it; the offset is recorded as a
+    /// `// svboard: place` comment in the source that instantiates it.
+    pub board_drag_move: bool,
     /// How many lines the circuit board may break a port or wire value across. A bus
     /// wider than a byte is written on more than one line so the chip does not become as
     /// wide as its own message; what will not fit gets an ellipsis the pointer expands.
@@ -134,6 +138,7 @@ impl Default for Settings {
             insert_spaces: true,
             render_whitespace: "all".into(),
             rulers: vec![80],
+            intellisense: true,
             auto_save: AutoSave::Off,
             auto_save_delay_ms: 1000.0,
             clock_mhz: 1.0,
@@ -149,6 +154,7 @@ impl Default for Settings {
             layout_aspect: 1.4,
             board_id: String::new(),
             board_auto_detect: true,
+            board_drag_move: true,
             board_value_lines: 4,
             board_value_cols: 14,
             reset_hold_cycles: 1,
@@ -181,6 +187,7 @@ impl Settings {
                 .map(|s| s.to_owned())
                 .unwrap_or(d.render_whitespace),
             rulers: rulers_of(v, &d.rulers),
+            intellisense: get_bool(v, "editor.intellisense").unwrap_or(d.intellisense),
             auto_save: AutoSave::parse(get_str(v, "files.autoSave").unwrap_or("off")),
             auto_save_delay_ms: get_num(v, "files.autoSaveDelay").unwrap_or(d.auto_save_delay_ms),
             clock_mhz: get_num(v, "simulation.clockRateMHz").unwrap_or(d.clock_mhz),
@@ -203,6 +210,7 @@ impl Settings {
                 .clamp(0.0, 10.0) as f32,
             board_id: get_str(v, "board.id").unwrap_or("").to_string(),
             board_auto_detect: get_bool(v, "board.autoDetect").unwrap_or(d.board_auto_detect),
+            board_drag_move: get_bool(v, "board.dragToMove").unwrap_or(d.board_drag_move),
             board_value_lines: get_num(v, "board.valueLines")
                 .unwrap_or(d.board_value_lines as f64)
                 .max(1.0) as usize,
@@ -368,12 +376,38 @@ impl Config {
 }
 
 /// Where `settings.json` lives for the user scope.
+/// The directory holding svboard's global preferences (settings, recent.json,
+/// the theme pref, extension state, user board defs).
+///
+/// During tests this moves to a per-process temp folder. The headless UI tests
+/// drive real flows — `open_workspace(.., remember = true)` pushes recent
+/// projects, `set_theme` saves the pref — and `session::push_recent` writes
+/// the global file directly, so without this a `cargo test` run fills the
+/// developer's Open Recent list with `/tmp/svexplorer_*` fixtures.
+#[cfg(test)]
+pub(crate) fn user_config_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let d = std::env::temp_dir().join(format!("svboard_test_config_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        d
+    })
+    .clone()
+}
+
 pub fn user_settings_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("svboard").join("settings.json")
+    #[cfg(test)]
+    {
+        user_config_dir().join("settings.json")
+    }
+    #[cfg(not(test))]
+    {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("svboard").join("settings.json")
+    }
 }
 
 /// A starter document containing every setting with its default value.
@@ -655,6 +689,14 @@ pub const DEFS: &[Def] = &[
         default_json: "[80]",
     },
     Def {
+        key: "editor.intellisense",
+        category: "Text Editor",
+        label: "Intellisense",
+        desc: "Complete Verilog while typing: keywords, names from the buffer and the project, and the ports of an instantiation `(.name())`. The list appears after two letters and on Ctrl+Space; Enter or Tab accepts it.",
+        kind: Kind::Bool,
+        default_json: "true",
+    },
+    Def {
         key: "files.autoSave",
         category: "Text Editor",
         label: "Auto Save",
@@ -751,9 +793,9 @@ pub const DEFS: &[Def] = &[
         key: "layout.foldCaseMuxes",
         category: "Layout",
         label: "Fold Case Multiplexers",
-        desc: "Draw a case (or an if ladder that says the same thing) as the one multiplexer \
-               synthesis builds for it, with the labels on the inputs they choose, instead of \
-               a comparator and a two-way pick per arm.",
+        desc: "Draw a case, an if ladder, or a `sel == k ? v :` ternary chain as the one \
+               multiplexer synthesis builds for it, with the labels on the inputs they \
+               choose, instead of a comparator and a two-way pick per arm.",
         kind: Kind::Bool,
         default_json: "true",
     },
@@ -811,6 +853,16 @@ pub const DEFS: &[Def] = &[
         category: "Board",
         label: "Auto-Detect Board",
         desc: "Detect the board from apio.ini / a boards/ folder in the project when no board id is set.",
+        kind: Kind::Bool,
+        default_json: "true",
+    },
+    Def {
+        key: "board.dragToMove",
+        category: "Board",
+        label: "Drag Chips To Move",
+        desc: "Dragging a chip by its body moves it and records the offset as a \
+               `// svboard: place <instance> <dx> <dy>` comment above the module header that \
+               instantiates it. Off, every drag pans the board.",
         kind: Kind::Bool,
         default_json: "true",
     },
@@ -929,6 +981,17 @@ pub fn row(ui: &mut Ui, th: &Theme, def: &Def, doc: &Value) -> Option<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_config_points_at_a_temp_folder_under_tests() {
+        // Guards the Open-Recent leak: `session::push_recent` and the theme
+        // pref write the *global* files from headless UI tests, so during a
+        // test run that whole directory has to be test-local - otherwise
+        // `cargo test` fills the developer's real recent list with
+        // `/tmp/svexplorer_*` fixtures.
+        assert!(user_config_dir().starts_with(std::env::temp_dir()));
+        assert_eq!(user_settings_path().parent().unwrap(), user_config_dir());
+    }
 
     #[test]
     fn defaults_when_missing() {

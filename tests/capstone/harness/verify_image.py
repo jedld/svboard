@@ -50,25 +50,34 @@ def find(tool):
     return hits[-1] if hits else None
 
 
-def clang_encode(asmlines, cc, objcopy, entry="_start", march="rv32i", raw=False):
+def clang_encode(asmlines, cc, objcopy, march="rv32i", raw=False):
     """Assemble `asmlines` (list) and return the .text bytes (raw=True) or the
     little-endian word list.  Bytes are the honest unit: with compressed instructions
     .text is not a whole number of words, and a program whose instructions are 16 and
-    32 bits mixed has no word-level shape at all."""
+    32 bits mixed has no word-level shape at all.
+
+    Assemble only (`-c`) and pull `.text` out of the object file: nothing here
+    needs a *linker*.  Linking worked until a newer clang started handing
+    `elf32lriscv` to the host x86 `/usr/bin/ld` (CI, clang 21: "unrecognised
+    emulation mode") — an oracle that compares encodings has no business
+    depending on which ld a `--target` cross-call happens to pick.  With no
+    linker, `-mno-relax` is what makes the assembler finish every branch and
+    jump itself: without it RISC-V leaves those as relocations, and the raw
+    object then carries placeholder zeros where a resolved target belongs."""
     with tempfile.TemporaryDirectory() as d:
         src = os.path.join(d, "prog.S")
-        elf = os.path.join(d, "prog.elf")
+        obj = os.path.join(d, "prog.o")
         binf = os.path.join(d, "prog.bin")
         open(src, "w").write("\n".join(asmlines) + "\n")
         r = subprocess.run(
-            [cc, "--target=riscv32", f"-march={march}", "-mabi=ilp32",
-             "-Wl,-Ttext=0", f"-Wl,--entry={entry}", "-nostdlib", src, "-o", elf],
+            [cc, "--target=riscv32", f"-march={march}", "-mabi=ilp32", "-mno-relax",
+             "-c", src, "-o", obj],
             capture_output=True, text=True)
         if r.returncode != 0:
             raise SystemExit(f"clang assemble failed: {r.stderr.strip()}")
         if r.stderr.strip():
             print(f"note: clang stderr: {r.stderr.strip()}")
-        r = subprocess.run([objcopy, "-O", "binary", "--only-section=.text", elf, binf],
+        r = subprocess.run([objcopy, "-O", "binary", "--only-section=.text", obj, binf],
                            capture_output=True, text=True)
         if r.returncode != 0:
             raise SystemExit(f"llvm-objcopy failed: {r.stderr.strip()}")
@@ -296,7 +305,7 @@ def rand_program(rng):
 
 def check_decoder(cc, objcopy):
     asm, expect = rand_program(random.Random(SEED))
-    words = clang_encode([".text", ".globl L0"] + asm, cc, objcopy, entry="L0")
+    words = clang_encode([".text", ".globl L0"] + asm, cc, objcopy)
     if len(words) != len(expect):
         print(f"FAIL B: {len(expect)} instructions requested, clang emitted {len(words)}")
         return False

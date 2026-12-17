@@ -55,6 +55,9 @@ pub struct Opts {
     pub whitespace: Whitespace,
     /// Columns to draw a faint rule at: the margin a line should not cross.
     pub rulers: Vec<usize>,
+    /// The HDL completion popup: keyword + word + symbol + port candidates,
+    /// auto-shown while typing and on Ctrl+Space.
+    pub intellisense: bool,
 }
 
 impl Default for Opts {
@@ -64,6 +67,7 @@ impl Default for Opts {
             insert_spaces: true,
             whitespace: Whitespace::All,
             rulers: vec![80],
+            intellisense: true,
         }
     }
 }
@@ -1387,9 +1391,31 @@ pub struct EditorState {
     /// (index into the gutter's hunks) and where the click landed, so the app
     /// can open the diff card beside the mark. The app takes it every frame.
     pub git_click: Option<(usize, egui::Pos2)>,
+    /// The open completion popup for this pane, if any: what was computed, for
+    /// which caret, and which row is selected. Rebuilt every frame from the
+    /// shown buffer and the project index, so it can never lag a keystroke.
+    comp: Option<Comp>,
+    /// The context an Esc closed, so the same question stays unanswered until
+    /// the reader changes it or asks again with Ctrl+Space.
+    comp_dismiss: Option<String>,
     /// Last syntax `LayoutJob`, reused while the buffer fingerprint and draw
     /// params stay put — re-tokenizing the whole buffer every frame was the cost.
     job_cache: Option<JobCache>,
+}
+
+/// One open completion popup, in **shown** coordinates like every other edit
+/// the editor makes. `at` pins it to the caret it was computed for: a caret
+/// that moved without a buffer edit (a click) makes the list stale, and the
+/// frame's recompute replaces or clears it.
+#[derive(Clone, Debug)]
+struct Comp {
+    at: usize,
+    start: usize,
+    items: Vec<crate::complete::Item>,
+    sel: usize,
+    /// identity of the context the list answers (mode + prefix + module), so
+    /// an Esc can stay closed for *that* question and still answer the next.
+    key: String,
 }
 
 impl Default for EditorState {
@@ -1411,6 +1437,8 @@ impl Default for EditorState {
             scroll_to: None,
             clip_cache: None,
             git_click: None,
+            comp: None,
+            comp_dismiss: None,
             job_cache: None,
         }
     }
@@ -1428,7 +1456,7 @@ pub fn text_hash(text: &str) -> u64 {
 }
 
 fn editor_id(path: &str, pane: u32) -> egui::Id {
-    egui::Id::new(("svboard-editor", path, pane))
+    egui::Id::unique(("svboard-editor", path, pane))
 }
 
 /// The id of the text widget showing `path` in `pane`, for code outside this module
@@ -1759,6 +1787,99 @@ fn text_runs(
 /// char offset under a Ctrl+Click — or under F12, which follows the name the caret
 /// is in — so the caller can resolve go-to-definition (the `TextEdit` has already
 /// moved the caret there).
+/// The one-word kind label shown as a completion row's detail.
+fn kind_detail(k: crate::index::Kind) -> &'static str {
+    use crate::index::Kind::*;
+    match k {
+        Module => "module",
+        Function => "function",
+        Task => "task",
+        Class => "class",
+        Port => "port",
+        Signal => "signal",
+        Param => "param",
+        Variable => "variable",
+        Unknown => "name",
+    }
+}
+
+/// What completion should offer at char `off` of the shown buffer: the prefix
+/// start and the list, plus the key of the context the answer belongs to.
+/// `None` means offer nothing — the two cheap contexts (`mod inst (…` and a
+/// typed identifier) both came up empty. Split out from the popup so it is
+/// testable without a window, like the rest of the editor's logic.
+/// `manual` is the Ctrl+Space key: it relaxes "type at least two characters"
+/// and answers even where no word is under the caret at all.
+fn comp_for(
+    buf: &str,
+    pindex: &crate::index::ProjectIndex,
+    path: &str,
+    off: usize,
+    manual: bool,
+) -> Option<(String, usize, Vec<crate::complete::Item>)> {
+    use crate::complete::*;
+    const MAX_ITEMS: usize = 60;
+    let cx = match context(buf, off) {
+        Some(c) => c,
+        None if manual => Ctx {
+            mode: Mode::Word,
+            prefix_start: off,
+            prefix: String::new(),
+            module: String::new(),
+            used: Vec::new(),
+        },
+        None => return None,
+    };
+    let key = format!("{:?}|{}|{}", cx.mode, cx.prefix, cx.module);
+    let items = match cx.mode {
+        Mode::Ports => {
+            let decls = pindex.block_decls(&cx.module, Some(path));
+            if decls.is_empty() {
+                return None; // unknown module: no honest port list to show
+            }
+            let ds: Vec<(String, Src)> = decls
+                .into_iter()
+                .map(|(n, k)| {
+                    (
+                        n,
+                        if k == crate::index::Kind::Param {
+                            Src::Param
+                        } else {
+                            Src::Port
+                        },
+                    )
+                })
+                .collect();
+            port_items(&cx.module, &ds, &cx.used, &cx.prefix, MAX_ITEMS)
+        }
+        Mode::Word => {
+            if cx.prefix.chars().count() < 2 && !manual {
+                return None;
+            }
+            let defs: Vec<(String, String, Src)> = pindex
+                .decls(path)
+                .into_iter()
+                .map(|d| {
+                    let src = if d.kind == crate::index::Kind::Module {
+                        Src::Module
+                    } else {
+                        Src::Word
+                    };
+                    (d.name, kind_detail(d.kind).to_string(), src)
+                })
+                .collect();
+            let modules = pindex.module_names();
+            let words = buffer_words(buf, 400);
+            word_items(&cx.prefix, &defs, &modules, &words, SV_KEYWORDS, MAX_ITEMS)
+        }
+    };
+    if items.is_empty() {
+        None
+    } else {
+        Some((key, cx.prefix_start, items))
+    }
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     th: &Theme,
@@ -1775,6 +1896,8 @@ pub fn show(
     regions: &[crate::index::Region],
     folded: &mut std::collections::BTreeSet<usize>,
     opts: &Opts,
+    // Project-wide declarations: what completion can offer beyond this buffer.
+    pindex: &crate::index::ProjectIndex,
     // Fingerprint of `text` from the caller (shared with gutter/diag).
     buf_hash: u64,
 ) -> bool {
@@ -1860,11 +1983,7 @@ pub fn show(
     // When folds are active, pair-matching needs the real source (a partner
     // may sit in a hidden body). Own a copy so it does not alias `buf` —
     // Rust will not let `text.as_str()` live across the `buf = text` branch.
-    let text_for_pairs: Option<String> = if unfolded {
-        None
-    } else {
-        Some(text.clone())
-    };
+    let text_for_pairs: Option<String> = if unfolded { None } else { Some(text.clone()) };
     let buf: &mut String = if unfolded { text } else { &mut projected };
     // Hints are keyed by real line; map to shown lines for painting.
     let hint_map: std::collections::HashMap<usize, &String> = hints
@@ -1883,12 +2002,71 @@ pub fn show(
     // ---- editing commands (applied before the TextEdit sees the keys). These
     // run against the *shown* buffer in shown coordinates; the projection
     // write-back at the end folds the edit into the real text.
+    //
+    // Completion state gathered along the way: `comp_want` is a Ctrl+Space
+    // asking for the list now; the other two locate the caret on screen for
+    // the popup, captured where the caret offset is already in hand.
+    let mut comp_want = false;
+    let mut caret_shown: Option<usize> = None;
+    let mut comp_geo: Option<(egui::Pos2, f32)> = None;
+    // egui answers an unmodified Escape at the start of the frame, before any
+    // widget sees the event: `Memory::begin_pass` clears the focused widget.
+    // While the completion list is open that key belongs to the list — close
+    // it, remember the dismissal, and hand the editor its focus straight back,
+    // or the caret is gone, Enter stops working, and a click re-opens the very
+    // list the key was meant to shut.
+    if st.comp.is_some()
+        && !ctx.memory(|m| m.has_focus(id))
+        && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+    {
+        ctx.input_mut(|i| {
+            i.consume_key(Modifiers::NONE, Key::Escape);
+        });
+        if let Some(c) = st.comp.take() {
+            st.comp_dismiss = Some(c.key);
+        }
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+
     if ctx.memory(|m| m.has_focus(id)) {
         let range = egui::TextEdit::load_state(&ctx, id).and_then(|s| s.cursor.char_range());
         if let Some(r) = range {
             let sel = (r.secondary.index.0, r.primary.index.0);
             let mut edit: Option<Edit> = None;
+            // An open list at this caret owns Enter/Tab/arrows/Esc this frame.
+            // It is rebuilt from the buffer at the end of the frame either way,
+            // so "open" here only means "there is a list to act on".
+            let comp_open = st
+                .comp
+                .as_ref()
+                .is_some_and(|c| c.at == sel.1 && !c.items.is_empty());
+            enum CompKey {
+                Accept,
+                Close,
+                Up,
+                Down,
+            }
+            let mut comp_key: Option<CompKey> = None;
             ctx.input_mut(|i| {
+                if comp_open {
+                    if i.consume_key(Modifiers::NONE, Key::Escape) {
+                        comp_key = Some(CompKey::Close);
+                    } else if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                        comp_key = Some(CompKey::Down);
+                    } else if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                        comp_key = Some(CompKey::Up);
+                    } else if i.consume_key(Modifiers::NONE, Key::Enter)
+                        || i.consume_key(Modifiers::NONE, Key::Tab)
+                    {
+                        // accepting wins over the newline/indent those keys
+                        // would otherwise do; consume_key already took the
+                        // event, so the generic branches below see nothing
+                        comp_key = Some(CompKey::Accept);
+                    }
+                }
+                if i.consume_key(Modifiers::CTRL, Key::Space) {
+                    comp_want = true;
+                }
                 if lang != Lang::Plain {
                     if i.consume_key(Modifiers::COMMAND, Key::Slash) {
                         edit = Some(toggle_comment(buf, sel, lang));
@@ -1937,6 +2115,38 @@ pub fn show(
                     }
                 }
             });
+            // A popup keystroke is applied here rather than inside the input
+            // closure because accepting edits the buffer — same shape as every
+            // other command in this block.
+            match comp_key {
+                Some(CompKey::Close) => {
+                    if let Some(c) = st.comp.take() {
+                        st.comp_dismiss = Some(c.key);
+                    }
+                }
+                Some(CompKey::Up) | Some(CompKey::Down) => {
+                    if let Some(c) = st.comp.as_mut() {
+                        let n = c.items.len().max(1);
+                        c.sel = if matches!(comp_key, Some(CompKey::Down)) {
+                            (c.sel + 1) % n
+                        } else {
+                            (c.sel + n - 1) % n
+                        };
+                    }
+                }
+                Some(CompKey::Accept) => {
+                    if let Some(c) = st.comp.take() {
+                        st.comp_dismiss = None;
+                        let it = &c.items[c.sel.min(c.items.len() - 1)];
+                        let (nt, a, b) = crate::complete::apply(buf, c.start, sel.1, it);
+                        edit = Some(Edit {
+                            text: nt,
+                            sel: (a, b),
+                        });
+                    }
+                }
+                None => {}
+            }
             if let Some(e) = edit {
                 *buf = e.text;
                 set_selection(&ctx, id, e.sel);
@@ -2128,6 +2338,12 @@ pub fn show(
                     st.caret = (real_line, col);
                     st.selected_chars = r.primary.index.0.abs_diff(r.secondary.index.0);
                     caret_line = st.caret.0;
+                    // Completion anchors to the caret cell: a rect from the
+                    // same galley the glyphs are painted from, so it lands on
+                    // the right row even when word wrap has moved things.
+                    caret_shown = Some(off);
+                    let cur = galley.pos_from_cursor(CCursor::new(off));
+                    comp_geo = Some((origin + cur.min.to_vec2(), cur.height()));
                 }
                 // Ctrl+Click on the text area → request go-to-definition for the
                 // identifier the caret landed on. The caret offset is in shown
@@ -2698,7 +2914,7 @@ pub fn show(
     // clipped by this one.
     if let Some(p) = ppos {
         if let Some(msgs) = diag_at(&diag_hits, p) {
-            egui::Area::new(egui::Id::new(("svboard-diag-tip", path.to_string())))
+            egui::Area::new(egui::Id::unique(("svboard-diag-tip", path.to_string())))
                 .fixed_pos(p + Vec2::new(12.0, 14.0))
                 .order(egui::Order::Tooltip)
                 // a label, not a widget: it must never take a click from the
@@ -2736,7 +2952,7 @@ pub fn show(
     if let Some(p) = ppos
         && let Some((_, s)) = git_tips.iter().find(|(r, _)| r.contains(p))
     {
-        egui::Area::new(egui::Id::new(("svboard-git-tip", path.to_string())))
+        egui::Area::new(egui::Id::unique(("svboard-git-tip", path.to_string())))
             .fixed_pos(p + Vec2::new(12.0, 14.0))
             .order(egui::Order::Tooltip)
             .interactable(false)
@@ -2895,6 +3111,109 @@ pub fn show(
         ctx.request_repaint();
     }
 
+    // ---- completion: rebuild the list for this frame's caret, hang the popup
+    // under it, and apply a row click *after* the list has been drawn — the
+    // list is built out of the state the click would change. Shown coordinates
+    // throughout; the fold write-back below carries any accepted edit into the
+    // real text exactly as a typed character goes. Everything is recomputed
+    // every frame, so the list never lags a keystroke or an edit elsewhere.
+    let comp_live = opts.intellisense && lang == Lang::Verilog && ctx.memory(|m| m.has_focus(id));
+    if comp_live {
+        if let Some(off) = caret_shown {
+            match comp_for(buf, pindex, path, off, comp_want) {
+                // An Esc closed this exact context (mode + prefix + module);
+                // the list stays shut until the reader types on or jumps, and
+                // reopens the moment the context is a different question.
+                Some((key, start, items))
+                    if !items.is_empty()
+                        && (comp_want || st.comp_dismiss.as_deref() != Some(key.as_str())) =>
+                {
+                    // keep the highlighted row across a retype (the arrow keys
+                    // moved it a frame ago), clamped to the new list
+                    let sel = st.comp.as_ref().map_or(0, |c| c.sel).min(items.len() - 1);
+                    st.comp = Some(Comp {
+                        at: off,
+                        start,
+                        items,
+                        sel,
+                        key,
+                    });
+                }
+                _ => st.comp = None,
+            }
+        } else {
+            st.comp = None;
+        }
+    } else {
+        st.comp = None;
+    }
+
+    if let Some(c) = st.comp.as_ref()
+        && let Some((pos, row_h)) = comp_geo
+    {
+        let mut sel = c.sel;
+        let mut pick: Option<usize> = None;
+        egui::Area::new(egui::Id::unique((
+            "svboard-complete",
+            path.to_string(),
+            pane,
+        )))
+        .fixed_pos(pos + Vec2::new(0.0, row_h + 2.0))
+        .order(egui::Order::Foreground)
+        .constrain(true)
+        .show(&ctx, |ui| {
+            egui::Frame::new()
+                .fill(th.sidebar)
+                .stroke(Stroke::new(1.0, th.border))
+                .corner_radius(egui::CornerRadius::same(5))
+                .inner_margin(egui::Margin::same(3))
+                .show(ui, |ui| {
+                    ui.set_max_width(430.0);
+                    let shown = c.items.len().min(12);
+                    for (i, it) in c.items.iter().enumerate().take(shown) {
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                egui::Button::new(egui::RichText::new(&it.label).monospace())
+                                    .selected(i == sel),
+                            );
+                            // hover follows the pointer the way the keys do,
+                            // so Enter always accepts the row under the hand
+                            if resp.hovered() {
+                                sel = i;
+                            }
+                            if resp.clicked() {
+                                pick = Some(i);
+                            }
+                            ui.label(egui::RichText::new(&it.detail).small().color(th.dim).weak());
+                        });
+                    }
+                    if c.items.len() > shown {
+                        ui.label(
+                            egui::RichText::new(format!("+ {} more", c.items.len() - shown))
+                                .small()
+                                .color(th.dim),
+                        );
+                    }
+                });
+        });
+        if let Some(c) = st.comp.as_mut() {
+            c.sel = sel;
+        }
+        // A click on a row accepts it — guarded on the caret not having moved,
+        // exactly like the Enter/Tab path is guarded a frame earlier.
+        if let Some(i) = pick
+            && caret_shown == st.comp.as_ref().map(|c| c.at)
+            && let Some(c) = st.comp.take()
+        {
+            st.comp_dismiss = None;
+            let it = &c.items[i.min(c.items.len() - 1)];
+            let (nt, a, b) = crate::complete::apply(buf, c.start, c.at, it);
+            *buf = nt;
+            set_selection(&ctx, id, (a, b));
+            changed = true;
+        }
+    }
+
     st.job_cache = job_cache.into_inner();
 
     // Fold the (possibly edited) shown buffer back into the real text. With
@@ -2967,7 +3286,7 @@ fn find_bar(
                     egui::TextEdit::singleline(&mut st.query)
                         .hint_text("Find")
                         .desired_width(200.0)
-                        .id(egui::Id::new("svb-find")),
+                        .id(egui::Id::unique("svb-find")),
                 );
                 if st.focus_find {
                     r.request_focus();
@@ -3022,7 +3341,7 @@ fn find_bar(
                 let g = ui.add(
                     egui::TextEdit::singleline(&mut st.goto)
                         .desired_width(48.0)
-                        .id(egui::Id::new("svb-goto")),
+                        .id(egui::Id::unique("svb-goto")),
                 );
                 if st.focus_goto {
                     g.request_focus();
@@ -3640,6 +3959,7 @@ mod tests {
                         &[],
                         &mut folded,
                         o,
+                        &crate::index::ProjectIndex::default(),
                         0,
                     );
                 },
@@ -3746,6 +4066,7 @@ mod tests {
                         &[],
                         &mut folded,
                         &Opts::default(),
+                        &crate::index::ProjectIndex::default(),
                         0,
                     );
                 },
@@ -3826,7 +4147,8 @@ mod tests {
                     &[],
                     &mut folded,
                     &Opts::default(),
-                        0,
+                    &crate::index::ProjectIndex::default(),
+                    0,
                 );
             },
         );
@@ -3959,6 +4281,7 @@ mod tests {
                         &regions,
                         folded,
                         &Opts::default(),
+                        &crate::index::ProjectIndex::default(),
                         0,
                     );
                 },
@@ -4102,7 +4425,8 @@ mod tests {
                             &regions,
                             folded,
                             &Opts::default(),
-                        0,
+                            &crate::index::ProjectIndex::default(),
+                            0,
                         );
                     },
                 );
@@ -4195,6 +4519,7 @@ mod tests {
                         &regions,
                         &mut folded,
                         &Opts::default(),
+                        &crate::index::ProjectIndex::default(),
                         0,
                     );
                 },
@@ -4241,6 +4566,7 @@ mod tests {
                         &regions,
                         &mut folded,
                         &Opts::default(),
+                        &crate::index::ProjectIndex::default(),
                         0,
                     );
                 },
@@ -4323,6 +4649,7 @@ mod tests {
                         &regions,
                         folded,
                         &Opts::default(),
+                        &crate::index::ProjectIndex::default(),
                         0,
                     );
                 },
@@ -4371,6 +4698,7 @@ mod tests {
                         &regions,
                         &mut folded,
                         &Opts::default(),
+                        &crate::index::ProjectIndex::default(),
                         0,
                     );
                 },
@@ -4450,7 +4778,8 @@ mod tests {
                     &[],
                     &mut folded,
                     &Opts::default(),
-                        0,
+                    &crate::index::ProjectIndex::default(),
+                    0,
                 );
             });
             out.textures_delta.clear();
@@ -4620,6 +4949,7 @@ mod tests {
                         &[],
                         &mut folded,
                         &Opts::default(),
+                        &crate::index::ProjectIndex::default(),
                         0,
                     );
                 },
@@ -4684,5 +5014,152 @@ mod tests {
         assert_eq!(hi, 0, "the only change in this file");
         assert_eq!(pos, aim);
         let _ = out;
+    }
+
+    // ---- completion (the popup itself is egui; the decision is `comp_for`)
+
+    fn pindex_with(src: &str) -> crate::index::ProjectIndex {
+        let mut p = crate::index::ProjectIndex::default();
+        p.set("top.sv", src, Lang::Verilog);
+        p
+    }
+
+    #[test]
+    fn word_completion_waits_for_two_letters_then_offers_the_project() {
+        let p = pindex_with("module counter(input clk);\nendmodule");
+        assert!(
+            comp_for("c", &p, "x.sv", 1, false).is_none(),
+            "one letter is too little to answer"
+        );
+        let (_, start, items) = comp_for("cou", &p, "x.sv", 3, false).expect("two is enough");
+        assert_eq!(start, 0, "the prefix starts the answer");
+        let counter = items.iter().find(|i| i.label == "counter").expect("module");
+        assert_eq!(counter.src, crate::complete::Src::Module);
+        assert_eq!(counter.insert, "counter inst ()"); // accept instantiates
+    }
+
+    #[test]
+    fn ctrl_space_answers_where_typing_alone_would_not() {
+        let p = pindex_with("module counter(); endmodule");
+        // one letter: silence without the manual key, a list with it
+        assert!(comp_for("c", &p, "x.sv", 1, false).is_none());
+        let (_, _, items) = comp_for("c", &p, "x.sv", 1, true).expect("Ctrl+Space asks");
+        assert!(items.iter().any(|i| i.label == "counter"));
+        // even with no word under the caret at all
+        let (_, _, items) = comp_for("assign ", &p, "x.sv", 7, true).expect("ask anyway");
+        assert!(items.iter().any(|i| i.label == "counter"));
+    }
+
+    #[test]
+    fn a_connection_asks_for_the_ports_it_does_not_have_yet() {
+        let p = pindex_with("module dff(input clk, input d, output q); endmodule");
+        let buf = "dff f0 (.clk(clk), ";
+        let (_, _, items) = comp_for(buf, &p, "x.sv", buf.len(), false).expect("ports");
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["d", "q"]); // clk already connected
+        assert_eq!(items[0].insert, ".d()");
+        // a module the index has never seen gets no guess
+        assert!(comp_for("nope f0 (", &p, "x.sv", 9, false).is_none());
+    }
+
+    #[test]
+    fn a_hierarchical_name_stays_uncompleted() {
+        let p = pindex_with("module d(); endmodule");
+        assert!(comp_for("x = dut.co", &p, "x.sv", 10, false).is_none());
+    }
+
+    /// One frame of the real widget, with real key events — enough to hold
+    /// the whole popup story in a test: keys, caret, focus, buffer.
+    fn comp_frame(
+        ctx: &egui::Context,
+        st: &mut EditorState,
+        text: &mut String,
+        p: &crate::index::ProjectIndex,
+        evs: Vec<egui::Event>,
+    ) {
+        let th = Theme::dark();
+        let mut goto = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(520.0, 320.0),
+                )),
+                events: evs,
+                ..Default::default()
+            },
+            |ui| {
+                let mut folded = std::collections::BTreeSet::new();
+                show(
+                    ui,
+                    &th,
+                    st,
+                    "top.sv",
+                    text,
+                    0,
+                    true,
+                    None,
+                    &[],
+                    &[],
+                    &[],
+                    &mut goto,
+                    &[],
+                    &mut folded,
+                    &Opts::default(),
+                    p,
+                    0,
+                );
+            },
+        );
+        out.textures_delta.clear();
+    }
+
+    fn key(k: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Escape closes the list and hands the editor straight back: focus and
+    /// caret stay put, Enter breaks the line like it always did, and clicking
+    /// the same spot must not bounce the dismissed list back. (Reported while
+    /// wiring a module's parameters: Esc left the editor unfocused, so Enter
+    /// did nothing until a click — which re-opened the same list and ate the
+    /// next Enter.)
+    #[test]
+    fn escape_closes_the_list_and_hands_the_editor_straight_back() {
+        let ctx = egui::Context::default();
+        let p = pindex_with("module counter(input clk, input en, output [3:0] q); endmodule");
+        let mut text = "module top;\n\tcounter c (.cl\nendmodule\n".to_string();
+        let mut st = EditorState::default();
+        let off = text.find(".cl").unwrap() + 3;
+        jump(&ctx, &mut st, "top.sv", 0, off, off);
+
+        comp_frame(&ctx, &mut st, &mut text, &p, vec![]);
+        assert!(st.comp.is_some(), "wiring a port offers the ports list");
+
+        comp_frame(&ctx, &mut st, &mut text, &p, vec![key(egui::Key::Escape)]);
+        assert!(st.comp.is_none(), "Escape closed the list");
+        assert!(
+            ctx.memory(|m| m.has_focus(editor_id("top.sv", 0))),
+            "Escape must not take the editor's focus — the caret stays live"
+        );
+
+        // The same question must stay dismissed: a fresh frame at an
+        // unchanged caret does not bring the list back.
+        comp_frame(&ctx, &mut st, &mut text, &p, vec![]);
+        assert!(st.comp.is_none(), "the dismissed context stays closed");
+
+        // Enter is the editor's key again, so the parameter list can be
+        // broken onto its own lines.
+        comp_frame(&ctx, &mut st, &mut text, &p, vec![key(egui::Key::Enter)]);
+        assert!(
+            text.contains("(.cl\n"),
+            "Enter broke the line — the editor has its keys back: {text:?}"
+        );
     }
 }

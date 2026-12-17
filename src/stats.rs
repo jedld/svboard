@@ -185,12 +185,6 @@ pub(crate) fn read_design(files: &[String]) -> Result<Design, String> {
     Ok(design)
 }
 
-/// Measure one or more source files (a `.f` list is expanded).  `top` empty
-/// selects the usual top module.
-pub fn measure_files(files: &[String], top: &str, cycles: usize) -> Result<Stats, String> {
-    measure_files_scoped(files, top, "", cycles)
-}
-
 /// As [`measure_files`], but drawing the schematic of one instance (`scope`
 /// empty selects the top).  A core inside a harness is where the renderer is
 /// actually stressed, so which scope was measured has to be reported.
@@ -295,11 +289,6 @@ fn measure_files_scoped(
     }
     st.peak_rss_kb = peak_rss_kb();
     Ok(st)
-}
-
-/// Measure a single file or `.f` list.
-pub fn measure(path: &str, top: &str, cycles: usize) -> Result<Stats, String> {
-    measure_files(&expand(path), top, cycles)
 }
 
 impl Stats {
@@ -442,7 +431,8 @@ mod tests {
              end\n  initial mem[0] = 4'h1;\nendmodule\n",
         )
         .unwrap();
-        let st = measure(file.to_str().unwrap(), "", 20).expect("measured");
+        let st = measure_files_scoped(&[file.to_str().unwrap().to_string()], "", "", 20)
+            .expect("measured");
         assert_eq!(st.top, "dut");
         assert!(st.scopes >= 1 && st.signals >= 5);
         assert!(st.sig_bits >= 25);
@@ -465,7 +455,8 @@ mod tests {
              always @(posedge clk) q <= q + 8'd1;\nendmodule\n",
         )
         .unwrap();
-        let st = measure(file.to_str().unwrap(), "", 20).expect("measured");
+        let st = measure_files_scoped(&[file.to_str().unwrap().to_string()], "", "", 20)
+            .expect("measured");
         assert_eq!(st.cycles, 20);
         assert!(st.watch_signals >= 2, "clk and q at least");
         assert!(
@@ -482,7 +473,7 @@ mod tests {
         // The capstone's two sources: pinned core plus the authored harness,
         // which loads its program from an `initial` block.
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let st = measure_files(
+        let st = measure_files_scoped(
             &[
                 root.join("tests/capstone/picorv32/picorv32.v")
                     .to_string_lossy()
@@ -492,6 +483,7 @@ mod tests {
                     .into_owned(),
             ],
             "picorv32_ez_top",
+            "",
             50,
         )
         .expect("the capstone design measures");
@@ -509,7 +501,8 @@ mod tests {
         let d = dir("blank");
         let file = d.join("blank.sv");
         std::fs::write(&file, "module blank; endmodule\n").unwrap();
-        let st = measure(file.to_str().unwrap(), "", 5).expect("measured");
+        let st = measure_files_scoped(&[file.to_str().unwrap().to_string()], "", "", 5)
+            .expect("measured");
         assert_eq!(st.net_nodes, 0);
         st.print();
     }
@@ -519,7 +512,8 @@ mod tests {
         let d = dir("badtop");
         let file = d.join("m.sv");
         std::fs::write(&file, "module m(input clk); endmodule\n").unwrap();
-        let e = measure(file.to_str().unwrap(), "nope", 1).unwrap_err();
+        let e =
+            measure_files_scoped(&[file.to_str().unwrap().to_string()], "nope", "", 1).unwrap_err();
         assert!(e.contains("no module named"), "{e}");
     }
 }

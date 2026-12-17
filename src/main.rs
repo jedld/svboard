@@ -3,6 +3,7 @@ mod about;
 mod ast;
 mod board;
 mod capstone;
+mod complete;
 mod config;
 mod diag;
 mod dialogs;
@@ -779,8 +780,7 @@ struct App {
     /// stays empty until the worker replies (phase 4.7).
     git_base_jobs: std::collections::HashMap<String, std::sync::mpsc::Receiver<Option<String>>>,
     /// In-flight `diag::check` runs: path → (wanted text hash, answer).
-    diag_jobs:
-        std::collections::HashMap<String, (u64, std::sync::mpsc::Receiver<Vec<diag::Diag>>)>,
+    diag_jobs: std::collections::HashMap<String, (u64, std::sync::mpsc::Receiver<Vec<diag::Diag>>)>,
     /// Background project-index walk; late answers for an older generation drop.
     index_job: Option<(u64, std::sync::mpsc::Receiver<IndexDelta>)>,
     index_gen: u64,
@@ -867,6 +867,14 @@ struct App {
     /// A frame that only moves the camera, or ticks a value whose digits are the same
     /// length, asks the same question and gets the same answer.
     pill_cache: Option<(u64, Vec<PortPill>)>,
+    /// A chip being dragged to a new spot: which scope, and how far the pointer
+    /// has moved since the grab, in screen pixels. The record of the move is a
+    /// `// svboard: place` comment above the module header that instantiates it,
+    /// so dragging and editing that comment are the same edit.
+    chip_drag: Option<ChipDrag>,
+    /// `board.dragToMove`: a drag that starts on a chip moves the chip instead of
+    /// panning the board.
+    drag_to_move: bool,
     /// Per-port formatted rows, reused while `Sim::generation` (and the layout /
     /// column budget) stay put — formatting every port every frame was the cost
     /// before placement even ran.
@@ -1022,7 +1030,6 @@ struct App {
     /// Close All uses.
     confirm_switch: Option<(std::path::PathBuf, Vec<String>)>,
     last_run_ok: Option<bool>,
-    console_follow: bool,
     // VS Code–style JSON settings (user + workspace scopes)
     cfg: config::Config,
     // FPGA board support: registry of board definitions, the active board,
@@ -1072,6 +1079,10 @@ struct App {
     /// window. The panel is one body drawn in either place (`waves_panel_body`);
     /// this only says which panel carries it this frame.
     waves_detached: bool,
+    /// The circuit board in its own window — what a Python `board_window(True)`
+    /// asks for, so the script can stay in the centre while the board floats.
+    /// Closing the window docks the board back into the centre view.
+    board_detached: bool,
     pref_light: bool,
     theme_dirty: bool,
     // embedded OS terminal (VS Code integrated terminal) with tab support
@@ -1084,7 +1095,6 @@ struct App {
     /// drag-handles and no way to get from script output to a shell in one click.
     bottom_sel: BottomSel,
     // project session (.svboard/session.json) + global recent folders
-    last_session_saved: f64,
     // autosave bookkeeping
     dirty_since: std::collections::HashMap<String, f64>,
     last_tab: Option<String>,
@@ -1199,6 +1209,8 @@ impl App {
             file_flags: Default::default(),
             probe_left: 0,
             pill_cache: None,
+            chip_drag: None,
+            drag_to_move: true,
             pill_text: PillTextCache::default(),
             hover_gate_wire: None,
             hover_gate: None,
@@ -1282,13 +1294,11 @@ impl App {
             confirm_close: None,
             confirm_switch: None,
             last_run_ok: None,
-            console_follow: true,
             term: term::Book::new(),
             show_term: false,
             bottom_sel: BottomSel::Console,
             term_font: 13.0,
             term_focused: false,
-            last_session_saved: 0.0,
             cfg: config::Config::load(None),
             board_reg: board::Registry::load(None),
             board: None,
@@ -1316,6 +1326,7 @@ impl App {
             checkpoint: None,
             show_waves: true,
             waves_detached: false,
+            board_detached: false,
             pref_light: false,
             theme_dirty: false,
             dirty_since: Default::default(),
@@ -1481,36 +1492,41 @@ impl App {
         let files: Vec<String> = files_in.to_vec();
         let files_diag = files.clone();
         let path_owned = path.to_string();
-        let params = self.params.clone();
+        let mut params = self.params.clone();
         self.status = format!("loading {}…", short_name(path));
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                match Self::build_design(&files, &path_owned) {
-                    Ok((sim, top)) => match std::panic::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| layout::build_layout(&sim, &params)),
-                    ) {
-                        Ok(lay) => {
-                            let diags = Self::diagnose(&files);
-                            LoadOutcome::Ok {
-                                sim,
-                                lay,
-                                top,
-                                files,
-                                diags,
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || match Self::build_design(&files, &path_owned) {
+                        Ok((sim, top, place)) => {
+                            params.place = place;
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                layout::build_layout(&sim, &params)
+                            })) {
+                                Ok(lay) => {
+                                    let diags = Self::diagnose(&files);
+                                    LoadOutcome::Ok {
+                                        sim,
+                                        lay,
+                                        top,
+                                        files,
+                                        place: params.place.clone(),
+                                        diags,
+                                    }
+                                }
+                                Err(_) => LoadOutcome::Err {
+                                    msg: format!("cannot lay out {}", path_owned),
+                                    diags: Self::diagnose(&files),
+                                },
                             }
                         }
-                        Err(_) => LoadOutcome::Err {
-                            msg: format!("cannot lay out {}", path_owned),
+                        Err(msg) => LoadOutcome::Err {
                             diags: Self::diagnose(&files),
+                            msg,
                         },
                     },
-                    Err(msg) => LoadOutcome::Err {
-                        diags: Self::diagnose(&files),
-                        msg,
-                    },
-                }
-            }));
+                ));
             let out = match outcome {
                 Ok(o) => o,
                 Err(_) => LoadOutcome::Err {
@@ -1581,9 +1597,12 @@ impl App {
                 lay,
                 top,
                 files,
+                place,
                 diags,
             } => {
                 self.load_error = None;
+                // The comments are the record; the live Params just mirror them.
+                self.params.place = place;
                 self.install_built(sim, lay, top, &files, &path, diags);
                 true
             }
@@ -1596,8 +1615,44 @@ impl App {
         }
     }
 
-    fn build_design(files: &[String], path: &str) -> Result<(Sim, String), String> {
+    /// Merge the `// svboard: place …` directives one file declares into the map.
+    fn merge_place(into: &mut layout::PlaceMap, text: &str) {
+        for (m, insts) in layout::place_directives(text) {
+            let e = into.entry(m).or_default();
+            for (i, v) in insts {
+                e.entry(i).or_insert(v);
+            }
+        }
+    }
+
+    fn build_design(
+        files: &[String],
+        path: &str,
+    ) -> Result<(Sim, String, layout::PlaceMap), String> {
+        let mut place = layout::PlaceMap::new();
         if files.len() == 1 && files[0] == path && (path.ends_with(".sv") || path.ends_with(".v")) {
+            // Placement comments live in the raw text of the design's own folder —
+            // the opened file plus its siblings, which is the set `source_resolve`
+            // may pull in. Reading them here keeps the comment, not the elaborator,
+            // as the record of where a chip sits.
+            if let Ok(t) = std::fs::read_to_string(path) {
+                Self::merge_place(&mut place, &t);
+            }
+            let dir = std::path::Path::new(path).parent().map(|p| p.to_path_buf());
+            if let Some(dir) = dir
+                && let Ok(rd) = std::fs::read_dir(&dir)
+            {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    let is_hdl = p.extension().is_some_and(|e| e == "sv" || e == "v");
+                    if is_hdl
+                        && p.to_string_lossy() != path
+                        && let Ok(t) = std::fs::read_to_string(&p)
+                    {
+                        Self::merge_place(&mut place, &t);
+                    }
+                }
+            }
             let (design, top) = source_resolve::resolve(std::path::Path::new(path))?;
             let mut sim = Sim::new(design);
             // Names the design itself gives — a `$readmemh` file — resolve next to the design,
@@ -1607,7 +1662,7 @@ impl App {
             if sim.top == usize::MAX || sim.top >= sim.scopes.len() {
                 return Err(format!("cannot elaborate top module in {}", path));
             }
-            return Ok((sim, top));
+            return Ok((sim, top, place));
         }
         let mut design = ast::Design {
             modules: Vec::new(),
@@ -1621,8 +1676,10 @@ impl App {
                 .map(|p| p.to_path_buf())
                 .unwrap_or_default();
             pp.add_include_dir(&dir);
-            let t = std::fs::read_to_string(f).map_err(|e| format!("cannot read {}: {}", f, e))?;
-            let t = pp.run(&t, &dir);
+            let raw =
+                std::fs::read_to_string(f).map_err(|e| format!("cannot read {}: {}", f, e))?;
+            Self::merge_place(&mut place, &raw);
+            let t = pp.run(&raw, &dir);
             let toks = lexer::tokenize(&t);
             let mut p = parser::Parser::new(toks, f);
             let d2 = p.parse_design();
@@ -1655,7 +1712,7 @@ impl App {
         if sim.top == usize::MAX || sim.top >= sim.scopes.len() {
             return Err(format!("cannot elaborate top module in {}", path));
         }
-        Ok((sim, top))
+        Ok((sim, top, place))
     }
 
     fn blank_sim() -> Sim {
@@ -1791,22 +1848,6 @@ impl App {
             }
         }
         out
-    }
-
-    fn install_design(&mut self, sim: Sim, top: String, files: &[String], path: &str) {
-        let l = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            layout::build_layout(&sim, &self.params)
-        })) {
-            Ok(l) => l,
-            Err(_) => {
-                let e = format!("cannot lay out {}", path);
-                self.status = e.clone();
-                self.load_error = Some((path.to_string(), e));
-                return;
-            }
-        };
-        let diags = Self::diagnose(files);
-        self.install_built(sim, l, top, files, path, diags);
     }
 
     /// Install a design that was already elaborated and laid out (possibly on
@@ -2713,16 +2754,6 @@ impl App {
         }
         self.path_chain = chain.into_iter().rev().collect();
         self.focus = scope;
-    }
-
-    fn find_port_for(&self, loc: &Loc) -> Option<usize> {
-        self.lay.ports.iter().position(|p| {
-            p.dir != "output"
-                && p.loc.sig == loc.sig
-                && p.loc.w == loc.w
-                && p.loc.lo == loc.lo
-                && p.loc.path == loc.path
-        })
     }
 
     // ---- search ----
@@ -3790,7 +3821,7 @@ impl App {
                         false,
                     ),
                 };
-                let resp = ui.interact(strip, ui.id().with(("svdiv", gid)), Sense::drag());
+                let resp = ui.interact(strip, ui.scope_id().with(("svdiv", gid)), Sense::drag());
                 let hot = resp.hovered() || resp.dragged();
                 ui.painter().rect_filled(
                     Rect::from_min_max(
@@ -4194,6 +4225,15 @@ impl App {
             self.welcome(ui);
             return;
         }
+        // A detached board lives in its own window: the centre keeps the editors
+        // (or an empty welcome) so a Python script can sit beside the popover.
+        if self.board_detached {
+            match self.center {
+                Center::Board | Center::Source => self.render_panes(ui, ctx),
+                Center::Both => self.render_panes(ui, ctx),
+            }
+            return;
+        }
         match self.center {
             Center::Source => self.render_panes(ui, ctx),
             Center::Board => self.board_area(ui, ctx),
@@ -4206,13 +4246,13 @@ impl App {
                         .resizable(true)
                         .min_size(200.0)
                         .default_size((ui.available_width() * 0.52).max(300.0))
-                        .show_inside(ui, |ui| self.board_area(ui, ctx));
+                        .show(ui, |ui| self.board_area(ui, ctx));
                 } else {
                     egui::Panel::bottom("svboard-half-board-bottom")
                         .resizable(true)
                         .min_size(150.0)
                         .default_size((ui.available_height() * 0.52).max(240.0))
-                        .show_inside(ui, |ui| self.board_area(ui, ctx));
+                        .show(ui, |ui| self.board_area(ui, ctx));
                 }
                 self.render_panes(ui, ctx);
             }
@@ -4403,11 +4443,7 @@ impl App {
         } else {
             self.start_load(&sources, &key);
         }
-        #[cfg(test)]
-        {
-            return self.wait_load();
-        }
-        false
+        if cfg!(test) { self.wait_load() } else { false }
     }
 
     fn save_all(&mut self) {
@@ -4795,86 +4831,82 @@ impl App {
                 egui::ScrollArea::vertical()
                     .max_height(360.0)
                     .show(ui, |ui| {
-                        let mut row =
-                            |ui: &mut egui::Ui,
-                             key: &str,
-                             fg: bool,
-                             running: bool,
-                             cycles: u64,
-                             time_ns: f64,
-                             rate: &mut f64,
-                             idx: usize,
-                             act: &mut Option<SimAct>| {
-                                ui.horizontal(|ui| {
-                                    let (ic, tip, col) = if running {
-                                        (Icon::Pause, "Pause", th.good)
+                        let row = |ui: &mut egui::Ui,
+                                   key: &str,
+                                   fg: bool,
+                                   running: bool,
+                                   cycles: u64,
+                                   time_ns: f64,
+                                   rate: &mut f64,
+                                   idx: usize,
+                                   act: &mut Option<SimAct>| {
+                            ui.horizontal(|ui| {
+                                let (ic, tip, col) = if running {
+                                    (Icon::Pause, "Pause", th.good)
+                                } else {
+                                    (Icon::Play, "Run", th.dim)
+                                };
+                                if icon_button(ui, &th, ic, tip, 22.0, Some(col)).clicked() {
+                                    *act = Some(if fg {
+                                        SimAct::ToggleFg
                                     } else {
-                                        (Icon::Play, "Run", th.dim)
-                                    };
-                                    if icon_button(ui, &th, ic, tip, 22.0, Some(col)).clicked() {
-                                        *act = Some(if fg {
-                                            SimAct::ToggleFg
-                                        } else {
-                                            SimAct::Toggle(idx)
-                                        });
-                                    }
-                                    if icon_button(ui, &th, Icon::Reset, "Reset", 22.0, None)
-                                        .clicked()
-                                    {
-                                        *act = Some(if fg {
-                                            SimAct::ResetFg
-                                        } else {
-                                            SimAct::Reset(idx)
-                                        });
-                                    }
-                                    let name = egui::RichText::new(short_name(key)).strong();
-                                    let name = if fg { name.color(th.text) } else { name };
-                                    if ui
-                                        .add(egui::Label::new(name).sense(Sense::click()))
-                                        .on_hover_text(key)
-                                        .clicked()
-                                        && !fg
-                                    {
-                                        *act = Some(SimAct::Focus(idx));
-                                    }
-                                    if fg {
-                                        ui.label(
-                                            egui::RichText::new("(active)").small().color(th.dim),
+                                        SimAct::Toggle(idx)
+                                    });
+                                }
+                                if icon_button(ui, &th, Icon::Reset, "Reset", 22.0, None).clicked()
+                                {
+                                    *act = Some(if fg {
+                                        SimAct::ResetFg
+                                    } else {
+                                        SimAct::Reset(idx)
+                                    });
+                                }
+                                let name = egui::RichText::new(short_name(key)).strong();
+                                let name = if fg { name.color(th.text) } else { name };
+                                if ui
+                                    .add(egui::Label::new(name).sense(Sense::click()))
+                                    .on_hover_text(key)
+                                    .clicked()
+                                    && !fg
+                                {
+                                    *act = Some(SimAct::Focus(idx));
+                                }
+                                if fg {
+                                    ui.label(egui::RichText::new("(active)").small().color(th.dim));
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if !fg
+                                            && icon_button(
+                                                ui,
+                                                &th,
+                                                Icon::Close,
+                                                "Close simulation",
+                                                22.0,
+                                                None,
+                                            )
+                                            .clicked()
+                                        {
+                                            *act = Some(SimAct::Close(idx));
+                                        }
+                                        ui.add(
+                                            egui::DragValue::new(rate)
+                                                .range(0.001..=500.0)
+                                                .speed(0.05)
+                                                .suffix(" MHz"),
                                         );
-                                    }
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if !fg
-                                                && icon_button(
-                                                    ui,
-                                                    &th,
-                                                    Icon::Close,
-                                                    "Close simulation",
-                                                    22.0,
-                                                    None,
-                                                )
-                                                .clicked()
-                                            {
-                                                *act = Some(SimAct::Close(idx));
-                                            }
-                                            ui.add(
-                                                egui::DragValue::new(rate)
-                                                    .range(0.001..=500.0)
-                                                    .speed(0.05)
-                                                    .suffix(" MHz"),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "cycle {cycles} · {time_ns:.0} ns"
-                                                ))
-                                                .small()
-                                                .color(th.dim),
-                                            );
-                                        },
-                                    );
-                                });
-                            };
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "cycle {cycles} · {time_ns:.0} ns"
+                                            ))
+                                            .small()
+                                            .color(th.dim),
+                                        );
+                                    },
+                                );
+                            });
+                        };
                         if let (true, Some(k)) = (self.loaded, self.cur_key.clone()) {
                             row(
                                 ui,
@@ -5073,10 +5105,7 @@ impl App {
             session::push_recent(&r, &self.files.clone());
             self.refresh_recents();
         }
-        self.status = format!(
-            "created {} — loading…",
-            short_name(&name)
-        );
+        self.status = format!("created {} — loading…", short_name(&name));
     }
 
     /// Write the starter module itself. Split from the opening so the question
@@ -5387,6 +5416,7 @@ impl App {
             show_console: self.show_console,
             show_waves: self.show_waves,
             waves_detached: self.waves_detached,
+            board_detached: self.board_detached,
             show_inspector: self.show_inspector,
             show_board: self.show_board,
             show_extensions: self.show_extensions,
@@ -5426,6 +5456,7 @@ impl App {
         self.show_console = s.show_console;
         self.show_waves = s.show_waves;
         self.waves_detached = s.waves_detached;
+        self.board_detached = s.board_detached;
         self.show_inspector = s.show_inspector;
         self.show_board = s.show_board;
         self.show_extensions = s.show_extensions;
@@ -5583,7 +5614,7 @@ impl App {
         // The strip walks `self.term.tabs`, so everything it answers is applied after it
         // is drawn: killing a shell reshuffles the list being walked, and picking a tab
         // changes which controls the very same row is showing.
-        let mut shown = self.bottom_choice();
+        let shown = self.bottom_choice();
         let mut pick: Option<BottomSel> = None;
         let mut kill: Option<usize> = None;
         let mut hide_console = false;
@@ -5820,6 +5851,9 @@ impl App {
         }
     }
 
+    // Driven from the `#[cfg(test)]` pump inside `start_index_job`, so it is
+    // dead in the shipped binary.
+    #[cfg(test)]
     fn wait_index(&mut self) {
         let Some((want, rx)) = self.index_job.take() else {
             return;
@@ -7097,7 +7131,7 @@ impl App {
                     }
                     blank = Some(ui.interact(
                         ui.available_rect_before_wrap(),
-                        egui::Id::new("explorer-blank"),
+                        egui::Id::unique("explorer-blank"),
                         egui::Sense::click(),
                     ));
                 });
@@ -7495,12 +7529,6 @@ impl App {
             }
         }
         shown || depth > 0
-    }
-
-    fn browse_for_root(&mut self, _ctx: &Context) {
-        // Lightweight folder chooser: read the current path box value if set via
-        // a follow-up text entry (handled in the panel). No-op placeholder; the
-        // browser also offers a direct-path entry below the tree.
     }
 }
 
@@ -8165,13 +8193,7 @@ fn _assert_send() {
 /// Files the background index walk wants applied on the UI thread.
 struct IndexDelta {
     /// `(path, text, lang, mtime, size)` — `ProjectIndex::set` on each.
-    sets: Vec<(
-        String,
-        String,
-        editor::Lang,
-        std::time::SystemTime,
-        u64,
-    )>,
+    sets: Vec<(String, String, editor::Lang, std::time::SystemTime, u64)>,
     /// Paths that left the tree — `ProjectIndex::remove` on each.
     removes: Vec<String>,
 }
@@ -8189,6 +8211,8 @@ enum LoadOutcome {
         lay: Layout,
         top: String,
         files: Vec<String>,
+        /// Placement comments read from the design's own text.
+        place: layout::PlaceMap,
         diags: Vec<(String, diag::Diag)>,
     },
     Err {
@@ -8282,7 +8306,7 @@ fn cycle(cur: usize, n: usize, back: bool) -> usize {
 /// opening a match steals it, which is what makes Enter walk the list.
 fn search_box_id() -> egui::Id {
     #[allow(deprecated)]
-    egui::Id::new("svb-search-box")
+    egui::Id::unique("svb-search-box")
 }
 
 /// The selection in the text widget `id`, as character indices — what Ctrl+Shift+F
@@ -8725,14 +8749,20 @@ fn draw_leaf(
     to_ops: &mut Vec<(u32, TabOp)>,
     gutter_cache: &mut std::collections::HashMap<String, (u64, Option<git::Gutter>)>,
     git_baseline: &mut std::collections::HashMap<String, Option<String>>,
-    git_base_jobs: &mut std::collections::HashMap<String, std::sync::mpsc::Receiver<Option<String>>>,
+    git_base_jobs: &mut std::collections::HashMap<
+        String,
+        std::sync::mpsc::Receiver<Option<String>>,
+    >,
     sim: &sim::Sim,
     index: &mut index::ProjectIndex,
     loaded: bool,
     goto_requests: &mut Vec<(String, usize)>,
     fold_cache: &mut std::collections::HashMap<String, std::collections::BTreeSet<usize>>,
     diag_cache: &mut std::collections::HashMap<String, (u64, f64, Vec<diag::Diag>)>,
-    diag_jobs: &mut std::collections::HashMap<String, (u64, std::sync::mpsc::Receiver<Vec<diag::Diag>>)>,
+    diag_jobs: &mut std::collections::HashMap<
+        String,
+        (u64, std::sync::mpsc::Receiver<Vec<diag::Diag>>),
+    >,
     follow_cache: &mut std::collections::HashMap<String, (u64, u64, Vec<index::Follow>)>,
     editor_opts: &editor::Opts,
     git_card: &mut Option<GitCard>,
@@ -8899,7 +8929,7 @@ fn draw_leaf(
                             // way to send one to the end.
                             let tail = ui.interact(
                                 ui.available_rect_before_wrap(),
-                                egui::Id::new(("tab-tail", lid)),
+                                egui::Id::unique(("tab-tail", lid)),
                                 Sense::hover(),
                             );
                             if carrying && tail.contains_pointer() && !caret {
@@ -9052,6 +9082,7 @@ fn draw_leaf(
         &regions,
         folded,
         editor_opts,
+        index,
         h,
     );
     if let Some(off) = goto_off {
@@ -9102,7 +9133,7 @@ fn draw_leaf(
         // An Area, not a Window: the card belongs *beside the mark* that opened
         // it (the way VS Code anchors its change menu to the line), it floats
         // above every pane, and its buttons stay inside the window's edge.
-        egui::Area::new(egui::Id::new(("svboard-git-card", t.as_str())))
+        egui::Area::new(egui::Id::unique(("svboard-git-card", t.as_str())))
             .fixed_pos(at + egui::Vec2::new(14.0, -12.0))
             .order(egui::Order::Foreground)
             .constrain(true)
@@ -9406,6 +9437,9 @@ impl App {
     /// Copy the merged settings document into live app state.
     fn apply_settings(&mut self) {
         let s = self.cfg.merged.clone();
+        // A drag gesture reads this live from App, not through Params: the
+        // canvas decides pan-vs-move every frame.
+        self.drag_to_move = s.board_drag_move;
         if s.show_board != self.show_board {
             self.show_board = s.show_board;
         }
@@ -9436,6 +9470,7 @@ impl App {
             insert_spaces: s.insert_spaces,
             whitespace: editor::Whitespace::parse(&s.render_whitespace),
             rulers: s.rulers.clone(),
+            intellisense: s.intellisense,
         };
         if has("editor.fontSize") {
             let fs = s.font_size as f32;
@@ -9472,6 +9507,9 @@ impl App {
                 inner_pad: s.inner_pad,
                 aspect: s.layout_aspect,
                 state_diagram: s.state_diagrams,
+                // Placement overrides live in the source comments, not in the
+                // settings — a settings change keeps them.
+                place: self.params.place.clone(),
             };
             if p != self.params {
                 self.params = p;
@@ -10111,7 +10149,14 @@ impl App {
                         } else {
                             Some(th.in_body)
                         },
-                        &format!("{n} = {}", v.fmt_auto()),
+                        // A row of this list is a read-out of the Inspector, so it
+                        // uses the base the Inspector was set to — the base is one
+                        // decision, not one per widget. `Auto` keeps the per-value
+                        // guess (decimal when it reads well, hex when it does not).
+                        &format!(
+                            "{n} = {}",
+                            values::edit_text(self.insp_fmt, w, self.sim.sigs[sid].signed, &v.bits)
+                        ),
                         view_w,
                         cur,
                     );
@@ -10790,38 +10835,6 @@ impl App {
     }
 }
 
-fn parse_val(s: &str) -> Option<Val> {
-    let s = s.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if let Some(h) = s.strip_prefix("0x").or(s.strip_prefix("x")) {
-        let v = u128::from_str_radix(h, 16).ok()?;
-        return Some(Val::from_i128(v as i128, 64));
-    }
-    if let Some(b) = s.strip_prefix("0b") {
-        let v = u128::from_str_radix(b, 2).ok()?;
-        return Some(Val::from_i128(v as i128, 64));
-    }
-    if s.starts_with('\'') {
-        let rest = &s[1..];
-        let (radix, digits) = match rest.chars().next() {
-            Some('h') => (16u32, &rest[1..]),
-            Some('b') => (2, &rest[1..]),
-            Some('d') => (10, &rest[1..]),
-            Some('o') => (8, &rest[1..]),
-            _ => (10, rest),
-        };
-        let mut v: u128 = 0;
-        for c in digits.chars() {
-            v = v * radix as u128 + u128::from(c.to_digit(radix)?);
-        }
-        return Some(Val::from_i128(v as i128, 64));
-    }
-    let v: i128 = s.parse().ok()?;
-    Some(Val::from_i128(v, 64))
-}
-
 fn pal_rgb(i: usize) -> Color32 {
     let h = PALETTE[i % PALETTE.len()];
     Color32::from_rgb(hex_r(h), hex_g(h), hex_b(h))
@@ -10867,6 +10880,15 @@ fn probe_stamp(md: &std::fs::Metadata) -> u64 {
 
 /// One port's written name and value: the laid-out lines, what an ellipsis left out, and
 /// both rectangles it covers (screen for drawing, world for the click).
+#[derive(Clone)]
+/// A chip the person has grabbed and is moving. `acc` is the pointer travel in
+/// screen pixels since `drag_started`; dividing by the zoom turns it into the
+/// world offset the placement comment records.
+struct ChipDrag {
+    sid: usize,
+    acc: egui::Vec2,
+}
+
 #[derive(Clone)]
 struct PortPill {
     port: usize,
@@ -11131,7 +11153,7 @@ impl eframe::App for App {
         // ---- menu bar ----
         egui::Panel::top("menubar")
             .frame(fr(th.tab_bar, 6, 2))
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 egui::containers::menu::MenuBar::new().ui(ui, |ui| {
                     let dlg_busy = self.dlg.pending();
                     ui.menu_button("File", |ui| {
@@ -11606,7 +11628,7 @@ impl eframe::App for App {
         // ---- toolbar ----
         egui::Panel::top("top")
             .frame(fr(th.tab_bar, 8, 4))
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let (ic, tip) = if self.running {
                         (Icon::Pause, "Pause (Space)")
@@ -11854,7 +11876,7 @@ impl eframe::App for App {
         if self.show_status {
             egui::Panel::bottom("status")
                 .frame(fr(th.accent, 10, 2))
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let white = Color32::WHITE;
                         ui.add(
@@ -11987,7 +12009,7 @@ impl eframe::App for App {
             .frame(fr(th.activity, 0, 0))
             .resizable(false)
             .exact_size(44.0)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 ui.add_space(4.0);
                 let files_on = self.show_browser && self.side_view == SideView::Files;
@@ -12146,7 +12168,7 @@ impl eframe::App for App {
                 // beside a file name, and room to drag for the names themselves
                 .default_size(286.0)
                 .size_range(170.0..=460.0)
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add_space(4.0);
                         let title = match self.side_view {
@@ -12216,7 +12238,7 @@ impl eframe::App for App {
                 .frame(fr(th.editor, 8, 4).stroke(Stroke::new(1.0, th.border)))
                 .resizable(true)
                 .default_size(190.0)
-                .show_inside(ui, |ui| self.bottom_dock(ui, &ctx, &th));
+                .show(ui, |ui| self.bottom_dock(ui, &ctx, &th));
         }
 
         // ---- Output panel (project iverilog build/run) --------------------
@@ -12229,7 +12251,7 @@ impl eframe::App for App {
                 .frame(fr(th.editor, 8, 4).stroke(Stroke::new(1.0, th.border)))
                 .resizable(true)
                 .default_size(180.0)
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     let running = self.svrun.as_ref().is_some_and(|r| r.is_running());
                     ui.horizontal(|ui| {
                         header(ui, &th, "OUTPUT");
@@ -12370,7 +12392,7 @@ impl eframe::App for App {
                 .resizable(true)
                 .default_size(180.0)
                 .size_range(60.0..=900.0)
-                .show_inside(ui, |ui| self.waves_panel_body(ui));
+                .show(ui, |ui| self.waves_panel_body(ui));
         }
         if self.show_waves && self.waves_detached {
             let b = egui::ViewportBuilder::default()
@@ -12396,6 +12418,32 @@ impl eframe::App for App {
                 self.save_session();
             }
         }
+        // Circuit board in its own window (Python `board_window`, or a future
+        // UI toggle). Same pattern as the waveform detach: close docks it back.
+        if self.board_detached && self.loaded {
+            let b = egui::ViewportBuilder::default()
+                .with_title("Circuit board")
+                .with_inner_size([920.0, 640.0])
+                .with_min_inner_size([360.0, 240.0]);
+            let dock_back = ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("svboard.board"),
+                b,
+                |ui, _class| {
+                    let closed = ui.input(|i| i.viewport().close_requested());
+                    let vctx = ui.ctx().clone();
+                    self.board_area(ui, &vctx);
+                    self.clock_hotkeys(&vctx);
+                    closed
+                },
+            );
+            if dock_back {
+                self.board_detached = false;
+                if self.center == Center::Source {
+                    self.center = Center::Board;
+                }
+                self.save_session();
+            }
+        }
 
         // ---- the row-label editor, opened from a row's menu ----
         if let Some(ti) = self.wave_alias_for {
@@ -12407,7 +12455,7 @@ impl eframe::App for App {
             } else if let Some(real) = real {
                 let mut open = true;
                 egui::Window::new("Shorten this row's label")
-                    .id(egui::Id::new(("wave-alias", ti)))
+                    .id(egui::Id::unique(("wave-alias", ti)))
                     .open(&mut open)
                     .collapsible(false)
                     .resizable(false)
@@ -12456,7 +12504,7 @@ impl eframe::App for App {
                 .frame(fr(th.sidebar, 8, 6).stroke(Stroke::new(1.0, th.border)))
                 .default_size(300.0)
                 .size_range(230.0..=440.0)
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     header(ui, &th, "FPGA BOARD");
                     self.board_panel(ui);
                 });
@@ -12468,7 +12516,7 @@ impl eframe::App for App {
                 .frame(fr(th.sidebar, 8, 6).stroke(Stroke::new(1.0, th.border)))
                 .default_size(300.0)
                 .size_range(200.0..=1800.0)
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add_space(4.0);
                         ui.label(
@@ -12498,7 +12546,7 @@ impl eframe::App for App {
         // ---- central area: action strip + pane tree / board ----
         egui::CentralPanel::default()
             .frame(fr(th.editor, 0, 0))
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 if self.center.shows_source() || !self.open_files.is_empty() {
                     egui::Frame::new().fill(th.tab_bar).show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -13204,7 +13252,7 @@ impl App {
                 // `Id::unique` would be a different id every frame, and a context
                 // menu is remembered by id: open it on one frame, act on it the
                 // next. So each row is named by what it says instead.
-                let id = egui::Id::new(("svboard-notice", i, r.text.clone()));
+                let id = egui::Id::unique(("svboard-notice", i, r.text.clone()));
                 ui.interact(r.rect, id, Sense::click())
             })
             .collect();
@@ -13682,7 +13730,6 @@ impl App {
         world_vis: Rect,
         pill_scopes: &std::collections::HashSet<usize>,
     ) -> Vec<PortPill> {
-        let th = self.th;
         let cols = self.cfg.merged.board_value_cols;
         let lines = self.cfg.merged.board_value_lines;
         let font = egui::FontId::monospace(10.0 * zoom);
@@ -13766,11 +13813,20 @@ impl App {
 
         // The text is laid out in screen pixels: that is what gets painted, and what the
         // click has to have been measured against.
+        //
+        // The color is left as `PLACEHOLDER` on purpose: these galleys outlive the frame —
+        // the placement cache below keeps them until the layout or the written text moves —
+        // and a galley bakes its color into its glyph mesh. A pill laid out in the dark
+        // theme and painted after a switch to the light one would write near-white text on
+        // a white pill, invisible. `paint_board` passes the live color (hover, input,
+        // output) at paint time, and egui substitutes it for every placeholder.
         for w in &mut written {
             w.galleys = w
                 .rows
                 .iter()
-                .map(|l| painter.layout_no_wrap(l.clone(), font.clone(), th.text))
+                .map(|l| {
+                    painter.layout_no_wrap(l.clone(), font.clone(), egui::Color32::PLACEHOLDER)
+                })
                 .collect();
             w.wide = w
                 .galleys
@@ -13866,9 +13922,36 @@ impl App {
     ) {
         let zoom = self.zoom;
         let th = self.th;
+        // A drag pans, except while a chip is grabbed: then the chip rides under
+        // the pointer and the release records where it landed in the source that
+        // instantiates it. The grab is a chip's body only — never a port pin,
+        // never the top scope, never while search callouts own the canvas — so
+        // every other drag keeps panning the way it always has.
+        if resp.drag_started() && self.drag_to_move && !self.search_board_on {
+            self.chip_drag = resp
+                .hover_pos()
+                .and_then(|p| self.chip_at(self.to_world(p)))
+                .map(|sid| ChipDrag {
+                    sid,
+                    acc: egui::Vec2::ZERO,
+                });
+        }
         if resp.dragged() {
             self.need_fit = false;
-            self.cam += resp.drag_delta();
+            match self.chip_drag.as_mut() {
+                Some(d) => d.acc += resp.drag_delta(),
+                None => self.cam += resp.drag_delta(),
+            }
+        }
+        if resp.drag_stopped() {
+            if let Some(d) = self.chip_drag.take() {
+                let (dx, dy) = (d.acc.x / zoom, d.acc.y / zoom);
+                // A tap is not a move: under two pixels the chip stays where the
+                // layout put it and nothing is written.
+                if dx.abs() > 2.0 || dy.abs() > 2.0 {
+                    self.commit_chip_move(d.sid, dx, dy);
+                }
+            }
         }
         if let Some(sd) = ctx.input(|i| Some(i.smooth_scroll_delta)) {
             if sd.y != 0.0 && resp.hovered() {
@@ -14382,10 +14465,7 @@ impl App {
                         let col = th.good.gamma_multiply(0.25 + 0.75 * a);
                         let rr = Rect::from_min_max(
                             self.to_screen(Pos2::new(ox + n.x - 4.0, oy + n.y - 4.0)),
-                            self.to_screen(Pos2::new(
-                                ox + n.x + n.w + 4.0,
-                                oy + n.y + n.h + 4.0,
-                            )),
+                            self.to_screen(Pos2::new(ox + n.x + n.w + 4.0, oy + n.y + n.h + 4.0)),
                         );
                         let wdt = 1.5 + 1.5 * a;
                         painter.rect_stroke(
@@ -14681,6 +14761,102 @@ impl App {
                 self.canvas_tooltip(ctx, hp, hover_hidden.as_deref());
             }
         }
+
+        // A grabbed chip rides under the pointer as an outline: its box and its
+        // descendants, offset by the pointer travel. Wires keep their live
+        // places until the release commits the offset and the rebuild reroutes;
+        // an outline, not a moved picture, is what says "not yet written".
+        if let Some(d) = &self.chip_drag {
+            let off = d.acc / zoom;
+            let mut want = std::collections::BTreeSet::new();
+            let mut stack = vec![d.sid];
+            want.insert(d.sid);
+            while let Some(s) = stack.pop() {
+                for &k in &self.sim.scopes[s].children {
+                    if want.insert(k) {
+                        stack.push(k);
+                    }
+                }
+            }
+            for b in &self.lay.boxes {
+                if want.contains(&b.scope) {
+                    let r = Rect::from_min_max(
+                        self.to_screen(Pos2::new(b.rect[0] + off.x, b.rect[1] + off.y)),
+                        self.to_screen(Pos2::new(b.rect[2] + off.x, b.rect[3] + off.y)),
+                    );
+                    painter.rect_stroke(
+                        r,
+                        4.0,
+                        Stroke::new(1.5, th.accent.gamma_multiply(0.8)),
+                        egui::StrokeKind::Middle,
+                    );
+                }
+            }
+        }
+    }
+
+    /// The chip a chip-drag may grab at this world point: the deepest visible
+    /// module box — `box_at` already skips generate frames — but never the top
+    /// scope, whose move no source could record, and never a port pin, where
+    /// panning and pin-poking are the habits a drag must not steal.
+    fn chip_at(&self, wp: Pos2) -> Option<usize> {
+        let sid = self.box_at(wp)?;
+        if sid == self.sim.top {
+            return None;
+        }
+        if nearest_port(&self.lay.ports, wp, 9.0 / self.zoom).is_some() {
+            return None;
+        }
+        Some(sid)
+    }
+
+    /// Record a chip's new home in the source that instantiates it, then rebuild
+    /// the placement so the board shows what the comment now says. An open
+    /// buffer takes the edit and the dirty mark — the person saves when ready;
+    /// a clean file is written now, because the comment *is* the feature.
+    fn commit_chip_move(&mut self, sid: usize, dx: f32, dy: f32) {
+        let inst = self.sim.scopes[sid].name.clone();
+        let parent = self.sim.scopes[sid].parent;
+        let module = self.sim.scopes[parent].module.clone();
+        let Some(target) = self.index.find_module(&module, None) else {
+            self.status = format!(
+                "cannot record the move of '{inst}': '{module}' is not a module I know a file for"
+            );
+            return;
+        };
+        let file = target.path;
+        let open = self.src_cache.contains_key(&file);
+        let text = match self.src_cache.get(&file) {
+            Some(t) => t.clone(),
+            None => match std::fs::read_to_string(&file) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.status = format!("cannot record the move of '{inst}': {e}");
+                    return;
+                }
+            },
+        };
+        let Some(now) = layout::place_edit(&text, &module, &inst, dx, dy) else {
+            self.status =
+                format!("cannot record the move of '{inst}': '{module}' is not in {file}");
+            return;
+        };
+        if open {
+            if let Some(t) = self.src_cache.get_mut(&file) {
+                *t = now;
+            }
+            self.dirty.insert(file.clone());
+        } else if let Err(e) = std::fs::write(&file, &now) {
+            self.status = format!("cannot record the move of '{inst}': {e}");
+            return;
+        }
+        self.params
+            .place
+            .entry(module)
+            .or_default()
+            .insert(inst.clone(), (dx, dy));
+        self.relayout();
+        self.status = format!("moved '{inst}' — recorded in {}", short_name(&file));
     }
 
     /// The minimap panel's rect: a whole-design overview pinned to the bottom
@@ -14992,7 +15168,7 @@ impl App {
         if lines.is_empty() {
             return;
         }
-        egui::Area::new(egui::Id::new("svboard-canvas-tip"))
+        egui::Area::new(egui::Id::unique("svboard-canvas-tip"))
             .fixed_pos(at + Vec2::new(14.0, 12.0))
             .order(egui::Order::Tooltip)
             .constrain(true)
@@ -15929,7 +16105,7 @@ impl App {
         let name_w = self.wview.name_w;
         let watches = &self.watches;
         let mut act: Option<WaveAct> = None;
-        egui::Area::new(egui::Id::new("svboard-wave-rows"))
+        egui::Area::new(egui::Id::unique("svboard-wave-rows"))
             .fixed_pos(r.min)
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
@@ -15943,7 +16119,7 @@ impl App {
                         Pos2::new(r.min.x + name_w - 18.0, row.max.y),
                     );
                     let cr = ui
-                        .interact(cell, ui.id().with(("wave-row", ti)), Sense::click())
+                        .interact(cell, ui.scope_id().with(("wave-row", ti)), Sense::click())
                         .on_hover_text(format!(
                             "{}{}\nright-click: base, invert, colour, label, order, remove",
                             watches[ti].name,
@@ -16406,17 +16582,6 @@ fn gate_real_source(net: &gates::Net, mut node: usize) -> Option<usize> {
     None
 }
 
-fn polyline_near(pts: &[layout::Pos], p: Pos2, tol: f32) -> bool {
-    for w in pts.windows(2) {
-        let a = Pos2::new(w[0].x, w[0].y);
-        let b = Pos2::new(w[1].x, w[1].y);
-        if seg_near(a, b, p, tol) {
-            return true;
-        }
-    }
-    false
-}
-
 fn nearest_wire(wires: &[layout::WireNode], p: Pos2, tol: f32) -> Option<usize> {
     wires
         .iter()
@@ -16450,10 +16615,6 @@ fn nearest_port(ports: &[layout::PortNode], p: Pos2, tol: f32) -> Option<usize> 
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(i, _)| i)
-}
-
-fn seg_near(a: Pos2, b: Pos2, p: Pos2, tol: f32) -> bool {
-    seg_distance(a, b, p) <= tol
 }
 
 fn seg_distance(a: Pos2, b: Pos2, p: Pos2) -> f32 {
@@ -16850,8 +17011,6 @@ mod gate_detail_tests {
         assert_eq!(app.sim.time_ns(), 0.0);
     }
 
-
-
     #[test]
     fn two_parked_running_slots_advance_together() {
         let mk = |name: &str| {
@@ -16974,7 +17133,7 @@ mod gate_detail_tests {
                             canvas_origin = ui.cursor().min + Vec2::splat(24.0 * zoom);
                             hit = gate_detail_canvas(ui, &net, &sim, sim.top, zoom, &th);
                         });
-                    actual_offset = scroll.state.offset();
+                    actual_offset = scroll.state.clamped_offset();
                 });
                 (output, canvas_origin, hit, actual_offset)
             };
@@ -18544,7 +18703,7 @@ mod gate_detail_tests {
         std::fs::write(dir.join("more/one.sv"), "module one; endmodule\n").unwrap();
         ex.app.expanded.insert(dir.join("more"));
         ex.app.git_tree = None; // force the next frame to re-ask git
-        let out = ex.run(vec![]);
+        let _ = ex.run(vec![]); // let the async git job answer
         let out = ex.run(vec![]);
         let said = words(&out);
         assert!(
@@ -22208,27 +22367,15 @@ mod gate_detail_tests {
     fn pill_text_cache_reuses_rows_until_generation_moves() {
         let mut cache = PillTextCache::default();
         let v0 = Val::from_i128(0, 4);
-        let a = cache
-            .rows(1, 10, 8, 2, 0, "q", 4, &v0)
-            .0
-            .clone();
-        let b = cache
-            .rows(1, 10, 8, 2, 0, "q", 4, &v0)
-            .0
-            .clone();
+        let a = cache.rows(1, 10, 8, 2, 0, "q", 4, &v0).0.clone();
+        let b = cache.rows(1, 10, 8, 2, 0, "q", 4, &v0).0.clone();
         assert_eq!(a, b);
         let v1 = Val::from_i128(0xf, 4);
         // Same generation: still the old text even if the value argument differs —
         // the sim only bumps generation when bits change, and the cache keys on that.
-        let c = cache
-            .rows(1, 10, 8, 2, 0, "q", 4, &v1)
-            .0
-            .clone();
+        let c = cache.rows(1, 10, 8, 2, 0, "q", 4, &v1).0.clone();
         assert_eq!(c, a);
-        let d = cache
-            .rows(2, 10, 8, 2, 0, "q", 4, &v1)
-            .0
-            .clone();
+        let d = cache.rows(2, 10, 8, 2, 0, "q", 4, &v1).0.clone();
         assert_ne!(d, a);
     }
 
@@ -22244,7 +22391,10 @@ mod gate_detail_tests {
             all.len()
         );
         // A world window that covers nothing: every pin is culled.
-        let empty = Rect::from_min_max(Pos2::new(-1.0e6, -1.0e6), Pos2::new(-1.0e6 + 1.0, -1.0e6 + 1.0));
+        let empty = Rect::from_min_max(
+            Pos2::new(-1.0e6, -1.0e6),
+            Pos2::new(-1.0e6 + 1.0, -1.0e6 + 1.0),
+        );
         let scopes: std::collections::HashSet<usize> =
             a.lay.ports.iter().map(|p| p.scope).collect();
         let mut none: Vec<PortPill> = Vec::new();
@@ -22264,6 +22414,167 @@ mod gate_detail_tests {
             none.is_empty(),
             "pins far outside the view must not get pills: {}",
             none.len()
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Every text color the board actually painted: the color baked into each galley's
+    /// glyph mesh, with egui's `PLACEHOLDER` resolved to the fallback the painter was
+    /// handed — which is exactly how egui decides the pixel.
+    fn drawn_text_colors(out: &egui::FullOutput) -> Vec<Color32> {
+        let mut painted: Vec<Color32> = Vec::new();
+        for s in &out.shapes {
+            if let egui::Shape::Text(ts) = &s.shape {
+                for pr in &ts.galley.rows {
+                    for vtx in &pr.row.visuals.mesh.vertices {
+                        painted.push(if vtx.color == egui::Color32::PLACEHOLDER {
+                            ts.fallback_color
+                        } else {
+                            vtx.color
+                        });
+                    }
+                }
+            }
+        }
+        painted
+    }
+
+    #[test]
+    fn dragging_a_chip_records_a_place_directive_in_the_source() {
+        // Drag-to-place ends here: the pointer gesture lives in the canvas, but
+        // the promise it makes — the source now says where the chip sits, and
+        // the board obeys that — is this call. One file, one instance, one move.
+        let dir = std::env::temp_dir().join(format!("svboard_drag_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let top = dir.join("top.sv");
+        std::fs::write(
+            &top,
+            "module worker(input a, output y);\n  assign y = a;\nendmodule\n\n\
+             module top(input clk, output q);\n  worker w0 (.a(clk), .y(q));\nendmodule\n",
+        )
+        .unwrap();
+        let top_s = top.to_string_lossy().to_string();
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        assert!(
+            a.load_files(std::slice::from_ref(&top_s), &top_s),
+            "{}",
+            a.status
+        );
+        // The jump index is what turns a parent module into a file. The
+        // background indexer fills it in the app; a test fills it directly.
+        a.index.set(
+            &top_s,
+            &std::fs::read_to_string(&top).unwrap(),
+            editor::Lang::Verilog,
+        );
+
+        let sid = a.sim.scopes.iter().position(|s| s.name == "w0").unwrap();
+        let before = a
+            .lay
+            .boxes
+            .iter()
+            .find(|b| b.scope == sid)
+            .map(|b| b.rect)
+            .expect("w0 is on the board");
+
+        a.commit_chip_move(sid, 60.0, 180.0);
+
+        let text = std::fs::read_to_string(&top).unwrap();
+        assert!(
+            text.contains("// svboard: place w0 60 180"),
+            "the move is recorded above the header that instantiates it: {text} / status: {}",
+            a.status
+        );
+        assert_eq!(a.params.place["top"]["w0"], (60.0, 180.0));
+        let after = a
+            .lay
+            .boxes
+            .iter()
+            .find(|b| b.scope == sid)
+            .map(|b| b.rect)
+            .expect("still on the board");
+        assert_eq!(
+            [
+                after[0] - before[0],
+                after[1] - before[1],
+                after[2] - before[2],
+                after[3] - before[3]
+            ],
+            [60.0, 180.0, 60.0, 180.0],
+            "the rebuild obeys the comment it just wrote"
+        );
+
+        // A second move rewrites the same line — no directive pile-up.
+        a.commit_chip_move(sid, 0.0, 260.5);
+        let text = std::fs::read_to_string(&top).unwrap();
+        assert_eq!(text.matches("// svboard: place w0").count(), 1, "{text}");
+        assert!(text.contains("// svboard: place w0 0 260.5"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_move_with_no_known_source_says_so_and_writes_nothing() {
+        let dir =
+            std::env::temp_dir().join(format!("svboard_drag_nowriter_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let top = dir.join("top.sv");
+        std::fs::write(
+            &top,
+            "module worker(input a, output y);\n  assign y = a;\nendmodule\n\n\
+             module top(input clk, output q);\n  worker w0 (.a(clk), .y(q));\nendmodule\n",
+        )
+        .unwrap();
+        let top_s = top.to_string_lossy().to_string();
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        assert!(
+            a.load_files(std::slice::from_ref(&top_s), &top_s),
+            "{}",
+            a.status
+        );
+        // No index entry: svboard cannot know which file instantiates `top`.
+        let sid = a.sim.scopes.iter().position(|s| s.name == "w0").unwrap();
+        a.commit_chip_move(sid, 40.0, 10.0);
+        assert!(
+            a.status.contains("not a module I know a file for"),
+            "{}",
+            a.status
+        );
+        let text = std::fs::read_to_string(&top).unwrap();
+        assert!(!text.contains("svboard: place"), "{text}");
+        assert!(a.params.place.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_theme_flip_re_colors_the_labels_it_had_laid_out_in_the_old_theme() {
+        // A pill's laid-out text is kept across frames by the placement cache, and a
+        // galley bakes its color into its glyph mesh. When that color was the theme's,
+        // switching dark -> light repainted the cached near-white labels onto white
+        // pills — labels the user could not see at all.
+        let (mut a, dir) = labelled_leaf_project("themeflip");
+        let ctx = Context::default();
+        a.th = Theme::dark();
+        a.th.apply(&ctx);
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
+        paint_only_board(&mut a, &ctx, view); // lays the pills out, and caches them
+        a.th = Theme::light(); // the flip, with the cache untouched
+        a.th.apply(&ctx);
+        let out = paint_only_board(&mut a, &ctx, view);
+        let painted = drawn_text_colors(&out);
+        assert!(!painted.is_empty(), "the board writes labels");
+        let dark = Theme::dark();
+        for stale in [dark.text, dark.in_text, dark.out_text, dark.box_label] {
+            assert!(
+                !painted.contains(&stale),
+                "a label kept the dark theme's color {stale:?} after the flip: {painted:?}"
+            );
+        }
+        let light = Theme::light();
+        assert!(
+            painted.contains(&light.in_text) || painted.contains(&light.out_text),
+            "the flipped board paints port labels in the light theme's colors: {painted:?}"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -22702,6 +23013,53 @@ b11111111 \"
             "the base you work in is kept for the next session: {saved}"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The SIGNALS IN SCOPE list is part of the Inspector too: a row is a
+    /// read-out, and the base is one decision shared by the read-out, the edit
+    /// box and the wave rows. Picking hex re-courses every row in the list —
+    /// it used to stay in decimal whatever the panel was set to — and `auto`
+    /// keeps its per-value guess.
+    #[test]
+    fn a_base_picked_in_the_inspector_recourses_the_signals_in_scope() {
+        let (mut a, _dir) = design_for_values("inspscope");
+        let sid = a.sim.sigs.iter().position(|s| s.name == "q").unwrap();
+        a.sim.set_val(
+            &Loc {
+                sig: sid,
+                path: vec![],
+                lo: 0,
+                w: 8,
+            },
+            Val::from_i128(10, 8),
+        );
+        // no selection: the only place `8'h0a` can come from is the list itself
+        a.selected = None;
+        a.sel_name.clear();
+        let ctx = Context::default();
+        let frame = |a: &mut App, fmt: waves::Fmt| -> Vec<String> {
+            a.insp_fmt = fmt;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 460.0))),
+                    events: vec![],
+                    ..Default::default()
+                },
+                |ui| a.inspector(ui),
+            );
+            out.textures_delta.clear();
+            words(&out)
+        };
+        let hex = frame(&mut a, waves::Fmt::Hex);
+        assert!(
+            hex.iter().any(|s| s == "q = 8'h0a"),
+            "the base follows the list, not just the read-out: {hex:?}"
+        );
+        let auto = frame(&mut a, waves::Fmt::Auto);
+        assert!(
+            auto.iter().any(|s| s == "q = 10"),
+            "auto reads a small counter in decimal again: {auto:?}"
+        );
     }
 
     /// What is typed in the Inspector's box is written the way an assignment
@@ -24021,7 +24379,7 @@ b11111111 \"
 
     #[test]
     fn a_split_view_gives_the_board_its_half_of_the_centre() {
-        let (mut a, dir, ps) = design_with_a_buffer("splitview");
+        let (mut a, dir, _ps) = design_with_a_buffer("splitview");
         let ctx = Context::default();
         let run = |a: &mut App| -> egui::FullOutput {
             let mut out = ctx.run_ui(
@@ -25291,7 +25649,7 @@ mod wave_panel_tests {
         let names: Vec<String> = app.watches.iter().map(|t| t.name.clone()).collect();
         assert_eq!(names, vec!["top.q", "top.clk"]);
         // the painted order follows the list: first row is the first name
-        let (out, geo) = painted(&mut app, 900.0, 200.0);
+        let (_out, geo) = painted(&mut app, 900.0, 200.0);
         assert_eq!(geo.rows.len(), 2);
         assert!(geo.rows[0].min.y < geo.rows[1].min.y);
     }
@@ -25470,8 +25828,6 @@ mod wave_panel_tests {
             Some(waves::Level::Unknown),
             "a net driven by `1'bx` must read as unknown, not low"
         );
-        let (out, _) = painted(&mut app, 900.0, 200.0);
-        let w = words(&out);
         let (out, _) = painted(&mut app, 900.0, 200.0);
         let w = words(&out);
         assert!(

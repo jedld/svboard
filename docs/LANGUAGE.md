@@ -93,8 +93,10 @@ hold still, identifies itself — or after 1,024 passes. This
 is not an event scheduler and does not model intermediate glitches.
 Elaboration warnings flag the delays that are not scheduled (a level-sensitive
 process, a loop body, a module with no time unit), X/Z literals where they are
-not modelled, and inout ports the parser encounters; they do not cover every
-unsupported timing or four-state construct.
+not modelled, inout ports the parser encounters, and continuous assignments
+whose value is wider than the net it drives (a truncation that answers a
+constant 0 and otherwise looks like a broken simulator); they do not cover
+every unsupported timing or four-state construct.
 Manual, automatic, background, and Python clock steps use the selected clock
 rate for the same simulation time: each half-step advances by half a period.
 The cycle counter increments on rising edges, including when paused at the high

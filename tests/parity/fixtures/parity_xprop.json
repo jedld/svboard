@@ -3,7 +3,10 @@
   "id": "parity_xprop",
   "tier": "extended",
   "clocked": true,
-  "description": "Four-state semantics measured against Icarus: how x and z propagate through arithmetic, bitwise, reduction, equality (== and ===), shifts (including a shift by an unknown amount), ternary predicates (unknown predicate with differing branches against identical ones), concatenation, part selects and an indexed part select that runs past the end of a vector; how parallel continuous drivers resolve (matching bits, contention, z against a value, and both drivers z); and what an undriven wire, an unassigned register and an unwritten memory element read as. Nothing here is a declared unknown allowance: x and z are values the two engines are required to agree on bit for bit.",
+  "description": "Four-state semantics measured against Icarus: how x and z propagate through arithmetic, bitwise, reduction, equality (== and ===), shifts (including a shift by an unknown amount), ternary predicates (unknown predicate with differing branches against identical ones), concatenation, part selects and an indexed part select that runs past the end of a vector; how parallel continuous drivers resolve (matching bits, contention, z against a value, and both drivers z); and what an undriven wire, an unassigned register and an unwritten memory element read as. Nothing here is a declared unknown allowance: x and z are values the two engines are required to agree on bit for bit. `o_shl = xa << 2` is deliberately a 4-bit output fed by a 6-bit value: both engines drop the top two bits and agree, and svboard's truncation lint names it, which is the one warning this fixture carries.",
+  "expected_warnings": [
+    "parity_xprop: assign to 'o_shl' is 4 bit(s), but this value needs 6 — the top 2 are dropped"
+  ],
   "top": "parity_xprop",
   "files": [
     "tests/parity/duts/parity_xprop.sv"

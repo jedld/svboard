@@ -43,8 +43,8 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Mutex,
+        atomic::{AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -1224,10 +1224,15 @@ pub enum Status {
 #[derive(Debug)]
 pub struct Report {
     pub id: String,
+    // Recorded with the verdict for the run log; `line()` prints the summary.
+    #[allow(dead_code)]
     pub tier: String,
     pub status: Status,
     pub detail: Option<String>,
+    // Same: counted and timed for the record, summarised away in `line()`.
+    #[allow(dead_code)]
     pub observations: usize,
+    #[allow(dead_code)]
     pub elapsed_ms: u128,
     pub unknown_notes: Vec<String>,
     pub artifact: Option<PathBuf>,
@@ -1265,7 +1270,7 @@ fn failure_dir(id: &str) -> PathBuf {
 /// Never downgrades a mismatch into a pass; honors `expected_fail`.
 pub fn run_fixture(f: &Fixture) -> Report {
     let start = Instant::now();
-    let mut report = |status, detail: Option<String>, observations, artifact| Report {
+    let report = |status, detail: Option<String>, observations, artifact| Report {
         id: f.id.clone(),
         tier: f.tier.clone(),
         status,
@@ -2094,7 +2099,6 @@ mod tests {
         // scheduling, not semantics.  The check is structural, so it costs no
         // simulation time and runs over many seeds.
         let dir = std::env::temp_dir().join(format!("svboard-rnd-struct-{}", std::process::id()));
-        let state = ["q_reg", "q_en", "scat", "js", "js_q", "mq", "mem"];
         for seed in 0..120u64 {
             let (g, _f) = generate_random(&dir, seed, 5).expect("generation");
             let src = std::fs::read_to_string(&g.source_path).unwrap();

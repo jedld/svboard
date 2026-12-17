@@ -65,6 +65,25 @@ app which pins it detected and at which level, and `sb.apply_reset()` holds them
   across the trace with the bit count, once per net, on its longest run. Hovering a
   trace gives the range too — `net — dout [7:0] · 8 bits`.
 
+## Moving a chip by hand
+The auto-layout is a suggestion you are allowed to overrule. **Click a chip's body
+and drag** — the chip rides under the pointer as an outline, its wires follow on
+release, and where it landed is written into the source as a comment:
+
+```verilog
+// svboard: place f0 120 -40
+module counter(input clk, output [3:0] q);
+```
+
+The comment sits above the header of the module that *instantiates* the chip, names
+the instance, and gives the offset in board units from wherever the auto-layout put
+it. It is yours to edit: move or retype the line, save, and the board obeys; drag
+again and the same line is rewritten, never piled up. A directive belongs to the
+header its comment block sits directly above, so a note buried in a module body
+claims nothing. Nesting is included — a chip moved inside a scope takes its whole
+subtree with it. `board.dragToMove` off (or a drag that starts on a port pin, or on
+the top-level frame) keeps the old habit where every drag pans the board.
+
 ## Waveform inspector
 
 Signals reach the panel from the inspector (**+ Add to waveforms**, or
@@ -300,6 +319,11 @@ Leaf modules show their internal logic as a schematic using standard (IEEE disti
 AND, OR, XOR, NAND, NOR, XNOR, NOT (bubbles for inversion), multiplexers (from `if`/`case`/`?:`),
 D flip-flops with clock notch (and async reset pins) for `always_ff`, and boxes for arithmetic,
 comparison and shift operators. Wires are coloured by live value, and wide buses show their value.
+Bus shaping gets symbols that say what it does: `{a, b, 2'b01}` is a join funnel whose input
+pins name the output bits each carries (`[7:4]`, `[3:2]`, `[1:0]`), replication is the same
+funnel with the copy count inside (`×4`), and a bit slice is a small funnel wearing its whole
+window (`[7:4]`, `[5+:3]`). A part whose width the source does not write down is labelled with
+its spelling — a range guessed from a width nobody declared would be worse than no range.
 Zoom in (or focus a module) to read it; symbols are hidden when zoomed far out. Toggle it in
 **Settings → show internal logic gates**. Schematics with more than 160 nodes use labeled
 one summary box per driven signal — each named for the signal it drives, and hovering one says how many gates, operations and registers are folded inside — connected to their source signals rather than individual

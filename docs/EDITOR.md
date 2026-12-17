@@ -94,6 +94,8 @@ simply stays plain — no mark claims a verdict git never gave.
 | Ctrl+Click a name | follow it to its **declaration** (module, signal, port, parameter, function) |
 | F12 | follow the declaration of the name the caret is in |
 | Ctrl+/ | toggle line comment (`//` or `#`) |
+| Ctrl+Space | completion list on demand; it also appears on its own once two letters are typed (Verilog) |
+| Enter / Tab (list open) | accept the highlighted completion; ↑ ↓ pick, Esc closes |
 | Right-click the text | **Cut / Copy / Paste**, Select All, Find, Replace, Toggle Comment, Go to Definition |
 | Double-click a word | select the word — and mark every other place it occurs |
 | Tab / Shift+Tab | indent / outdent (multi-line aware) |
@@ -102,6 +104,23 @@ simply stays plain — no mark claims a verdict git never gave.
 | Ctrl+X / Ctrl+C / Ctrl+V | cut / copy / paste the selected Explorer rows (when nothing has the keyboard) |
 | Ctrl+Click / Shift+Click a tree row | add that row to the selection / take it and every row between it and the first click |
 | Ctrl+A (nothing focused) | select every row the Explorer is showing |
+
+### Completion (Verilog)
+
+No language server, no network — completion reads the same declaration index that
+Ctrl+Click follows. Once you type two letters a list appears under the caret
+(`editor.intellisense`, default on); **Ctrl+Space** asks for it at any point,
+including when no word is under the caret yet. It offers the language's keywords,
+the names in the buffer, and the modules and declarations of the project. A
+**module** completes to a whole instantiation, `counter inst ()` with the instance
+name selected so the next keystrokes rename it. Inside an instantiation's
+connection list — `DFlipFlop ff0 (.` — it offers that module's **ports and
+parameters that you have not connected yet**, each inserting `.name()` with the
+caret between the parens. A module header's own port list and a hierarchical name
+(`dut.q`) are deliberately left alone: the first is not a connection, and honestly
+completing the second means understanding the object before the dot.
+Enter or Tab accepts, ↑ ↓ pick, hover follows the pointer, Esc closes and stays
+closed until you change the question or press Ctrl+Space again.
 | Delete (nothing focused) | delete the selected rows — the tree asks first |
 | Drag tree rows onto a folder | move them there (hold Ctrl while dropping to copy instead) |
 | Drag an editor tab | reorder it in the strip, or drop it into the other pane |

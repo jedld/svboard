@@ -5,9 +5,9 @@ Drive the same engine from Python. Sample scripts live in [examples/python/](../
 Any `.py` file can drive the circuit while you watch it on the board. In the GUI:
 **🐍 New testbench** (creates a template) → edit in the Source view → **▶ Run (Ctrl+R)**.
 Output appears in the **Testbench console** tab of the bottom dock; pass/fail is shown in
-the status bar. Running a bench leaves the middle of the window alone — the editor you
-were holding stays held, and the board is **Alt+B** away if watching it is what you want.
-Watched signals still go to the waveforms.
+the status bar. By default a run leaves the middle of the window alone (the board is
+**Alt+B** away); a script can also take the centre with `view("both")` or float the
+board with `board_window(True)`. Watched signals still go to the waveforms.
 
 **Simulate → Run Testbench** (or ▶ when no `.py` tab is open) runs *this design's* bench, so the
 button always has something to run: the Explorer's Python icon group first, then `<top>_tb.py`,
@@ -19,22 +19,30 @@ it — the Console says that it created the file.
 ```python
 import svboard as sb
 dut = sb.dut                      # top module of the loaded design
+sb.view("both")                   # script beside the live board
+# sb.board_window(True)           # or float the board in its own window
 sb.apply_reset()                  # holds every pin the app reads as a reset
 sb.reset_pins()                     # what it detected, and at which level
 for i in range(10):
     sb.step()                     # one clock cycle
     sb.check(dut.count.value == i + 1, "count")
 dut.u_alu.y.watch()               # reach into children, add to waveforms
+dut.count[3].select()             # probe one bit on the board / Inspector
+snap = sb.state()                  # checkpoint storage
+# ... later ...
+sb.restore(snap)
 ```
 
 API summary (full docs in [python/svboard.py](../python/svboard.py)):
 
 | Area | Calls |
 |---|---|
-| Signals | `dut.name`, `dut.child.name`, `dut["g_row[0]"]`, `dut.mem[i]`; `.value` (get/set), `.signed`, `.width`, `.watch()` |
-| Time | `step(n)`, `half(n)`, `run_until(cond, max)`, `wait_until`, `apply_reset(signal=, cycles=, active_low=)`, `reset_pins()`, `sim_reset()`, `cycle`, `time_ns` |
+| Signals | `dut.name`, `dut.child.name`, `dut["g_row[0]"]`, `dut.mem[i]`, `dut.q[3]`, `dut.q[7:4]`; `.value` (get/set), `.signed`, `.width`, `.watch()` / `.unwatch()`, `.select()` |
+| Time | `step(n)`, `half(n)`, `run()` / `pause()`, `run_to(t)`, `rate(mhz)`, `run_until(cond, max)`, `wait_until`, `apply_reset(signal=, cycles=, active_low=)`, `reset_pins()`, `sim_reset()`, `cycle`, `time_ns` |
+| View | `view("board"\|"source"\|"both")`, `board_window(True/False)` |
+| State | `state()`, `restore(doc)`, `save_state(path)`, `load_state(path)` |
 | Checks | `check(cond, msg)`, `expect(sig, val)`, `fail(msg)`, `log(...)`; `print()` goes to the Console |
-| Lookup | `signals(glob)`, `find(path)`, `watch(...)` |
+| Lookup | `signals(glob)`, `find(path)`, `watch(...)`, `unwatch(...)`, `select(...)` |
 
 Headless (CI) mode: `svboard --run tb.py design.f` prints the output and exits
 non-zero if any check fails. Use `cargo build --release` for long testbenches

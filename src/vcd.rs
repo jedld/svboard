@@ -190,7 +190,7 @@ impl<W: Write> Dump<W> {
     /// elaboration order. Signals are declared per scope because VCD's scope
     /// nesting is what lets a viewer show a hierarchy at all.
     pub fn begin(
-        mut w: W,
+        w: W,
         sim: &Sim,
         unit_fs: i64,
         include: &dyn Fn(usize, usize) -> bool,
@@ -1227,7 +1227,7 @@ mod tests {
 
     #[test]
     fn four_state_reaches_the_file_as_four_state() {
-        let mut sim = sim_of(
+        let sim = sim_of(
             "module t(input clk); wire f; assign f = 1'bz; wire u; assign u = 1'bx; \\
              reg [3:0] n; always @(posedge clk) n <= n; endmodule",
             "t",
@@ -1320,7 +1320,7 @@ mod tests {
 
     #[test]
     fn nested_instances_nest_in_the_header() {
-        let mut sim = sim_of(
+        let sim = sim_of(
             "module sub(input clk, output reg [1:0] q); always @(posedge clk) q <= q + 2'h1; \\
              endmodule \\
              module top(input clk); wire [1:0] bus; sub u_a(.clk(clk), .q(bus)); endmodule",
@@ -1720,7 +1720,7 @@ b0000 "
 
     #[test]
     fn a_signal_that_is_not_declared_is_not_written() {
-        let mut sim = sim_of(COUNTER, "cnt");
+        let sim = sim_of(COUNTER, "cnt");
         let q = sim.scopes[sim.top].signals.get("q").copied().expect("q");
         let clk = sim.scopes[sim.top]
             .signals

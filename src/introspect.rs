@@ -90,7 +90,6 @@ pub fn elaborate(
 pub struct Probe {
     pub name: String,
     pub radix: char,
-    pub scope: usize,
     pub sig: usize,
 }
 
@@ -113,12 +112,7 @@ pub fn resolve_probes(sim: &Sim, specs: &[String]) -> Result<Vec<Probe>, String>
             None => (spec.clone(), 'h'),
         };
         match vcd::resolve(sim, &name) {
-            vcd::Found::One(scope, sig) => out.push(Probe {
-                name,
-                radix,
-                scope,
-                sig,
-            }),
+            vcd::Found::One(_scope, sig) => out.push(Probe { name, radix, sig }),
             vcd::Found::Many(cands) => {
                 return Err(format!(
                     "--probe {name:?}: the name lives in several scopes; one of these:\n  {}",

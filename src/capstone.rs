@@ -121,6 +121,8 @@ pub struct CapFixture {
     pub oracle_skip: Option<String>,
     pub tier: String,
     pub tags: Vec<String>,
+    // Declared by the fixture manifest; the fixture-parsing test checks it.
+    #[allow(dead_code)]
     pub profile: Vec<String>,
     pub expected_warnings: Vec<String>,
     pub parser_errors: Vec<String>,
@@ -140,6 +142,8 @@ pub struct CapFixture {
 pub struct CommitAssert {
     pub data: u64,
     pub addr: Option<u64>,
+    // The fixture author's explanation, parsed with the assertion.
+    #[allow(dead_code)]
     pub note: Option<String>,
 }
 
@@ -456,7 +460,7 @@ pub fn load_cap_fixture(path: &Path) -> Result<CapFixture, String> {
     if timeout_cycles <= reset_cycles {
         return Err(format!("{id}: timeout_cycles must exceed reset_cycles"));
     }
-    let mut width_seen = |name: &str, width: usize, key: &str| -> Result<(), String> {
+    let width_seen = |name: &str, width: usize, key: &str| -> Result<(), String> {
         if width == 0 || width > 1024 {
             return Err(format!(
                 "{id}: {key} {name:?} width {width} out of range 1..=1024"
@@ -1757,6 +1761,8 @@ fn compare_ram(observed: &[(usize, u64)], oracle: &[(usize, u64)]) -> (Option<St
 #[derive(Debug)]
 pub struct CapReport {
     pub id: String,
+    // Recorded with the verdict for the run log; `line()` prints the summary.
+    #[allow(dead_code)]
     pub tier: String,
     pub parity: Status,
     pub parity_detail: Option<String>,
@@ -2444,8 +2450,7 @@ pub fn cap_cli(args: &[String]) -> i32 {
     } else {
         ph::run_indexed_parallel(fixtures.len(), jobs, |i| run_cap_fixture(&fixtures[i]))
     };
-    for (f, r) in fixtures.iter().zip(reports) {
-        let r = r;
+    for r in reports {
         println!("{}", r.line());
         if !r.config.is_empty() {
             println!("  config | {r} (identical in both engines)", r = r.config);
@@ -2530,23 +2535,36 @@ pub fn run_image_oracle(root: &Path) -> (Status, Option<String>) {
             Status::Pass,
             Some(String::from_utf8_lossy(&o.stdout).trim().to_string()),
         ),
-        Ok(o) if o.status.code() == Some(3) => (
-            Status::Skip,
-            Some(String::from_utf8_lossy(&o.stdout).trim().to_string()),
-        ),
-        Ok(o) => (
-            Status::Fail,
-            Some(format!(
-                "exit {}\n{}",
-                o.status,
-                String::from_utf8_lossy(&o.stdout).trim()
-            )),
-        ),
+        Ok(o) if o.status.code() == Some(3) => (Status::Skip, Some(harness_output(&o))),
+        Ok(o) => (Status::Fail, Some(harness_output(&o))),
         Err(e) => (
             Status::Fail,
             Some(format!("cannot run verify_image.py: {e}")),
         ),
     }
+}
+
+/// Everything a harness run printed, both channels. The CI failure that
+/// started this showed an exit code and nothing else: a Python traceback
+/// goes to **stderr**, and the old detail kept only stdout — a red job
+/// with no log is the one failure mode you cannot debug.
+fn harness_output(o: &std::process::Output) -> String {
+    let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+    let exit = o.status;
+    let mut s = format!("exit {exit}");
+    if !out.is_empty() {
+        s.push_str("\nstdout:\n");
+        s.push_str(&out);
+    }
+    if !err.is_empty() {
+        s.push_str("\nstderr:\n");
+        s.push_str(&err);
+    }
+    if out.is_empty() && err.is_empty() {
+        s.push_str(" — the harness printed nothing on either channel");
+    }
+    s
 }
 
 // ---------------------------------------------------------------- tests

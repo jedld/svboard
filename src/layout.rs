@@ -472,7 +472,7 @@ const GATE_PAD: f32 = 12.0;
 const MAX_LANES: usize = 24;
 
 /// User-adjustable spacing, in board units.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Params {
     /// Minimum space between neighbouring chips.
     pub gap: f32,
@@ -507,6 +507,13 @@ pub struct Params {
     /// arcs) instead of the gate/mux schematic. Off keeps the circuit view. Detection
     /// still runs either way — the toggle only picks which picture is laid out and painted.
     pub state_diagram: bool,
+    /// Where the reader told a chip to sit, on top of the automatic grid:
+    /// module → instance name → (dx, dy) in world units, added to the position
+    /// the grid hands that child. The board aims at a shape, but the person
+    /// reading the design knows which counter belongs beside which mux. The
+    /// map is read back out of the source itself — see `place_directives` —
+    /// so dragging a chip and editing the comment are the same edit.
+    pub place: PlaceMap,
 }
 
 impl Default for Params {
@@ -521,8 +528,127 @@ impl Default for Params {
             inner_pad: GATE_PAD,
             aspect: 1.4,
             state_diagram: true,
+            place: PlaceMap::new(),
         }
     }
+}
+
+/// Per-instance placement overrides: module (the scope that *contains* the
+/// instance) → instance name → (dx, dy) offset added to the grid position.
+pub type PlaceMap = HashMap<String, HashMap<String, (f32, f32)>>;
+
+/// The module name a line of source declares, when it is a `module <name>` header.
+fn module_header_name(line: &str) -> Option<&str> {
+    let t = line.trim_start();
+    let rest = t
+        .strip_prefix("module")
+        .filter(|r| r.starts_with(char::is_whitespace))?;
+    let name = rest.trim_start();
+    // `module top;`, `module top(`, `module top #(` — the identifier ends
+    // where the identifier characters do.
+    let end = name
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(name.len());
+    let name = &name[..end];
+    if name.is_empty() || !name.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+        return None; // `module;`, `module 3bad` — not a header we can name
+    }
+    Some(name)
+}
+
+/// One placement line: `// svboard: place f0 120 -40`. The numbers are whole
+/// world units; the instance is named inside the module whose header the
+/// comment block sits above.
+fn place_directive(line: &str) -> Option<(String, (f32, f32))> {
+    let t = line.trim();
+    let rest = t.strip_prefix("//")?.trim();
+    let rest = rest.strip_prefix("svboard:")?.trim();
+    let rest = rest.strip_prefix("place")?.trim();
+    let mut it = rest.split_whitespace();
+    let inst = it.next()?;
+    let dx: f32 = it.next()?.parse().ok()?;
+    let dy: f32 = it.next()?.parse().ok()?;
+    Some((inst.to_string(), (dx, dy)))
+}
+
+/// Read every placement override a source file declares: the `// svboard: place`
+/// lines a person (or a drag on the board) writes above a module header. A
+/// directive belongs to the next header it precedes with only comments and
+/// blank lines between, so a directive buried in the middle of a module does
+/// not silently claim the next module in the file.
+pub fn place_directives(text: &str) -> PlaceMap {
+    let mut map = PlaceMap::new();
+    let mut pending: Vec<(String, (f32, f32))> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(d) = place_directive(t) {
+            pending.push(d);
+            continue;
+        }
+        if t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') {
+            continue; // an ordinary comment does not break a directive block
+        }
+        match module_header_name(t) {
+            Some(name) if !pending.is_empty() => {
+                let m = map.entry(name.to_string()).or_default();
+                for (inst, d) in pending.drain(..) {
+                    m.insert(inst, d);
+                }
+            }
+            Some(_) => {}
+            None => pending.clear(), // it must actually sit above the header
+        }
+    }
+    map
+}
+
+/// Render an offset the way a person would type it: `120`, not `120.0`.
+fn place_num(v: f32) -> String {
+    if v.fract() == 0.0 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+/// Write a placement override into the source: update the existing
+/// `// svboard: place <inst> …` line above `module <module>`, or add one to
+/// that comment block. Returns None when this text does not declare the
+/// module — the caller found the file by the index, so saying so beats
+/// writing a directive onto the wrong design.
+pub fn place_edit(text: &str, module: &str, inst: &str, dx: f32, dy: f32) -> Option<String> {
+    let mut lines: Vec<String> = text.split('\n').map(String::from).collect();
+    let h = (0..lines.len()).find(|&i| module_header_name(lines[i].trim()) == Some(module))?;
+    let line = format!(
+        "// svboard: place {inst} {} {}",
+        place_num(dx),
+        place_num(dy)
+    );
+    // Walk back over the comment/blank block directly above the header: an
+    // override for this instance already there is rewritten, not duplicated.
+    let mut i = h;
+    while i > 0 {
+        let prev = lines[i - 1].trim_end();
+        let t = prev.trim();
+        if !(t.is_empty() || t.starts_with("//") || t.starts_with("/*")) {
+            break;
+        }
+        if place_directive(t).is_some_and(|(n, _)| n == inst) {
+            let indent = &prev[..prev.len() - prev.trim_start().len()];
+            lines[i - 1] = format!("{indent}{line}");
+            return Some(lines.join("\n"));
+        }
+        i -= 1;
+    }
+    let indent: String = lines[h]
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    lines.insert(h, format!("{indent}{line}"));
+    Some(lines.join("\n"))
 }
 
 /// Number of distinct nets that may need a routing lane next to this scope.
@@ -1362,10 +1488,20 @@ fn place(sim: &Sim, sid: usize, x: f32, y: f32, lay: &mut Layout, depth: usize, 
     let (_cols, col_w, row_h) = grid_dims(&sizes, &cl, n);
     let inner_x = x + gx.max(edge);
     let inner_y = y + HEADER + 16.0;
+    let over = p.place.get(sim.scopes[sid].module.as_str());
     for (i, &kid) in kids.iter().enumerate() {
         let (r, col) = cl[i];
-        let cx = inner_x + col_w[..col].iter().sum::<f32>() + gx * col as f32;
-        let cy = inner_y + row_h[..r].iter().sum::<f32>() + p.gap * r as f32;
+        let mut cx = inner_x + col_w[..col].iter().sum::<f32>() + gx * col as f32;
+        let mut cy = inner_y + row_h[..r].iter().sum::<f32>() + p.gap * r as f32;
+        // The reader's word beats the grid: the whole subtree moves with the
+        // chip, and the router — which reads the rects that actually landed —
+        // re-lays the wires around the new position.
+        if let Some(m) = over
+            && let Some(&(dx, dy)) = m.get(sim.scopes[kid].name.as_str())
+        {
+            cx += dx;
+            cy += dy;
+        }
         place(sim, kid, cx, cy, lay, depth + 1, p);
     }
 }
@@ -1876,7 +2012,7 @@ fn wires(sim: &Sim, lay: &mut Layout, p: &Params) {
         let parent_ports: Vec<(usize, &str, &str)> = sim.scopes[parent]
             .ports
             .iter()
-            .map(|(n, s, d)| (lay.port_idx[&(parent, n.clone())], n.as_str(), d.as_str()))
+            .map(|(n, _, d)| (lay.port_idx[&(parent, n.clone())], n.as_str(), d.as_str()))
             .collect();
         let mut local_groups: Vec<(String, Loc, Vec<usize>, Vec<usize>)> = groups.clone();
         let n_lanes = local_groups.len().max(1);
@@ -2915,6 +3051,107 @@ mod tests {
         sim.build("top");
         let lay = build_layout(&sim, p);
         (sim, lay)
+    }
+
+    /// The source comment is the venue: a `// svboard: place` line above a module
+    /// header is an override the reader can write by hand, and the layout engine
+    /// has to read it exactly as written.
+    #[test]
+    fn a_place_directive_above_a_header_names_an_override() {
+        let src = "// a hand-written note first\n\
+                   // svboard: place u 120 -40\n\
+                   module top;\n  leaf u();\nendmodule\n";
+        let m = place_directives(src);
+        assert_eq!(m["top"]["u"], (120.0, -40.0));
+        // A header with no space before `(` — the common ANSI shape — is still
+        // a header: the name ends where identifier characters end, not at the
+        // next whitespace.
+        let ansi = "// svboard: place u 3 4\n\
+                    module top(input a, output b);\n  leaf u();\nendmodule\n";
+        assert_eq!(place_directives(ansi)["top"]["u"], (3.0, 4.0));
+    }
+
+    /// A directive buried in a module body must not silently claim the *next*
+    /// module in the file — only a block directly above a header counts.
+    #[test]
+    fn a_directive_only_belongs_to_the_header_it_sits_above() {
+        let src = "module a;\n  // svboard: place x 10 20\nendmodule\n\
+                   module b;\nendmodule\n";
+        let m = place_directives(src);
+        assert!(m.is_empty(), "the stray directive claims nothing: {m:?}");
+    }
+
+    /// The board writes the same comment the person could have typed: an update
+    /// rewrites the existing line for that instance instead of stacking a second
+    /// one, and the rest of the header's comment block is left alone.
+    #[test]
+    fn place_edit_writes_then_rewrites_one_line() {
+        let src = "// the counter board\nmodule top;\n  leaf u();\nendmodule\n";
+        let one = place_edit(src, "top", "u", 120.0, -40.0).expect("top is declared here");
+        assert_eq!(
+            one.matches("// svboard: place u").count(),
+            1,
+            "one directive: {one}"
+        );
+        assert!(one.contains("// the counter board"), "the note survives");
+        assert!(
+            one.find("// the counter board").unwrap() < one.find("// svboard: place u").unwrap()
+        );
+        let two = place_edit(&one, "top", "u", 0.0, 260.5).expect("still top");
+        assert_eq!(
+            two.matches("// svboard: place u").count(),
+            1,
+            "the same line is rewritten, not stacked"
+        );
+        assert!(two.contains("place u 0 260.5"), "{two}");
+        assert_eq!(
+            place_edit(src, "nope", "u", 1.0, 1.0),
+            None,
+            "not this file's module"
+        );
+        // and what the edit writes is exactly what the reader reads back
+        assert_eq!(place_directives(&two)["top"]["u"], (0.0, 260.5));
+    }
+
+    /// The override lands where it says: the chip — and only that chip's
+    /// subtree — moves by the offset, and the wires are laid again for the
+    /// position that actually resulted, not the one the grid asked for.
+    #[test]
+    fn the_place_offset_moves_the_chip_and_the_wires_follow() {
+        let design = Parser::new(lexer::tokenize(CHAIN), "t.sv").parse_design();
+        let mut sim = Sim::new(design);
+        sim.build("simple_logic_unit");
+        let plain = build_layout(&sim, &Params::default());
+        let mut p = Params::default();
+        p.place
+            .entry("simple_logic_unit".into())
+            .or_default()
+            .insert("local_mux".into(), (60.0, 180.0));
+        let moved = build_layout(&sim, &p);
+        let at = |lay: &Layout, name: &str| {
+            lay.boxes
+                .iter()
+                .find(|b| b.label == name)
+                .map(|b| b.rect)
+                .expect(name)
+        };
+        for name in ["local_and", "local_or"] {
+            assert_eq!(
+                at(&plain, name),
+                at(&moved, name),
+                "{name} did not ask to move"
+            );
+        }
+        let (a, b) = (at(&plain, "local_mux"), at(&moved, "local_mux"));
+        assert_eq!(
+            [b[0] - a[0], b[1] - a[1]],
+            [60.0, 180.0],
+            "moved by the directive"
+        );
+        assert!(!plain.wires.is_empty() && !moved.wires.is_empty());
+        // every net still reaches its pins: the same wire count means the router
+        // re-ran over the new geometry rather than dropping the moved chip
+        assert_eq!(plain.wires.len(), moved.wires.len());
     }
 
     /// The teaching design in `ai362/crash_course/simple_logic_unit.sv`: three

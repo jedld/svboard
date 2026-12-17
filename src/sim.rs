@@ -656,7 +656,7 @@ fn bitset_next(bits: &[u64], from: usize, n: usize) -> Option<usize> {
     while i < n {
         let word = i / 64;
         let bit = i % 64;
-        let mut w = bits.get(word).copied().unwrap_or(0) >> bit;
+        let w = bits.get(word).copied().unwrap_or(0) >> bit;
         if w != 0 {
             let at = i + w.trailing_zeros() as usize;
             return if at < n { Some(at) } else { None };
@@ -2345,10 +2345,111 @@ impl Sim {
         }
     }
 
+    /// How many bits a continuous-assign right-hand side can actually need: the
+    /// widest place a non-zero (or unknown) bit of its result can land. Unsized
+    /// literals are 32 bits to the compiler but only as wide as their value to a
+    /// reader, so `assign flag = 1;` stays quiet, while `a << 1` counts the bit it
+    /// pushes out. `None` means "cannot say here" — function results, struct
+    /// fields, array elements — and silence beats a guess.
+    fn rhs_need(sigs: &[Sig], e: &Expr) -> Option<usize> {
+        use crate::ast::BinOp::*;
+        use crate::ast::Expr as E;
+        use crate::ast::UnOp::*;
+        let bitlen = |n: i128| -> usize {
+            let u = n.unsigned_abs();
+            if u == 0 {
+                0
+            } else {
+                128 - u.leading_zeros() as usize
+            }
+        };
+        let lit = |x: &Expr| -> Option<i128> {
+            match x {
+                E::Lit(v) if !v.has_unknown() => Some(v.to_int()),
+                E::Num(s) => s.parse::<i128>().ok(),
+                _ => None,
+            }
+        };
+        let need = |x: &Expr| Self::rhs_need(sigs, x);
+        Some(match e {
+            E::Sig(s) => sigs[*s].w,
+            E::Lit(v) => v
+                .bits
+                .iter()
+                .rposition(|b| *b != Bit::Zero)
+                .map_or(0, |i| i + 1),
+            E::SizedNum(w, _) => *w,
+            E::Num(s) => bitlen(s.parse::<i128>().ok()?),
+            E::Str(s) => 8 * s.chars().count(),
+            E::Range(_, msb, lsb) => (lit(msb)? - lit(lsb)?).abs() as usize + 1,
+            // Part fields are (base, offset/msb, WIDTH, down). Width must be a
+            // constant to say anything honest: a non-constant width is silent,
+            // not a guess (the wrong-field read here once invented a 41-bit
+            // need out of three part-select offsets).
+            E::Part(_, _, w, _) => lit(w).filter(|v| *v >= 0)? as usize,
+            E::Concat(v) => v.iter().try_fold(0usize, |acc, p| Some(acc + need(p)?))?,
+            E::Repeat(x, n) => lit(n).unwrap_or(1).clamp(0, 1024) as usize * need(x)?,
+            E::Unary(op, x) => {
+                if matches!(*op, "&" | "|" | "^" | "~&" | "~|" | "~^" | "!") {
+                    1
+                } else {
+                    need(x)?
+                }
+            }
+            E::UnOp(u, x) => {
+                if matches!(
+                    u,
+                    LogNot | RedAnd | RedOr | RedXor | RedNand | RedNor | RedXnor
+                ) {
+                    1
+                } else {
+                    need(x)?
+                }
+            }
+            E::Bin(op, a, b) => {
+                let k = || (lit(b).unwrap_or(0).clamp(0, 256)) as usize;
+                match *op {
+                    "<<" | "<<<" | ">>>" | ">>" => {
+                        if op.starts_with("<<") {
+                            need(a)? + k()
+                        } else {
+                            need(a)?.saturating_sub(k())
+                        }
+                    }
+                    "<" | "<=" | ">" | ">=" | "==" | "!=" | "===" | "!==" | "&&" | "||" => 1,
+                    "^" | "~^" | "^~" | "&" | "|" => need(a)?.max(need(b)?),
+                    "+" | "-" => need(a)?.max(need(b)?),
+                    "*" => need(a)? + need(b)?,
+                    "/" => need(a)?,
+                    "%" => need(b)?,
+                    _ => return None,
+                }
+            }
+            E::BinOp(op, a, b) => {
+                let k = || (lit(b).unwrap_or(0).clamp(0, 256)) as usize;
+                match op {
+                    Shl => need(a)? + k(),
+                    Shr | Ashr => need(a)?.saturating_sub(k()),
+                    Eq | CaseEq | Ne | CaseNe | Lt | Le | Gt | Ge | LogAnd | LogOr => 1,
+                    BitAnd | BitOr | BitXor | BitXnor | Add | Sub => need(a)?.max(need(b)?),
+                    Mul => need(a)? + need(b)?,
+                    Div => need(a)?,
+                    Rem => need(b)?,
+                    Pow => return None,
+                }
+            }
+            E::Ternary(_, t, f) => need(t)?.max(need(f)?),
+            E::Cast(w, _) => lit(w).unwrap_or(0).max(0) as usize,
+            E::PostOp(_, x) => need(x)?,
+            _ => return None,
+        })
+    }
+
     /// Copy each scope's continuous assigns and comb bodies into the runtime
     /// vectors the settle loop walks, with literals parsed and names resolved
     /// once. Source trees stay untouched for schematic drawing and delay text.
     fn build_runtime_bodies(&mut self) {
+        let mut notes: Vec<String> = Vec::new();
         for sid in 0..self.scopes.len() {
             let assigns = self.scopes[sid].assigns.clone();
             let locals = std::collections::BTreeSet::new();
@@ -2361,6 +2462,33 @@ impl Sim {
                     )
                 })
                 .collect();
+            // A continuous assign into a whole net that is narrower than the value
+            // being driven is legal Verilog and a famous source of "it just shows 0"
+            // puzzles — an output declared without a range is one bit. Say so at the
+            // assign rather than letting the truncation stand in silence.
+            for ((l_raw, _), (l, r)) in assigns.iter().zip(self.scopes[sid].assigns_rt.iter()) {
+                let name = match l_raw {
+                    crate::ast::Expr::Id(n) => n.clone(),
+                    _ => continue,
+                };
+                let lw = match l {
+                    crate::ast::Expr::Sig(s) => self.sigs[*s].w,
+                    _ => continue,
+                };
+                if let Some(rw) = Self::rhs_need(&self.sigs, r)
+                    && rw > lw
+                {
+                    notes.push(format!(
+                        "{}: assign to '{}' is {} bit(s), but this value needs {} \
+                         — the top {} are dropped",
+                        self.scopes[sid].path,
+                        name,
+                        lw,
+                        rw,
+                        rw - lw
+                    ));
+                }
+            }
             let combs: Vec<Stmt> = self.scopes[sid]
                 .combs
                 .iter()
@@ -2374,6 +2502,9 @@ impl Sim {
                     std::sync::Arc::new(self.lower_stmt(body, sid, &locals))
                 })
                 .collect();
+        }
+        for n in notes {
+            self.warn(n);
         }
     }
 
@@ -5195,7 +5326,6 @@ impl Sim {
     fn four_state_val(radix: u32, digits: &str, w: usize, signed: bool) -> Val {
         let w = w.max(1);
         let has_x = digits.chars().any(|c| matches!(c, 'x' | 'X'));
-        let has_z = digits.chars().any(|c| matches!(c, 'z' | 'Z'));
         if radix == 10 {
             // A decimal constant with an unknown digit has no binary conversion at
             // all, so the whole value is unknown rather than partly digit-shaped.
@@ -7442,6 +7572,67 @@ mod tests {
         let mut s = Sim::new(design);
         s.build("main");
         s
+    }
+
+    /// An output written without a range is one wire. `a << 1` into it is legal
+    /// Verilog and reads as "it just shows 0" — the truncation is named at the
+    /// assign instead of standing in silence. `assign flag = 1;` (an unsized
+    /// literal that fits) must stay quiet.
+    #[test]
+    fn an_undersized_continuous_assign_names_the_bits_it_drops() {
+        let s = sim_for(
+            "module main(input [3:0] a, output left_shift, output flag);
+             assign left_shift = a << 1;
+             assign flag = 1'b0;
+             endmodule",
+        );
+        assert!(
+            s.warnings
+                .iter()
+                .any(|w| w.contains("assign to 'left_shift' is 1 bit(s), but this value needs 5")),
+            "{:?}",
+            s.warnings
+        );
+        assert!(
+            !s.warnings.iter().any(|w| w.contains("'flag'")),
+            "a value that fits says nothing: {:?}",
+            s.warnings
+        );
+    }
+
+    /// Four part-selects (`+:`/`-:`) concatenated to exactly the net's width is
+    /// the shape the parity fixture assigns to `parts`. The part's WIDTH is its
+    /// third field; reading the offset instead once invented a 41-bit need here
+    /// and raised a truncation warning on a design that truncates nothing.
+    #[test]
+    fn part_selects_that_exactly_fill_the_net_say_nothing() {
+        let s = sim_for(
+            "module main(input [31:0] x, output [31:0] p);
+             assign p = {x[0 +: 8], x[7 -: 8], x[11 +: 8], x[23 -: 8]};
+             endmodule",
+        );
+        assert!(
+            !s.warnings.iter().any(|w| w.contains("'p'")),
+            "32 bits into a 32-bit net: {:?}",
+            s.warnings
+        );
+    }
+
+    /// Same shape, one arm too many: the overflow must be named.
+    #[test]
+    fn five_part_selects_into_a_32_bit_net_are_named() {
+        let s = sim_for(
+            "module main(input [39:0] x, output [31:0] p);
+             assign p = {x[0 +: 8], x[7 -: 8], x[11 +: 8], x[23 -: 8], x[31 +: 8]};
+             endmodule",
+        );
+        assert!(
+            s.warnings
+                .iter()
+                .any(|w| w.contains("assign to 'p' is 32 bit(s), but this value needs 40")),
+            "{:?}",
+            s.warnings
+        );
     }
 
     fn sig_id(s: &Sim, name: &str) -> usize {

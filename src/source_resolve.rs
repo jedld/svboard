@@ -390,7 +390,7 @@ mod tests {
             "package base_pkg; parameter WIDTH = 8; endpackage",
         );
         f.write("tb.sv", "module tb_unrelated; endmodule");
-        let (sim, chosen) = App::build_design(&[top.clone()], &top).unwrap();
+        let (sim, chosen, _) = App::build_design(&[top.clone()], &top).unwrap();
         assert_eq!(chosen, "root");
         assert!(sim.scopes.iter().any(|s| s.module == "branch"));
         assert!(sim.scopes.iter().any(|s| s.module == "leaf"));
@@ -414,7 +414,7 @@ mod tests {
         assert!(err.contains("ambiguous module 'leaf'"), "{err}");
         std::fs::remove_file(f.0.join("one.sv")).unwrap();
         std::fs::remove_file(f.0.join("two.sv")).unwrap();
-        let (sim, _) = App::build_design(&[top.clone()], &top).unwrap();
+        let (sim, _, _) = App::build_design(&[top.clone()], &top).unwrap();
         assert!(
             sim.warnings.iter().any(|w| w.contains("leaf")),
             "{:?}",
@@ -428,7 +428,7 @@ mod tests {
         let top = f.write("root.sv", "module root; leaf u(); endmodule");
         f.write("leaf.sv", "module leaf; endmodule");
         let list = f.write("design.f", "root.sv\n");
-        let (sim, _) = App::build_design(&[top], &list).unwrap();
+        let (sim, _, _) = App::build_design(&[top], &list).unwrap();
         assert!(sim.warnings.iter().any(|w| w.contains("leaf")));
         assert!(
             App::build_design(
@@ -448,7 +448,7 @@ mod tests {
             "root.sv",
             "module tb_leaf; endmodule\nmodule root; if (1) begin: g tb_leaf u(); end endmodule",
         );
-        let (sim, chosen) = App::build_design(&[top.clone()], &top).unwrap();
+        let (sim, chosen, _) = App::build_design(&[top.clone()], &top).unwrap();
         assert_eq!(chosen, "root");
         assert!(sim.scopes.iter().any(|scope| scope.module == "tb_leaf"));
     }
@@ -485,7 +485,7 @@ mod tests {
         );
         f.write("other.v", "`include \"DFF.v\"\nmodule other(input clk, output [1:0] bus); DFF a(.q(bus[0]), .qBar(), .clk(clk)); endmodule");
         let top = f.write("top.v", "module top(input clk, output [3:0] bus); DFF F1(.q(bus[0]), .qBar(), .clk(clk)); DFF F2(.q(bus[1]), .qBar(), .clk(clk)); DFF F3(.q(bus[2]), .qBar(), .clk(clk)); DFF F4(.q(bus[3]), .qBar(), .clk(clk)); endmodule");
-        let (sim, chosen) = App::build_design(&[top.clone()], &top).unwrap();
+        let (sim, chosen, _) = App::build_design(&[top.clone()], &top).unwrap();
         assert_eq!(chosen, "top");
         assert_eq!(sim.scopes.iter().filter(|s| s.module == "DFF").count(), 4);
     }
@@ -505,7 +505,7 @@ mod tests {
             "thin.v",
             "`include \"helper.v\"\nmodule thin(input a, output y); assign y = a; endmodule",
         );
-        let (sim, chosen) = App::build_design(&[thin.clone()], &thin).unwrap();
+        let (sim, chosen, _) = App::build_design(&[thin.clone()], &thin).unwrap();
         assert_eq!(chosen, "thin");
         assert_eq!(sim.scopes[sim.top].module, "thin");
     }
@@ -516,7 +516,7 @@ mod tests {
             ("examples/verilog/Johnson.v", "Johnson", 0),
             ("examples/verilog/RippleUp.v", "RippleUp", 4),
         ] {
-            let (sim, chosen) = App::build_design(&[file.to_string()], file).unwrap();
+            let (sim, chosen, _) = App::build_design(&[file.to_string()], file).unwrap();
             assert_eq!(chosen, top, "{file}");
             assert_eq!(sim.scopes[sim.top].module, top, "{file}");
             assert_eq!(sim.scopes[sim.top].children.len(), kids, "{file}");
