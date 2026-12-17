@@ -40,7 +40,7 @@
       "construct": "casez wild",
       "claim": "modelled",
       "max_errors": 0,
-      "note": "The keyword is kept: a `z` or `?` in a label is a don't-care, compared only at the bits the label actually wrote, and the arm is drawn as the mask synthesis builds — `sel|mask == label|mask`."
+      "note": "The keyword is kept: a `z` or `?` in a label is a don't-care, compared only at the bits the label actually wrote, and the arm is drawn as the mask synthesis builds \u2014 `sel|mask == label|mask`."
     },
     {
       "file": "class_object.sv",
@@ -103,7 +103,7 @@
       "construct": "function locals",
       "claim": "modelled",
       "max_errors": 0,
-      "note": "modelled: a function body of plain statements runs per call through the body interpreter — non-ANSI `input`/`output` declarations in the body are the formals, initializer-less locals start x, and the clog2 idiom (the function's own name as its loop variable) reads its value back from the name's cell."
+      "note": "modelled: a function body of plain statements runs per call through the body interpreter \u2014 non-ANSI `input`/`output` declarations in the body are the formals, initializer-less locals start x, and the clog2 idiom (the function's own name as its loop variable) reads its value back from the name's cell."
     },
     {
       "file": "generate_if.sv",
@@ -173,14 +173,14 @@
       "construct": "package scope",
       "claim": "modelled",
       "max_errors": 0,
-      "note": "The scope operator resolves through the package. Written with `always @(*)` and a constant on the right, Icarus warned \"found no sensitivities\" and answered `xx` — the probe was measuring Icarus's sensitivity list, so the driver is a continuous assignment."
+      "note": "The scope operator resolves through the package. Written with `always @(*)` and a constant on the right, Icarus warned \"found no sensitivities\" and answered `xx` \u2014 the probe was measuring Icarus's sensitivity list, so the driver is a continuous assignment."
     },
     {
       "file": "param_override.sv",
       "construct": "param override",
       "claim": "modelled",
       "max_errors": 0,
-      "note": "Positional overrides (`wide #(4) u(...)`) fill the module's parameter list in declaration order; named overrides match by name, and a name that is not a parameter of the module is reported rather than dropped. The probe used `always @(*)` with a constant right-hand side, which Icarus refuses to trigger — the driver is a continuous assignment now so the oracle says something."
+      "note": "Positional overrides (`wide #(4) u(...)`) fill the module's parameter list in declaration order; named overrides match by name, and a name that is not a parameter of the module is reported rather than dropped. The probe used `always @(*)` with a constant right-hand side, which Icarus refuses to trigger \u2014 the driver is a continuous assignment now so the oracle says something."
     },
     {
       "file": "plain_initial.sv",
@@ -188,6 +188,13 @@
       "claim": "modelled",
       "max_errors": 0,
       "note": "measured against Icarus; modelled as of this run"
+    },
+    {
+      "file": "procedural_at_item.sv",
+      "construct": "procedural statement at item",
+      "claim": "no-oracle",
+      "max_errors": 3,
+      "note": "Icarus rejects the file outright \u2014 a generate case arm holds module items, not statements \u2014 so the cell has no oracle. svboard refuses too: each `y = a;`-shaped arm is named at its own line with the fix spelled out (`assign`, or an `always`/`initial` block). It used to roll back and skip the `;` in silence, which is how a whole multiplexer evaporated from the board without a word."
     },
     {
       "file": "queue_type.sv",
@@ -313,14 +320,14 @@
       "construct": "wait stmt",
       "claim": "approximated",
       "max_errors": 0,
-      "note": "`wait (expr)` is now named where it is written, and the statements after it still run in sequence — which is the honest reading of an engine with no way to suspend a process. The event kernel (M3) is what removes the gap."
+      "note": "`wait (expr)` is now named where it is written, and the statements after it still run in sequence \u2014 which is the honest reading of an engine with no way to suspend a process. The event kernel (M3) is what removes the gap."
     },
     {
       "file": "wide_assign.sv",
       "construct": "wide continuous assign",
       "claim": "modelled+note",
       "max_errors": 0,
-      "note": "the value is wider than the net it drives: both engines drop the top bits and agree on the answer, and svboard additionally warns with the bit counts it dropped — a note, not a refusal, because truncating assigns are legal Verilog."
+      "note": "the value is wider than the net it drives: both engines drop the top bits and agree on the answer, and svboard additionally warns with the bit counts it dropped \u2014 a note, not a refusal, because truncating assigns are legal Verilog."
     }
   ]
 }

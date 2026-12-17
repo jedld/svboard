@@ -1651,7 +1651,27 @@ impl<'a> Parser<'a> {
             }
             // instantiation: Word [#(...)] Word ( ... ) ;
             let save = self.pos;
+            let ispan = self.at_span();
             let ty_or_mod = self.word_string().unwrap();
+            // `y = a;` in item position: a procedural statement written directly in
+            // the module body — most often inside a `case`/`if` that was meant for
+            // an `always` block, because a bare `case` at item position is a
+            // *generate* case whose arms hold module items, not statements. This
+            // used to roll back and skip to the `;` without a word, and the whole
+            // design silently lost its logic: the user's mux drew no multiplexer
+            // because every arm body had evaporated at parse time.
+            if self.is_p("=") || self.is_p("<=") {
+                self.fail_at(
+                    format!(
+                        "'{ty_or_mod} =' is not a module item: a continuous assignment needs \
+                         `assign {ty_or_mod} = …`; procedural statements belong in an `always` \
+                         or `initial` block"
+                    ),
+                    ispan,
+                );
+                self.skip_to_semi();
+                return None;
+            }
             let mut params: Vec<(String, Expr)> = Vec::new();
             if self.is_p("#") {
                 self.pos += 1;
@@ -3439,6 +3459,30 @@ mod tests {
                 if module == "adder_4bit" && name == "4bit")),
             "the chip still reaches the board"
         );
+    }
+
+    /// A procedural statement written in item position: the shape a person
+    /// writes when a `case` was meant for an `always` block.
+    #[test]
+    fn a_procedural_statement_in_item_position_is_named_not_dropped() {
+        // At item position the case is a *generate* case, its arm bodies
+        // are items, and `y = a;` used to roll back and skip to the `;` without
+        // a word — the design then drew nothing and said nothing.
+        let src = "module mux_case;\n\
+                   \tcase (sel)\n\
+                   \t\t2'b00: y = a;\n\
+                   \t\t2'b01: y = b;\n\
+                   \t\tdefault: y = 0;\n\
+                   \tendcase\nendmodule\n";
+        let mut p = Parser::with_spans(tokenize_spans(src), "t.sv");
+        p.parse_design();
+        assert_eq!(p.errors.len(), 3, "one per arm body: {:?}", p.errors);
+        assert_eq!(
+            p.errors[0],
+            "'y =' is not a module item: a continuous assignment needs `assign y = …`; \
+             procedural statements belong in an `always` or `initial` block"
+        );
+        assert_eq!(&src[p.error_spans[0].0..p.error_spans[0].1], "y");
     }
 
     /// The same rule on a net name: a declaration Icarus rejects may not parse

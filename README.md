@@ -144,8 +144,8 @@ Numbers below are from the current tree, not marketing copy.
 
 How we keep that honest:
 
-- **`make gap`** — 46 one-construct probes vs Icarus. Today: **26 modelled**, 2 modelled with a note,
-  8 refused, 5 approximated, 5 no-oracle, **0 quietly wrong**. Claims in `tests/gap/gap.json` are a ratchet.
+- **`make gap`** — 47 one-construct probes vs Icarus. Today: **26 modelled**, 2 modelled with a note,
+  8 refused, 5 approximated, 6 no-oracle, **0 quietly wrong**. Claims in `tests/gap/gap.json` are a ratchet.
 - **`make parity`** / **`make capstone`** — differential traces and PicoRV32 fixtures; details in
   [AGENTS.md](AGENTS.md) and `tests/capstone/README.md`.
 - **Bundled examples** — awkward Verilog-2001 in `examples/verilog/`; **24 / 25** match Icarus

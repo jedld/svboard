@@ -15,6 +15,24 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 - Nothing yet. Work that lands after 0.6.0 is recorded here until the next release.
 
+### Fixed
+
+- **A procedural statement written in item position now says so at its line.**
+  `case`/`if` at module level is a *generate* construct, and its arms hold
+  module items, not statements — so `y = a;` inside a bare `case (sel)` used to
+  be rolled back and skipped without a word, and a whole multiplexer
+  evaporated from the board in silence (the design elaborated, drew nothing,
+  and answered `x`). Each such arm is now named at its own line with the fix
+  spelled out: `assign y = …`, or an `always @*` block around the case — the
+  shape that does draw as one multiplexer. Gap probe `procedural_at_item.sv`,
+  claimed `no-oracle` (Icarus rejects the file outright).
+- **The `readmem file` gap probe now brings its file.** `tests/gap/readmem.hex`
+  matched the `*.hex` gitignore rule and had never been committed: at home the
+  probe read it and modelled the construct; on CI the file was absent, both
+  engines agreed on `x`, and only svboard said so — the cell measured
+  `modelled+note` on the runner while it passed locally. The fixture is a
+  tracked test input now, with a named exception beside the capstone one.
+
 ## [0.6.0] - 2026-12-17
 
 ### Changed
