@@ -13,6 +13,18 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **`--stats` reports peak RSS on macOS too.** The probe read Linux's
+  `/proc/self/status` `VmHWM` and answered "not reported on this platform"
+  everywhere else; it now reads `getrusage`'s `ru_maxrss` on macOS — the same
+  high-water mark, in bytes, divided to kB — with a test pinning the unit.
+  The full suite is green on Apple silicon: the Explorer harness canonicalises
+  its temp project because macOS `temp_dir()` sits behind the `/var` symlink
+  the app deliberately resolves to one spelling, and the parity/capstone
+  harnesses put every `-I <dir>` before the source files, which is the one
+  flag order Icarus 13 accepts — its driver feeds the preprocessor anything
+  after the first source verbatim, so a trailing `-I` became a file literally
+  named `-I`. (Icarus 12, which recorded the existing replays, tolerated the
+  flag anywhere; the fix matters for any host with newer Icarus, Linux too.)
 - **Flip-flops, muxes and gates are draggable, and their positions are source
   comments.** Zoom a leaf chip until its schematic draws, grab a symbol, and
   the offset lands as `// svboard: gplace <id> <dx> <dy>` above the header of

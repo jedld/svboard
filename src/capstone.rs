@@ -1386,19 +1386,20 @@ pub fn run_cap_icarus(f: &CapFixture, scratch: &Path) -> Result<Vec<Obs>, String
     fs::write(&bench, gen_cap_bench(f)).map_err(|e| format!("write bench: {e}"))?;
     let image = scratch.join("cap.vvp");
     let mut compile = Command::new(&iverilog);
-    compile
-        .args(["-g2005", "-s", "cap_tb", "-o"])
-        .arg(&image)
-        .arg(&bench);
+    // `-I` before the sources — see parity_harness::run_icarus: Icarus 13
+    // reads a `-I` that follows a source file as the preprocessor's own
+    // argument, where it names a file called `-I` and fails.
+    compile.args(["-g2005", "-s", "cap_tb"]);
     for file in &f.files {
         let path = root.join(file);
-        compile
-            .arg("-I")
-            .arg(path.parent().unwrap_or(&root))
-            .arg(&path);
+        compile.arg("-I").arg(path.parent().unwrap_or(&root));
     }
     for dir in &f.include_dirs {
         compile.arg("-I").arg(root.join(dir));
+    }
+    compile.arg("-o").arg(&image).arg(&bench);
+    for file in &f.files {
+        compile.arg(root.join(file));
     }
     let out = compile
         .output()

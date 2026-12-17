@@ -34,6 +34,16 @@ cargo run --release -- --export out.svg design.f     # render the board to SVG/P
 cargo run --release -- --run tb.py design.f          # headless Python testbench
 ```
 
+macOS hosts get two extras to know before a suite looks broken: the headless
+Explorer tests build their temp projects under `temp_dir()`, which on macOS sits
+behind the `/var` → `/private/var` symlink — the app canonicalises every path it
+opens, so a test that compares against the un-canonical spelling is comparing two
+spellings of one folder (`tree_project` canonicalises for this reason); and the
+differential harnesses put every `iverilog -I <dir>` **before** the source files,
+because Icarus 13 (Homebrew's current) forwards anything after the first source
+to the preprocessor verbatim, where a trailing `-I` fails as a file named `-I`,
+while Icarus 12 tolerated the flag anywhere.
+
 Before declaring work done, at minimum run `cargo test` and
 `cargo run -- --check examples/examples.f`. Lint with
 `cargo clippy --all-targets`; format with `cargo fmt`.

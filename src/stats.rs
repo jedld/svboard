@@ -93,17 +93,62 @@ pub struct Stats {
     pub peak_rss_kb: Option<u64>,
 }
 
-/// Peak resident set of this process in kB (Linux; `None` where unavailable).
-/// `VmHWM` is the high-water mark, so it is the peak rather than the current
-/// value, which is what a regression check wants.
+/// Peak resident set of this process in kB (`None` where unavailable).
+/// On Linux `VmHWM` is the high-water mark, so it is the peak rather than the
+/// current value, which is what a regression check wants. macOS has no
+/// `/proc`; its equivalent is `getrusage(RUSAGE_SELF)`'s `ru_maxrss`, which
+/// is the same high-water mark but reported in **bytes**, so it divides by
+/// 1024 on the way to the kB every caller prints.
 pub fn peak_rss_kb() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/self/status").ok()?;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("VmHWM:") {
-            return rest.trim().trim_end_matches(" kB").trim().parse().ok();
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                return rest.trim().trim_end_matches(" kB").trim().parse().ok();
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut usage = libc::rusage {
+            ru_utime: libc::timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+            ru_stime: libc::timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+            ru_maxrss: 0,
+            ru_ixrss: 0,
+            ru_idrss: 0,
+            ru_isrss: 0,
+            ru_minflt: 0,
+            ru_majflt: 0,
+            ru_nswap: 0,
+            ru_inblock: 0,
+            ru_oublock: 0,
+            ru_msgsnd: 0,
+            ru_msgrcv: 0,
+            ru_nsignals: 0,
+            ru_nvcsw: 0,
+            ru_nivcsw: 0,
+        };
+        // SAFETY: RUSAGE_SELF with a writable pointer to a plain struct; the
+        // call only fills it in.
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
+            let bytes = usage.ru_maxrss.max(0) as u64;
+            Some(bytes / 1024)
+        } else {
+            None
         }
     }
-    None
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
 }
 
 /// Expand a `.f` file list into source paths, resolved against the list's own
@@ -505,6 +550,26 @@ mod tests {
             .expect("measured");
         assert_eq!(st.net_nodes, 0);
         st.print();
+    }
+
+    #[test]
+    fn peak_rss_kb_reports_a_real_high_water_mark() {
+        // Both supported platforms have a peak-RSS source: /proc VmHWM on
+        // Linux, getrusage ru_maxrss on macOS. A process that has already
+        // elaborated a design is resident by definition, so the number is
+        // some positive value, and kB puts it in the range a live process can
+        // actually be — bytes (the macOS unit) would be 1024× too big.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let kb = peak_rss_kb().expect("a peak RSS on a supported platform");
+            assert!(kb > 0, "the process is resident, so the peak is nonzero");
+            assert!(
+                kb < 100 * 1024 * 1024,
+                "{kb} kB is not a plausible RSS — the unit is kB, not bytes"
+            );
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        assert!(peak_rss_kb().is_none());
     }
 
     #[test]

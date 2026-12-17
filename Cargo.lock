@@ -4162,6 +4162,7 @@ dependencies = [
  "arboard",
  "eframe",
  "image",
+ "libc",
  "pdf-render",
  "portable-pty",
  "regex",

@@ -1008,13 +1008,16 @@ fn compare(case: Case) {
     let image = scratch.0.join("sim.vvp");
     std::fs::write(&testbench, bench).unwrap();
     let mut compile = Command::new("iverilog");
-    compile
-        .args(["-g2012", "-s", "parity_tb", "-o"])
-        .arg(&image)
-        .arg(&testbench);
+    // `-I` before the sources: Icarus 13 reads a `-I` following a source
+    // file as the preprocessor's own argument — see parity_harness::run_icarus.
+    compile.args(["-g2012", "-s", "parity_tb"]);
     for file in &case.files {
         let path = root.join(file);
-        compile.arg("-I").arg(path.parent().unwrap()).arg(path);
+        compile.arg("-I").arg(path.parent().unwrap());
+    }
+    compile.arg("-o").arg(&image).arg(&testbench);
+    for file in &case.files {
+        compile.arg(root.join(file));
     }
     let result = compile
         .output()

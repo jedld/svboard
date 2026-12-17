@@ -1142,16 +1142,20 @@ pub fn run_icarus(f: &Fixture, scratch: &Path) -> Result<Vec<Obs>, String> {
     fs::write(&bench, &generated).map_err(|e| format!("write bench: {e}"))?;
     let image = scratch.join("sim.vvp");
     let mut compile = Command::new(&iverilog);
-    compile
-        .args(["-g2012", "-s", "parity_tb", "-o"])
-        .arg(&image)
-        .arg(&bench);
+    // Every `-I` goes before the first source file: Icarus 13 forwards argv
+    // after the first source to the preprocessor verbatim, where a trailing
+    // `-I <dir>` reads as a file literally named `-I` and the compile fails
+    // ("-I: No such file or directory"). Icarus 12 — the build the recorded
+    // replays came from — tolerated the flag anywhere; flags-before-operands
+    // is the spelling every version accepts.
+    compile.args(["-g2012", "-s", "parity_tb"]);
     for file in &f.files {
         let path = root.join(file);
-        compile
-            .arg("-I")
-            .arg(path.parent().unwrap_or(&root))
-            .arg(&path);
+        compile.arg("-I").arg(path.parent().unwrap_or(&root));
+    }
+    compile.arg("-o").arg(&image).arg(&bench);
+    for file in &f.files {
+        compile.arg(root.join(file));
     }
     let out = compile
         .output()

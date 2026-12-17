@@ -18187,11 +18187,16 @@ mod gate_detail_tests {
     }
 
     /// A temp project: a folder with a file in it, and a file beside it.
+    /// The returned path is canonical because the app canonicalises every path
+    /// it opens (one folder, one workspace, whatever spelling it arrived under)
+    /// and macOS `temp_dir()` is a symlink — `/var` → `/private/var` — so an
+    /// un-canonicalised expectation would be a second spelling of the folder
+    /// the app is genuinely standing in. Linux canonicalisation is identity.
     fn tree_project(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("svexplorer_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        std::fs::canonicalize(&dir).unwrap_or(dir)
     }
     /// A search walks the project on a thread, so a test that wants the answers has to
     /// pump them back the way the frame loop does.
