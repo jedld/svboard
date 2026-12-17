@@ -43,6 +43,16 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Fixed
 
+- **Right-clicking a selection in the editor no longer clears it.** Selecting
+  text and right-clicking *on the highlight* used to erase (or replace with
+  the word under the pointer) the selection before the context menu opened —
+  so Copy was greyed out or copied the wrong span, and right-click-copy never
+  worked. egui treats any pressed button over a `TextEdit` as a selection
+  gesture; the editor now undoes exactly that for the right button: whatever
+  was selected when the press landed stays selected, painted, and available
+  to the menu — while left-dragging, shift-clicking, typing and right-pressing
+  an empty caret all keep egui's own behavior.
+
 - **Play at slow clock rates advanced nothing — including the default.** The
   per-frame lag clamp (0.25 s) sat *below* one half-step's worth of debt at
   any rate under 2 MHz — and the default rate is **1 MHz**, where a half-step

@@ -1481,6 +1481,45 @@ fn set_selection(ctx: &egui::Context, id: egui::Id, sel: (usize, usize)) {
     egui::TextEdit::store_state(ctx, id, st);
 }
 
+/// What a right-press does to a selection — and what it must not do.
+///
+/// egui's own text handling treats **any** pressed button over a `TextEdit`
+/// (its check is `pointer.any_pressed()`, right button included) as the start
+/// of a selection gesture, and the button that happens to be under the press
+/// never matters: at single-press granularity the caret collapses to the
+/// pointer (the selection disappears one frame before the context menu
+/// opens, greying out Copy), and when the press follows an earlier press
+/// close to the same spot — exactly what a select-then-right-click hand does,
+/// since egui's press counter ignores which button was released — it jumps to
+/// word/line granularity and **reselects the word or line under the pointer**
+/// over whatever the reader had selected. Both are wrong here: a right-press
+/// must keep what is selected. `before` is the selection as the editor held
+/// it when this frame's press happened, `shown` is what the widget now
+/// reports. Return `Some((a, b))` to restore that selection (and paint it,
+/// and hand it to the menu); `None` leaves egui's answer alone. Every other
+/// input — left-drag select, shift-click extend, typing, caret placement —
+/// stays exactly as egui decided it, and a right-press with no selection to
+/// keep still places the caret the ordinary way.
+fn keep_through_right_press(
+    right_press: bool,
+    before: Option<(usize, usize)>,
+    shown: Option<(usize, usize)>,
+) -> Option<(usize, usize)> {
+    if !right_press {
+        return None;
+    }
+    let (a, b) = before?;
+    if a == b {
+        return None; // no selection to keep
+    }
+    let kept = (a.min(b), a.max(b));
+    match shown {
+        None => Some(kept),
+        Some((x, y)) if (x.min(y), x.max(y)) != kept => Some(kept),
+        Some(_) => None,
+    }
+}
+
 impl EditorState {
     /// The char offset a `jump` asked this editor to reveal, until the draw pass has
     /// consumed it. The drawing code reads the field directly; only the tests read it
@@ -2264,7 +2303,19 @@ pub fn show(
             ui.horizontal_top(|ui| {
                 ui.add_space(gutter_w);
                 // The TextEdit edits the *shown* buffer in shown coordinates.
-                let out = egui::TextEdit::multiline(buf)
+                // A right-press on the text must not cost the selection: egui
+                // reads *any* pressed button (right included) as a selection
+                // gesture — collapsing the caret, or re-selecting the word or
+                // line under the pointer — which would grey out the menu's
+                // Copy (or copy the wrong text) one frame before the menu
+                // opens. Remember what was selected, and put it back if this
+                // frame's right-press changed it; see `keep_through_right_press`.
+                let sel_before = egui::TextEdit::load_state(ui.ctx(), id)
+                    .and_then(|s| s.cursor.char_range())
+                    .map(|r| (r.primary.index.0, r.secondary.index.0));
+                let right_press =
+                    ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary));
+                let mut out = egui::TextEdit::multiline(buf)
                     .id(id)
                     .font(FontId::monospace(size))
                     .frame(egui::Frame::NONE)
@@ -2278,6 +2329,19 @@ pub fn show(
                     .show(ui);
                 changed |= out.response.changed();
                 text_resp = Some(out.response.response.clone());
+                // `out.cursor_range` is captured before egui's own pointer
+                // handling runs, so the damage a right-press did is only
+                // visible in the state the widget stored on the way out.
+                let shown = egui::TextEdit::load_state(ui.ctx(), id)
+                    .and_then(|s| s.cursor.char_range())
+                    .map(|r| (r.primary.index.0, r.secondary.index.0));
+                if let Some((a, b)) = keep_through_right_press(right_press, sel_before, shown) {
+                    // Put it back where egui lives (so every later frame's
+                    // read-out agrees) and in this frame's output (so the
+                    // highlight paints and the menu's Copy has its text).
+                    set_selection(ui.ctx(), id, (a, b));
+                    out.cursor_range = Some(CCursorRange::two(CCursor::new(a), CCursor::new(b)));
+                }
                 if let Some(r) = out.cursor_range {
                     let (p, q) = (r.primary.index.0, r.secondary.index.0);
                     menu_sel = (p.min(q), p.max(q));
@@ -4369,6 +4433,193 @@ mod tests {
         assert!(
             (nose.y - r.center().y).abs() < 1.0 && nose.x > r.center().x,
             "the collapsed chevron should point right: {pts:?} in {r:?}"
+        );
+    }
+
+    /// The pure half of the right-click decision, pinned without a widget.
+    #[test]
+    fn a_right_press_keeps_the_selection_it_found() {
+        // A right-press that collapsed the selection to a caret: keep it.
+        assert_eq!(
+            keep_through_right_press(true, Some((4, 11)), Some((9, 9))),
+            Some((4, 11))
+        );
+        // A right-press that reselected a *different* range (egui's
+        // word/line granularity): the reader's selection still wins.
+        assert_eq!(
+            keep_through_right_press(true, Some((4, 11)), Some((0, 6))),
+            Some((4, 11))
+        );
+        // egui reports no cursor at all — still keep what was there.
+        assert_eq!(
+            keep_through_right_press(true, Some((4, 11)), None),
+            Some((4, 11))
+        );
+        // a right-press over a bare caret: nothing to keep, egui answers.
+        assert_eq!(
+            keep_through_right_press(true, Some((4, 4)), Some((9, 9))),
+            None
+        );
+        // any other input — left-drag select, shift-click, typing — is egui's.
+        assert_eq!(
+            keep_through_right_press(false, Some((4, 11)), Some((9, 9))),
+            None
+        );
+        // a selection egui left untouched needs no restoring.
+        assert_eq!(
+            keep_through_right_press(true, Some((4, 11)), Some((11, 4))),
+            None
+        );
+        // a right-press where no editor held a selection: nothing to do.
+        assert_eq!(keep_through_right_press(true, None, Some((9, 9))), None);
+    }
+
+    /// The bug as the hand performs it: select a word, right-click *on the
+    /// highlight*, and the highlight must still be there when the context
+    /// menu opens — or the menu's Copy is greyed out and right-click-copy
+    /// never works. egui 0.37 treats any pressed button over a `TextEdit`
+    /// as a drag-start and collapses the caret; the editor must undo that
+    /// for the right button and only the right button.
+    #[test]
+    fn right_clicking_a_selection_keeps_it_for_the_context_menu() {
+        let th = Theme::dark();
+        let ctx = egui::Context::default();
+        let src = "module m;\n  begin\n    a;\n    b;\n  end\nendmodule\n";
+        let regions = crate::index::fold_regions(src, Lang::Verilog);
+
+        let mut st = EditorState::default();
+        let mut text = src.to_string();
+        let mut folded = std::collections::BTreeSet::new();
+        let mut run = |evs: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(520.0, 320.0),
+                    )),
+                    events: evs,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut goto = None;
+                    show(
+                        ui,
+                        &th,
+                        &mut st,
+                        "m.sv",
+                        &mut text,
+                        0,
+                        true,
+                        None,
+                        &[],
+                        &[],
+                        &[],
+                        &mut goto,
+                        &regions,
+                        &mut folded,
+                        &Opts::default(),
+                        &crate::index::ProjectIndex::default(),
+                        0,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let id = editor_id("m.sv", 0);
+        let selection = || {
+            egui::TextEdit::load_state(&ctx, id)
+                .and_then(|s| s.cursor.char_range())
+                .map(|r| {
+                    let (a, b) = (r.primary.index.0, r.secondary.index.0);
+                    (a.min(b), a.max(b))
+                })
+        };
+
+        // Frame 1: paint once so the widgets exist, and confirm the buffer
+        // was painted at all (the editor draws the text; the click below
+        // aims inside its allocated area — row 1, past the gutter).
+        let out = run(vec![]);
+        assert!(
+            out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(_))),
+            "the editor paints the buffer's text"
+        );
+        let at = Pos2::new(75.0, 10.0);
+
+        // A real reader reaches the selection with the left button, and that
+        // click focuses the editor — egui only maintains a selection for the
+        // focused widget, so the harness takes the same first click a hand
+        // would, then owns the selection the way a left-drag would leave it.
+        run(vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            },
+        ]);
+
+        // Select `module m;` (chars 0..9) — deliberately wider than the one
+        // word under the pointer, so egui's right-press answer (a caret at
+        // the pointer, or word/line re-selection when the press count says
+        // so) is visibly different from what the reader had. Hover, then
+        // press, then release the right button on the highlight — the whole
+        // gesture a hand makes, one frame per stage like a real window.
+        set_selection(&ctx, id, (0, 9));
+        run(vec![egui::Event::PointerMoved(at)]);
+        run(vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+        ]);
+        let on_press = selection();
+        run(vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            },
+        ]);
+        let right_after = selection();
+        assert_eq!(
+            on_press,
+            Some((0, 9)),
+            "the highlight must survive the press frame itself"
+        );
+        assert_eq!(
+            right_after,
+            Some((0, 9)),
+            "the right-press must not clear or re-select the highlight — the \
+             menu's Copy acts on exactly this range"
+        );
+
+        // The menu stays open for frames; the selection must survive them too,
+        // or the highlight flickers out under the reader's own click.
+        run(vec![]);
+        run(vec![]);
+        assert_eq!(selection(), Some((0, 9)), "kept through the menu frames");
+
+        // And the pure Copy on that kept range says what the reader meant:
+        // the selected text, not a re-selected word or an empty caret.
+        assert_eq!(
+            copy(&text, right_after.unwrap()).as_deref(),
+            Some("module m;"),
+            "Copy on the kept selection yields the selection"
         );
     }
 
