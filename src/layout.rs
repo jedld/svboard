@@ -605,6 +605,61 @@ pub fn place_directives(text: &str) -> PlaceMap {
     map
 }
 
+/// One clock line: `// svboard: clk tick`. The name is a port or signal of
+/// the module whose header the comment block sits above, and it tells the
+/// simulator which net is the clock — for the many real designs whose clock
+/// is named `tick`, `gclk`, `sysclk_n`, or anything else the "named `clk` or
+/// ends in `clk`" auto-detection misses.
+fn clk_directive(line: &str) -> Option<String> {
+    let t = line.trim();
+    let rest = t.strip_prefix("//")?.trim();
+    let rest = rest.strip_prefix("svboard:")?.trim();
+    let mut it = rest.split_whitespace();
+    if it.next()? != "clk" {
+        return None;
+    }
+    let name = it.next()?;
+    if it.next().is_some() {
+        return None; // trailing junk is a typo in the comment, not a clock
+    }
+    Some(name.to_string())
+}
+
+/// Read the `// svboard: clk <name>` lines a source declares, keyed by the
+/// module whose header the comment block sits directly above — the same
+/// binding rule as [`place_directives`], and an ordinary comment (including
+/// another `svboard:` directive) does not break the block. The first
+/// directive for a module wins; one that is not above a header claims
+/// nothing.
+pub fn clk_directives(text: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut pending: Option<String> = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(d) = clk_directive(t) {
+            if pending.is_none() {
+                pending = Some(d);
+            }
+            continue;
+        }
+        if t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') {
+            continue; // an ordinary comment does not break a directive block
+        }
+        match module_header_name(t) {
+            Some(name) => {
+                if let Some(d) = pending.take() {
+                    map.entry(name.to_string()).or_insert(d);
+                }
+            }
+            None => pending = None, // it must actually sit above the header
+        }
+    }
+    map
+}
+
 /// Render an offset the way a person would type it: `120`, not `120.0`.
 fn place_num(v: f32) -> String {
     if v.fract() == 0.0 {
@@ -3079,6 +3134,33 @@ mod tests {
                    module b;\nendmodule\n";
         let m = place_directives(src);
         assert!(m.is_empty(), "the stray directive claims nothing: {m:?}");
+    }
+
+    /// `// svboard: clk <name>` names the clock for the module below it —
+    /// the same above-header rule as placement, and both kinds of directive
+    /// may share one comment block without disturbing each other.
+    #[test]
+    fn a_clk_directive_above_a_header_names_the_clock() {
+        let src = "// svboard: place u 5 5\n\
+                   // svboard: clk tick\n\
+                   module top(input tick, output q);\n  leaf u();\nendmodule\n";
+        let c = clk_directives(src);
+        assert_eq!(c["top"], "tick", "the block below owns the directive");
+        assert_eq!(
+            place_directives(src)["top"]["u"],
+            (5.0, 5.0),
+            "place still reads"
+        );
+
+        // A directive inside a body claims nothing, and trailing junk is a
+        // typo in the comment rather than a clock.
+        let body = "module a;\n  // svboard: clk tick\nendmodule\n";
+        assert!(clk_directives(body).is_empty(), "buried claims nothing");
+        let typo = "// svboard: clk tick or two\nmodule a;\nendmodule\n";
+        assert!(
+            clk_directives(typo).is_empty(),
+            "a malformed line is not a hint"
+        );
     }
 
     /// The board writes the same comment the person could have typed: an update

@@ -47,6 +47,7 @@ use egui::{Color32, Context, Pos2, Rect, Sense, Stroke, Vec2};
 use layout::{Layout, PALETTE, Params};
 use logic4::Bit;
 use sim::{Loc, Sim, Val};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use theme::{
@@ -342,6 +343,8 @@ impl SimSlot {
         self.acc += dt;
         let half = 0.5 / self.rate_mhz;
         let start = Instant::now();
+        let t0 = self.sim.time_fs;
+        let mut steps = 0u64;
         while steps_due(
             &mut self.acc,
             half,
@@ -350,8 +353,20 @@ impl SimSlot {
             SIM_MAX_LAG_S,
         ) {
             self.acc -= half;
+            steps += 1;
             self.sim.step_half();
             self.sample();
+        }
+        // Same rule as the foreground pump: a step that moves no time is a
+        // refusal (`step_half`'s bool names the edge, not the failure), and a
+        // background run that advances nothing stops and records why.
+        if steps > 0 && self.sim.time_fs == t0 {
+            self.running = false;
+            if self.sim.warnings.is_empty() {
+                self.sim
+                    .warnings
+                    .push("the design refused a clock step".to_string());
+            }
         }
     }
 
@@ -403,13 +418,19 @@ const SIM_MAX_LAG_S: f64 = 0.25;
 
 /// Whether another half-step is due right now. `acc` is seconds of simulated
 /// clock debt; `half` is the period of one half-step at the requested rate.
-/// Clamps `acc` to `max_lag` so a stalled engine cannot bank unbounded work.
+/// Clamps `acc` so a stalled engine cannot bank unbounded work — but the cap
+/// can never sit *below* one step's worth of debt, or the step it gates is
+/// erased the moment it is earned. At the default 1 MHz a half-step is 0.5 s
+/// of real time, well past `SIM_MAX_LAG_S`: the clamp then swallowed every
+/// accumulated half-step and play advanced nothing at any rate under 2 MHz.
+/// The catch-up bound only means anything when it is larger than a step.
 fn steps_due(acc: &mut f64, half: f64, spent: Duration, budget: Duration, max_lag: f64) -> bool {
     if !(half > 0.0) {
         return false;
     }
-    if *acc > max_lag {
-        *acc = max_lag;
+    let cap = max_lag.max(half);
+    if *acc > cap {
+        *acc = cap;
     }
     *acc >= half && spent < budget
 }
@@ -1615,6 +1636,44 @@ impl App {
         }
     }
 
+    /// Merge the `// svboard: clk …` directives one file declares into the map.
+    fn merge_clk(into: &mut HashMap<String, String>, text: &str) {
+        for (m, name) in layout::clk_directives(text) {
+            into.entry(m).or_insert(name);
+        }
+    }
+
+    /// Name the simulated clock the way the design says it is named. A clock
+    /// spelled `tick` or `sys_clk` or `clk_100m` is not findable by a rule about
+    /// the word `clk`, and a design whose clock the tool cannot find never
+    /// blinks, so the source gets to say so directly:
+    ///
+    /// ```text
+    /// // svboard: clk tick
+    /// module counter(input tick, output [3:0] q);
+    /// ```
+    ///
+    /// The name is resolved against the elaborated top scope, so a comment that
+    /// lies about the design is refused out loud instead of leaving a silent,
+    /// clockless board.
+    fn apply_clk_hint(sim: &mut Sim, dir: &HashMap<String, String>, top: &str) {
+        let Some(name) = dir.get(top) else {
+            return;
+        };
+        if sim.set_clock(name) {
+            return;
+        }
+        sim.warnings.push(format!(
+            "the `svboard: clk` comment names '{name}', which top module {top} has no signal for; \
+             {}",
+            if sim.clk_sig != usize::MAX {
+                "keeping the clock the name rule found".to_string()
+            } else {
+                "this design has no clock until the comment names a real signal".to_string()
+            }
+        ));
+    }
+
     /// Merge the `// svboard: place …` directives one file declares into the map.
     fn merge_place(into: &mut layout::PlaceMap, text: &str) {
         for (m, insts) in layout::place_directives(text) {
@@ -1630,6 +1689,7 @@ impl App {
         path: &str,
     ) -> Result<(Sim, String, layout::PlaceMap), String> {
         let mut place = layout::PlaceMap::new();
+        let mut clk: HashMap<String, String> = HashMap::new();
         if files.len() == 1 && files[0] == path && (path.ends_with(".sv") || path.ends_with(".v")) {
             // Placement comments live in the raw text of the design's own folder —
             // the opened file plus its siblings, which is the set `source_resolve`
@@ -1637,6 +1697,7 @@ impl App {
             // as the record of where a chip sits.
             if let Ok(t) = std::fs::read_to_string(path) {
                 Self::merge_place(&mut place, &t);
+                Self::merge_clk(&mut clk, &t);
             }
             let dir = std::path::Path::new(path).parent().map(|p| p.to_path_buf());
             if let Some(dir) = dir
@@ -1650,6 +1711,7 @@ impl App {
                         && let Ok(t) = std::fs::read_to_string(&p)
                     {
                         Self::merge_place(&mut place, &t);
+                        Self::merge_clk(&mut clk, &t);
                     }
                 }
             }
@@ -1662,6 +1724,7 @@ impl App {
             if sim.top == usize::MAX || sim.top >= sim.scopes.len() {
                 return Err(format!("cannot elaborate top module in {}", path));
             }
+            Self::apply_clk_hint(&mut sim, &clk, &top);
             return Ok((sim, top, place));
         }
         let mut design = ast::Design {
@@ -1679,6 +1742,7 @@ impl App {
             let raw =
                 std::fs::read_to_string(f).map_err(|e| format!("cannot read {}: {}", f, e))?;
             Self::merge_place(&mut place, &raw);
+            Self::merge_clk(&mut clk, &raw);
             let t = pp.run(&raw, &dir);
             let toks = lexer::tokenize(&t);
             let mut p = parser::Parser::new(toks, f);
@@ -1712,6 +1776,7 @@ impl App {
         if sim.top == usize::MAX || sim.top >= sim.scopes.len() {
             return Err(format!("cannot elaborate top module in {}", path));
         }
+        Self::apply_clk_hint(&mut sim, &clk, &top);
         Ok((sim, top, place))
     }
 
@@ -2455,6 +2520,7 @@ impl App {
         self.acc += dt;
         let half = 0.5 / self.rate_mhz;
         let start = Instant::now();
+        let t0 = self.sim.time_fs;
         let mut steps = 0u64;
         while self.running
             && steps_due(
@@ -2470,9 +2536,26 @@ impl App {
             self.sim.step_half();
             self.sample_all();
         }
+        // `step_half` answers with the *edge* it took, not with whether it
+        // took one: a refusal is the same `false` as a falling edge. Time is
+        // the honest witness — every successful half-step moves it. If steps
+        // fired and time did not move, the engine is refusing every step
+        // (no clock on this top, a delay it cannot schedule), and a play that
+        // advances nothing must say so in the bar instead of hiding the words
+        // behind the ⚠ badge nobody opens mid-run.
+        if steps > 0 && self.sim.time_fs == t0 {
+            self.running = false;
+            let why = self
+                .sim
+                .warnings
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "the design refused a clock step".to_string());
+            self.status = format!("play stopped: {why}");
+        }
         // Still owing half-steps means the engine could not keep the requested
         // rate inside the frame budget — say so instead of silently lagging.
-        if self.acc >= half && dt > 0.0 {
+        if self.running && self.acc >= half && dt > 0.0 {
             let achieved_hz = (steps as f64 / 2.0) / dt;
             let wanted_hz = self.rate_mhz * 1.0e6;
             self.status = format!(
@@ -17011,6 +17094,160 @@ mod gate_detail_tests {
         assert_eq!(app.sim.time_ns(), 0.0);
     }
 
+    /// Play at the **default** 1 MHz rate must advance the design. A half-step
+    /// there costs 0.5 s of real time — past the 0.25 s catch-up cap — and the
+    /// clamp used to erase the debt every frame the moment it was earned: the
+    /// clk register never blinked, cycles and time sat at 0 / 0.0 ns, while
+    /// manual Step (which skips this scheduler) worked. A user reported
+    /// exactly that, and `steps_due`'s only test used half = 0.125 s.
+    #[test]
+    fn play_at_the_default_rate_blinks_the_clock_and_counts_cycles() {
+        let source = "module updown_counter(\n\
+                      \tinput clk,\n\
+                      \tinput up,\n\
+                      \toutput reg [3:0] count\n\
+                      );\n\
+                      \tinitial count = 0;\n\
+                      \talways @(posedge clk) begin\n\
+                      \t\tif (up) count <= count + 1; else count <= count - 1;\n\
+                      \tend\n\
+                      endmodule\n";
+        let design = parser::Parser::new(lexer::tokenize(source), "updown.sv").parse_design();
+        let mut app = App::blank();
+        app.sim = Sim::new(design);
+        app.sim.build("updown_counter");
+        app.loaded = true;
+        assert_eq!(app.rate_mhz, 1.0, "the default rate is the reported one");
+        app.running = true;
+        // 60 fps frames: one half-step (0.5 s) is earned by frame 32.
+        for _ in 0..32 {
+            app.tick_simulation(0.016);
+        }
+        assert_eq!(app.sim.cycles, 1, "the first rising edge lands by frame 32");
+        assert!(app.sim.clk_high, "clk sits high mid-cycle — it blinks");
+        for _ in 0..168 {
+            app.tick_simulation(0.016);
+        }
+        assert_eq!(app.sim.cycles, 3, "six half-steps in 3.2 s of frames");
+        assert!(!app.sim.clk_high, "and low between them");
+        assert_eq!(app.sim.time_ns(), 3000.0, "3 × 1000 ns at 1 MHz");
+        // The design counts while playing: `up` floats (x), so `if (up)` takes
+        // the else branch — the same answer Icarus gives — and 0 − 3 is 13.
+        let count = app.sim.scopes[app.sim.top]
+            .sig_order
+            .iter()
+            .find(|&&s| app.sim.sigs[s].name == "count")
+            .copied()
+            .expect("count is a top signal");
+        let v = app.sim.read(&Loc {
+            sig: count,
+            path: vec![],
+            lo: 0,
+            w: 4,
+        });
+        assert_eq!(v.as_u64(), 13, "the counter moved under the pump");
+    }
+
+    /// A design with no clock anywhere: play must end and name the reason in
+    /// the status bar, not spin forever with the complaint hidden in the ⚠
+    /// badge. `step_half` refuses (and its `false` is indistinguishable from a
+    /// falling edge), so time not moving is what proves the refusal.
+    #[test]
+    fn play_that_advances_nothing_stops_and_says_why() {
+        let source = "module top(input a, output reg y); always @* y = ~a; endmodule";
+        let design = parser::Parser::new(lexer::tokenize(source), "noclk.sv").parse_design();
+        let mut app = App::blank();
+        app.sim = Sim::new(design);
+        app.sim.build("top");
+        app.loaded = true;
+        app.running = true;
+        for _ in 0..40 {
+            app.tick_simulation(0.016);
+        }
+        assert!(!app.running, "the run ends rather than spinning");
+        assert!(
+            app.status.contains("no clock signal"),
+            "the bar names the refusal: {}",
+            app.status
+        );
+        assert_eq!(
+            app.sim.time_ns(),
+            0.0,
+            "nothing was simulated, and nothing claims otherwise"
+        );
+    }
+
+    /// `// svboard: clk <name>` above the top header names the clock when the
+    /// name rule would miss it: a design whose clock is called `tick` used to
+    /// be a board that could never blink, silently.
+    #[test]
+    fn a_clk_comment_names_a_clock_the_name_rule_misses() {
+        let dir = std::env::temp_dir().join(format!("svboard-clkdir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("ticker.sv");
+        std::fs::write(
+            &src,
+            "// svboard: clk tick\n\
+             module ticker(input tick, output reg q);\n\
+             \talways @(posedge tick) q <= ~q;\n\
+             endmodule\n",
+        )
+        .unwrap();
+        let mut a = App::blank();
+        a.load_file(&src.to_string_lossy());
+        assert!(a.loaded, "the design loads: {}", a.status);
+        assert_ne!(
+            a.sim.clk_sig,
+            usize::MAX,
+            "the comment gave the design a clock"
+        );
+        assert_eq!(
+            a.sim.sigs[a.sim.clk_sig].name, "tick",
+            "and gave the right one"
+        );
+        a.step_cycle();
+        assert_eq!(
+            (a.sim.cycles, a.sim.time_ns()),
+            (1, 1000.0),
+            "and it steps at the default 1 MHz"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A comment that lies about the design is refused out loud — naming the
+    /// name and what happens next — not left as a clockless board.
+    #[test]
+    fn a_clk_comment_naming_nothing_is_reported_not_swallowed() {
+        let dir = std::env::temp_dir().join(format!("svboard-clkdir-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("notick.sv");
+        std::fs::write(
+            &src,
+            "// svboard: clk tick\n\
+             module notopname(input clk, output reg q);\n\
+             \talways @(posedge clk) q <= ~q;\n\
+             endmodule\n",
+        )
+        .unwrap();
+        let mut a = App::blank();
+        a.load_file(&src.to_string_lossy());
+        assert!(
+            a.loaded,
+            "a bad comment does not refuse the design: {}",
+            a.status
+        );
+        let named = a
+            .sim
+            .warnings
+            .iter()
+            .any(|w| w.contains("'tick'") && w.contains("no signal"));
+        assert!(named, "the lie is named: {:?}", a.sim.warnings);
+        // The name rule still found `clk`, so the design still runs.
+        a.step_cycle();
+        assert_eq!(a.sim.cycles, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn two_parked_running_slots_advance_together() {
         let mk = |name: &str| {
@@ -22266,6 +22503,34 @@ mod gate_detail_tests {
         let mut acc = 1.0;
         assert!(!steps_due(&mut acc, 0.0, Duration::ZERO, budget, 10.0));
         assert!(!steps_due(&mut acc, -1.0, Duration::ZERO, budget, 10.0));
+    }
+
+    /// The lag cap may never sit below the half-step it gates. At the default
+    /// 1 MHz a half-step is 0.5 s of real time — past the 0.25 s catch-up cap —
+    /// and the old clamp erased the debt the moment it was earned, so play did
+    /// nothing at any rate under 2 MHz while the cycle counter sat at 0.
+    #[test]
+    fn steps_due_fires_at_rates_whose_half_step_exceeds_the_lag_cap() {
+        let half = 0.5_f64; // the default 1 MHz
+        let budget = Duration::from_millis(8);
+
+        // A 60 fps pump banked 0.016 s per frame; it reached 0.512 s and every
+        // frame the clamp cut it back under one step. Now it fires.
+        let mut acc = 0.0;
+        let mut fired = 0;
+        for _ in 0..40 {
+            acc += 0.016;
+            if steps_due(&mut acc, half, Duration::ZERO, budget, 0.25) {
+                acc -= half;
+                fired += 1;
+            }
+        }
+        assert_eq!(fired, 1, "one half-step earned across 40 frames of debt");
+        // The cap still means something: debt cannot bank past one step's
+        // worth when the step is the larger number.
+        let mut acc = 100.0;
+        assert!(steps_due(&mut acc, half, Duration::ZERO, budget, 0.25));
+        assert!(acc <= half + f64::EPSILON, "debt stays bounded, got {acc}");
     }
 
     /// Live schematic cache: same generation reuses the fill; a new generation

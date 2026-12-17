@@ -13,10 +13,29 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
-- Nothing yet. Work that lands after 0.6.0 is recorded here until the next release.
+- **A design can name its own clock.** A comment above the module header —
+  `// svboard: clk CLK_100M` — tells the simulator which net to clock, for
+  the many designs whose clock is called `tick`, `CLK`, `gclk` or anything
+  else the auto-rule (a top port named `clk` or ending in `clk`,
+  case-sensitive) misses. Same above-the-header binding as the
+  `// svboard: place` lines; `--sim` honours it, and an explicit `--clock
+  NAME` still outranks it. A name the design does not have is refused by
+  name in the ⚠ notes, and the "no clock signal found" warnings — live,
+  `--sim`, and Python `tb.run` — now point at the comment that fixes them.
+  See `docs/UI.md`, *Naming your own clock*.
+- Nothing else yet. Work that lands after 0.6.0 is recorded here until the next release.
 
 ### Fixed
 
+- **Play at slow clock rates advanced nothing — including the default.** The
+  per-frame lag clamp (0.25 s) sat *below* one half-step's worth of debt at
+  any rate under 2 MHz — and the default rate is **1 MHz**, where a half-step
+  is 0.5 s — so the clamp erased the step the moment it was earned: the clock
+  never blinked, cycles and time sat at 0 / 0.0 ns, while manual Step (which
+  skips the scheduler) worked. The catch-up bound is now never smaller than
+  the step it gates. A play that still advances nothing — a design with no
+  clock — **stops and says why in the status bar** instead of spinning with
+  the reason hidden in the ⚠ notes.
 - **A procedural statement written in item position now says so at its line.**
   `case`/`if` at module level is a *generate* construct, and its arms hold
   module items, not statements — so `y = a;` inside a bare `case (sel)` used to

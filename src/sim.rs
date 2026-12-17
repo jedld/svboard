@@ -7376,7 +7376,10 @@ impl Sim {
     // Advance to the next clock edge; return true for a rising edge.
     pub fn step_half(&mut self) -> bool {
         if self.clk_sig == usize::MAX {
-            self.warn("no clock signal found on top module");
+            self.warn(
+                "no clock signal found on top module: name one with a \
+                 `// svboard: clk <port>` comment above the module header",
+            );
             return false;
         }
         // Half a period, in whole femtoseconds. A period that is an odd number of them cannot be

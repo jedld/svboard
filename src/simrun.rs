@@ -146,6 +146,27 @@ pub fn cli(args: &[String]) -> i32 {
         eprintln!("✘ cannot elaborate top module {top_name:?}");
         return 1;
     }
+    // A `// svboard: clk <name>` comment in the design's own sources names
+    // the clock for its module — a design whose clock is called `tick` says
+    // so once in the file instead of on every command line. `--clock` below
+    // still overrides it, because the shell outranks the comment.
+    {
+        let mut clk: std::collections::HashMap<String, String> = Default::default();
+        for f in &srcs {
+            if let Ok(t) = std::fs::read_to_string(f) {
+                for (m, name) in crate::layout::clk_directives(&t) {
+                    clk.entry(m).or_insert(name);
+                }
+            }
+        }
+        if let Some(name) = clk.get(&top_name)
+            && !sim.set_clock(name)
+        {
+            sim.warnings.push(format!(
+                "the `svboard: clk` comment names '{name}', which top module {top_name} has no signal for"
+            ));
+        }
+    }
     for w in &sim.warnings {
         println!("warn: {w}");
     }

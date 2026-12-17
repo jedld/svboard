@@ -581,7 +581,7 @@ impl App {
                     if halves > 0 {
                         self.sim.set_clock_rate_mhz(self.rate_mhz)?;
                         if self.sim.clk_sig == usize::MAX {
-                            return Err("no clock signal found on top module".into());
+                            return Err("no clock signal found on top module: name one with a ``// svboard: clk <port>` comment above the module header".into());
                         }
                         run.pending = Some((id, halves));
                         return Err("\u{0}deferred".into());
@@ -681,7 +681,7 @@ impl App {
                 "run" => {
                     self.sim.set_clock_rate_mhz(self.rate_mhz)?;
                     if self.sim.clk_sig == usize::MAX {
-                        return Err("no clock signal found on top module".into());
+                        return Err("no clock signal found on top module: name one with a ``// svboard: clk <port>` comment above the module header".into());
                     }
                     self.running = true;
                     Ok(vec![])
@@ -706,7 +706,7 @@ impl App {
                         .ok_or_else(|| format!("not a time: {text}"))?;
                     self.sim.set_clock_rate_mhz(self.rate_mhz)?;
                     if self.sim.clk_sig == usize::MAX {
-                        return Err("no clock signal found on top module".into());
+                        return Err("no clock signal found on top module: name one with a ``// svboard: clk <port>` comment above the module header".into());
                     }
                     let now = self.sim.time_fs_i64();
                     if target <= now {

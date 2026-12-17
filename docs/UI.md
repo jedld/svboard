@@ -84,6 +84,26 @@ claims nothing. Nesting is included — a chip moved inside a scope takes its wh
 subtree with it. `board.dragToMove` off (or a drag that starts on a port pin, or on
 the top-level frame) keeps the old habit where every drag pans the board.
 
+## Naming your own clock
+The auto-clock looks for a top-level port **named `clk`, or ending in `clk`**
+(`clk_100m` starts with it, which the rule deliberately does not match, and the
+match is case-sensitive). A design whose clock is called `tick`, `CLK`, `gclk`
+or `fcpu` can say so directly, in a comment above the module header — the same
+comment convention as the placement lines above:
+
+```verilog
+// svboard: clk CLK_100M
+module sensor(input CLK_100M, input start, output reg [3:0] n);
+```
+
+Play then clocks that net: the board blinks, cycles and time advance, and a
+Python `tb.run(...)` has a clock to run. The comment names a **port or signal
+of the module below it**; one above no header claims nothing, and a name the
+design does not have is refused out loud — the ⚠ notes name the comment and the
+name it asked for, and a press of play still says in the status bar why nothing
+moves. The command-line `--sim` honours the comment too; an explicit
+`--clock NAME` there outranks it, because the shell outranks the file.
+
 ## Waveform inspector
 
 Signals reach the panel from the inspector (**+ Add to waveforms**, or
