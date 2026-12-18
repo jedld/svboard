@@ -344,6 +344,12 @@ named on the command line is deliberately lighter: it opens and elaborates that 
 and takes from the project's session only the *view* that file was last left in — the board
 you were looking at, not the six other tabs you happened to have open.
 
+The view a file was left in is also what a *new* file gets by kind: designs (`.sv`/`.v`/…
+and `.f` filelists) and annotated Python testbenches keep the board, while everything else
+— docs, configs, notes — opens in the code view on first sight, so a README lookup never
+leaves the circuit board in the way. Markdown files render in that code view as a preview
+(see [Editor → Markdown previews](EDITOR.md#markdown-previews)).
+
 ## Integrated terminal
 Press **Ctrl+`** (or the `>_` icon in the activity bar) for a real OS shell,
 VS Code-style: a true PTY (works with vim, ssh, curses TUIs), colored output,

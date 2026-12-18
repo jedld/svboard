@@ -251,7 +251,14 @@ Contribution points:
 Built-ins: `svboard.pdf` (renders PDFs in a tab with `pdf-render`, lazy page
 rasterization + zoom buckets), `svboard.image` (views raster images via the
 `image` crate + resvg for SVG; zoom/pan, nearest-neighbour "Pixels" mode,
-checkerboard alpha indicator, live pixel readout with hex copy) and
+checkerboard alpha indicator, live pixel readout with hex copy),
+`svboard.markdown` (renders Markdown in a tab via `pulldown-cmark`: GFM tables
+with the delimiter row's alignment, task lists, code blocks that keep their
+language, block quotes, footnotes; inline images go through the same
+`image`/resvg pipeline as `svboard.image`, so `Source::{size, has_alpha,
+to_color_image, pixel}` are `pub` for it; local link clicks queue through
+`EditorInstance::take_local_links` → `Host::take_local_links` →
+`TabOp::OpenLink` → `open_file_tab`, and remote ones go to the browser) and
 `svboard.filewatch`. The Puzzle activity-bar icon opens the Extensions panel
 (enable/disable + selectors); `svboard --extensions` lists the merged registry
 headlessly. Selectors support `{a,b}` brace alternatives. Key wiring to remember:
@@ -473,6 +480,28 @@ automatically.
   centre, and the right-hand and bottom panels need **different id salts** —
   egui keys a panel's remembered size by id, so one id for both orientations
   hands the second one the first one's geometry (or nothing).
+- A file that is not a design asks for the code view when it is **first**
+  opened: `view_for_file(path, text)` returns `Some(Center::Source)` for
+  everything except the design extensions (`.sv/.v/.svh/.vh/.f`) and a `.py`
+  whose buffer contains `import svboard` / `from svboard import` (the
+  annotation that marks a testbench — those two keep whatever view is up).
+  `open_file_tab` applies it only while `view_modes` has no entry for the
+  path, so afterwards the per-file view memory rules like every other file's.
+  The text half comes from `src_cache`, which `open_file_tab` fills *before*
+  calling it — read the annotation from the cached buffer, never re-read the
+  file. `renders_headless` in `extensions/markdown.rs` pins the two-frame
+  fact below.
+- A fresh egui `Grid` hides itself in a sizing pass on its first frame
+  (`request_discard("new Grid")`), so a headless test that inspects shapes
+  must run **two** `ctx.run_ui` frames and inspect the second — and any id
+  built from a counter must be **reset per frame** (`MarkdownView::view`
+  sets `self.seq = 0` at its top), or the grid gets a different id every
+  frame and stays invisible forever. Related texture facts: a `TextureHandle`
+  dropped *after* its `Context` panics in its destructor (declare `ctx`
+  before the holder, and drop the holder inside the block), and a
+  `TexturesDelta` dropped without `out.textures_delta.clear()` trips a
+  debug_assert. `ui.scope` inside a `ui.horizontal` keeps the horizontal
+  layout — use `ui.vertical` to stack blocks in a column.
 - Saving an HDL source re-elaborates the design on screen: `save_refresh` (a pure
   function) decides *whether* — Ignore / Rebuild / Filelist / Unsaved(n) / Busy —
   and is tested on its own; `App::refresh_board_render` does it and puts back

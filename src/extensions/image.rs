@@ -92,15 +92,14 @@ pub enum Source {
 }
 
 impl Source {
-    fn size(&self) -> (u32, u32) {
+    pub fn size(&self) -> (u32, u32) {
         match self {
             Source::Raster { img, .. } => (img.width(), img.height()),
             Source::Vector { pm } => (pm.width(), pm.height()),
         }
     }
-
     /// Texel at (x, y), or `None` out of bounds.
-    fn pixel(&self, x: u32, y: u32) -> Option<Pixel> {
+    pub fn pixel(&self, x: u32, y: u32) -> Option<Pixel> {
         let (w, h) = self.size();
         if x >= w || y >= h {
             return None;
@@ -124,7 +123,7 @@ impl Source {
     }
 
     /// Whether transparent texels may exist (drives the checkerboard default).
-    fn has_alpha(&self) -> bool {
+    pub fn has_alpha(&self) -> bool {
         match self {
             Source::Raster { alpha, .. } => *alpha,
             // vector rasterization: sample the alpha bytes (cap for huge rasters)
@@ -136,7 +135,7 @@ impl Source {
     }
 
     /// Upload-ready RGBA image for egui.
-    fn to_color_image(&self) -> ColorImage {
+    pub fn to_color_image(&self) -> ColorImage {
         match self {
             Source::Raster { img, .. } => ColorImage::from_rgba_unmultiplied(
                 [img.width() as usize, img.height() as usize],

@@ -29,6 +29,7 @@
 
 pub mod filewatch;
 pub mod image;
+pub mod markdown;
 pub mod pdf;
 
 use crate::theme::Theme;
@@ -74,6 +75,15 @@ pub static BUILTINS: &[Builtin] = &[
         service: None,
     },
     Builtin {
+        id: "svboard.markdown",
+        name: "Markdown Preview",
+        desc: "Render Markdown — GFM tables, task lists, code blocks, footnotes and inline images — inside an editor tab.",
+        selector: Some("*.{md,markdown,mdown,mkdn,mkd}"),
+        icon: Some((crate::theme::Icon::File, Some([0x42, 0xA5, 0xF5]))),
+        editor: Some(markdown::factory),
+        service: None,
+    },
+    Builtin {
         id: "svboard.filewatch",
         name: "File Watcher",
         desc: "Watch open files for external edits and revert clean buffers to disk.",
@@ -94,6 +104,11 @@ pub trait CustomEditor: Send + Sync {
 pub trait EditorInstance: Send {
     /// Draw the editor body into `ui`. Return true to claim keyboard focus.
     fn view(&mut self, ui: &mut egui::Ui, th: &Theme, ctx: &Context) -> bool;
+    /// Local link clicks the instance has queued (markdown links to files),
+    /// drained by the app so it can open them in the editor.
+    fn take_local_links(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// A headless extension contribution polled from the UI frame loop.
@@ -546,6 +561,15 @@ impl Host {
     /// Forget the instance for a closed file.
     pub fn close(&mut self, path: &str) {
         self.opened.remove(path);
+    }
+
+    /// Drain the local links the custom editor for `path` queued (markdown
+    /// link clicks), so the app can open them in the editor.
+    pub fn take_local_links(&mut self, path: &str) -> Vec<String> {
+        self.opened
+            .get_mut(path)
+            .map(|o| o.inst.take_local_links())
+            .unwrap_or_default()
     }
 
     /// Re-key the instance after a rename.

@@ -359,8 +359,10 @@ VS Code *custom editor* uses. It is not special-cased in the app: it ships as a
 built-in **extension**, and the framework it plugs into is the general way svboard
 gains new file types and background features.
 
-- **Built-in extensions**: `svboard.pdf` (renders `.pdf` via a pure-Rust rasterizer)
-  and `svboard.filewatch` (auto-reverts clean buffers when a file changes on disk).
+- **Built-in extensions**: `svboard.pdf` (renders `.pdf` via a pure-Rust rasterizer),
+  `svboard.image` (raster images with zoom/pan and a per-pixel readout),
+  `svboard.markdown` (see below) and `svboard.filewatch` (auto-reverts clean
+  buffers when a file changes on disk).
 - The **Extensions panel** (puzzle icon in the activity bar, or View → Extensions)
   lists every extension with an enable/disable toggle and its active selector.
 - `svboard --extensions` prints the merged registry from the command line.
@@ -376,6 +378,39 @@ gains new file types and background features.
 > new file format is compiled in (a new entry in `BUILTINS`), while manifests cover
 > selection, enablement and configuration — the split VS Code draws between code and
 > contribution. See `src/extensions/` and `AGENTS.md` for the contract.
+
+## Markdown previews
+`.md` / `.markdown` files open **rendered**, in a reading column rather than a full-width
+pane: styled headings, inline code on its own background, tables that carry the alignment
+the delimiter row asked for (`|:--|:-:|--:|`), task lists with checkboxes, block quotes
+with an accent bar, code blocks that keep their language, footnotes, and strikethrough.
+Parsing is `pulldown-cmark` with GFM.
+
+- **Images render beside the text they belong to.** `![diagram](img/plan.svg)` goes through
+  the same decoder as the image viewer — png/jpg/gif/webp/… raster, `.svg` rasterized — so
+  READMEs with figures read like figures. Destinations may be relative to the Markdown
+  file, absolute, or `file://` (spaces written `%20` are decoded); remote `http(s)` images
+  appear as a link the browser opens. An image too wide for the column shrinks to it; a
+  small icon is never blown up.
+- **Links follow.** `http(s)`/`mailto` links open in the system browser; a link to a local
+  file opens that file in the editor, exactly like picking it in the Explorer.
+- The file is re-read when it changes on disk (the same guard the PDF and image viewers
+  use), so editing in another tool — or disabling `svboard.markdown` in the Extensions
+  panel, which hands `.md` back to the text editor — takes effect without reopening.
+
+## Which view a file opens in
+The middle of the window is one view: **board**, **code**, or the two side by side, and
+every file remembers the view it was last left in. A file that is *not* a design asks for
+the code view the first time you open it, so looking at a README, a JSON file or a scratch
+script never leaves the circuit board sitting in the way:
+
+- **Designs keep the board**: `.sv`, `.v`, `.svh`, `.vh` and `.f` filelists, plus any
+  `.py` whose text contains `import svboard` or `from svboard import` — the annotation
+  that marks a testbench. These keep whatever view was up, board included.
+- **Everything else lands in code**: docs, configs, notes, plain scripts, and the
+  rendered previews above.
+- Once a file has a view of its own recorded, that memory rules — put a note into the
+  split view and coming back to it brings the split back.
 
 ## Look & feel
 The UI follows VS Code: an activity bar (Explorer, Testbench console, Warnings, theme toggle,

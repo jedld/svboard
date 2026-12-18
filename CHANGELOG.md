@@ -13,7 +13,18 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
-- Nothing yet. Work that lands after 0.7.0 is recorded here until the next release.
+- **Markdown previews**: `.md`/`.markdown` files open rendered in a reading column —
+  GFM tables that carry the delimiter row's alignment, task lists, code blocks that keep
+  their language, block quotes, footnotes, strikethrough. Inline images decode through
+  the same pipeline as the image viewer (raster or SVG), relative/absolute/`file://`
+  destinations resolve against the Markdown file, and images shrink to the column but
+  never enlarge. Local links open the target in the editor; `http(s)`/`mailto` links open
+  in the browser. The buffer re-reads when the file changes on disk.
+- **Non-design files open in the code view**: the first time you open a file that is not
+  a design — docs, JSON, notes, plain scripts — the centre switches to the editor and the
+  circuit board steps aside, recorded as that file's own view. Designs (`.sv`/`.v`/`.svh`/
+  `.vh`, `.f` filelists) and Python testbenches annotated with `import svboard` keep the
+  board; once a file has a view of its own, the per-file memory rules.
 
 ## [0.7.0] - 2026-12-17
 

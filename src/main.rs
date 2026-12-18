@@ -123,6 +123,26 @@ impl Center {
     }
 }
 
+/// Which view a freshly opened file asks for, or `None` to keep whatever is up.
+///
+/// Designs (`.sv`/`.v`/… and `.f` filelists) and Python testbenches annotated
+/// with the svboard import are the ones the circuit board draws, so they keep
+/// the view — and the per-file memory of it. Everything else (docs, JSON,
+/// notes, plain scripts, rendered previews) is a lookup: the code view comes
+/// up and the graphical view steps aside until a design is back in front.
+fn view_for_file(path: &str, text: Option<&str>) -> Option<Center> {
+    let p = path.to_ascii_lowercase();
+    if [".sv", ".v", ".svh", ".vh", ".f"].iter().any(|e| p.ends_with(e)) {
+        return None;
+    }
+    if p.ends_with(".py")
+        && text.is_some_and(|t| t.contains("import svboard") || t.contains("from svboard import"))
+    {
+        return None;
+    }
+    Some(Center::Source)
+}
+
 struct Leaf {
     id: u32,
     tabs: Vec<String>,
@@ -3617,6 +3637,18 @@ impl App {
         }
         self.active_tab = Some(path.to_string());
         self.sync_view_mode();
+        // A file seen for the first time asks which view it wants: designs and
+        // annotated Python testbenches keep whatever is up (they are the ones
+        // the board draws), everything else — docs, JSON, notes, plain scripts,
+        // rendered previews — is a lookup and lands in the code view. Once the
+        // file has a view of its own recorded, that memory rules, like every
+        // other file's.
+        if !self.view_modes.contains_key(path)
+            && let Some(c) = view_for_file(path, self.src_cache.get(path).map(|s| s.as_str()))
+        {
+            self.set_center(c);
+            self.view_modes.insert(path.to_string(), c);
+        }
     }
 
     /// Split the focused pane along `dir` into two leaves (VS Code Ctrl+\ or
@@ -4166,6 +4198,10 @@ impl App {
             }
             TabOp::MoveTab { from, path, to, at } => {
                 self.move_tab(from, &path, to, at);
+                return;
+            }
+            TabOp::OpenLink(p) => {
+                self.open_file_tab(&p);
                 return;
             }
             _ => {}
@@ -8742,6 +8778,9 @@ enum TabOp {
     CloseOthers(String),
     CloseToRight(String),
     CopyPath(String),
+    /// A local link a custom editor queued (markdown `[text](file)`), to open
+    /// in the editor like any other file.
+    OpenLink(String),
 }
 
 /// What clicking a row of the board diagnostics overlay does.
@@ -9083,10 +9122,16 @@ fn draw_leaf(
         return focus;
     };
     // custom-editor extensions (VS Code "customEditors") take over the pane
-    if ext.handles(&t)
-        && let Some(want) = ext.render(&t, ui, th, ctx)
-    {
-        return want;
+    if ext.handles(&t) {
+        if let Some(want) = ext.render(&t, ui, th, ctx) {
+            // A markdown link clicked this frame: open its target in the
+            // editor, deferred like the tab-menu ops because `draw_leaf` runs
+            // under a disjoint borrow of the App.
+            for l in ext.take_local_links(&t) {
+                to_ops.push((leaf.id, TabOp::OpenLink(l)));
+            }
+            return want;
+        }
     }
     if !src_cache.contains_key(&t) {
         let text = std::fs::read_to_string(&t).unwrap_or_else(|e| format!("‹cannot read: {e}›"));
@@ -24175,15 +24220,61 @@ b11111111 \"
         a.center = Center::Board;
         a.open_file_tab(&sub);
         assert_eq!(a.center, Center::Board, "the board is still up");
-        // a split survives opening a file you have not looked at yet
+        // a non-design file is a lookup: the code view comes up and the board
+        // steps aside, whatever was up before
         std::fs::write(dir.join("notes.txt"), "read me\n").unwrap();
         let note = dir.join("notes.txt").to_string_lossy().to_string();
         a.center = Center::Both;
         a.open_file_tab(&note);
-        assert_eq!(a.center, Center::Both, "the split is not thrown away");
+        assert_eq!(a.center, Center::Source, "the note lands in code");
         // and the file you left on the board comes back to the board, not to the split
         a.open_file_tab(&top);
         assert_eq!(a.center, Center::Board);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The rule itself, away from any window: designs and annotated testbenches
+    /// keep the view that is up; everything else asks for the code view.
+    #[test]
+    fn view_for_file_rules() {
+        assert_eq!(view_for_file("a/b/top.sv", None), None);
+        assert_eq!(view_for_file("x.f", None), None);
+        assert_eq!(view_for_file("deep/dir/tb.py", Some("import svboard as sb\n")), None);
+        assert_eq!(view_for_file("tb.py", Some("from svboard import dut\n")), None);
+        assert_eq!(view_for_file("tb.py", Some("print(1)\n")), Some(Center::Source));
+        assert_eq!(view_for_file("tb.py", None), Some(Center::Source));
+        assert_eq!(view_for_file("README.MD", None), Some(Center::Source));
+        assert_eq!(view_for_file("notes.txt", None), Some(Center::Source));
+    }
+
+    /// Designs and testbenches keep the board; plain scripts, docs and configs
+    /// are a lookup and land in the code view.
+    #[test]
+    fn designs_and_testbenches_keep_the_board_while_plain_files_go_to_code() {
+        let (mut a, dir) = labelled_leaf_project("viewkind");
+        let top = dir.join("top.sv").to_string_lossy().to_string();
+        a.open_file_tab(&top);
+        a.center = Center::Board;
+        // a filelist is a design: it keeps the board
+        let f = dir.join("list.f");
+        std::fs::write(&f, "top.sv\n").unwrap();
+        a.open_file_tab(&f.to_string_lossy());
+        assert_eq!(a.center, Center::Board, "a filelist keeps the board");
+        // an annotated Python testbench keeps the board too
+        let tb = dir.join("tb_top.py");
+        std::fs::write(&tb, "import svboard as sb\n").unwrap();
+        a.open_file_tab(&tb.to_string_lossy());
+        assert_eq!(a.center, Center::Board, "the testbench keeps the board");
+        // a plain script does not
+        let s = dir.join("script.py");
+        std::fs::write(&s, "print('hi')\n").unwrap();
+        a.open_file_tab(&s.to_string_lossy());
+        assert_eq!(a.center, Center::Source, "a plain script is a lookup");
+        // and neither is a doc — which renders as the markdown preview
+        let md = dir.join("README.md");
+        std::fs::write(&md, "# x\n").unwrap();
+        a.open_file_tab(&md.to_string_lossy());
+        assert_eq!(a.center, Center::Source);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -24853,9 +24944,10 @@ b11111111 \"
         }
     }
 
-    /// The claim, checked where it is made: open a file from the tree while the circuit
-    /// board has the middle to itself, and the board still has it afterwards — no tab strip,
-    /// no editor, nothing but the render.
+    /// The claim, checked where it is made: a non-design file opened from the
+    /// tree lands in the code view, and each file keeps the view it was left
+    /// in — the board takes the whole middle for the design file, a split put
+    /// on the note comes back with the note.
     #[test]
     fn the_board_owns_the_middle_after_opening_another_file() {
         let (mut a, dir, _ps) = design_with_a_buffer("viewpaint");
@@ -24881,16 +24973,21 @@ b11111111 \"
             a.avail
         );
         a.open_file_tab(&other.to_string_lossy());
+        assert_eq!(
+            a.center,
+            Center::Source,
+            "a non-design file is a lookup: the code view comes up"
+        );
         let out = run(&mut a);
         assert!(
             a.avail.x > 950.0,
-            "and still is after the file switch: {:?}",
+            "and the code has the whole centre too: {:?}",
             a.avail
         );
         let txt = words(&out);
         assert!(
-            !txt.iter().any(|w| w.contains("notes.txt")),
-            "the editor did not come between you and the board: {txt:?}"
+            txt.iter().any(|w| w.contains("notes.txt")),
+            "the note's own tab is painted: {txt:?}"
         );
         // and each file keeps its own: a split put on the note file comes back when you go
         // to it, while the design file you left on the board still takes the whole middle
