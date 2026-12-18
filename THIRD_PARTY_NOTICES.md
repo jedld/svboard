@@ -426,7 +426,7 @@ crate's own manifest declares.
 | `stable_deref_trait` | 1.2.1 | `MIT OR Apache-2.0` |
 | `static_assertions` | 1.1.0 | `MIT OR Apache-2.0` |
 | `strict-num` | 0.1.1 | `MIT` |
-| **svboard** | 0.6.0 | `MIT OR Apache-2.0` |
+| **svboard** | 0.7.0 | `MIT OR Apache-2.0` |
 | `svgtypes` | 0.16.1 | `Apache-2.0 OR MIT` |
 | `syn` | 2.0.119 | `MIT OR Apache-2.0` |
 | `syn` | 3.0.9 | `MIT OR Apache-2.0` |
@@ -1601,7 +1601,7 @@ the licence wording they belong to is in section 2.
 - `stable_deref_trait 1.2.1` — Copyright (c) 2017 Robert Grosse
 - `static_assertions 1.1.0` — Copyright (c) 2017 Nikolai Vazquez
 - `strict-num 0.1.1` — Copyright (c) 2022 Yevhenii Reizner
-- `svboard 0.6.0` — Copyright (c) 2026 Joseph Emmanuel Dayo
+- `svboard 0.7.0` — Copyright (c) 2026 Joseph Emmanuel Dayo
 - `svgtypes 0.16.1` — Copyright (c) 2018 Yevhenii Reizner
 - `synstructure 0.14.0` — Copyright 2016 Nika Layzell
 - `sys-locale 0.3.2` — Copyright (c) 2021 1Password

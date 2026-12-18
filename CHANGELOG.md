@@ -13,6 +13,12 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- Nothing yet. Work that lands after 0.7.0 is recorded here until the next release.
+
+## [0.7.0] - 2026-12-17
+
+### Added
+
 - **`--stats` reports peak RSS on macOS too.** The probe read Linux's
   `/proc/self/status` `VmHWM` and answered "not reported on this platform"
   everywhere else; it now reads `getrusage`'s `ru_maxrss` on macOS — the same
@@ -51,7 +57,6 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   name in the ⚠ notes, and the "no clock signal found" warnings — live,
   `--sim`, and Python `tb.run` — now point at the comment that fixes them.
   See `docs/UI.md`, *Naming your own clock*.
-- Nothing else yet. Work that lands after 0.6.0 is recorded here until the next release.
 
 ### Fixed
 
@@ -89,6 +94,12 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   engines agreed on `x`, and only svboard said so — the cell measured
   `modelled+note` on the runner while it passed locally. The fixture is a
   tracked test input now, with a named exception beside the capstone one.
+- **The bundled MicroPhase A7-Lite definition calls its user LEDs green.** It
+  had D5/D6 as red; the vendor schematic (*A7-LITE Schematic* Rev 1.1, sheet 9)
+  and LiteX's board definition both label them `GREEN_LED`. The whole pin table
+  was verified pin-by-pin against that schematic — including the `activeLow`
+  claims, read off the schematic's own circuits — and the record, down to the
+  schematic's sha256, is in `boards/PROVENANCE.md`.
 
 ## [0.6.0] - 2026-12-17
 
