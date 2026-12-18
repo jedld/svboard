@@ -17,7 +17,7 @@
       "kind": "led",
       "pins": ["M18"],
       "activeLow": true,
-      "color": "red",
+      "color": "green",
       "aliases": ["led", "leds"]
     },
     {
@@ -25,7 +25,7 @@
       "kind": "led",
       "pins": ["N18"],
       "activeLow": true,
-      "color": "red",
+      "color": "green",
       "aliases": ["led", "leds"]
     },
     {

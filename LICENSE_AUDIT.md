@@ -2,8 +2,9 @@
 
 What is in this repository, whose it is, and what a person redistributing svboard has
 to carry. Written 2026-11-09 by the project's only author at that time, while adding the
-project's own licence; nothing here is legal advice, and *Still open* lists what still
-needs a human decision, not a script.
+project's own licence; nothing here is legal advice. The one item *Still open* needed a
+human decision, not a script; it has since been closed — see *Closed since the first
+edition*.
 
 ## Method
 
@@ -54,7 +55,7 @@ means exactly one directory, `tests/capstone/picorv32/`.
 | `tests/capstone/picorv32/picorv32.v` | **third-party, ISC**, (c) 2015–2021 Claire Xenia Wolf | exemplary: upstream `COPYING` beside it, `PROVENANCE.md` pins the revision and the sha256, the file is unmodified, and `src/capstone.rs` fails a test if the provenance record goes missing. ISC is compatible with both licence branches |
 | crates linked into the binary (555 resolved) | **third-party, permissive** | see `THIRD_PARTY_NOTICES.md`; the copyright lines each crate carries are listed there, with the OFL/UFL/Unicode/ISC/BSD/Boost/CC0 texts in full |
 | fonts compiled into the binary (`epaint_default_fonts`: Hack, Noto Emoji, Ubuntu-Light, egui-icons) | **third-party, OFL-1.1 / UFL-1.0 / MIT** | those licences require the text to accompany the font → they are reproduced in `THIRD_PARTY_NOTICES.md`, which should ship with any distributed binary |
-| `boards/microphase-a7-lite.json` | svboard's own file; **provenance of the pin table not recorded** | see below |
+| `boards/microphase-a7-lite.json` | svboard's own file; pin table **verified against the vendor schematic** | see *Closed since the first edition* and `boards/PROVENANCE.md` |
 | iverilog, vvp, yosys/nextpnr/apio, python3, git, xdg-open | **not distributed with svboard** | started as separate processes, or installed on the user's machine at run time (a project `.venv` with `pip install apio`, then `apio packages install`). Nothing of theirs is linked, so their licences — Icarus is GPL-2.0-or-later, apio's toolchain is ISC/GPL — govern those programs, not svboard's source. A user is free to point svboard at any simulator |
 
 ## What was done while adding the licence
@@ -99,7 +100,7 @@ had been edited); `what it exercised` is what the replacement set has to keep co
 | `2by4.v` | `6e39df86a72c0a9a3b3b303d97243ba0b4f4757e87179636680ccbf63fc9e91d` | unrecorded |
 | `counter.v` | `2431e65be22f89908130ec39e41bd41fc0ecdd5c8d46f31421d3f7beeaf3227b` | unrecorded |
 | `onehzclk.v` | `a9355cba024efcc60bd1298042383a67459da0049cca7f6ec32bdf30b15b5f79` | unrecorded — `PROVENANCE.md` recorded `315856828e…` for this file, which did not match the file in the tree; the table above is the hash that was actually there |
-| `DFlipFlop.v` | `9e6265ebcbbf0a18b2ab8de52a359ebc325afc8787fdefc4da7e753deb379998` | header: "EE 371, ‹name›, Section AB", author line "‹name›" — a student assignment, no licence, no permission |
+| `DFlipFlop.v` | `9e6265ebcbbf0a18b2ab8de52a359ebc325afc8787fdefc4da7e753deb379998` | header: "EE 371, ‹name›, Section AB" plus a named author line — a named student's course assignment, no licence, no permission; the name is not repeated here |
 | `Johnson.v` | `1b9770e3cd93d769f07900eb53962f719befdfa0c25ab9deea354537d4c115a0` | same header |
 | `RippleUp.v` | `91433b1bb8c4b7fcce96cbe3b7afcbce9800da91c4df293790299e523cff2ac4` | same header |
 | `tlfsm.v` | `bae5b0d3cfac490db90c1e685bd3514f7ee38149ab10465dae6f6af78052fa1c` | the same caller appears in <https://github.com/jitendra-bhandari/LLM-Aided-Testbench-Generation-for-FSM> (FSM92), whose paper is CC BY 4.0; that repository's terms for code were never checked |
@@ -108,6 +109,12 @@ The three `EE 371` files were the reason the set could not stay: an identifiable
 course assignment, and no permission notice. Searching for exact text from them found
 nothing, because search engines do not index raw `.v` files — which is *not* evidence of
 permission.
+
+When the repository was prepared for public release (2026-12-18), the blobs themselves were
+purged from the entire commit history with `git filter-repo` — `examples/upstream/**` and
+the original `examples/*.v` copies of these names appear in no commit at all, only in this
+document. The hashes above are content hashes of the copies the repository held, so the
+record of what was removed survives without the files being recoverable.
 
 Two checks say the replacement kept the coverage rather than only the file count. The
 non-ignored tests that read these files are unchanged and pass (`mux16` elaborates with its
@@ -119,16 +126,21 @@ after** the swap, the same seven failures each time, all of them timing behaviou
 recorded as accepted known limitations. The `tlfsm.v` mismatch reproduces the old file's
 mismatch, which is the `#1`-inside-`always @*` limitation and not a new one.
 
-## Still open — one thing that needs a person, not a script
+## Closed since the first edition — the pin table that needed a person
 
 1. **The MicroPhase A7-Lite pin table.** The board definition is svboard's own JSON, but
    the pin assignments it records (J19 for the 50 MHz oscillator, M18/N18 for the user
-   LEDs, and the rest) were transcribed from somewhere — the board's user manual, its
-   vendor reference project, or an apio board definition. Pin assignments are facts and
-   facts are not copyrightable, but a verbatim copy of someone's table can be, and the
-   difference between the two is exactly what the missing provenance would show. Record
-   the source (document name and revision, or the URL and date) in
-   `boards/PROVENANCE.md`, the same way the PicoRV32 directory does it.
+   LEDs, and the rest) were transcribed from somewhere in the initial commit, and that
+   source was never written down. On 2026-12-17/18 the table was checked pin-by-pin
+   against the **vendor schematic** (MicroPhase Inc., *A7-LITE Schematic* Rev 1.1,
+   dated 2022-06-22, sheet 9 "KEY LED USB-UART SD") and against two independently
+   maintained pin tables — litex-hub/litex-boards (`microphase_a7_lite.py`) and
+   aleiei/A7-LITE-xdc (`a7_lite_master.xdc`) — and every pin, the FPGA part, and the
+   IO standard agree. The `activeLow` claims were read off the schematic's own circuits
+   (LED anodes on the 3V3 rail, keys switched to ground), and the check caught one bug:
+   D5/D6 are green, and the JSON said red. The full record — repository revisions, the
+   schematic's sha256, and what is deliberately *not* claimed about the original
+   transcription — is in `boards/PROVENANCE.md`.
 
 ## If you are packaging svboard
 
