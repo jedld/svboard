@@ -38,6 +38,13 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   circuit board steps aside, recorded as that file's own view. Designs (`.sv`/`.v`/`.svh`/
   `.vh`, `.f` filelists) and Python testbenches annotated with `import svboard` keep the
   board; once a file has a view of its own, the per-file memory rules.
+- **`examples/acc_project/`** — a self-contained project that stands as the clean
+  diagnostics target: a parameterised accumulator (a function that answers a value, an
+  `automatic` task that takes arguments, a `case` folded to the mux synthesis builds) under
+  a top that narrows its width with a named parameter override. Checked with
+  `svboard --check examples/acc_project/acc.f`, it elaborates with no syntax diagnostics —
+  only the honest notes about what a cycle-based engine cannot do — which is what makes it
+  the target a change is measured against.
 
 ### Fixed
 
