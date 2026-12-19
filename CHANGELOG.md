@@ -26,6 +26,31 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   `.vh`, `.f` filelists) and Python testbenches annotated with `import svboard` keep the
   board; once a file has a view of its own, the per-file memory rules.
 
+### Fixed
+
+- **Megabit-class testbenches open and stay responsive.** A design with
+  multi-million-cell unpacked arrays (four `reg [31:0] … [1<<22]` memories plus
+  a 64K-entry one elaborate to ~16.8M signals) used to squeeze each array into a
+  full-array read per Inspector row per frame — a 4M-cell memory is a
+  134M-bit wall in a 22-pixel row, and the first frame could stall for the best
+  part of a minute. An array row now reads as its cell count and cell 0
+  (`in_mem[4194304] = 32'hdead_beef`), selecting the array shows
+  *"4194304 cells × 32 bits — showing cell 0"* with the edit box, the set
+  buttons and the commit acting on that same cell, and the gate schematic's live
+  read-out reads one cell per node per redraw. Full-array reads — what
+  checkpoints and waveform rows record — still carry every cell, now built in
+  one reserved buffer instead of growing a `SmallVec` 4M times. The frame after
+  the first settles to single-digit milliseconds on the design that started it.
+- **Switching to a design tab no longer freezes the window.** Clicking a file in
+  the Explorer elaborated the design synchronously on the UI thread — for a
+  megabit-class testbench that is a fifteen-to-twenty-second frozen window with
+  the old board still up and no sign anything was happening. The elaboration now
+  runs on the load worker the Open Design dialog already used: frames keep
+  painting, the status line reads *"loading tb_host_if.sv…"*, and the design is
+  installed the moment the worker answers. Switching back to a design still on
+  the parked-design list is instant, as before, and re-clicking the file whose
+  load is already in flight does not start a second one.
+
 ## [0.7.0] - 2026-12-17
 
 ### Added

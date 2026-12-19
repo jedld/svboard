@@ -2825,22 +2825,34 @@ pub fn live_values(sim: &Sim, sid: usize, net: &Net) -> Vec<Option<Live>> {
 }
 
 fn live_val(sim: &Sim, sid: usize, n: &Node) -> Option<crate::sim::Val> {
+    // An unpacked array root reads as cell 0 — the cell the Inspector's list
+    // shows — so a four-million-cell memory costs one cell per node per
+    // redraw instead of a 134M-bit wall, and the compact read-out stays a
+    // read-out.
+    let read = |s: usize| {
+        let w = sim.sigs[s].w;
+        if sim.sigs[s].children.is_empty() {
+            sim.read(&Loc {
+                sig: s,
+                path: vec![],
+                lo: 0,
+                w,
+            })
+        } else {
+            sim.read(&Loc {
+                sig: s,
+                path: vec![0],
+                lo: 0,
+                w,
+            })
+        }
+    };
     if let Some(s) = n.sig_id {
-        return Some(sim.read(&Loc {
-            sig: s,
-            path: vec![],
-            lo: 0,
-            w: sim.sigs[s].w,
-        }));
+        return Some(read(s));
     }
     let sc = sim.scopes.get(sid)?;
     if let Some(&s) = n.sig.as_ref().and_then(|name| sc.signals.get(name)) {
-        Some(sim.read(&Loc {
-            sig: s,
-            path: vec![],
-            lo: 0,
-            w: sim.sigs[s].w,
-        }))
+        Some(read(s))
     } else {
         let e = n.expr.as_ref()?;
         sim.eval_expr(

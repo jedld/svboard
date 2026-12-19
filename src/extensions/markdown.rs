@@ -92,9 +92,15 @@ pub enum Flow {
 
 #[derive(Clone, Debug)]
 pub enum Block {
-    Heading { level: u8, flows: Vec<Flow> },
+    Heading {
+        level: u8,
+        flows: Vec<Flow>,
+    },
     Para(Vec<Flow>),
-    Code { lang: Option<String>, code: String },
+    Code {
+        lang: Option<String>,
+        code: String,
+    },
     Quote(Vec<Block>),
     List {
         ordered: bool,
@@ -108,7 +114,10 @@ pub enum Block {
     },
     Rule,
     /// A footnote definition: its label, then its blocks.
-    FootNote { label: String, blocks: Vec<Block> },
+    FootNote {
+        label: String,
+        blocks: Vec<Block>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -154,9 +163,10 @@ pub fn parse(md: &str) -> Vec<Block> {
             | Some(Frame::Item { blocks: v, .. })
             | Some(Frame::FootNote { blocks: v, .. }) => v,
             // a list frame's direct sink is its last item
-            Some(Frame::List { items, .. }) => items.last_mut().map(|it| &mut it.blocks).expect(
-                "a list frame always has its item pushed before any block can land",
-            ),
+            Some(Frame::List { items, .. }) => items
+                .last_mut()
+                .map(|it| &mut it.blocks)
+                .expect("a list frame always has its item pushed before any block can land"),
             None => panic!("empty frame stack"),
         }
     }
@@ -224,7 +234,10 @@ pub fn parse(md: &str) -> Vec<Block> {
                     if h.ends_with('\n') {
                         h.pop();
                     }
-                    sink(&mut stack).push(Block::Code { lang: None, code: h });
+                    sink(&mut stack).push(Block::Code {
+                        lang: None,
+                        code: h,
+                    });
                 }
             }
             Event::Start(Tag::BlockQuote(_)) => stack.push(Frame::Quote(Vec::new())),
@@ -286,13 +299,15 @@ pub fn parse(md: &str) -> Vec<Block> {
                     *task = Some(done);
                 }
             }
-            Event::Start(Tag::Table(align)) => tbl = Some(Tbl {
-                align,
-                head: Vec::new(),
-                rows: Vec::new(),
-                row: Vec::new(),
-                in_head: false,
-            }),
+            Event::Start(Tag::Table(align)) => {
+                tbl = Some(Tbl {
+                    align,
+                    head: Vec::new(),
+                    rows: Vec::new(),
+                    row: Vec::new(),
+                    in_head: false,
+                })
+            }
             Event::Start(Tag::TableHead) => {
                 if let Some(t) = tbl.as_mut() {
                     t.in_head = true;
@@ -514,7 +529,9 @@ impl MarkdownView {
         let now = std::fs::metadata(&self.path)
             .ok()
             .and_then(|m| m.modified().ok());
-        if now.is_some() && now != self.mtime && let Ok(text) = std::fs::read_to_string(&self.path)
+        if now.is_some()
+            && now != self.mtime
+            && let Ok(text) = std::fs::read_to_string(&self.path)
         {
             self.blocks = parse(&text);
             self.mtime = now;
@@ -707,9 +724,10 @@ impl MarkdownView {
                 });
             }
             Alignment::Center => {
-                ui.with_layout(egui::Layout::top_down_justified(egui::Align::Center), |ui| {
-                    self.draw_flows(ui, flows, th, ctx, None, header)
-                });
+                ui.with_layout(
+                    egui::Layout::top_down_justified(egui::Align::Center),
+                    |ui| self.draw_flows(ui, flows, th, ctx, None, header),
+                );
             }
             _ => {
                 self.draw_flows(ui, flows, th, ctx, None, header);
@@ -730,14 +748,7 @@ impl MarkdownView {
                     _ => 13.5,
                 };
                 ui.add_space(if level <= 2 { 10.0 } else { 7.0 });
-                self.draw_flows(
-                    ui,
-                    &flows,
-                    th,
-                    ctx,
-                    Some(FontId::proportional(size)),
-                    true,
-                );
+                self.draw_flows(ui, &flows, th, ctx, Some(FontId::proportional(size)), true);
                 if level <= 2 {
                     ui.add_space(3.0);
                     ui.separator();
@@ -996,7 +1007,9 @@ mod tests {
     #[test]
     fn inline_styles_survive() {
         let b = parse("a **b** _c_ `d` [e](f.g) ~~h~~\n");
-        let Block::Para(flows) = &b[0] else { panic!("para") };
+        let Block::Para(flows) = &b[0] else {
+            panic!("para")
+        };
         let got: Vec<(String, bool, bool, bool, bool, Option<String>)> = flows
             .iter()
             .map(|f| match f {
@@ -1014,7 +1027,14 @@ mod tests {
         assert!(got.contains(&(String::from("b"), true, false, false, false, None)));
         assert!(got.contains(&(String::from("c"), false, true, false, false, None)));
         assert!(got.contains(&(String::from("d"), false, false, false, true, None)));
-        assert!(got.contains(&(String::from("e"), false, false, false, false, Some(String::from("f.g")))));
+        assert!(got.contains(&(
+            String::from("e"),
+            false,
+            false,
+            false,
+            false,
+            Some(String::from("f.g"))
+        )));
         assert!(got.contains(&(String::from("h"), false, false, true, false, None)));
     }
 
@@ -1022,7 +1042,9 @@ mod tests {
     fn nested_lists_and_tasks() {
         let b = parse("- one\n- [x] two\n  - deep\n- [ ] three\n");
         assert_eq!(b.len(), 1);
-        let Block::List { ordered, items, .. } = &b[0] else { panic!("list") };
+        let Block::List { ordered, items, .. } = &b[0] else {
+            panic!("list")
+        };
         assert!(!ordered);
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].task, None);
@@ -1031,7 +1053,9 @@ mod tests {
         // the nested list lives inside item two, after its own paragraph
         assert!(matches!(&items[1].blocks[0], Block::Para(_)));
         assert!(matches!(&items[1].blocks[1], Block::List { .. }));
-        let Block::List { items: deep, .. } = &items[1].blocks[1] else { unreachable!() };
+        let Block::List { items: deep, .. } = &items[1].blocks[1] else {
+            unreachable!()
+        };
         assert_eq!(deep.len(), 1);
         let Block::Para(flows) = &deep[0].blocks[0] else {
             panic!("para")
@@ -1042,7 +1066,14 @@ mod tests {
     #[test]
     fn ordered_lists_keep_their_start() {
         let b = parse("3. a\n4. b\n");
-        let Block::List { ordered, start, items } = &b[0] else { panic!("list") };
+        let Block::List {
+            ordered,
+            start,
+            items,
+        } = &b[0]
+        else {
+            panic!("list")
+        };
         assert!(ordered);
         assert_eq!(*start, 3);
         assert_eq!(items.len(), 2);
@@ -1065,7 +1096,14 @@ mod tests {
     #[test]
     fn tables_carry_alignment_and_rows() {
         let b = parse("| a | b | c |\n|:--|:-:|--:|\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n");
-        let Block::Table { align, header, rows } = &b[0] else { panic!("table") };
+        let Block::Table {
+            align,
+            header,
+            rows,
+        } = &b[0]
+        else {
+            panic!("table")
+        };
         assert_eq!(
             align,
             &vec![Alignment::Left, Alignment::Center, Alignment::Right]
@@ -1094,7 +1132,9 @@ mod tests {
     #[test]
     fn images_collect_alt_and_dest() {
         let b = parse("see ![the plan](img/plan.svg) now\n");
-        let Block::Para(flows) = &b[0] else { panic!("para") };
+        let Block::Para(flows) = &b[0] else {
+            panic!("para")
+        };
         assert!(matches!(flows[0], Flow::Text(_)));
         match &flows[1] {
             Flow::Image(im) => {
@@ -1217,7 +1257,10 @@ mod tests {
                 texts.lines().any(|l| l.trim() == "a") && texts.lines().any(|l| l.trim() == "2"),
                 "the table painted its cells: {texts:?}"
             );
-            assert!(rects >= 3, "code frame, checkbox and image are rects: {rects}");
+            assert!(
+                rects >= 3,
+                "code frame, checkbox and image are rects: {rects}"
+            );
             assert!(
                 v.imgs.contains_key(&dir.join("dot.png")),
                 "the inline image was decoded and cached"

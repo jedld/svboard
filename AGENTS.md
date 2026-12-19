@@ -541,6 +541,26 @@ automatically.
   its own index (`tbl[3]` holding `tbl[3] << 3`). The engine's own index
   resolution hid this by returning the cell's signal with an empty path.
   `an_array_element_named_through_its_parent_names_the_same_cell` pins it.
+- A design whose memories are millions of cells deep (`reg [31:0] mem [1<<22]`
+  elaborates to one `Sig` per cell — a real testbench hits 16.8M signals) is the
+  stress case for every per-frame read-out, and three places had to learn to
+  work on **cell 0** instead of the whole array: the Inspector's signal rows
+  (`{name}[{count}] = {cell 0}`), the selected block (the edit box, the 0/1
+  buttons and the commit all speak the cell the row shows, labelled
+  `{count} cells × {w} bits — showing cell 0`), and `gates::live_val` (one cell
+  per node per redraw). `read_loc`'s full-array branch — what checkpoints and
+  waveforms use — still concatenates every cell, but sums the bit counts first
+  and extends flat cells directly into one reserved buffer, so a 4M-cell array
+  is one allocation instead of 4M `SmallVec` growths. `switch_design` (the path
+  an Explorer click takes through `auto_load_active_tab`) loads on the worker
+  like every other interactive open — `load_file_bg`, answered by `poll_load` —
+  with an in-flight guard so re-clicking the file whose load is running does not
+  start a second worker; the parked-design fast path still swaps instantly when
+  nothing on disk changed. The regression is
+  `a_four_million_cell_memory_opens_and_stays_responsive`, which inlines the
+  real testbench, pumps frames the way the window does (the first frame kicks
+  the load, thousands paint while the worker elaborates, `poll_load` installs
+  it) and asserts the row, the block and the step costs.
 - A gate-schematic summary box is labelled with the **signal it drives**, never
   with a generic word: a board of boxes called `q`, `state`, `carry` is readable
   and a board of boxes called "logic summary" is not. The combinational/register

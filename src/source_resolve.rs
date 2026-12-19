@@ -461,14 +461,20 @@ mod tests {
         let mut app = App::blank();
         app.load_file(&top);
         assert!(app.sim.warnings.iter().any(|w| w.contains("leaf")));
+        // switch_design loads on the worker now; each switch waits for the
+        // answer the way poll_load does before the next file changes
         app.switch_design(&other);
+        app.wait_load();
         f.write("leaf.sv", "module leaf; endmodule");
         app.switch_design(&top);
+        app.wait_load();
         assert!(app.sim.scopes.iter().any(|s| s.module == "leaf"));
         app.switch_design(&other);
+        app.wait_load();
         f.write("leaf.sv", "module leaf; nested u(); endmodule");
         f.write("nested.sv", "module nested; endmodule");
         app.switch_design(&top);
+        app.wait_load();
         assert!(app.sim.scopes.iter().any(|s| s.module == "nested"));
     }
 

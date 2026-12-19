@@ -4158,15 +4158,29 @@ impl Sim {
         let sig = &self.sigs[leaf];
         if !sig.children.is_empty() && l.path.is_empty() && l.lo == 0 && l.w == sig.w {
             // full unpacked array: element 0 is the first written; LSB side = index 0
-            let mut bits = Bits::new();
-            for c in sig.children.iter() {
-                let cv = self.read_loc(&Loc {
-                    sig: *c,
-                    path: vec![],
-                    lo: 0,
-                    w: self.sigs[*c].w,
-                });
-                bits.extend(cv.bits.iter().copied());
+            // A four-million-cell memory is 134M bits, so the copy is done slice
+            // by slice into one reserved buffer: flat cells (the common case)
+            // skip the recursive read_loc entirely, and nested cells recurse.
+            let children = sig.children.clone();
+            let mut total = 0usize;
+            for &c in children.iter() {
+                total += self.sigs[c].bits.len();
+            }
+            let mut bits = Bits::with_capacity(total.max(1));
+            for c in children {
+                let cl = self.net_root(c);
+                let cs = &self.sigs[cl];
+                if cs.children.is_empty() {
+                    bits.extend(cs.bits.iter().copied());
+                } else {
+                    let cv = self.read_loc(&Loc {
+                        sig: c,
+                        path: vec![],
+                        lo: 0,
+                        w: cs.w,
+                    });
+                    bits.extend(cv.bits.iter().copied());
+                }
             }
             return Val {
                 bits: if bits.is_empty() {

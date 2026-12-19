@@ -156,6 +156,13 @@ and zooming out costs nothing extra to record.
   and reads `8'h0c`; an 8-bit counter that reaches 12 does not become "high". An
   unknown bit prints `x` and an undriven net prints `z` — in the drawing, in the
   digits, and in the value column; a floating net is never shown as a low level.
+- **An unpacked array reads as cell 0.** A signal list row for a `reg [31:0] mem
+  [4194304]`-deep memory shows `mem[4194304] = 32'h0000_0000` — the cell count,
+  then the value of cell 0, the cell a person reaches for first — instead of
+  concatenating every cell into a 134M-bit wall. Selecting the array opens the
+  block above the list labelled *"4194304 cells × 32 bits — showing cell 0"*, and
+  its edit box, its **0**/**1** buttons and its commit all write that same cell.
+  Checkpoints and waveform rows still record the whole array, cell by cell.
 - **Per-row menu** (right-click the name): base — auto / binary / octal / decimal /
   signed decimal / hex / ASCII; invert; **colour** (the same 14-slot palette the
   schematic uses, so a row coloured here matches the same wire on the board, with
@@ -316,7 +323,11 @@ A state file is a **starting** state — load it and the next half clock continu
 File **→ Open Folder…** (or drag a folder onto the window) opens a project folder
 as the workspace: the Explorer roots there and the board / extensions scanners
 pick up the project. **File → Open Design…** opens a single design file.
-**File → Open Recent** is a submenu — hover it, or click it, and the last 10
+Whichever way a design is opened — dialog, Explorer click, tab switch — the
+elaboration runs on a worker: the window keeps painting, the status line reads
+*"loading …"*, and the board swaps in when the design is ready, so a
+testbench with million-cell memories does not freeze the window while it
+elaborates. **File → Open Recent** is a submenu — hover it, or click it, and the last 10
 folders open beside the menu (newest first, each one naming the design it
 remembers; *Clear Recently Opened* at the bottom). With nothing remembered the
 entry is greyed out instead of offering an empty list.
