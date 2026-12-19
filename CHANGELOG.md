@@ -13,6 +13,12 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- Nothing yet. Work that lands after 1.0.0 is recorded here until the next release.
+
+## [1.0.0] - 2026-12-20
+
+### Added
+
 - **A memory panel for deep unpacked arrays.** An array at least 1024 cells deep is a
   memory, and the Inspector hands it to a panel of its own instead of squeezing it into a
   row: open it from the selected block's **Memory panel…** button or by double-clicking the
