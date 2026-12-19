@@ -237,7 +237,7 @@ explicit set or order. Details: [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | **Top bar** | Open · Project · Reload · Run/Pause · Step · Reset · Build/Deploy · clock rate · cycle/time |
 | **Left** | Explorer (files, cut/copy/paste) or project Search |
 | **Centre** | Editor tabs and/or live circuit board (Alt+B split); per-file view memory |
-| **Right** | Inspector (value + base) and signal browser |
+| **Right** | Inspector (value + base; memory panel for deep arrays) and signal browser |
 | **Bottom** | Waveforms and testbench console / integrated terminal |
 | **Board panel** | FPGA board picker, Build/Deploy, I/O widgets |
 
@@ -252,7 +252,7 @@ More detail: [docs/UI.md](docs/UI.md) (board, waves, sessions, reset) and
 
 | Doc | Covers |
 |---|---|
-| [docs/UI.md](docs/UI.md) | Reset, board picture & routing, waveforms, number bases, design state, sessions, terminal, export |
+| [docs/UI.md](docs/UI.md) | Reset, board picture & routing, waveforms, memory panel, number bases, design state, sessions, terminal, export |
 | [docs/EDITOR.md](docs/EDITOR.md) | Explorer, diagnostics, folding, panes, goto, search, git marks, extensions |
 | [docs/SETTINGS.md](docs/SETTINGS.md) | VS Code-style JSON settings and autosave |
 | [docs/LANGUAGE.md](docs/LANGUAGE.md) | Supported SystemVerilog subset and simulator model |

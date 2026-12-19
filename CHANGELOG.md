@@ -13,6 +13,19 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
 
 ### Added
 
+- **A memory panel for deep unpacked arrays.** An array at least 1024 cells deep is a
+  memory, and the Inspector hands it to a panel of its own instead of squeezing it into a
+  row: open it from the selected block's **Memory panel…** button or by double-clicking the
+  signal row. **Load file…** stores a binary, image or text file into the cells under a
+  chosen encoding — raw little- or big-endian (ceil(w/8) bytes per cell), one byte per cell,
+  `$readmemh` hex (nibble stream, `_` and `//`/`/* */` comments skipped, `?`/`x`/`z` kept),
+  `$readmem` binary (one character per bit), or UTF-8 text (one code point per cell) — and
+  the cells settle so combinational logic sees the new memory. The panel renders the memory
+  as an image under a chosen layout — mono, RGB, RGBA, NCHW (plane-major) or NHWC
+  (pixel-major) — at a chosen depth (1/2/4/8/16 bytes per cell), with pan, zoom (−/+/1:1/fit
+  and a slider), and a hover read-out that maps a texel back to the cells and their values
+  behind it. An image file sets the grid to its own size; the texture rebuilds as the design
+  steps, so a running memory renders live.
 - **Markdown previews**: `.md`/`.markdown` files open rendered in a reading column —
   GFM tables that carry the delimiter row's alignment, task lists, code blocks that keep
   their language, block quotes, footnotes, strikethrough. Inline images decode through
@@ -33,14 +46,16 @@ About window shows the same. Releasing is described in [AGENTS.md](AGENTS.md) un
   a 64K-entry one elaborate to ~16.8M signals) used to squeeze each array into a
   full-array read per Inspector row per frame — a 4M-cell memory is a
   134M-bit wall in a 22-pixel row, and the first frame could stall for the best
-  part of a minute. An array row now reads as its cell count and cell 0
-  (`in_mem[4194304] = 32'hdead_beef`), selecting the array shows
-  *"4194304 cells × 32 bits — showing cell 0"* with the edit box, the set
-  buttons and the commit acting on that same cell, and the gate schematic's live
-  read-out reads one cell per node per redraw. Full-array reads — what
-  checkpoints and waveform rows record — still carry every cell, now built in
-  one reserved buffer instead of growing a `SmallVec` 4M times. The frame after
-  the first settles to single-digit milliseconds on the design that started it.
+  part of a minute. A memory at least 1024 cells deep now reads as its shape
+  (`in_mem[4194304 × 32b]`), selecting it shows
+  *"4194304 cells × 32 bits — 16.0 MiB"* with the memory panel one click away,
+  and shallower arrays keep the cell-0 treatment — their rows show cell 0's
+  value (`regs[64] = 32'hdead_beef`) and the selected block's edit box, set
+  buttons and commit all act on that same cell. The gate schematic's live read-out reads one
+  cell per node per redraw. Full-array reads — what checkpoints and waveform
+  rows record — still carry every cell, now built in one reserved buffer instead
+  of growing a `SmallVec` 4M times. The frame after the first settles to
+  single-digit milliseconds on the design that started it.
 - **Switching to a design tab no longer freezes the window.** Clicking a file in
   the Explorer elaborated the design synchronously on the UI thread — for a
   megabit-class testbench that is a fifteen-to-twenty-second frozen window with

@@ -335,6 +335,10 @@ struct SimSlot {
     selected: Option<Loc>,
     sel_name: String,
     watches: Vec<waves::Trace>,
+    /// The memory panel of this design, parked with it: its `sig` is an index
+    /// into this design's signals, so it is only valid while this design is the
+    /// one on screen — exactly like the waveform rows.
+    mem_panel: Option<MemPanel>,
     /// The panel of this tab was reading this VCD rather than the tab's own
     /// design; parked with the tab so a tab switch does not silently turn a
     /// file view back into a live one, or leave a file label over other rows.
@@ -590,6 +594,312 @@ struct EditModal {
     rows: std::collections::HashMap<usize, (String, String)>,
     errs: std::collections::HashMap<usize, String>,
     only_changed: bool,
+}
+
+/// The cell count at which an unpacked array stops being a list and starts
+/// being a memory: the Inspector hands it to the memory panel instead of
+/// squeezing its contents into rows and editing it one cell at a time.
+const MEM_PANEL_MIN_CELLS: usize = 1024;
+
+/// How a file's bytes are stored into the cells of a memory. Each encoding
+/// answers one question: how many samples does one cell hold, and in which
+/// order do the file's bytes fill them?
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum MemEnc {
+    /// Raw little-endian: ceil(w/8) bytes per cell, least-significant byte first.
+    #[default]
+    RawLe,
+    /// Raw big-endian: the most significant byte first.
+    RawBe,
+    /// One byte per cell, masked to the cell width.
+    RawByte,
+    /// Hex text, `$readmemh`-style: a stream of nibbles, most significant
+    /// first. `_` separators are skipped, `?`/`x` read as unknown and `z` as
+    /// high-impedance, and `//` / `/* */` comments are ignored.
+    Hex,
+    /// Binary text, `$readmem`-style: one character per bit, most significant
+    /// first; `x`, `z` and `?` are allowed.
+    Bin,
+    /// UTF-8 text: one code point per cell, masked to the cell width.
+    Text,
+}
+
+impl MemEnc {
+    const ALL: [MemEnc; 6] = [
+        MemEnc::RawLe,
+        MemEnc::RawBe,
+        MemEnc::RawByte,
+        MemEnc::Hex,
+        MemEnc::Bin,
+        MemEnc::Text,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            MemEnc::RawLe => "raw le",
+            MemEnc::RawBe => "raw be",
+            MemEnc::RawByte => "byte",
+            MemEnc::Hex => "hex",
+            MemEnc::Bin => "bin",
+            MemEnc::Text => "text",
+        }
+    }
+
+    fn tip(self) -> &'static str {
+        match self {
+            MemEnc::RawLe => "raw little-endian: ceil(w/8) bytes per cell, LSB first",
+            MemEnc::RawBe => "raw big-endian: most significant byte first",
+            MemEnc::RawByte => "one byte per cell, masked to the cell width",
+            MemEnc::Hex => {
+                "hex text ($readmemh): nibble stream MSB first, skips _ and // /* */ comments"
+            }
+            MemEnc::Bin => "binary text ($readmem): one character per bit, MSB first",
+            MemEnc::Text => "UTF-8 text: one code point per cell, masked to the cell width",
+        }
+    }
+}
+
+/// How the samples held in memory are laid out as an image.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum MemImg {
+    /// One sample per pixel, read as greyscale.
+    #[default]
+    Mono,
+    /// Three interleaved samples per pixel: R, G, B.
+    Rgb,
+    /// Four interleaved samples per pixel: R, G, B, A.
+    Rgba,
+    /// Planar, channel-major (PyTorch / ONNX): `idx = c·(W·H) + y·W + x`.
+    Nchw,
+    /// Interleaved, pixel-major (TensorFlow / Keras): `idx = (y·W+x)·C + c`.
+    Nhwc,
+}
+
+impl MemImg {
+    const ALL: [MemImg; 5] = [
+        MemImg::Mono,
+        MemImg::Rgb,
+        MemImg::Rgba,
+        MemImg::Nchw,
+        MemImg::Nhwc,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            MemImg::Mono => "mono",
+            MemImg::Rgb => "rgb",
+            MemImg::Rgba => "rgba",
+            MemImg::Nchw => "nchw",
+            MemImg::Nhwc => "nhwc",
+        }
+    }
+
+    /// Samples per pixel for this layout with `ic` channels.
+    fn channels(self, ic: usize) -> usize {
+        match self {
+            MemImg::Mono => 1,
+            MemImg::Rgb => 3,
+            MemImg::Rgba => 4,
+            MemImg::Nchw | MemImg::Nhwc => ic.max(1),
+        }
+    }
+}
+
+/// The memory panel: one unpacked array, opened from the Inspector, carrying
+/// the file-loading and image-rendering controls a four-million-cell memory
+/// needs and the signal list has no room for.
+struct MemPanel {
+    /// The array root this panel reads and writes.
+    sig: usize,
+    /// Hierarchical name, shown in the title.
+    name: String,
+    /// How file bytes are stored into cells.
+    enc: MemEnc,
+    /// Image layout of the cell samples.
+    img: MemImg,
+    /// Image width and height in pixels.
+    iw: usize,
+    ih: usize,
+    /// Channels per pixel (NCHW/NHWC use it; Mono/Rgb/Rgba are fixed).
+    ic: usize,
+    /// Bytes per cell the image pipeline works with (1/2/4/8/16), clamped to
+    /// the cell's byte width when a sample is read.
+    depth: usize,
+    /// Display zoom of the rendered texture.
+    zoom: f32,
+    /// The rendered texture, rebuilt when anything it depends on changes.
+    tex: Option<egui::TextureHandle>,
+    /// What the texture was last built from — (sim generation, sig, iw, ih,
+    /// ic, depth, img) — so a step or a control change rebuilds it and nothing
+    /// else does.
+    built: (u64, usize, usize, usize, usize, usize, MemImg),
+    /// The last note from a load, shown under the controls.
+    note: Option<String>,
+    /// The file the cells were last loaded from.
+    file_label: Option<String>,
+    /// What the render could not say (samples past the last cell, unused planes).
+    render_note: Option<String>,
+}
+
+/// The byte width of a cell: ceil(w/8), at least one.
+fn mem_cell_bytes(cw: usize) -> usize {
+    cw.div_ceil(8).max(1)
+}
+
+/// Map a sample — at most `depth_eff` bytes wide — to the 8 bits a texel uses:
+/// the sample's full range fills 0..255. Computed in f64 so a 16-byte sample
+/// does not overflow the multiply.
+fn mem_scale8(v: u128, depth_eff: usize) -> u8 {
+    let denom = if depth_eff >= 16 {
+        u128::MAX
+    } else {
+        (1u128 << (8 * depth_eff)) - 1
+    };
+    if denom == 0 {
+        return (v & 0xFF) as u8;
+    }
+    ((v as f64) * 255.0 / (denom as f64))
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+/// Scale an 8-bit channel up to a cell `depth_eff` bytes wide, the way a
+/// loaded image lands in memory: 255 becomes the sample's maximum.
+fn mem_scale_up(v8: u8, depth_eff: usize) -> u128 {
+    let denom = if depth_eff >= 16 {
+        u128::MAX
+    } else {
+        (1u128 << (8 * depth_eff)) - 1
+    };
+    ((v8 as f64) * (denom as f64) / 255.0)
+        .round()
+        .clamp(0.0, u128::MAX as f64) as u128
+}
+
+/// The cell index that holds sample `c` of pixel (x, y), for each layout.
+fn mem_sample_idx(
+    img: MemImg,
+    x: usize,
+    y: usize,
+    iw: usize,
+    ih: usize,
+    ic: usize,
+    c: usize,
+) -> usize {
+    match img {
+        MemImg::Mono => y * iw + x,
+        MemImg::Rgb => (y * iw + x) * 3 + c,
+        MemImg::Rgba => (y * iw + x) * 4 + c,
+        MemImg::Nchw => c * (iw * ih) + y * iw + x,
+        MemImg::Nhwc => (y * iw + x) * ic + c,
+    }
+}
+
+/// Read one cell out of a full-array read: cell `k` occupies bits
+/// `[k·cw .. (k+1)·cw)`, least-significant bit first. Returns the cell as an
+/// integer (bits above 128 are dropped; a memory cell that wide is rare).
+fn mem_cell_at(full: &sim::Val, k: usize, cw: usize) -> u128 {
+    let base = k * cw;
+    let mut v: u128 = 0;
+    for i in 0..cw.min(128) {
+        if full.bits.get(base + i) == Some(&Bit::One) {
+            v |= 1u128 << i;
+        }
+    }
+    v
+}
+
+/// Build a `Val` of exactly `w` bits from an unsigned integer, LSB first — the
+/// shape a cell write wants. Bits above 128 are zero.
+fn mem_val_of(v: u128, w: usize) -> sim::Val {
+    let mut bits = Vec::with_capacity(w.max(1));
+    for i in 0..w {
+        bits.push(if i < 128 && (v >> i) & 1 == 1 {
+            Bit::One
+        } else {
+            Bit::Zero
+        });
+    }
+    sim::Val {
+        bits: bits.into(),
+        signed: false,
+    }
+}
+
+/// Sentinel nibble values for the hex encoder: a nibble that is entirely
+/// unknown, and one that is entirely high-impedance.
+const MEM_NIB_X: u8 = 16;
+const MEM_NIB_Z: u8 = 17;
+
+/// Parse a `$readmemh`-style hex stream into nibbles. `_` and whitespace are
+/// separators, `//` and `/* */` are comments, `?`/`x`/`X` are an unknown nibble
+/// and `z`/`Z` a high-impedance one. Non-hex bytes outside comments are skipped.
+fn mem_hex_nibbles(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'/' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'/' => {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                b'*' => {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        match c {
+            b'_' | b' ' | b'\t' | b'\n' | b'\r' => {}
+            b'?' | b'x' | b'X' => out.push(MEM_NIB_X),
+            b'z' | b'Z' => out.push(MEM_NIB_Z),
+            _ => {
+                if let Some(d) = (c as char).to_digit(16) {
+                    out.push(d as u8);
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Channel `c` of a decoded pixel: R, G, B, A, then zero for anything beyond.
+fn mem_chan(q: &extensions::image::Pixel, c: usize) -> u8 {
+    match c {
+        0 => q.r,
+        1 => q.g,
+        2 => q.b,
+        3 => q.a,
+        _ => 0,
+    }
+}
+
+/// A byte count as a human string: B, KiB, MiB, GiB, TiB.
+fn human_bytes(n: usize) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} {}", UNITS[0])
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
 }
 
 /// Parse a value of any width: `0x..`, `0b..`, `0o..`, `W'h..` / `'b..` / `'d..`,
@@ -1113,6 +1423,10 @@ struct App {
     settings_json_stale: bool,
     show_inspector: bool,
     edit_modal: Option<EditModal>,
+    /// The memory panel for one unpacked array, opened from the Inspector. It
+    /// rides with the design (like the waveform rows) so a switch to another
+    /// tab does not silently point it at signals that no longer exist.
+    mem_panel: Option<MemPanel>,
     /// What the design on screen looked like the last time it was checkpointed:
     /// the same document `Save Simulation State…` writes, held in memory. This is
     /// the quick way back — the program has no rewind, so a checkpoint is the
@@ -1367,6 +1681,7 @@ impl App {
             settings_json_stale: true,
             show_inspector: true,
             edit_modal: None,
+            mem_panel: None,
             checkpoint: None,
             show_waves: true,
             waves_detached: false,
@@ -1856,6 +2171,7 @@ impl App {
             selected: self.selected.take(),
             sel_name: std::mem::take(&mut self.sel_name),
             watches: std::mem::take(&mut self.watches),
+            mem_panel: self.mem_panel.take(),
             wave_file: self.wave_file.take(),
             wave_live: std::mem::take(&mut self.wave_live),
             node_val: std::mem::take(&mut self.node_val),
@@ -1885,6 +2201,7 @@ impl App {
         self.selected = s.selected;
         self.sel_name = s.sel_name;
         self.watches = s.watches;
+        self.mem_panel = s.mem_panel;
         self.wave_file = s.wave_file;
         self.wave_live = s.wave_live;
         // a design that stepped while parked kept changing behind the canvas, so
@@ -2040,6 +2357,10 @@ impl App {
         self.wview.hits.clear();
         self.wview.follow = true;
         self.selected = None;
+        // A fresh elaboration mints new signal ids, so the memory panel of the
+        // design that was replaced (if it was not parked above) points at ids
+        // that no longer exist: start it over.
+        self.mem_panel = None;
         self.reset_sim();
         self.need_fit = true;
         self.refresh_board_maps();
@@ -4949,6 +5270,691 @@ impl App {
         }
     }
 
+    // ---- the memory panel: one unpacked array, loaded and rendered ----
+
+    /// Open the memory panel for the unpacked array rooted at `sid`. The default
+    /// grid is the closest-to-square image that fits the cell count, so a freshly
+    /// opened memory already renders as a picture instead of a wall of numbers.
+    fn open_mem_panel(&mut self, sid: usize) {
+        if !self.loaded || sid >= self.sim.sigs.len() {
+            return;
+        }
+        if self.sim.sigs[sid].children.is_empty() {
+            self.status = format!("{} is not an unpacked array", self.sim.sigs[sid].name);
+            return;
+        }
+        let nch = self.sim.sigs[sid].children.len();
+        let side = (nch as f64).sqrt().floor() as usize;
+        let (iw, ih) = if side >= 1 {
+            (side, (nch / side).max(1))
+        } else {
+            (1, nch)
+        };
+        // The hierarchical name, taken from the scope that declares the signal.
+        let name = self
+            .sim
+            .scopes
+            .iter()
+            .find(|sc| sc.sig_order.contains(&sid))
+            .map(|sc| format!("{}.{}", sc.path, self.sim.sigs[sid].name))
+            .unwrap_or_else(|| self.sim.sigs[sid].name.clone());
+        self.mem_panel = Some(MemPanel {
+            sig: sid,
+            name,
+            enc: MemEnc::default(),
+            img: MemImg::default(),
+            iw: iw.max(1),
+            ih: ih.max(1),
+            ic: 3,
+            depth: 8,
+            zoom: 1.0,
+            tex: None,
+            // A key nothing matches, so the first frame builds the texture.
+            built: (u64::MAX, usize::MAX, 0, 0, 0, 0, MemImg::Mono),
+            note: None,
+            file_label: None,
+            render_note: None,
+        });
+        self.status = format!("memory panel for {}", self.mem_panel.as_ref().unwrap().name);
+    }
+
+    /// Ask which file to store into the memory. Runs off the UI thread like the
+    /// other pickers (see `dialogs.rs`); the answer lands in `mem_load_path`.
+    fn mem_load_dialog(&mut self) {
+        let root = self.project_root.clone();
+        self.start_dialog(dialogs::Kind::MemFile, move || {
+            let mut dlg = rfd::FileDialog::new()
+                .set_title("Load file into memory")
+                .add_filter("All files", &["*"])
+                .add_filter("Binary / raw / hex", &["bin", "raw", "mem", "hex"])
+                .add_filter(
+                    "Images",
+                    &["png", "jpg", "jpeg", "bmp", "gif", "tiff", "webp", "svg"],
+                )
+                .add_filter("Text", &["txt", "hex", "mem", "dat"]);
+            if let Some(r) = &root {
+                dlg = dlg.set_directory(r);
+            }
+            dialogs::picked(dlg.pick_file())
+        });
+    }
+
+    /// Store a picked file into the memory the panel is open on. An image is
+    /// decoded and its pixels laid out as samples; anything else is read as bytes
+    /// and stored under the panel's chosen encoding.
+    fn mem_load_path(&mut self, p: &std::path::Path) {
+        let Some(mut panel) = self.mem_panel.take() else {
+            self.status = "the memory panel is not open".into();
+            return;
+        };
+        let sig = panel.sig;
+        if sig >= self.sim.sigs.len() || self.sim.sigs[sig].children.is_empty() {
+            self.status = "the memory panel's array is no longer on screen".into();
+            return;
+        }
+        let nch = self.sim.sigs[sig].children.len();
+        let cw = self.sim.sigs[self.sim.sigs[sig].children[0]].w;
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        let is_img = matches!(
+            ext.as_deref(),
+            Some("png")
+                | Some("jpg")
+                | Some("jpeg")
+                | Some("bmp")
+                | Some("gif")
+                | Some("tiff")
+                | Some("tif")
+                | Some("webp")
+                | Some("svg")
+        );
+        let note = if is_img {
+            self.mem_load_image(&mut panel, p, nch, cw)
+        } else {
+            match std::fs::read(p) {
+                Ok(bytes) => self.mem_store_file(&mut panel, &bytes, nch, cw),
+                Err(e) => {
+                    self.status = format!("cannot read {}: {e}", p.display());
+                    return;
+                }
+            }
+        };
+        panel.note = note;
+        panel.file_label = Some(
+            p.file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| p.to_string_lossy().to_string()),
+        );
+        // Force the texture to rebuild on the next frame.
+        panel.built = (u64::MAX, usize::MAX, 0, 0, 0, 0, MemImg::Mono);
+        if let Some(n) = &panel.note {
+            self.status = n.clone();
+        }
+        self.mem_panel = Some(panel);
+    }
+
+    /// Store a non-image file's bytes into `nch` cells of `cw` bits under the
+    /// panel's encoding. Returns what could not be said, for the status line.
+    fn mem_store_file(
+        &mut self,
+        panel: &mut MemPanel,
+        data: &[u8],
+        nch: usize,
+        cw: usize,
+    ) -> Option<String> {
+        let cell_bytes = mem_cell_bytes(cw);
+        let total = nch * cw;
+        let mut flat = vec![Bit::Zero; total];
+        let mut note: Option<String> = None;
+        match panel.enc {
+            MemEnc::RawLe | MemEnc::RawBe => {
+                let b = cell_bytes;
+                let rem = data.len() % b;
+                if rem != 0 {
+                    note = Some(format!(
+                        "{rem} trailing byte(s) do not fill a whole cell — zero-padded"
+                    ));
+                }
+                for k in 0..nch {
+                    for j in 0..b {
+                        let byte = *data.get(k * b + j).unwrap_or(&0);
+                        // RawLe: byte j sits at bit 8·j (LSB first). RawBe: the
+                        // most significant byte comes first.
+                        let off = if panel.enc == MemEnc::RawLe {
+                            8 * j
+                        } else {
+                            8 * (b - 1 - j)
+                        };
+                        for bit in 0..8 {
+                            let idx = k * cw + off + bit;
+                            if idx < k * cw + cw {
+                                flat[idx] = if (byte >> bit) & 1 == 1 {
+                                    Bit::One
+                                } else {
+                                    Bit::Zero
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            MemEnc::RawByte => {
+                for k in 0..nch {
+                    let byte = *data.get(k).unwrap_or(&0);
+                    for bit in 0..8 {
+                        let idx = k * cw + bit;
+                        if idx < k * cw + cw {
+                            flat[idx] = if (byte >> bit) & 1 == 1 {
+                                Bit::One
+                            } else {
+                                Bit::Zero
+                            };
+                        }
+                    }
+                }
+                if data.len() < nch {
+                    note = Some(format!(
+                        "{} cell(s) past the end of the file are zero",
+                        nch - data.len()
+                    ));
+                }
+            }
+            MemEnc::Hex => {
+                let text = String::from_utf8_lossy(data);
+                let nibbles = mem_hex_nibbles(&text);
+                let nib_per_cell = cw.div_ceil(4);
+                for k in 0..nch {
+                    // Each cell takes nib_per_cell nibbles, most significant first.
+                    for j in 0..nib_per_cell {
+                        let nib = nibbles.get(k * nib_per_cell + j).copied();
+                        let Some(nib) = nib else { break };
+                        // Bit position of this nibble within the cell: the last
+                        // nibble (j = nib_per_cell-1) is the least significant.
+                        let bit_base = (nib_per_cell - 1 - j) * 4;
+                        for bit in 0..4 {
+                            let idx = k * cw + bit_base + bit;
+                            if idx >= k * cw + cw {
+                                break;
+                            }
+                            flat[idx] = match nib {
+                                MEM_NIB_X => Bit::X,
+                                MEM_NIB_Z => Bit::Z,
+                                v => {
+                                    if (v >> bit) & 1 == 1 {
+                                        Bit::One
+                                    } else {
+                                        Bit::Zero
+                                    }
+                                }
+                            };
+                        }
+                    }
+                }
+                let used = nch * nib_per_cell;
+                if nibbles.len() < used {
+                    note = Some(format!(
+                        "hex stream ends {} nibble(s) early — the rest are zero",
+                        used - nibbles.len()
+                    ));
+                } else if nibbles.len() > used {
+                    note = Some(format!(
+                        "{} hex nibble(s) past the last cell are dropped",
+                        nibbles.len() - used
+                    ));
+                }
+            }
+            MemEnc::Bin => {
+                let text = String::from_utf8_lossy(data);
+                let chars: Vec<char> = text.chars().collect();
+                for k in 0..nch {
+                    // Each cell takes cw characters, most significant first.
+                    for j in 0..cw {
+                        let ch = chars.get(k * cw + j).copied();
+                        let Some(ch) = ch else { break };
+                        // Bit position: the last character is the least significant.
+                        let bit = cw - 1 - j;
+                        let idx = k * cw + bit;
+                        flat[idx] = match ch {
+                            '0' => Bit::Zero,
+                            '1' => Bit::One,
+                            'x' | 'X' | '?' => Bit::X,
+                            'z' | 'Z' => Bit::Z,
+                            _ => Bit::Zero,
+                        };
+                    }
+                }
+                let used = nch * cw;
+                if chars.len() < used {
+                    note = Some(format!(
+                        "binary stream ends {} character(s) early — the rest are zero",
+                        used - chars.len()
+                    ));
+                } else if chars.len() > used {
+                    note = Some(format!(
+                        "{} binary character(s) past the last cell are dropped",
+                        chars.len() - used
+                    ));
+                }
+            }
+            MemEnc::Text => {
+                let (text, bad) = match std::str::from_utf8(data) {
+                    Ok(s) => (s.to_string(), false),
+                    Err(_) => (String::from_utf8_lossy(data).into_owned(), true),
+                };
+                if bad {
+                    note = Some("invalid UTF-8: replaced with U+FFFD".into());
+                }
+                let cps: Vec<char> = text.chars().collect();
+                for k in 0..nch {
+                    let cp = cps.get(k).copied().unwrap_or('\0') as u32;
+                    let v = mem_val_of(cp as u128, cw);
+                    for (i, b) in v.bits.iter().enumerate() {
+                        flat[k * cw + i] = *b;
+                    }
+                }
+                if cps.len() < nch {
+                    note = Some(format!(
+                        "{} cell(s) past the end of the text are zero",
+                        nch - cps.len()
+                    ));
+                } else if cps.len() > nch {
+                    note = Some(format!(
+                        "{} character(s) past the last cell are dropped",
+                        cps.len() - nch
+                    ));
+                }
+            }
+        }
+        // Write every cell, then settle so combinational logic sees the new memory.
+        for k in 0..nch {
+            let base = k * cw;
+            let v = sim::Val {
+                bits: flat[base..base + cw].to_vec().into(),
+                signed: false,
+            };
+            self.sim.write_loc(
+                &Loc {
+                    sig: panel.sig,
+                    path: vec![k],
+                    lo: 0,
+                    w: cw,
+                },
+                v,
+            );
+        }
+        self.sim.settle();
+        self.sample_all();
+        note
+    }
+
+    /// Decode an image file and lay its pixels out as the memory's samples, under
+    /// the panel's image layout and depth. Returns what could not be said.
+    fn mem_load_image(
+        &mut self,
+        panel: &mut MemPanel,
+        p: &std::path::Path,
+        nch: usize,
+        cw: usize,
+    ) -> Option<String> {
+        let src = match extensions::image::load(&p.to_string_lossy()) {
+            Ok(s) => s,
+            Err(e) => {
+                self.status = format!("cannot decode image: {e}");
+                return None;
+            }
+        };
+        let (w, h) = src.size();
+        panel.iw = w as usize;
+        panel.ih = h as usize;
+        let ic = panel.ic.max(1);
+        let nchan = panel.img.channels(ic);
+        let cell_bytes = mem_cell_bytes(cw);
+        let depth_eff = panel.depth.min(cell_bytes).max(1);
+        let px = |x: usize, y: usize| {
+            src.pixel(x as u32, y as u32)
+                .unwrap_or(extensions::image::Pixel {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                })
+        };
+        let mut samples: Vec<u128> = Vec::with_capacity(panel.iw * panel.ih * nchan);
+        match panel.img {
+            MemImg::Mono => {
+                for y in 0..panel.ih {
+                    for x in 0..panel.iw {
+                        let q = px(x, y);
+                        let lum = (q.r as u32 * 299 + q.g as u32 * 587 + q.b as u32 * 114) / 1000;
+                        samples.push(mem_scale_up(lum as u8, depth_eff));
+                    }
+                }
+            }
+            MemImg::Rgb => {
+                for y in 0..panel.ih {
+                    for x in 0..panel.iw {
+                        let q = px(x, y);
+                        samples.push(mem_scale_up(q.r, depth_eff));
+                        samples.push(mem_scale_up(q.g, depth_eff));
+                        samples.push(mem_scale_up(q.b, depth_eff));
+                    }
+                }
+            }
+            MemImg::Rgba => {
+                for y in 0..panel.ih {
+                    for x in 0..panel.iw {
+                        let q = px(x, y);
+                        samples.push(mem_scale_up(q.r, depth_eff));
+                        samples.push(mem_scale_up(q.g, depth_eff));
+                        samples.push(mem_scale_up(q.b, depth_eff));
+                        samples.push(mem_scale_up(q.a, depth_eff));
+                    }
+                }
+            }
+            MemImg::Nchw => {
+                // Plane-major: all of channel 0, then channel 1, …
+                for c in 0..ic {
+                    for y in 0..panel.ih {
+                        for x in 0..panel.iw {
+                            let q = px(x, y);
+                            samples.push(mem_scale_up(mem_chan(&q, c), depth_eff));
+                        }
+                    }
+                }
+            }
+            MemImg::Nhwc => {
+                // Pixel-major: every channel of a pixel, then the next pixel.
+                for y in 0..panel.ih {
+                    for x in 0..panel.iw {
+                        let q = px(x, y);
+                        for c in 0..ic {
+                            samples.push(mem_scale_up(mem_chan(&q, c), depth_eff));
+                        }
+                    }
+                }
+            }
+        }
+        let mut note = None;
+        if samples.len() > nch {
+            note = Some(format!(
+                "{} sample(s) past the last cell are dropped",
+                samples.len() - nch
+            ));
+        } else if samples.len() < nch {
+            note = Some(format!(
+                "{} cell(s) past the end of the image are zero",
+                nch - samples.len()
+            ));
+        }
+        for k in 0..nch {
+            let v = samples.get(k).copied().unwrap_or(0);
+            self.sim.write_loc(
+                &Loc {
+                    sig: panel.sig,
+                    path: vec![k],
+                    lo: 0,
+                    w: cw,
+                },
+                mem_val_of(v, cw),
+            );
+        }
+        self.sim.settle();
+        self.sample_all();
+        note
+    }
+
+    /// Build (or rebuild) the panel's texture from the memory's current cells.
+    /// Rebuilds when the simulation generation or any geometry control changes;
+    /// a quiet frame leaves the texture alone.
+    fn mem_build_tex(&self, ctx: &Context, panel: &mut MemPanel) {
+        let sig = panel.sig;
+        if sig >= self.sim.sigs.len() {
+            return;
+        }
+        let nch = self.sim.sigs[sig].children.len();
+        if nch == 0 {
+            return;
+        }
+        let cw = self.sim.sigs[self.sim.sigs[sig].children[0]].w;
+        let cell_bytes = mem_cell_bytes(cw);
+        let depth_eff = panel.depth.min(cell_bytes).max(1);
+        let iw = panel.iw.max(1);
+        let ih = panel.ih.max(1);
+        let ic = panel.ic.max(1);
+        let nchan = panel.img.channels(ic);
+        let gen_stamp = self.sim.generation();
+        let key = (gen_stamp, sig, iw, ih, ic, depth_eff, panel.img);
+        if panel.tex.is_some() && panel.built == key {
+            return;
+        }
+        // One full-array read: every cell concatenated, cell 0 first.
+        let full = self.sim.read(&Loc {
+            sig,
+            path: vec![],
+            lo: 0,
+            w: self.sim.sigs[sig].w,
+        });
+        let mask = if depth_eff >= 16 {
+            u128::MAX
+        } else {
+            (1u128 << (8 * depth_eff)) - 1
+        };
+        let mut rgba: Vec<u8> = Vec::with_capacity(iw * ih * 4);
+        for y in 0..ih {
+            for x in 0..iw {
+                let mut ch = [0u8; 4];
+                let nc = nchan.min(4);
+                for (c, slot) in ch.iter_mut().enumerate().take(nc) {
+                    let idx = mem_sample_idx(panel.img, x, y, iw, ih, ic, c);
+                    let v = if idx < nch {
+                        mem_cell_at(&full, idx, cw) & mask
+                    } else {
+                        0
+                    };
+                    *slot = mem_scale8(v, depth_eff);
+                }
+                // Channel count → texel: 1 grey, 2 grey+alpha, 3 RGB, 4 RGBA.
+                let (r, g, b, a) = match nchan {
+                    1 => (ch[0], ch[0], ch[0], 255),
+                    2 => (ch[0], ch[0], ch[0], ch[1]),
+                    3 => (ch[0], ch[1], ch[2], 255),
+                    _ => (ch[0], ch[1], ch[2], ch[3]),
+                };
+                rgba.push(r);
+                rgba.push(g);
+                rgba.push(b);
+                rgba.push(a);
+            }
+        }
+        let img = egui::ColorImage::from_rgba_unmultiplied([iw, ih], &rgba);
+        let opts = egui::TextureOptions::NEAREST;
+        match &mut panel.tex {
+            Some(t) => {
+                if t.size() == [iw, ih] {
+                    t.set(img, opts);
+                } else {
+                    *t = ctx.load_texture(format!("mem:{}", panel.name), img, opts);
+                }
+            }
+            None => {
+                panel.tex = Some(ctx.load_texture(format!("mem:{}", panel.name), img, opts));
+            }
+        }
+        let need = iw * ih * nchan;
+        panel.render_note = if need > nch {
+            Some(format!(
+                "image needs {need} samples but the memory holds {nch} cells — samples past cell {nch} read as zero"
+            ))
+        } else if need < nch {
+            Some(format!(
+                "{} cell(s) past the image are not rendered",
+                nch - need
+            ))
+        } else {
+            None
+        };
+        panel.built = key;
+    }
+
+    /// The memory panel window: the array's controls, the rendered texture, and
+    /// the hover read-out that maps a texel back to the cells behind it.
+    fn mem_panel_window(&mut self, ctx: &Context) {
+        let Some(mut panel) = self.mem_panel.take() else {
+            return;
+        };
+        // The design may have changed underneath: a stale panel is dropped.
+        if panel.sig >= self.sim.sigs.len() || self.sim.sigs[panel.sig].children.is_empty() {
+            return;
+        }
+        let th = self.th;
+        let mut open = true;
+        let mut do_load = false;
+        self.mem_build_tex(ctx, &mut panel);
+        let nch = self.sim.sigs[panel.sig].children.len();
+        let cw = self.sim.sigs[self.sim.sigs[panel.sig].children[0]].w;
+        let total_bytes = (nch * cw).div_ceil(8);
+        egui::Window::new(format!("Memory — {}", panel.name))
+            .open(&mut open)
+            .resizable(true)
+            .default_size([820.0, 600.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("{nch} cells × {cw} bits")).strong());
+                    ui.label(egui::RichText::new(human_bytes(total_bytes)).color(th.dim));
+                });
+                if let Some(fl) = &panel.file_label {
+                    ui.label(
+                        egui::RichText::new(format!("loaded from {fl}"))
+                            .small()
+                            .color(th.dim),
+                    );
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Load file…")
+                        .on_hover_text("Store a binary, image or text file into the memory")
+                        .clicked()
+                    {
+                        do_load = true;
+                    }
+                    ui.label("encoding:");
+                    for e in MemEnc::ALL {
+                        if ui
+                            .selectable_label(panel.enc == e, e.label())
+                            .on_hover_text(e.tip())
+                            .clicked()
+                        {
+                            panel.enc = e;
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("layout:");
+                    for m in MemImg::ALL {
+                        if ui.selectable_label(panel.img == m, m.label()).clicked() {
+                            panel.img = m;
+                        }
+                    }
+                    ui.label("depth:");
+                    for d in [1usize, 2, 4, 8, 16] {
+                        if ui
+                            .selectable_label(panel.depth == d, format!("{d}B"))
+                            .on_hover_text(format!("{d} bytes per cell for the image pipeline"))
+                            .clicked()
+                        {
+                            panel.depth = d;
+                        }
+                    }
+                    ui.label("W:");
+                    ui.add(egui::DragValue::new(&mut panel.iw).range(1..=1_000_000));
+                    ui.label("H:");
+                    ui.add(egui::DragValue::new(&mut panel.ih).range(1..=1_000_000));
+                    if matches!(panel.img, MemImg::Nchw | MemImg::Nhwc) {
+                        ui.label("C:");
+                        ui.add(egui::DragValue::new(&mut panel.ic).range(1..=4096));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("−").clicked() {
+                        panel.zoom = (panel.zoom - 0.25).max(0.05);
+                    }
+                    if ui.button("+").clicked() {
+                        panel.zoom = (panel.zoom + 0.25).min(32.0);
+                    }
+                    if ui.button("1:1").clicked() {
+                        panel.zoom = 1.0;
+                    }
+                    if ui.button("fit").clicked() {
+                        let avail = ui.available_width();
+                        panel.zoom = (avail / panel.iw.max(1) as f32).clamp(0.05, 32.0);
+                    }
+                    ui.add(egui::Slider::new(&mut panel.zoom, 0.05..=32.0).text("zoom"));
+                });
+                ui.separator();
+                // The texture, pannable, with a hover read-out.
+                let tex_w = panel.iw as f32 * panel.zoom;
+                let tex_h = panel.ih as f32 * panel.zoom;
+                let mut hover: Option<String> = None;
+                let mut img_resp = None;
+                if let Some(tex) = &panel.tex {
+                    egui::ScrollArea::both()
+                        .id_salt(("mem-scroll", panel.sig))
+                        .show(ui, |ui| {
+                            img_resp = Some(
+                                ui.add(
+                                    egui::Image::from_texture(tex)
+                                        .fit_to_exact_size(egui::vec2(tex_w, tex_h)),
+                                ),
+                            );
+                        });
+                    if let Some(resp) = img_resp
+                        && let Some(pos) = resp.hover_pos()
+                    {
+                        let ic_v = panel.ic.max(1);
+                        let nchan = panel.img.channels(ic_v);
+                        let rx = (pos.x - resp.rect.min.x) / panel.zoom.max(0.001);
+                        let ry = (pos.y - resp.rect.min.y) / panel.zoom.max(0.001);
+                        let x = rx.floor().clamp(0.0, (panel.iw.saturating_sub(1)) as f32) as usize;
+                        let y = ry.floor().clamp(0.0, (panel.ih.saturating_sub(1)) as f32) as usize;
+                        let mut parts = Vec::new();
+                        for c in 0..nchan.min(8) {
+                            let idx = mem_sample_idx(panel.img, x, y, panel.iw, panel.ih, ic_v, c);
+                            if idx < nch {
+                                let v = self.sim.read(&Loc {
+                                    sig: panel.sig,
+                                    path: vec![idx],
+                                    lo: 0,
+                                    w: cw,
+                                });
+                                parts.push(format!("c{c}[{idx}]={}", v.fmt_hex()));
+                            }
+                        }
+                        hover = Some(format!("px ({x}, {y})  {}", parts.join("  ")));
+                    }
+                } else {
+                    ui.label(egui::RichText::new("no texture yet").color(th.dim));
+                }
+                if let Some(n) = &panel.note {
+                    ui.label(egui::RichText::new(n).color(th.info));
+                }
+                if let Some(n) = &panel.render_note {
+                    ui.label(egui::RichText::new(n).color(th.warn));
+                }
+                if let Some(ht) = hover {
+                    ui.label(egui::RichText::new(ht).monospace().small().color(th.dim));
+                }
+            });
+        if open {
+            self.mem_panel = Some(panel);
+        }
+        if do_load {
+            self.mem_load_dialog();
+        }
+    }
+
     fn sims_window(&mut self, ctx: &Context) {
         let th = self.th;
         let mut open = true;
@@ -5141,6 +6147,7 @@ impl App {
             dialogs::Kind::SaveState => "waiting for a place to write the state…",
             dialogs::Kind::OpenState => "waiting for a state file…",
             dialogs::Kind::StateVcd => "waiting for a waveform file to load from…",
+            dialogs::Kind::MemFile => "waiting for a file to load into memory…",
         }
         .to_string();
     }
@@ -5176,6 +6183,7 @@ impl App {
             (dialogs::Kind::SaveState, Some(p)) => self.save_state_to(&p),
             (dialogs::Kind::OpenState, Some(p)) => self.load_state_path(&p),
             (dialogs::Kind::StateVcd, Some(p)) => self.load_state_vcd(&p),
+            (dialogs::Kind::MemFile, Some(p)) => self.mem_load_path(&p),
             // cancelled (or failed): leave the workspace as it was
             _ => {}
         }
@@ -10074,6 +11082,15 @@ impl App {
             // speak the same element, and a four-million-cell memory reads
             // as one cell instead of a 134M-bit wall.
             let is_arr = loc.path.is_empty() && !self.sim.sigs[loc.sig].children.is_empty();
+            let n_cells = if is_arr {
+                self.sim.sigs[loc.sig].children.len()
+            } else {
+                0
+            };
+            // A memory this deep is handed to the memory panel: its contents are
+            // too many to squeeze into a row and it is loaded and rendered as a
+            // whole, not edited one cell at a time.
+            let big_mem = is_arr && n_cells >= MEM_PANEL_MIN_CELLS;
             let eloc = if is_arr {
                 Loc {
                     sig: loc.sig,
@@ -10089,87 +11106,117 @@ impl App {
             ui.label(egui::RichText::new(&self.sel_name).strong());
             ui.label(
                 egui::RichText::new(if is_arr {
-                    format!(
-                        "{} cells × {} bits — showing cell 0",
-                        self.sim.sigs[loc.sig].children.len(),
-                        loc.w
-                    )
+                    if big_mem {
+                        format!(
+                            "{} cells × {} bits — {}",
+                            n_cells,
+                            loc.w,
+                            human_bytes((n_cells * loc.w).div_ceil(8))
+                        )
+                    } else {
+                        format!("{} cells × {} bits — showing cell 0", n_cells, loc.w)
+                    }
                 } else {
                     format!("{} bit{}", loc.w, if loc.w == 1 { "" } else { "s" })
                 })
                 .color(th.dim),
             );
-            // Which base is useful depends on what is being looked at: a mask reads
-            // in hex, a counter in decimal, a shifter in binary, a flag in 0/1. So
-            // the base is a control on the panel, not a guess baked into the code —
-            // and picking one re-writes whatever is in the edit box below, instead
-            // of leaving a hex number under a binary label. They wrap, because seven
-            // of them do not fit in a narrow Inspector.
-            ui.horizontal_wrapped(|ui| {
-                for f in values::EDITABLE {
-                    if ui
-                        .selectable_label(self.insp_fmt == f, f.label())
-                        .on_hover_text(format!(
-                            "show and type values in {}; converts what is in the box",
-                            f.label()
-                        ))
-                        .clicked()
-                    {
-                        self.set_inspector_base(f, loc.w, signed);
-                    }
+            if big_mem {
+                // No base row, no edit box, no set buttons: a memory this deep is
+                // worked with in the memory panel, which loads whole files and
+                // renders the cells as an image.
+                ui.add_space(2.0);
+                if ui
+                    .button("Memory panel…")
+                    .on_hover_text("Load files into this memory and render it as an image")
+                    .clicked()
+                {
+                    self.open_mem_panel(loc.sig);
                 }
-            });
-            ui.label("value:");
-            egui::ScrollArea::horizontal()
-                .id_salt("insp-value")
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(values::edit_text(
-                                self.insp_fmt,
-                                loc.w,
-                                signed,
-                                &v.bits,
+                if ui.button("+ Add to waveforms").clicked() {
+                    self.add_watch(loc.clone(), self.sel_name.clone());
+                }
+            } else {
+                // Which base is useful depends on what is being looked at: a mask reads
+                // in hex, a counter in decimal, a shifter in binary, a flag in 0/1. So
+                // the base is a control on the panel, not a guess baked into the code —
+                // and picking one re-writes whatever is in the edit box below, instead
+                // of leaving a hex number under a binary label. They wrap, because seven
+                // of them do not fit in a narrow Inspector.
+                ui.horizontal_wrapped(|ui| {
+                    for f in values::EDITABLE {
+                        if ui
+                            .selectable_label(self.insp_fmt == f, f.label())
+                            .on_hover_text(format!(
+                                "show and type values in {}; converts what is in the box",
+                                f.label()
                             ))
-                            .monospace(),
-                        )
-                        .extend(),
-                    );
+                            .clicked()
+                        {
+                            self.set_inspector_base(f, loc.w, signed);
+                        }
+                    }
                 });
-            ui.horizontal(|ui| {
-                ui.label("set:");
-                if ui.button("0").clicked() {
-                    self.sim.set_val(&eloc, Val::zero(loc.w));
-                    self.running = false;
-                    self.sample_all();
+                ui.label("value:");
+                egui::ScrollArea::horizontal()
+                    .id_salt("insp-value")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(values::edit_text(
+                                    self.insp_fmt,
+                                    loc.w,
+                                    signed,
+                                    &v.bits,
+                                ))
+                                .monospace(),
+                            )
+                            .extend(),
+                        );
+                    });
+                ui.horizontal(|ui| {
+                    ui.label("set:");
+                    if ui.button("0").clicked() {
+                        self.sim.set_val(&eloc, Val::zero(loc.w));
+                        self.running = false;
+                        self.sample_all();
+                    }
+                    if ui.button("1").clicked() {
+                        self.sim.set_val(&eloc, Val::from_i128(1, loc.w));
+                        self.running = false;
+                        self.sample_all();
+                    }
+                });
+                let txt = &mut self.edit_buf;
+                if ui.text_edit_singleline(txt).lost_focus() && !txt.trim().is_empty() {
+                    let txt = self.edit_buf.clone();
+                    self.commit_inspector_edit(&eloc, &txt);
                 }
-                if ui.button("1").clicked() {
-                    self.sim.set_val(&eloc, Val::from_i128(1, loc.w));
-                    self.running = false;
-                    self.sample_all();
+                ui.label(
+                    egui::RichText::new("hex (0x..), binary (0b..), W'h.. or decimal")
+                        .small()
+                        .color(th.dim),
+                );
+                ui.add_space(4.0);
+                if ui
+                    .button("Edit values…")
+                    .on_hover_text("Edit many signals at once")
+                    .clicked()
+                {
+                    self.open_edit_modal();
                 }
-            });
-            let txt = &mut self.edit_buf;
-            if ui.text_edit_singleline(txt).lost_focus() && !txt.trim().is_empty() {
-                let txt = self.edit_buf.clone();
-                self.commit_inspector_edit(&eloc, &txt);
-            }
-            ui.label(
-                egui::RichText::new("hex (0x..), binary (0b..), W'h.. or decimal")
-                    .small()
-                    .color(th.dim),
-            );
-            ui.add_space(4.0);
-            if ui
-                .button("Edit values…")
-                .on_hover_text("Edit many signals at once")
-                .clicked()
-            {
-                self.open_edit_modal();
-            }
-            if ui.button("+ Add to waveforms").clicked() {
-                self.add_watch(loc.clone(), self.sel_name.clone());
+                if ui.button("+ Add to waveforms").clicked() {
+                    self.add_watch(loc.clone(), self.sel_name.clone());
+                }
+                if is_arr
+                    && ui
+                        .button("Memory panel…")
+                        .on_hover_text("Load files into this memory and render it as an image")
+                        .clicked()
+                {
+                    self.open_mem_panel(loc.sig);
+                }
             }
             if jumping {
                 let rect = Rect::from_min_max(
@@ -10314,11 +11361,12 @@ impl App {
                     let w = self.sim.sigs[sid].w;
                     // An unpacked array root reads as all of its cells
                     // concatenated; a four-million-cell memory is a
-                    // 134M-bit wall squeezed into a 22-pixel row. The row
-                    // shows the cell count and cell 0 — the cell a person
-                    // reaches for first — and the block above edits that
-                    // same cell.
-                    let (v, count) = if self.sim.sigs[sid].children.is_empty() {
+                    // 134M-bit wall squeezed into a 22-pixel row. A memory at
+                    // least MEM_PANEL_MIN_CELLS deep shows its shape — the cell
+                    // count and the cell width — and hands itself to the memory
+                    // panel; a shallower array shows cell 0, the cell a person
+                    // reaches for first.
+                    let (v, count, cw) = if self.sim.sigs[sid].children.is_empty() {
                         (
                             self.sim.read(&Loc {
                                 sig: sid,
@@ -10327,6 +11375,7 @@ impl App {
                                 w,
                             }),
                             0,
+                            w,
                         )
                     } else {
                         let cw = self.sim.sigs[self.sim.sigs[sid].children[0]].w;
@@ -10338,6 +11387,7 @@ impl App {
                                 w: cw,
                             }),
                             self.sim.sigs[sid].children.len(),
+                            cw,
                         )
                     };
                     let cur = self
@@ -10345,6 +11395,28 @@ impl App {
                         .as_ref()
                         .is_some_and(|l| l.sig == sid && l.path.is_empty());
                     let watched = self.is_watched(sid);
+                    // A row of this list is a read-out of the Inspector, so it
+                    // uses the base the Inspector was set to — the base is one
+                    // decision, not one per widget. `Auto` keeps the per-value
+                    // guess (decimal when it reads well, hex when it does not).
+                    let label = if count == 0 {
+                        format!(
+                            "{n} = {}",
+                            values::edit_text(self.insp_fmt, w, self.sim.sigs[sid].signed, &v.bits)
+                        )
+                    } else if count >= MEM_PANEL_MIN_CELLS {
+                        format!("{n}[{count} × {cw}b]")
+                    } else {
+                        format!(
+                            "{n}[{count}] = {}",
+                            values::edit_text(
+                                self.insp_fmt,
+                                cw,
+                                self.sim.sigs[sid].signed,
+                                &v.bits
+                            )
+                        )
+                    };
                     let r = list_row_scroll(
                         ui,
                         &th,
@@ -10354,24 +11426,15 @@ impl App {
                         } else {
                             Some(th.in_body)
                         },
-                        // A row of this list is a read-out of the Inspector, so it
-                        // uses the base the Inspector was set to — the base is one
-                        // decision, not one per widget. `Auto` keeps the per-value
-                        // guess (decimal when it reads well, hex when it does not).
-                        &format!(
-                            "{n}{} = {}",
-                            if count == 0 {
-                                String::new()
-                            } else {
-                                format!("[{count}]")
-                            },
-                            values::edit_text(self.insp_fmt, w, self.sim.sigs[sid].signed, &v.bits)
-                        ),
+                        &label,
                         view_w,
                         cur,
                     );
                     if r.double_clicked() && self.loaded {
-                        if watched {
+                        if !self.sim.sigs[sid].children.is_empty() {
+                            // An unpacked array: the memory panel is the way in.
+                            self.open_mem_panel(sid);
+                        } else if watched {
                             self.unwatch_signal(sid);
                             self.status = format!("stopped watching {scpath}.{n}");
                         } else if self.watchable(sid) {
@@ -12993,6 +14056,9 @@ impl eframe::App for App {
         }
         if self.edit_modal.is_some() {
             self.edit_modal_window(&ctx);
+        }
+        if self.mem_panel.is_some() {
+            self.mem_panel_window(&ctx);
         }
 
         if self.warnings_open {
@@ -17650,6 +18716,7 @@ mod gate_detail_tests {
                 selected: None,
                 sel_name: String::new(),
                 watches: vec![],
+                mem_panel: None,
                 wave_file: None,
                 wave_live: vec![],
                 node_val: Default::default(),
@@ -24532,11 +25599,11 @@ endmodule
         out.textures_delta.clear();
         let mut texts = galley_texts(&out);
         assert!(
-            texts.contains("in_mem[4194304]"),
-            "the array row shows its cell count: {}",
+            texts.contains("in_mem[4194304 × 32b]"),
+            "a memory this deep shows its shape, not a value: {}",
             &texts[..texts.len().min(400)]
         );
-        // selecting the array root: the block above edits cell 0
+        // selecting the array root: the block above hands the memory to the panel
         a.selected = Some(Loc {
             sig: root,
             path: vec![],
@@ -24548,14 +25615,364 @@ endmodule
         out.textures_delta.clear();
         texts.push_str(&galley_texts(&out));
         assert!(
-            texts.contains("4194304 cells × 32 bits — showing cell 0"),
-            "the selected block names the cells and shows cell 0"
+            texts.contains("4194304 cells × 32 bits — 16.0 MiB"),
+            "the selected block names the cells and the memory's size"
+        );
+        assert!(
+            texts.contains("Memory panel…"),
+            "the selected block offers the memory panel"
         );
         // and the design steps
         for _ in 0..10 {
             a.sim.step_half();
         }
         assert!(a.sim.settle_passes > 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A design with arrays of every shape the memory panel cares about: a
+    /// deep memory (≥ MEM_PANEL_MIN_CELLS), a mid array, and a shallow one.
+    fn mempanel_project(tag: &str) -> (App, std::path::PathBuf, String, usize, usize, usize) {
+        let dir = tree_project(tag);
+        let src = dir.join("memtop.sv");
+        std::fs::write(
+            &src,
+            "module memtop(input logic clk);\n\
+             \x20 logic [7:0]  big   [4096];\n\
+             \x20 logic [31:0] wide  [256];\n\
+             \x20 logic [7:0]  small [16];\n\
+             endmodule\n",
+        )
+        .unwrap();
+        let ps = src.to_string_lossy().to_string();
+        let mut a = App::blank();
+        a.set_root(dir.clone());
+        a.open_file_tab(&ps);
+        a.load_file(&ps);
+        assert!(a.loaded, "{}", a.status);
+        let top = a.sim.top;
+        let sid = |name: &str| a.sim.scopes[top].signals.get(name).copied().expect(name);
+        let (big, wide, small) = (sid("big"), sid("wide"), sid("small"));
+        (a, dir, ps, big, wide, small)
+    }
+
+    /// Read cell `k` of the array rooted at `sig` as an integer (bits above 128 dropped).
+    fn mem_cell_u128(a: &App, sig: usize, k: usize, cw: usize) -> u128 {
+        let v = a.sim.read(&Loc {
+            sig,
+            path: vec![k],
+            lo: 0,
+            w: cw,
+        });
+        let mut u = 0u128;
+        for (i, b) in v.bits.iter().enumerate().take(128) {
+            if *b == Bit::One {
+                u |= 1u128 << i;
+            }
+        }
+        u
+    }
+
+    #[test]
+    fn the_memory_panel_opens_with_a_square_grid_and_the_rows_show_the_shape() {
+        let (mut a, dir, _ps, big, wide, _small) = mempanel_project("mempanel-open");
+        // big is 4096 cells deep: a memory. wide (256) and small (16) are shallow arrays.
+        assert!(a.sim.sigs[big].children.len() >= MEM_PANEL_MIN_CELLS);
+        assert!(a.sim.sigs[wide].children.len() < MEM_PANEL_MIN_CELLS);
+        // The rows: a memory shows its shape, a shallow array shows cell 0.
+        let ctx = eframe::egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let raw = || eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::Vec2::new(1600.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw(), |ui| eframe::App::ui(&mut a, ui, &mut frame));
+        out.textures_delta.clear();
+        let mut texts = String::new();
+        for cs in &out.shapes {
+            if let eframe::egui::epaint::Shape::Text(t) = &cs.shape {
+                texts.push_str(t.galley.text());
+                texts.push('\n');
+            }
+        }
+        assert!(
+            texts.contains("big[4096 × 8b]"),
+            "a memory this deep shows count × width: {}",
+            &texts[..texts.len().min(600)]
+        );
+        assert!(
+            texts.contains("small[16] ="),
+            "a shallow array still shows cell 0: {}",
+            &texts[..texts.len().min(600)]
+        );
+        assert!(
+            texts.contains("wide[256] ="),
+            "a mid array shows cell 0 too"
+        );
+        // Open the panel for big: the default grid is the closest square.
+        a.open_mem_panel(big);
+        let p = a.mem_panel.as_ref().expect("the panel opened");
+        assert_eq!(p.sig, big);
+        assert_eq!(p.name, "memtop.big");
+        let side = (4096f64).sqrt().floor() as usize;
+        assert_eq!(p.iw, side);
+        assert_eq!(p.ih, 4096 / side);
+        assert_eq!(p.enc, MemEnc::RawLe);
+        assert_eq!(p.img, MemImg::Mono);
+        assert_eq!(p.ic, 3);
+        assert_eq!(p.depth, 8);
+        assert!((p.zoom - 1.0).abs() < 1e-6);
+        assert!(a.status.contains("memory panel"), "{}", a.status);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn raw_little_and_big_endian_store_a_file_byte_for_byte() {
+        let (mut a, dir, _ps, _big, wide, _small) = mempanel_project("mempanel-raw");
+        let cw = a.sim.sigs[a.sim.sigs[wide].children[0]].w;
+        assert_eq!(cw, 32);
+        a.open_mem_panel(wide);
+        // 3 cells × 4 bytes. RawLe puts the least-significant byte first.
+        let le = dir.join("raw.le");
+        std::fs::write(
+            &le,
+            [
+                0x78u8, 0x56, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+            ],
+        )
+        .unwrap();
+        a.mem_panel.as_mut().unwrap().enc = MemEnc::RawLe;
+        a.mem_load_path(&le);
+        assert_eq!(mem_cell_u128(&a, wide, 0, cw), 0x1234_5678);
+        assert_eq!(mem_cell_u128(&a, wide, 1, cw), 0x0000_0000);
+        assert_eq!(mem_cell_u128(&a, wide, 2, cw), 0xFFFF_FFFF);
+        // RawBe puts the most-significant byte first: same bytes, different cell.
+        let be = dir.join("raw.be");
+        std::fs::write(&be, [0x12u8, 0x34, 0x56, 0x78]).unwrap();
+        a.mem_panel.as_mut().unwrap().enc = MemEnc::RawBe;
+        a.mem_load_path(&be);
+        assert_eq!(mem_cell_u128(&a, wide, 0, cw), 0x1234_5678);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn one_byte_per_cell_masks_to_the_cell_width() {
+        let (mut a, dir, _ps, big, _wide, _small) = mempanel_project("mempanel-byte");
+        let cw = a.sim.sigs[a.sim.sigs[big].children[0]].w;
+        assert_eq!(cw, 8);
+        a.open_mem_panel(big);
+        a.mem_panel.as_mut().unwrap().enc = MemEnc::RawByte;
+        let f = dir.join("raw.byte");
+        std::fs::write(&f, [0xABu8, 0x01, 0xFF, 0x7F]).unwrap();
+        a.mem_load_path(&f);
+        assert_eq!(mem_cell_u128(&a, big, 0, cw), 0xAB);
+        assert_eq!(mem_cell_u128(&a, big, 1, cw), 0x01);
+        assert_eq!(mem_cell_u128(&a, big, 2, cw), 0xFF);
+        assert_eq!(mem_cell_u128(&a, big, 3, cw), 0x7F);
+        // The file is far shorter than the memory: the rest are zero, and it says so.
+        assert_eq!(mem_cell_u128(&a, big, 4, cw), 0x00);
+        let note = a
+            .mem_panel
+            .as_ref()
+            .unwrap()
+            .note
+            .clone()
+            .unwrap_or_default();
+        assert!(note.contains("past the end of the file"), "{note}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn hex_and_binary_streams_follow_readmemh_and_readmem() {
+        let (mut a, dir, _ps, _big, wide, _small) = mempanel_project("mempanel-hexbin");
+        let cw = a.sim.sigs[a.sim.sigs[wide].children[0]].w; // 32 → 8 nibbles / cell
+        a.open_mem_panel(wide);
+        // $readmemh: comments, underscores, x and z all in play. Each cell is
+        // 8 nibbles (cw=32), so the stream lines up cell by cell.
+        let h = dir.join("in.hex");
+        std::fs::write(
+            &h,
+            "// leading comment\nDEAD_BEEF\n/* block */ 0000_0000\n1234_5678\n????????\n",
+        )
+        .unwrap();
+        a.mem_panel.as_mut().unwrap().enc = MemEnc::Hex;
+        a.mem_load_path(&h);
+        assert_eq!(mem_cell_u128(&a, wide, 0, cw), 0xDEAD_BEEF);
+        assert_eq!(mem_cell_u128(&a, wide, 1, cw), 0x0000_0000);
+        assert_eq!(mem_cell_u128(&a, wide, 2, cw), 0x1234_5678);
+        // cell 3 is all-x: every bit unknown.
+        let v3 = a.sim.read(&Loc {
+            sig: wide,
+            path: vec![3],
+            lo: 0,
+            w: cw,
+        });
+        assert!(v3.bits.iter().all(|b| *b == Bit::X), "???????? is all-x");
+        // $readmem: one character per bit, MSB first. 0xDEADBEEF as 32 bits.
+        let b = dir.join("in.bin");
+        std::fs::write(
+            &b,
+            "1101111010101101101111101110111100000000000000000000000000000000",
+        )
+        .unwrap();
+        a.mem_panel.as_mut().unwrap().enc = MemEnc::Bin;
+        a.mem_load_path(&b);
+        assert_eq!(
+            mem_cell_u128(&a, wide, 0, cw),
+            0xDEADBEEF,
+            "1101…1111 reads as 0xDEADBEEF"
+        );
+        assert_eq!(mem_cell_u128(&a, wide, 1, cw), 0x0000_0000);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn text_stores_one_code_point_per_cell() {
+        let (mut a, dir, _ps, big, _wide, _small) = mempanel_project("mempanel-text");
+        let cw = a.sim.sigs[a.sim.sigs[big].children[0]].w; // 8 bits
+        a.open_mem_panel(big);
+        a.mem_panel.as_mut().unwrap().enc = MemEnc::Text;
+        let f = dir.join("greet.txt");
+        std::fs::write(&f, "Hi!").unwrap();
+        a.mem_load_path(&f);
+        assert_eq!(mem_cell_u128(&a, big, 0, cw), b'H' as u128);
+        assert_eq!(mem_cell_u128(&a, big, 1, cw), b'i' as u128);
+        assert_eq!(mem_cell_u128(&a, big, 2, cw), b'!' as u128);
+        // An 8-bit cell masks a code point wider than a byte.
+        std::fs::write(&f, "Ā").unwrap(); // U+0100, masked to 8 bits = 0x00
+        a.mem_load_path(&f);
+        assert_eq!(
+            mem_cell_u128(&a, big, 0, cw),
+            0x00,
+            "U+0100 masked to 8 bits"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_image_lays_its_pixels_out_and_the_texture_renders_them() {
+        let (mut a, dir, _ps, big, _wide, _small) = mempanel_project("mempanel-img");
+        let cw = a.sim.sigs[a.sim.sigs[big].children[0]].w; // 8
+        a.open_mem_panel(big);
+        // A 4×2 image: two rows of four pixels, a horizontal ramp in red.
+        let img: image::RgbaImage =
+            image::ImageBuffer::from_fn(4, 2, |x, _y| image::Rgba([(x * 60) as u8, 0, 0, 255]));
+        let png = dir.join("ramp.png");
+        image::DynamicImage::ImageRgba8(img).save(&png).unwrap();
+        a.mem_panel.as_mut().unwrap().img = MemImg::Mono;
+        a.mem_load_path(&png);
+        let p = a.mem_panel.as_ref().unwrap();
+        assert_eq!(p.iw, 4, "the image sets the grid width");
+        assert_eq!(p.ih, 2, "and the height");
+        // Mono reads luminance: r=g=b=0 except red, so lum = r*299/1000.
+        let lum = |r: u8| ((r as u32 * 299) / 1000) as u128;
+        assert_eq!(mem_cell_u128(&a, big, 0, cw), lum(0));
+        assert_eq!(mem_cell_u128(&a, big, 1, cw), lum(60));
+        assert_eq!(mem_cell_u128(&a, big, 2, cw), lum(120));
+        assert_eq!(mem_cell_u128(&a, big, 3, cw), lum(180));
+        // Build the texture and check it exists at the image's size.
+        let ctx = eframe::egui::Context::default();
+        let mut panel = a.mem_panel.take().unwrap();
+        a.mem_build_tex(&ctx, &mut panel);
+        assert!(panel.tex.is_some(), "the texture was built");
+        assert_eq!(panel.tex.as_ref().unwrap().size(), [4, 2]);
+        a.mem_panel = Some(panel);
+        // The render note says how many cells the image did not cover.
+        let note = a
+            .mem_panel
+            .as_ref()
+            .unwrap()
+            .render_note
+            .clone()
+            .unwrap_or_default();
+        assert!(note.contains("past the image"), "{note}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn nchw_and_nhwc_lay_the_channels_out_differently() {
+        let (mut a, dir, _ps, _big, wide, _small) = mempanel_project("mempanel-nchw");
+        let cw = a.sim.sigs[a.sim.sigs[wide].children[0]].w; // 32
+        a.open_mem_panel(wide);
+        // A 2×2 image with 3 channels. NCHW is plane-major, NHWC pixel-major.
+        let img: image::RgbaImage = image::ImageBuffer::from_fn(2, 2, |x, y| {
+            image::Rgba([(x * 10) as u8, (y * 10) as u8, 200, 255])
+        });
+        let png = dir.join("chan.png");
+        image::DynamicImage::ImageRgba8(img).save(&png).unwrap();
+        // depth=1 → one byte per sample, so the channels land as raw 0..255.
+        // NCHW: channel c of pixel (x,y) is at idx = c*(W*H) + y*W + x.
+        a.mem_panel.as_mut().unwrap().img = MemImg::Nchw;
+        a.mem_panel.as_mut().unwrap().ic = 3;
+        a.mem_panel.as_mut().unwrap().depth = 1;
+        a.mem_load_path(&png);
+        // pixel (0,0) = (0,0,200), (1,0) = (10,0,200), (0,1) = (0,10,200), (1,1) = (10,10,200)
+        // plane 0 (R): idx 0..4 = [0, 10, 0, 10]
+        assert_eq!(mem_cell_u128(&a, wide, 0, cw), 0);
+        assert_eq!(mem_cell_u128(&a, wide, 1, cw), 10);
+        assert_eq!(mem_cell_u128(&a, wide, 2, cw), 0);
+        assert_eq!(mem_cell_u128(&a, wide, 3, cw), 10);
+        // plane 1 (G) starts at idx 4: [0, 0, 10, 10]
+        assert_eq!(mem_cell_u128(&a, wide, 4, cw), 0);
+        assert_eq!(mem_cell_u128(&a, wide, 5, cw), 0);
+        assert_eq!(mem_cell_u128(&a, wide, 6, cw), 10);
+        assert_eq!(mem_cell_u128(&a, wide, 7, cw), 10);
+        // plane 2 (B) starts at idx 8: all 200
+        assert_eq!(mem_cell_u128(&a, wide, 8, cw), 200);
+        assert_eq!(mem_cell_u128(&a, wide, 11, cw), 200);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_panel_window_paints_its_controls_and_hover_readout() {
+        let (mut a, dir, _ps, big, _wide, _small) = mempanel_project("mempanel-window");
+        a.open_mem_panel(big);
+        // Put a known value in so the hover read-out has something to say.
+        a.sim.write_loc(
+            &Loc {
+                sig: big,
+                path: vec![0],
+                lo: 0,
+                w: 8,
+            },
+            mem_val_of(0xAB, 8),
+        );
+        let ctx = eframe::egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let raw = || eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::Vec2::new(1600.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        // Two frames: the first builds the texture, the second paints it.
+        let mut out = ctx.run_ui(raw(), |ui| eframe::App::ui(&mut a, ui, &mut frame));
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(raw(), |ui| eframe::App::ui(&mut a, ui, &mut frame));
+        out.textures_delta.clear();
+        let mut texts = String::new();
+        for cs in &out.shapes {
+            if let eframe::egui::epaint::Shape::Text(t) = &cs.shape {
+                texts.push_str(t.galley.text());
+                texts.push('\n');
+            }
+        }
+        assert!(
+            texts.contains("Memory — memtop.big"),
+            "the window is titled: {}",
+            &texts[..texts.len().min(400)]
+        );
+        assert!(
+            texts.contains("4096 cells × 8 bits"),
+            "the header names the memory"
+        );
+        assert!(texts.contains("Load file…"), "the load button is there");
+        assert!(texts.contains("raw le"), "the encoding choice is there");
+        assert!(texts.contains("mono"), "the layout choice is there");
         std::fs::remove_dir_all(&dir).ok();
     }
 

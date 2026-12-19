@@ -44,6 +44,9 @@ pub enum Kind {
     /// Pick a waveform file whose values are to be driven *into* the design —
     /// a different thing from reading one to look at it, so a different kind.
     StateVcd,
+    /// Pick a file whose contents are stored into a memory: a binary blob, an
+    /// image, or any text. The memory panel decides the encoding.
+    MemFile,
 }
 
 /// What a dialog came back with.

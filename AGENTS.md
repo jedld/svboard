@@ -544,23 +544,43 @@ automatically.
 - A design whose memories are millions of cells deep (`reg [31:0] mem [1<<22]`
   elaborates to one `Sig` per cell — a real testbench hits 16.8M signals) is the
   stress case for every per-frame read-out, and three places had to learn to
-  work on **cell 0** instead of the whole array: the Inspector's signal rows
-  (`{name}[{count}] = {cell 0}`), the selected block (the edit box, the 0/1
-  buttons and the commit all speak the cell the row shows, labelled
-  `{count} cells × {w} bits — showing cell 0`), and `gates::live_val` (one cell
-  per node per redraw). `read_loc`'s full-array branch — what checkpoints and
-  waveforms use — still concatenates every cell, but sums the bit counts first
-  and extends flat cells directly into one reserved buffer, so a 4M-cell array
-  is one allocation instead of 4M `SmallVec` growths. `switch_design` (the path
-  an Explorer click takes through `auto_load_active_tab`) loads on the worker
-  like every other interactive open — `load_file_bg`, answered by `poll_load` —
-  with an in-flight guard so re-clicking the file whose load is running does not
+  work on **cell 0** instead of the whole array: the Inspector's signal rows,
+  the selected block (the edit box, the 0/1 buttons and the commit all speak
+  the cell the row shows), and `gates::live_val` (one cell per node per
+  redraw). `read_loc`'s full-array branch — what checkpoints and waveforms use
+  — still concatenates every cell, but sums the bit counts first and extends
+  flat cells directly into one reserved buffer, so a 4M-cell array is one
+  allocation instead of 4M `SmallVec` growths. `switch_design` (the path an
+  Explorer click takes through `auto_load_active_tab`) loads on the worker like
+  every other interactive open — `load_file_bg`, answered by `poll_load` — with
+  an in-flight guard so re-clicking the file whose load is running does not
   start a second worker; the parked-design fast path still swaps instantly when
   nothing on disk changed. The regression is
   `a_four_million_cell_memory_opens_and_stays_responsive`, which inlines the
   real testbench, pumps frames the way the window does (the first frame kicks
   the load, thousands paint while the worker elaborates, `poll_load` installs
   it) and asserts the row, the block and the step costs.
+- An unpacked array at least `MEM_PANEL_MIN_CELLS` (1024) deep is a **memory**,
+  and the Inspector hands it to the memory panel instead of treating it as a
+  list. The signal row shows its shape — `{name}[{count} × {cw}b]`, no value —
+  while a shallower array shows cell 0 (`{name}[{count}] = {value}`); double-clicking
+  an array root opens the panel, and the selected block offers **Memory panel…**
+  either way. `MemPanel` (in `main.rs`, riding in `SimSlot` like the waveform
+  rows so a design switch carries it) holds one array's encoding (`MemEnc`: raw
+  le/be at ceil(w/8) bytes per cell, one byte per cell, `$readmemh` hex with
+  `_`/`//`/`/* */` skipped and `?`/`x`/`z` kept, `$readmem` bin at one char per
+  bit, UTF-8 text at one code point per cell) and image layout (`MemImg`: mono,
+  rgb, rgba, nchw plane-major, nhwc pixel-major) plus the grid (W/H/C), depth
+  (1/2/4/8/16 bytes per cell, clamped to the cell's byte width) and zoom. Three
+  facts keep it honest: the texture rebuild key is
+  `(sim.generation(), sig, iw, ih, ic, depth_eff, img)`, so a step rebuilds it
+  and a quiet frame does not; a load writes every cell and calls `settle()` +
+  `sample_all()` so combinational logic and the waveform rows see the new
+  memory; and `install_built` clears the panel because a fresh elaboration mints
+  new signal ids. `mem_sample_idx` is the one place the five layouts' index
+  formulas live; `mem_scale8`/`mem_scale_up` map a sample to the 8 bits a texel
+  uses in both directions. The panel's file picker is `dialogs::Kind::MemFile`
+  (off the UI thread like every picker — see `dialogs.rs`).
 - A gate-schematic summary box is labelled with the **signal it drives**, never
   with a generic word: a board of boxes called `q`, `state`, `carry` is readable
   and a board of boxes called "logic summary" is not. The combinational/register

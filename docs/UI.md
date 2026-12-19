@@ -156,13 +156,15 @@ and zooming out costs nothing extra to record.
   and reads `8'h0c`; an 8-bit counter that reaches 12 does not become "high". An
   unknown bit prints `x` and an undriven net prints `z` — in the drawing, in the
   digits, and in the value column; a floating net is never shown as a low level.
-- **An unpacked array reads as cell 0.** A signal list row for a `reg [31:0] mem
-  [4194304]`-deep memory shows `mem[4194304] = 32'h0000_0000` — the cell count,
-  then the value of cell 0, the cell a person reaches for first — instead of
-  concatenating every cell into a 134M-bit wall. Selecting the array opens the
-  block above the list labelled *"4194304 cells × 32 bits — showing cell 0"*, and
-  its edit box, its **0**/**1** buttons and its commit all write that same cell.
-  Checkpoints and waveform rows still record the whole array, cell by cell.
+- **An unpacked array reads as its shape.** A signal list row for a
+  `reg [31:0] mem [4194304]`-deep memory shows `mem[4194304 × 32b]` — the cell
+  count and the cell width — instead of concatenating every cell into a 134M-bit
+  wall. Selecting the array opens the block above the list labelled *"4194304
+  cells × 32 bits — 16.0 MiB"* with a **Memory panel…** button (see
+  [The memory panel](#the-memory-panel)); shallower arrays show cell 0's value in
+  the row (`regs[64] = 32'hdead_beef`) and the selected block's edit box, its
+  **0**/**1** buttons and its commit all write that same cell. Checkpoints and
+  waveform rows still record the whole array, cell by cell.
 - **Per-row menu** (right-click the name): base — auto / binary / octal / decimal /
   signed decimal / hex / ASCII; invert; **colour** (the same 14-slot palette the
   schematic uses, so a row coloured here matches the same wire on the board, with
@@ -240,6 +242,56 @@ compression; `--read-vcd` and the panel reader cover VCDs, but not the
 The export is checked against Icarus: `svboards_vcd_reads_as_icaruss_vcd_of_the_same_run`
 dumps the same design from both engines and compares the value streams time for
 time, so the file is not merely self-consistent.
+
+## The memory panel
+
+An unpacked array at least 1024 cells deep is a memory, and the Inspector hands it
+to a panel of its own: **double-click** its signal row, or select it and press
+**Memory panel…** in the block above the list. The panel opens titled with the
+array's hierarchical name and its shape — *4096 cells × 8 bits*, *16.0 MiB* — and
+defaults to the closest-to-square grid that fits the cell count, so a freshly
+opened memory already renders as a picture instead of a wall of numbers.
+
+**Load file…** stores a binary, image or text file into the cells, under one of
+six encodings:
+
+- **raw le / raw be** — ceil(w/8) bytes per cell, least- or most-significant byte
+  first. A trailing partial cell is zero-padded, and it says so.
+- **byte** — one byte per cell, masked to the cell width.
+- **hex** — `$readmemh` style: a stream of nibbles, most significant first. `_`
+  separators and `//` / `/* */` comments are skipped; `?`/`x` read as unknown and
+  `z` as high-impedance, exactly like the Verilog loader.
+- **bin** — `$readmem` style: one character per bit, most significant first.
+- **text** — UTF-8, one code point per cell, masked to the cell width; invalid
+  bytes become U+FFFD with a note.
+
+The cells settle after a load, so combinational logic and the waveform rows see
+the new memory immediately. A file shorter than the memory zero-pads the rest
+and says how many cells that was; a longer one reports what it dropped. An image
+file (PNG, JPEG, BMP, GIF, TIFF, WebP, SVG) decodes through the same pipeline as
+the image viewer and sets the grid to its own size.
+
+The **layout** decides how the cell samples become pixels:
+
+- **mono** — one sample per pixel, read as luminance.
+- **rgb / rgba** — three or four interleaved samples per pixel.
+- **nchw** — plane-major, channel-major (PyTorch / ONNX): all of channel 0, then
+  channel 1, …
+- **nhwc** — pixel-major (TensorFlow / Keras): every channel of a pixel, then the
+  next pixel.
+
+**depth** is how many bytes of a cell the image pipeline works with
+(1/2/4/8/16, clamped to the cell's own byte width): a sample's full range fills
+0–255 in the rendered image, and an image loaded into memory scales its channels
+the same way, so 255 lands at the sample's maximum. **W** and **H** set the grid;
+**C** sets the channel count for NCHW/NHWC. Hovering the image reads the texel
+back: the pixel coordinate and, for every channel, the cell index and its value.
+
+Zoom is **−** / **+** / **1:1** / **fit** plus a slider; the image scrolls. The
+render rebuilds as the design steps — a memory being written by a running testbench
+renders live — and stays put on quiet frames. What the render could not say (cells
+the image does not cover, samples past the last cell) is printed under it rather
+than silently dropped.
 
 ## Choosing the base a value is shown and typed in
 
