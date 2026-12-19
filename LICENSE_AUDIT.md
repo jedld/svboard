@@ -23,7 +23,7 @@ edition*.
 - Checking that `tests/capstone/picorv32/` carries its upstream notice and provenance —
   and that `src/capstone.rs` has a test that fails if that provenance record is removed.
 
-The commit history is 78 commits, all by Joseph Emmanuel Dayo, so every file here is
+Every commit in the history is by Joseph Emmanuel Dayo, so every file here is
 either the author's own or a deliberately vendored third-party file.
 
 ## The decision, and why
@@ -51,7 +51,7 @@ means exactly one directory, `tests/capstone/picorv32/`.
 
 | area | status | notes |
 | --- | --- | --- |
-| `src/**`, `build.rs`, `python/svboard.py`, `tools/**`, `assets/make-icons.py`, `svboard.svg`, `assets/icon.png`, `assets/icon.rgba`, `svboard.desktop`, `run.sh`, `Makefile`, `examples/python/**`, `examples/cntclk.v`, `examples/verilog/**`, `examples/boards/**`, `boards/*.json`, `tests/fixtures/**`, `tests/capstone/{harness,firmware,fixtures}/**`, the two plan documents | **svboard's own**, MIT OR Apache-2.0 | first commit added the artwork and the sources together; no import commit, no "ported from" comments anywhere in `src/`. `examples/verilog` is Verilog written from module interfaces — see *Closed* below and `examples/verilog/README.md` |
+| `src/**`, `build.rs`, `python/svboard.py`, `tools/**`, `assets/make-icons.py`, `svboard.svg`, `assets/icon.png`, `assets/icon.rgba`, `svboard.desktop`, `run.sh`, `Makefile`, `examples/python/**`, `examples/cntclk.v`, `examples/verilog/**`, `examples/boards/**`, `boards/*.json`, `tests/fixtures/**`, `tests/capstone/{harness,firmware,fixtures}/**`, the three plan documents | **svboard's own**, MIT OR Apache-2.0 | first commit added the artwork and the sources together; no import commit, no "ported from" comments anywhere in `src/`. `examples/verilog` is Verilog written from module interfaces — see *Closed* below and `examples/verilog/README.md` |
 | `tests/capstone/picorv32/picorv32.v` | **third-party, ISC**, (c) 2015–2021 Claire Xenia Wolf | exemplary: upstream `COPYING` beside it, `PROVENANCE.md` pins the revision and the sha256, the file is unmodified, and `src/capstone.rs` fails a test if the provenance record goes missing. ISC is compatible with both licence branches |
 | crates linked into the binary (555 resolved) | **third-party, permissive** | see `THIRD_PARTY_NOTICES.md`; the copyright lines each crate carries are listed there, with the OFL/UFL/Unicode/ISC/BSD/Boost/CC0 texts in full |
 | fonts compiled into the binary (`epaint_default_fonts`: Hack, Noto Emoji, Ubuntu-Light, egui-icons) | **third-party, OFL-1.1 / UFL-1.0 / MIT** | those licences require the text to accompany the font → they are reproduced in `THIRD_PARTY_NOTICES.md`, which should ship with any distributed binary |
@@ -169,7 +169,7 @@ depend on them, that is a separate packaging decision about those programs' own 
   arrive without that, or that were "found in a repo", are not committed.
 - Third-party files are never edited in place: if the engine fails on vendored RTL, the
   engine changes, and `AGENTS.md` keeps that rule.
-- Contributions: all 78 commits so far are the author's own, so there is no
+- Contributions: every commit so far is the author's own, so there is no
   contributor-licence history to inherit. If outsiders start contributing, a DCO
   (`Signed-off-by`) line and a note in `CONTRIBUTING.md` should come in with them, so
   the dual relicensing svboard may one day need does not depend on tracking down
